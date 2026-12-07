@@ -50,10 +50,10 @@ Control Stick(const char* id, const char* label, ControlKind kind, float x, floa
   return c;
 }
 
-constexpr float kShoulder = 0.036f;  // shoulders & triggers
-constexpr float kSystem = 0.030f;    // cam / map / pause pills
-constexpr float kStick = 0.105f;     // movement stick
-constexpr float kDPad = 0.025f;      // D-pad elements
+constexpr float kShoulder = 0.040f;  // shoulders & triggers
+constexpr float kSystem = 0.032f;    // cam / map / pause pills
+constexpr float kStick = 0.100f;     // movement stick
+constexpr float kDPad = 0.028f;      // D-pad elements
 
 template <typename T>
 T Clamp(T value, T lo, T hi) {
@@ -88,38 +88,41 @@ Control* Layout::Find(std::string_view id) {
 // Positions are for a phone held in landscape: the movement stick low on the left, the face
 // buttons low on the right with the swing pill above them, the three secondary buttons in a column
 // the thumb rocks left to, system buttons along the top edge, the D-pad above the stick.
+// AAA Mobile Touch Layout for Spider-Man: Web of Shadows (v3):
+// - Left floating virtual stick ONLY (no right joystick; camera look is direct touch-drag anywhere
+//   outside buttons and the left stick zone).
+// - Lower-right ergonomic thumb arc for Jump (A), Attack (X), Web Shot/Grab (B), Web Strike (Y),
+//   and Dodge (RB).
+// - Upper-right traversal & suit cluster for Web-Swing/Zip (RT), Wall Sprint (LB), Spider-Sense
+//   (LT), and Suit Switch (L3).
+// - Compact top-left Ally D-Pad (clear of the minimap and left stick zone) and slim top utility
+//   strip (CAM / MAP / PAUSE).
 Layout DefaultLayout() {
   Layout layout;
-  Control move_stick = Stick("lstick", "L", ControlKind::kLeftStick, 0.145f, 0.560f, kStick, kStickPad);
+  Control move_stick = Stick("lstick", "L", ControlKind::kLeftStick, 0.145f, 0.580f, kStick, kStickPad);
   // Left thumbstick floats wherever the player lands in the left movement zone (clear of the
-  // bottom-left minimap and of center/right buttons).
+  // top-left D-pad and right-side combat/camera area).
   move_stick.floating = true;
-  move_stick.zone = Zone{0.0f, 0.34f, 0.38f, 0.88f};
+  move_stick.zone = Zone{0.0f, 0.32f, 0.40f, 0.90f};
 
-  Control camera = Stick("rstick", "R", ControlKind::kRightStick, 0.58f, 0.72f, 0.085f, kStickPad);
-  // The camera is a drag anywhere on the right half that is not a button: touch drag orbits
-  // smoothly without needing a permanent visible right thumbstick.
-  camera.floating = true;
-  camera.zone = Zone{0.48f, 0.14f, 1.0f, 1.0f};
   layout.controls = {
       move_stick,
-      Button("l3", "SUIT", kLeftThumb, 0.655f, 0.720f, 0.038f, kHex),
-      Button("dpup", "UP", kDPadUp, 0.095f, 0.204f, kDPad, "dpad_element_north"),
-      Button("dpdown", "DOWN", kDPadDown, 0.095f, 0.300f, kDPad, "dpad_element_south"),
-      Button("dpleft", "LEFT", kDPadLeft, 0.055f, 0.252f, kDPad, "dpad_element_west"),
-      Button("dpright", "RIGHT", kDPadRight, 0.135f, 0.252f, kDPad, "dpad_element_east"),
-      Trigger("rt", "SWING", ControlKind::kRightTrigger, 0.925f, 0.385f, 0.044f),
-      Trigger("lt", "SENSE", ControlKind::kLeftTrigger, 0.720f, 0.390f, 0.040f),
-      Button("lb", "SPRINT", kLeftShoulder, 0.835f, 0.365f, kShoulder),
-      Button("rb", "DODGE", kRightShoulder, 0.720f, 0.540f, 0.040f),
-      Button("y", "STRIKE", kY, 0.855f, 0.525f, 0.048f),
-      Button("x", "ATTACK", kX, 0.790f, 0.675f, 0.050f),
-      Button("b", "WEB", kB, 0.938f, 0.615f, 0.048f),
-      Button("a", "JUMP", kA, 0.905f, 0.775f, 0.050f),
-      camera,
-      Button("r3", "CAM", kRightThumb, 0.785f, 0.082f, 0.028f, kBean),
-      Button("back", "MAP", kBack, 0.855f, 0.082f, kSystem, kBean),
-      Button("start", "PAUSE", kStart, 0.930f, 0.082f, kSystem, kBean),
+      Button("l3", "SUIT", kLeftThumb, 0.680f, 0.765f, 0.040f, kHex),
+      Button("dpup", "UP", kDPadUp, 0.088f, 0.165f, kDPad, "dpad_element_north"),
+      Button("dpdown", "DOWN", kDPadDown, 0.088f, 0.265f, kDPad, "dpad_element_south"),
+      Button("dpleft", "LEFT", kDPadLeft, 0.044f, 0.215f, kDPad, "dpad_element_west"),
+      Button("dpright", "RIGHT", kDPadRight, 0.132f, 0.215f, kDPad, "dpad_element_east"),
+      Trigger("rt", "SWING", ControlKind::kRightTrigger, 0.925f, 0.395f, 0.048f),
+      Trigger("lt", "SENSE", ControlKind::kLeftTrigger, 0.715f, 0.415f, 0.040f),
+      Button("lb", "SPRINT", kLeftShoulder, 0.820f, 0.390f, kShoulder),
+      Button("rb", "DODGE", kRightShoulder, 0.710f, 0.595f, 0.042f),
+      Button("y", "STRIKE", kY, 0.840f, 0.545f, 0.048f),
+      Button("x", "ATTACK", kX, 0.790f, 0.710f, 0.052f),
+      Button("b", "WEB", kB, 0.935f, 0.595f, 0.048f),
+      Button("a", "JUMP", kA, 0.910f, 0.775f, 0.052f),
+      Button("r3", "CAM", kRightThumb, 0.765f, 0.072f, kSystem, kBean),
+      Button("back", "MAP", kBack, 0.848f, 0.072f, kSystem, kBean),
+      Button("start", "PAUSE", kStart, 0.930f, 0.072f, kSystem, kBean),
   };
   return layout;
 }
@@ -228,12 +231,16 @@ std::optional<Layout> LayoutFromJson(std::string_view text) {
       }
     }
   }
-  if (saved_version < kCurrentLayoutVersion && control_items.size() >= 15) {
-    // Upgrade legacy saved v0/v1 full layouts whose D-pad buttons overlapped or whose left-stick
-    // zone conflicted with the D-pad, while preserving opacity/scale/labels and right controls.
+  // Strip any legacy right joystick ("rstick" / kRightStick); camera look is direct touch-drag.
+  std::erase_if(layout.controls, [](const Control& c) {
+    return c.id == "rstick" || c.kind == ControlKind::kRightStick;
+  });
+  if (saved_version < kCurrentLayoutVersion && control_items.size() >= 14) {
+    // Upgrade legacy saved v0/v1/v2 layouts to clean v3 AAA spacing while preserving opacity,
+    // scale, and labels.
     Control* dpl = layout.Find("dpleft");
     Control* dpr = layout.Find("dpright");
-    if (dpl && dpr && (dpr->x - dpl->x) < 0.065f) {
+    if (saved_version < 2 && dpl && dpr && (dpr->x - dpl->x) < 0.065f) {
       const Layout fresh = DefaultLayout();
       for (const char* id : {"lstick", "dpup", "dpdown", "dpleft", "dpright"}) {
         if (const Control* src = fresh.Find(id)) {

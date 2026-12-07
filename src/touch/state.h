@@ -41,6 +41,8 @@ struct UiPill {
   std::string label;
   std::string icon;
   uint16_t button = 0;
+  uint8_t left_trigger = 0;
+  uint8_t right_trigger = 0;
   float nx = 0.0f;  // Normalized center x [0, 1]
   float ny = 0.0f;  // Normalized center y [0, 1]
   float nw = 0.0f;  // Normalized width [0, 1]
@@ -70,10 +72,6 @@ struct DrawList {
   InputModality modality = InputModality::kTouch;
   bool cutscene_hud_visible = false;
   float cutscene_hud_alpha = 0.0f;
-  bool start_ripple_active = false;
-  float start_ripple_nx = 0.5f;
-  float start_ripple_ny = 0.5f;
-  float start_ripple_alpha = 0.0f;
   float width = 0.0f;   /**< The window size the items are in. */
   float height = 0.0f;
   float opacity = 0.55f;
@@ -98,6 +96,13 @@ class ControlState {
 
   /** Temporarily pauses pad output & pointer presses while dragging controls in the layout editor. */
   void SetEditingLayout(bool editing);
+
+  /**
+   * When an interactive Options UI owns navigation (e.g. Main Menu OPTIONS or Quick Options),
+   * ReadAt() suppresses navigation inputs to the guest while ReadUiNavPad() exposes them to UI.
+   */
+  void SetOptionsNavActive(bool active, bool consume_guest_nav);
+  PadState ReadUiNavPad(int64_t now_ms = NowMs()) const;
 
   /** Normalized ImGui panel bounds [x0, y0, x1, y1] that consume taps instead of forwarding to game UI. */
   void SetUiBlockerRect(float nx0, float ny0, float nx1, float ny1);
@@ -169,6 +174,8 @@ class ControlState {
   struct UiPointer {
     std::string pill_id;
     uint16_t pill_button = 0;
+    uint8_t pill_lt = 0;
+    uint8_t pill_rt = 0;
     float down_x = 0.0f;
     float down_y = 0.0f;
     float last_step_x = 0.0f;
@@ -184,6 +191,8 @@ class ControlState {
 
   struct TimedPulse {
     uint16_t buttons = 0;
+    uint8_t left_trigger = 0;
+    uint8_t right_trigger = 0;
     int64_t duration_ms = 0;
     int min_reads = 1;
   };
@@ -191,6 +200,8 @@ class ControlState {
   struct LatchedPill {
     std::string id;
     uint16_t button = 0;
+    uint8_t left_trigger = 0;
+    uint8_t right_trigger = 0;
     int64_t gap_until_ms = 0;
     int64_t release_at_ms = 0;
     int64_t min_hold_ms = 0;
@@ -210,10 +221,12 @@ class ControlState {
   void ClearActiveTouchesLocked();
   void PumpPulsesLocked(int64_t now_ms) const;
   void PruneUiLatchesLocked(int64_t now_ms) const;
-  void TriggerPillLatchLocked(std::string id, uint16_t button, int64_t min_hold_ms, int64_t now_ms,
-                              int min_reads = 1);
+  void TriggerPillLatchLocked(std::string id, uint16_t button, uint8_t lt, uint8_t rt,
+                              int64_t min_hold_ms, int64_t now_ms, int min_reads = 1);
   float ComputeFlashLocked(std::string_view id, bool pressed, int64_t now_ms) const;
-  void QueuePulseLocked(uint16_t button, int64_t duration_ms, int64_t now_ms, int min_reads = 1);
+  void QueuePulseLocked(uint16_t button, int64_t duration_ms, int64_t now_ms, int min_reads = 1,
+                        uint8_t lt = 0, uint8_t rt = 0);
+  PadState ComputeUiNavPadLocked(int64_t now_ms) const;
   std::vector<UiPill> BuildUiPillsLocked(int64_t now_ms) const;
   float HitRadius(const Control& c) const;
   const Control* HitTest(float x, float y) const;
@@ -224,6 +237,8 @@ class ControlState {
   float height_ = 0.0f;
   bool enabled_ = true;
   bool editing_layout_ = false;
+  bool options_nav_active_ = false;
+  bool options_consume_guest_nav_ = false;
   bool auto_sprint_ = false;
   float stick_deadzone_ = kStickDeadzone;
   float camera_sensitivity_ = 1.0f;
@@ -234,10 +249,16 @@ class ControlState {
   int64_t last_touch_ms_ = 0;
   int64_t last_controller_ms_ = 0;
   int64_t cutscene_controls_until_ms_ = 0;
-  int64_t start_ripple_until_ms_ = 0;
-  float start_ripple_nx_ = 0.5f;
-  float start_ripple_ny_ = 0.5f;
   int64_t last_cam_tap_ms_ = 0;
+
+  // Direct screen-drag camera look (replaces virtual right joystick).
+  bool cam_active_ = false;
+  uint32_t cam_pointer_id_ = UINT32_MAX;
+  float cam_prev_x_ = 0.0f;
+  float cam_prev_y_ = 0.0f;
+  float cam_vel_x_ = 0.0f;
+  float cam_vel_y_ = 0.0f;
+  int64_t cam_last_move_ms_ = 0;
 
   std::unordered_map<uint32_t, Active> active_;
   std::unordered_map<uint32_t, UiPointer> ui_active_;

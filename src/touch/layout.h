@@ -68,7 +68,7 @@ struct Control {
   bool IsStick() const { return kind == ControlKind::kLeftStick || kind == ControlKind::kRightStick; }
 };
 
-inline constexpr int kCurrentLayoutVersion = 2;
+inline constexpr int kCurrentLayoutVersion = 3;
 
 struct Layout {
   int version = kCurrentLayoutVersion;

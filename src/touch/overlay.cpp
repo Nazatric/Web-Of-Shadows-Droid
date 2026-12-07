@@ -24,6 +24,7 @@
 #include "touch/layout.h"
 #include "touch/settings.h"
 #include "touch/sprites.h"
+#include "wos/loose_gamepad.h"
 #include "wos/video_settings.h"
 
 namespace wos::touch {
@@ -129,22 +130,29 @@ bool DrawSpriteControl(ImDrawList& dl, const Atlas& atlas, const DrawItem& item,
   } else if (is_dpad) {
     height *= 1.15f;
   }
-  const float draw_h = height * (1.0f + 0.14f * flash);
-  // Smoked obsidian backing disc so Spider-Man action icons stay sharp over bright skies or menus.
-  const float glass_r = item.radius * (is_dpad ? 0.88f : 0.96f) * (1.0f + 0.08f * flash);
+  const float draw_h = height * (1.0f + 0.12f * flash);
+  // Dedicated AAA mobile Spider-Man touch styling: smoked dark-glass medallions with subtle
+  // crimson/steel accents (crimson on combat actions, clean steel on traversal/utility).
+  const bool is_combat =
+      c.kind == ControlKind::kButton && (c.button & (kX | kY | kB)) != 0;
+  const bool is_utility =
+      c.kind == ControlKind::kButton && (c.button & (kRightThumb | kBack | kStart)) != 0;
+  const float base_glass_alpha = is_utility ? (alpha * 0.56f) : (alpha * 0.78f);
+  const float glass_r = item.radius * (is_dpad ? 0.86f : 0.94f) * (1.0f + 0.06f * flash);
   dl.AddCircleFilled(center, glass_r,
-                     IM_COL32(8, 11, 18, static_cast<int>(std::min(1.0f, alpha * 0.78f + 0.18f * flash) * 255.0f)));
+                     IM_COL32(8, 11, 18, static_cast<int>(std::min(1.0f, base_glass_alpha + 0.20f * flash) * 255.0f)));
+  const ImU32 idle_rim =
+      is_combat ? IM_COL32(215, 68, 78, static_cast<int>(alpha * 145.0f))
+                : IM_COL32(210, 224, 242, static_cast<int>(alpha * (is_utility ? 85.0f : 120.0f)));
   dl.AddCircle(center, glass_r,
-               flash > 0.01f ? IM_COL32(235, 58, 70, static_cast<int>((0.65f + 0.35f * flash) * 255.0f))
-                             : IM_COL32(210, 224, 242, static_cast<int>(alpha * 115.0f)),
-               0, is_dpad ? 1.3f : 1.6f);
+               flash > 0.01f ? IM_COL32(235, 58, 70, static_cast<int>((0.75f + 0.25f * flash) * 255.0f))
+                             : idle_rim,
+               0, is_dpad ? 1.3f : (flash > 0.01f ? 2.2f : 1.5f));
   DrawSprite(dl, atlas, *shape, item.x, item.y, draw_h, active_shape_tint);
   if (flash > 0.01f) {
     if (const sprites::Sprite* glow = atlas.Find(sprites::HighlightFor(shape->name))) {
       DrawSprite(dl, atlas, *glow, item.x, item.y, draw_h, Rgb(0xFFFFFF, std::min(1.0f, alpha * 1.25f) * flash));
     }
-    const float halo_r = item.radius * (1.04f + 0.20f * (1.0f - flash));
-    dl.AddCircle(center, halo_r, WithAlpha(IM_COL32(235, 58, 70, 255), 0.90f * flash), 0, 2.8f);
   }
   if (is_dpad) {
     // Crisp directional chevron vector triangle instead of overflowing UP/LEFT/RIGHT/DOWN text.
@@ -259,53 +267,6 @@ void PushNativeCardStyle(const ImGuiIO& io) {
 void PopNativeCardStyle() {
   ImGui::PopStyleColor(17);
   ImGui::PopStyleVar(11);
-}
-
-void DrawSectionHeader(const char* title) {
-  ImGui::Spacing();
-  const ImVec2 pos = ImGui::GetCursorScreenPos();
-  const float bar_h = std::max(14.0f, ImGui::GetFontSize());
-  ImDrawList& dl = *ImGui::GetWindowDrawList();
-  dl.AddRectFilled(pos, ImVec2(pos.x + 3.5f, pos.y + bar_h), IM_COL32(204, 30, 42, 255));
-  ImGui::SetCursorScreenPos(ImVec2(pos.x + 9.0f, pos.y));
-  ImGui::TextColored(ImVec4(0.84f, 0.89f, 0.96f, 1.0f), "%s", title);
-  ImGui::Separator();
-}
-
-template <size_t N>
-bool DrawSegmentedRow(const char* id, const std::array<const char*, N>& labels, int& selected_idx) {
-  bool changed = false;
-  const float avail = ImGui::GetContentRegionAvail().x;
-  const float gap = ImGui::GetStyle().ItemSpacing.x;
-  const float btn_w = std::max(32.0f, (avail - gap * static_cast<float>(N - 1)) / static_cast<float>(N));
-  const float btn_h = std::max(28.0f, ImGui::GetFrameHeight() * 1.15f);
-  ImGui::PushID(id);
-  for (size_t i = 0; i < N; ++i) {
-    if (i > 0) {
-      ImGui::SameLine();
-    }
-    const bool active = static_cast<int>(i) == selected_idx;
-    if (active) {
-      ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.92f, 0.95f, 0.99f, 1.0f));
-      ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
-      ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.04f, 0.05f, 0.08f, 1.0f));
-    }
-    if (ImGui::Button(labels[i], ImVec2(btn_w, btn_h))) {
-      if (!active) {
-        selected_idx = static_cast<int>(i);
-        changed = true;
-      }
-    }
-    if (active) {
-      const ImVec2 p0 = ImGui::GetItemRectMin();
-      const ImVec2 p1 = ImGui::GetItemRectMax();
-      ImGui::GetWindowDrawList()->AddRectFilled(
-          ImVec2(p0.x, p1.y - 2.5f), p1, IM_COL32(204, 30, 42, 255));
-      ImGui::PopStyleColor(3);
-    }
-  }
-  ImGui::PopID();
-  return changed;
 }
 
 }  // namespace
@@ -448,11 +409,15 @@ bool TouchOverlay::Draw(ImGuiIO& io) {
 
   if (edit_mode) {
     quick_options_open_ = false;
+    controls_.SetOptionsNavActive(false, false);
     DrawEditor(io, logical);
     DrawEditorBar(io);
   } else if (in_options || quick_options_open_) {
+    const bool full_modal = wos::hooks::IsMainMenuOptionsOpen() || quick_options_open_;
+    controls_.SetOptionsNavActive(true, full_modal);
     DrawOptionsHub(io, true);
   } else if (logical.ui_mode == wos::hooks::GameUiMode::kGameplay && Settings().enabled.Get()) {
+    controls_.SetOptionsNavActive(false, false);
     // Sleek compact Quick-Options trigger in the top utility row during gameplay.
     const float w = io.DisplaySize.x;
     const float h = io.DisplaySize.y;
@@ -485,9 +450,11 @@ bool TouchOverlay::Draw(ImGuiIO& io) {
     ImGui::End();
     ImGui::PopStyleColor(3);
     ImGui::PopStyleVar(2);
-  } else {
-    controls_.SetUiBlockerRect(0.0f, 0.0f, 0.0f, 0.0f);
+    DrawFpsHud(io);
+    return true;
   }
+  controls_.SetOptionsNavActive(false, false);
+  controls_.SetUiBlockerRect(0.0f, 0.0f, 0.0f, 0.0f);
   DrawFpsHud(io);
   return true;
 }
@@ -531,14 +498,9 @@ void TouchOverlay::DrawControls(ImGuiIO& io, const DrawList& list) {
   const float rim = std::max(2.0f, 3.0f * io.DisplayFramebufferScale.x);
   const float font_size = ImGui::GetFontSize() * 1.05f;
   const bool sprites = atlas_.Ensure();
-  const bool editing = Settings().edit_mode.Get();
   const bool auto_sprint = Settings().auto_sprint.Get();
   for (const DrawItem& item : list.items) {
     const Control& c = *item.control;
-    // Keep the swipe-anywhere camera zone clean and invisible until actively touched or edited.
-    if (c.id == "rstick" && !item.pressed && !editing) {
-      continue;
-    }
     const ImVec2 center(item.x, item.y);
     if (c.kind == ControlKind::kLeftStick && auto_sprint && item.pressed) {
       const float travel = std::hypot(item.knob_dx, item.knob_dy);
@@ -575,22 +537,12 @@ void TouchOverlay::DrawControls(ImGuiIO& io, const DrawList& list) {
 }
 
 void TouchOverlay::DrawContextUi(ImGuiIO& io, const DrawList& list) {
+  (void)io;
   ImDrawList& dl = *ImGui::GetForegroundDrawList();
   const float w = list.width;
   const float h = list.height;
   const float font_size = ImGui::GetFontSize() * 0.95f;
   const bool sprites_ok = atlas_.Ensure();
-
-  if (list.start_ripple_active) {
-    const float t = 1.0f - list.start_ripple_alpha;
-    const float radius =
-        (24.0f + 92.0f * t) * std::max(1.0f, io.DisplayFramebufferScale.x * 0.5f);
-    const ImVec2 center(list.start_ripple_nx * w, list.start_ripple_ny * h);
-    dl.AddCircle(center, radius,
-                 WithAlpha(IM_COL32(120, 210, 255, 255), list.start_ripple_alpha * 0.85f), 0, 3.0f);
-    dl.AddCircleFilled(center, 10.0f * std::max(1.0f, io.DisplayFramebufferScale.x * 0.5f),
-                       WithAlpha(IM_COL32(255, 255, 255, 255), list.start_ripple_alpha * 0.35f));
-  }
 
   float hud_alpha = std::clamp(list.opacity, 0.35f, 0.95f);
   if (list.ui_mode == wos::hooks::GameUiMode::kCutscene) {
@@ -598,15 +550,6 @@ void TouchOverlay::DrawContextUi(ImGuiIO& io, const DrawList& list) {
       return;
     }
     hud_alpha *= list.cutscene_hud_alpha;
-  }
-
-  if (list.ui_mode == wos::hooks::GameUiMode::kMenu) {
-    // Subtle dark backing under the menu D-pad hub so directional sprites pop over dark menus.
-    const ImVec2 dp_center(0.115f * w, 0.780f * h);
-    const float dp_bg_r = std::max(54.0f, h * 0.145f);
-    dl.AddCircleFilled(dp_center, dp_bg_r, IM_COL32(14, 20, 30, static_cast<int>(hud_alpha * 115.0f)));
-    dl.AddCircle(dp_center, dp_bg_r, IM_COL32(220, 234, 255, static_cast<int>(hud_alpha * 70.0f)),
-                 0, 1.5f);
   }
 
   ImFont* font = ImGui::GetFont();
@@ -617,17 +560,10 @@ void TouchOverlay::DrawContextUi(ImGuiIO& io, const DrawList& list) {
     const float flash = pill.pressed ? 1.0f : std::clamp(pill.press_flash, 0.0f, 1.0f);
 
     if (pill.is_dpad) {
-      const float dpad_h = std::max(40.0f, pill.nh * h) * (1.0f + 0.16f * flash);
-      const float dpad_r = dpad_h * 0.54f;
-      if (flash > 0.01f) {
-        dl.AddCircleFilled(ImVec2(cx, cy), dpad_r * 1.10f,
-                           IM_COL32(72, 178, 255, static_cast<int>(160.0f * flash)));
-        dl.AddCircle(ImVec2(cx, cy), dpad_r * (1.14f + 0.18f * (1.0f - flash)),
-                     IM_COL32(160, 230, 255, static_cast<int>(245.0f * flash)), 0, 3.0f);
-      }
+      const float dpad_h = std::max(40.0f, pill.nh * h) * (1.0f + 0.12f * flash);
       if (const sprites::Sprite* arrow = sprites_ok ? atlas_.Find(pill.icon) : nullptr) {
         const ImU32 arrow_col =
-            flash > 0.01f ? IM_COL32(140, 224, 255, 255)
+            flash > 0.01f ? IM_COL32(255, 255, 255, 255)
                           : WithAlpha(kControlColor, std::min(1.0f, hud_alpha + 0.25f));
         DrawSprite(dl, atlas_, *arrow, cx, cy, dpad_h, arrow_col);
         if (flash > 0.01f) {
@@ -639,28 +575,23 @@ void TouchOverlay::DrawContextUi(ImGuiIO& io, const DrawList& list) {
       continue;
     }
 
-    const float pw = std::max(96.0f, pill.nw * w) + 8.0f * flash;
-    const float ph = std::max(40.0f, pill.nh * h) + 5.0f * flash;
-    const float rounding = ph * 0.5f;
+    const float pw = std::max(96.0f, pill.nw * w) + 6.0f * flash;
+    const float ph = std::max(40.0f, pill.nh * h) + 4.0f * flash;
+    const float rounding = 3.0f;
     const ImVec2 p0(cx - pw * 0.5f, cy - ph * 0.5f);
     const ImVec2 p1(cx + pw * 0.5f, cy + ph * 0.5f);
 
-    const float base_fill_a = 0.72f * hud_alpha;
-    const float active_fill_a = std::max(base_fill_a, 0.94f * flash);
-    const int fill_r = static_cast<int>(18.0f + (76.0f - 18.0f) * flash);
-    const int fill_g = static_cast<int>(24.0f + (168.0f - 24.0f) * flash);
-    const int fill_b = static_cast<int>(36.0f + (255.0f - 36.0f) * flash);
-    if (flash > 0.01f) {
-      dl.AddRect(ImVec2(p0.x - 5.0f, p0.y - 5.0f), ImVec2(p1.x + 5.0f, p1.y + 5.0f),
-                 IM_COL32(130, 220, 255, static_cast<int>(235.0f * flash)), rounding + 5.0f, 0,
-                 3.5f);
-    }
+    const float base_fill_a = 0.78f * hud_alpha;
+    const float active_fill_a = std::max(base_fill_a, 0.96f * flash);
+    const int fill_r = static_cast<int>(12.0f + (220.0f - 12.0f) * flash);
+    const int fill_g = static_cast<int>(15.0f + (228.0f - 15.0f) * flash);
+    const int fill_b = static_cast<int>(22.0f + (238.0f - 22.0f) * flash);
     dl.AddRectFilled(p0, p1, IM_COL32(fill_r, fill_g, fill_b, static_cast<int>(active_fill_a * 255.0f)),
                      rounding);
     const ImU32 border_col = flash > 0.01f
-                                 ? IM_COL32(255, 255, 255, static_cast<int>((0.80f + 0.20f * flash) * 255.0f))
-                                 : IM_COL32(228, 238, 255, static_cast<int>(hud_alpha * 225.0f));
-    dl.AddRect(p0, p1, border_col, rounding, 0, 1.8f + 1.1f * flash);
+                                 ? IM_COL32(225, 45, 57, 255)
+                                 : IM_COL32(190, 206, 228, static_cast<int>(hud_alpha * 195.0f));
+    dl.AddRect(p0, p1, border_col, rounding, 0, 1.5f + 0.8f * flash);
 
     const float icon_size = ph * 0.56f;
     const sprites::Sprite* icon = sprites_ok ? atlas_.Find(pill.icon) : nullptr;
@@ -690,6 +621,199 @@ void TouchOverlay::DrawContextUi(ImGuiIO& io, const DrawList& list) {
   }
 }
 
+namespace {
+
+bool DrawNativeSection(const char* title) {
+  ImGui::Dummy(ImVec2(0.0f, 3.0f));
+  const ImVec2 p0 = ImGui::GetCursorScreenPos();
+  const float avail = ImGui::GetContentRegionAvail().x;
+  const float row_h = std::max(20.0f, ImGui::GetFontSize() * 1.15f);
+  ImDrawList& dl = *ImGui::GetWindowDrawList();
+  dl.AddRectFilled(p0, ImVec2(p0.x + 3.0f, p0.y + row_h - 3.0f), IM_COL32(204, 30, 42, 255));
+  dl.AddLine(ImVec2(p0.x, p0.y + row_h - 1.0f), ImVec2(p0.x + avail, p0.y + row_h - 1.0f),
+             IM_COL32(150, 168, 194, 65), 1.0f);
+  ImFont* font = ImGui::GetFont();
+  const float fsz = ImGui::GetFontSize() * 0.88f;
+  dl.AddText(font, fsz, ImVec2(p0.x + 9.0f, p0.y + 1.0f), IM_COL32(165, 182, 206, 235), title);
+  ImGui::Dummy(ImVec2(avail, row_h));
+  return true;
+}
+
+int DrawNativeRow(const char* id, const char* label, const char* value_text, int& row_cursor,
+                  int& selected_row, int nav_delta_x, bool nav_confirm, bool is_focused,
+                  bool scroll_here, bool is_action = false) {
+  const int idx = row_cursor++;
+  const float avail_w = ImGui::GetContentRegionAvail().x;
+  const float row_h = std::max(28.0f, ImGui::GetFontSize() * 1.72f);
+  const ImVec2 p0 = ImGui::GetCursorScreenPos();
+  const ImVec2 p1(p0.x + avail_w, p0.y + row_h);
+
+  const bool clicked = ImGui::InvisibleButton(id, ImVec2(avail_w, row_h));
+  const bool hovered = ImGui::IsItemHovered();
+  if (clicked) {
+    selected_row = idx;
+  }
+
+  const bool selected = is_focused && (selected_row == idx);
+  if (selected && scroll_here) {
+    ImGui::SetScrollHereY(0.5f);
+  }
+
+  int step = 0;
+  if (clicked) {
+    if (is_action) {
+      step = 1;
+    } else {
+      const float mx = ImGui::GetIO().MousePos.x;
+      const float val_zone_start = p0.x + avail_w * 0.56f;
+      const float val_zone_mid = p0.x + avail_w * 0.78f;
+      step = (mx >= val_zone_start && mx < val_zone_mid) ? -1 : 1;
+    }
+  } else if (selected) {
+    if (nav_delta_x != 0) {
+      step = nav_delta_x;
+    } else if (nav_confirm) {
+      step = 1;
+    }
+  }
+
+  ImDrawList& dl = *ImGui::GetWindowDrawList();
+  if (selected) {
+    dl.AddRectFilled(p0, p1, IM_COL32(246, 248, 252, 255));
+    dl.AddRectFilled(p0, ImVec2(p0.x + 4.0f, p1.y), IM_COL32(204, 30, 42, 255));
+  } else {
+    if (hovered) {
+      dl.AddRectFilled(p0, p1, IM_COL32(34, 42, 58, 175));
+    }
+    dl.AddLine(ImVec2(p0.x, p1.y - 1.0f), ImVec2(p1.x, p1.y - 1.0f),
+               IM_COL32(255, 255, 255, 22), 1.0f);
+  }
+
+  ImFont* font = ImGui::GetFont();
+  const float fsz = ImGui::GetFontSize() * 0.94f;
+  const ImU32 fg_label =
+      selected ? IM_COL32(8, 10, 14, 255)
+               : (is_action ? IM_COL32(236, 110, 118, 255) : IM_COL32(224, 232, 242, 255));
+  const ImU32 fg_val = selected ? IM_COL32(8, 10, 14, 255) : IM_COL32(158, 178, 204, 255);
+
+  const ImVec2 lsz = font->CalcTextSizeA(fsz, FLT_MAX, 0.0f, label);
+  dl.AddText(font, fsz, ImVec2(p0.x + 12.0f, p0.y + (row_h - lsz.y) * 0.5f), fg_label, label);
+
+  if (value_text != nullptr && *value_text != '\0') {
+    char buf[96];
+    if (is_action) {
+      std::snprintf(buf, sizeof(buf), "%s", value_text);
+    } else {
+      std::snprintf(buf, sizeof(buf), "<  %s  >", value_text);
+    }
+    const ImVec2 vsz = font->CalcTextSizeA(fsz, FLT_MAX, 0.0f, buf);
+    dl.AddText(font, fsz, ImVec2(p1.x - vsz.x - 12.0f, p0.y + (row_h - vsz.y) * 0.5f), fg_val, buf);
+  }
+  return step;
+}
+
+int WrapIndex(int idx, int step, int count) {
+  if (count <= 0) {
+    return 0;
+  }
+  int next = (idx + step) % count;
+  if (next < 0) {
+    next += count;
+  }
+  return next;
+}
+
+}  // namespace
+
+TouchOverlay::NavInput TouchOverlay::PollOptionsNav(const ImGuiIO& io) {
+  (void)io;
+  NavInput nav;
+  const auto lg = wos::hid_bridge::LooseGamepad().Read();
+  const PadState tp = controls_.ReadUiNavPad();
+
+  const uint16_t btns = static_cast<uint16_t>(lg.buttons | tp.buttons);
+  const uint8_t lt = std::max(lg.left_trigger, tp.left_trigger);
+  const uint8_t rt = std::max(lg.right_trigger, tp.right_trigger);
+
+  uint16_t mask = 0;
+  if ((btns & kDPadUp) != 0 || lg.thumb_ly > 14000 || ImGui::IsKeyDown(ImGuiKey_UpArrow) ||
+      ImGui::IsKeyDown(ImGuiKey_GamepadDpadUp)) {
+    mask |= 1u << 0;
+  }
+  if ((btns & kDPadDown) != 0 || lg.thumb_ly < -14000 || ImGui::IsKeyDown(ImGuiKey_DownArrow) ||
+      ImGui::IsKeyDown(ImGuiKey_GamepadDpadDown)) {
+    mask |= 1u << 1;
+  }
+  if ((btns & kDPadLeft) != 0 || lg.thumb_lx < -14000 || ImGui::IsKeyDown(ImGuiKey_LeftArrow) ||
+      ImGui::IsKeyDown(ImGuiKey_GamepadDpadLeft)) {
+    mask |= 1u << 2;
+  }
+  if ((btns & kDPadRight) != 0 || lg.thumb_lx > 14000 || ImGui::IsKeyDown(ImGuiKey_RightArrow) ||
+      ImGui::IsKeyDown(ImGuiKey_GamepadDpadRight)) {
+    mask |= 1u << 3;
+  }
+  if ((btns & kA) != 0 || ImGui::IsKeyDown(ImGuiKey_Enter) ||
+      ImGui::IsKeyDown(ImGuiKey_GamepadFaceDown)) {
+    mask |= 1u << 4;
+  }
+  if ((btns & kB) != 0 || ImGui::IsKeyDown(ImGuiKey_Escape) ||
+      ImGui::IsKeyDown(ImGuiKey_GamepadFaceRight)) {
+    mask |= 1u << 5;
+  }
+  if (lt > 128 || (btns & kLeftShoulder) != 0 || ImGui::IsKeyDown(ImGuiKey_GamepadL1) ||
+      ImGui::IsKeyDown(ImGuiKey_GamepadL2)) {
+    mask |= 1u << 6;
+  }
+  if (rt > 128 || (btns & kRightShoulder) != 0 || ImGui::IsKeyDown(ImGuiKey_GamepadR1) ||
+      ImGui::IsKeyDown(ImGuiKey_GamepadR2)) {
+    mask |= 1u << 7;
+  }
+
+  const int64_t now_ms = ControlState::NowMs();
+  const uint16_t rising = static_cast<uint16_t>(mask & ~prev_nav_mask_);
+  uint16_t fire = rising;
+
+  const uint16_t dir_mask = static_cast<uint16_t>(mask & 0x0Fu);
+  if (dir_mask != 0) {
+    if ((rising & 0x0Fu) != 0 || dir_mask != held_nav_mask_) {
+      held_nav_mask_ = dir_mask;
+      next_nav_repeat_ms_ = now_ms + 340;
+    } else if (now_ms >= next_nav_repeat_ms_) {
+      fire |= dir_mask;
+      next_nav_repeat_ms_ = now_ms + 115;
+    }
+  } else {
+    held_nav_mask_ = 0;
+  }
+  prev_nav_mask_ = mask;
+
+  if ((fire & (1u << 0)) != 0) {
+    nav.delta_y -= 1;
+  }
+  if ((fire & (1u << 1)) != 0) {
+    nav.delta_y += 1;
+  }
+  if ((fire & (1u << 2)) != 0) {
+    nav.delta_x -= 1;
+  }
+  if ((fire & (1u << 3)) != 0) {
+    nav.delta_x += 1;
+  }
+  if ((fire & (1u << 4)) != 0) {
+    nav.confirm = true;
+  }
+  if ((fire & (1u << 5)) != 0) {
+    nav.back = true;
+  }
+  if ((fire & (1u << 6)) != 0) {
+    nav.tab_delta -= 1;
+  }
+  if ((fire & (1u << 7)) != 0) {
+    nav.tab_delta += 1;
+  }
+  return nav;
+}
+
 void TouchOverlay::DrawOptionsHub(ImGuiIO& io, bool in_options_menu) {
   if (!in_options_menu) {
     controls_.SetUiBlockerRect(0.0f, 0.0f, 0.0f, 0.0f);
@@ -712,8 +836,8 @@ void TouchOverlay::DrawOptionsHub(ImGuiIO& io, bool in_options_menu) {
     ImGui::SetNextWindowSize(ImVec2(pill_w, pill_h), ImGuiCond_Always);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(4.0f, 4.0f));
     if (ImGui::Begin("##wos-opt-pill", nullptr, kPanelWindow | ImGuiWindowFlags_NoScrollbar)) {
-      ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.92f, 0.95f, 0.99f, 1.0f));
-      ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.04f, 0.05f, 0.08f, 1.0f));
+      ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.96f, 0.97f, 0.99f, 1.0f));
+      ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.03f, 0.04f, 0.06f, 1.0f));
       if (ImGui::Button("VIDEO & CONTROLS", ImVec2(-1.0f, -1.0f))) {
         options_collapsed_ = false;
       }
@@ -728,26 +852,41 @@ void TouchOverlay::DrawOptionsHub(ImGuiIO& io, bool in_options_menu) {
     return;
   }
 
-  // Centered Web of Shadows OPTIONS menu when entered from Main Menu OPTIONS or Gameplay Quick-Options;
-  // clean right-hand panel inside Pause -> OPTIONS so native SAVE/LOAD list stays unobstructed.
+  const NavInput nav = full_modal ? PollOptionsNav(io) : NavInput{};
+  if (nav.tab_delta != 0) {
+    const int next_tab = WrapIndex(static_cast<int>(active_tab_), nav.tab_delta, 3);
+    active_tab_ = static_cast<HubTab>(next_tab);
+    selected_row_ = 0;
+  }
+  if (nav.delta_y != 0 && row_count_ > 0) {
+    selected_row_ = WrapIndex(selected_row_, nav.delta_y, row_count_);
+  }
+  if (nav.back && full_modal) {
+    SaveAllSettingsToConfig();
+    if (main_menu_options) {
+      wos::hooks::CloseMainMenuOptions();
+    }
+    quick_options_open_ = false;
+  }
+
   const float panel_w =
-      full_modal ? std::clamp(w * 0.78f, 420.0f, 840.0f) : std::clamp(w * 0.52f, 340.0f, 590.0f);
+      full_modal ? std::clamp(w * 0.76f, 430.0f, 840.0f) : std::clamp(w * 0.52f, 340.0f, 590.0f);
   const float panel_h =
-      full_modal ? std::clamp(h * 0.80f, 260.0f, 680.0f) : std::max(220.0f, h * 0.72f);
+      full_modal ? std::clamp(h * 0.82f, 270.0f, 680.0f) : std::max(220.0f, h * 0.72f);
   const float panel_x =
       full_modal ? (w - panel_w) * 0.5f : (w - panel_w - std::max(12.0f, w * 0.02f));
   const float panel_y = full_modal ? (h - panel_h) * 0.5f : std::max(44.0f, h * 0.145f);
   ImGui::SetNextWindowPos(ImVec2(panel_x, panel_y), ImGuiCond_Always);
   ImGui::SetNextWindowSize(ImVec2(panel_w, panel_h), ImGuiCond_Always);
 
-  if (ImGui::Begin("##wos-options-hub", nullptr, kPanelWindow)) {
+  if (ImGui::Begin("##wos-options-hub", nullptr, kPanelWindow | ImGuiWindowFlags_NoScrollbar)) {
     const bool sprites_ok = atlas_.Ensure();
-    // Native WoS metallic header bar matching PAUSE MENU / MAIN MENU title plates.
+    // Native WoS obsidian header plate matching Pause/Main Menu bar.
     const ImVec2 hdr_p0 = ImGui::GetCursorScreenPos();
     const float hdr_w = ImGui::GetContentRegionAvail().x;
     const float hdr_h = std::max(24.0f, ImGui::GetFontSize() * 1.45f);
     ImDrawList& hdr_dl = *ImGui::GetWindowDrawList();
-    hdr_dl.AddRectFilled(hdr_p0, ImVec2(hdr_p0.x + hdr_w, hdr_p0.y + hdr_h), IM_COL32(22, 27, 36, 240));
+    hdr_dl.AddRectFilled(hdr_p0, ImVec2(hdr_p0.x + hdr_w, hdr_p0.y + hdr_h), IM_COL32(18, 22, 30, 245));
     hdr_dl.AddRectFilled(hdr_p0, ImVec2(hdr_p0.x + 4.0f, hdr_p0.y + hdr_h), IM_COL32(204, 30, 42, 255));
     const char* title_txt = main_menu_options
                                 ? "OPTIONS"
@@ -757,7 +896,7 @@ void TouchOverlay::DrawOptionsHub(ImGuiIO& io, bool in_options_menu) {
     const ImVec2 hdr_tsz = hdr_font->CalcTextSizeA(hdr_fsz, FLT_MAX, 0.0f, title_txt);
     hdr_dl.AddText(hdr_font, hdr_fsz,
                    ImVec2(hdr_p0.x + 12.0f, hdr_p0.y + (hdr_h - hdr_tsz.y) * 0.5f),
-                   IM_COL32(240, 244, 250, 255), title_txt);
+                   IM_COL32(242, 246, 252, 255), title_txt);
     ImGui::Dummy(ImVec2(hdr_w, hdr_h + 2.0f));
 
     const float tab_h = std::max(28.0f, ImGui::GetFrameHeight() * 1.10f);
@@ -772,7 +911,7 @@ void TouchOverlay::DrawOptionsHub(ImGuiIO& io, bool in_options_menu) {
                         float tw) {
       const bool active = active_tab_ == tab;
       if (active) {
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.92f, 0.95f, 0.99f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.96f, 0.97f, 0.99f, 1.0f));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
       }
       const ImVec2 pos = ImGui::GetCursorScreenPos();
@@ -782,6 +921,7 @@ void TouchOverlay::DrawOptionsHub(ImGuiIO& io, bool in_options_menu) {
       }
       if (clicked) {
         active_tab_ = tab;
+        selected_row_ = 0;
       }
       ImDrawList& dl = *ImGui::GetWindowDrawList();
       if (active) {
@@ -789,7 +929,7 @@ void TouchOverlay::DrawOptionsHub(ImGuiIO& io, bool in_options_menu) {
                          IM_COL32(204, 30, 42, 255));
       }
       ImFont* font = ImGui::GetFont();
-      const float font_sz = ImGui::GetFontSize() * 0.94f;
+      const float font_sz = ImGui::GetFontSize() * 0.92f;
       const ImVec2 tsz = font->CalcTextSizeA(font_sz, FLT_MAX, 0.0f, label);
       const sprites::Sprite* icon = sprites_ok ? atlas_.Find(icon_name) : nullptr;
       const float icon_sz = tab_h * 0.46f;
@@ -797,7 +937,7 @@ void TouchOverlay::DrawOptionsHub(ImGuiIO& io, bool in_options_menu) {
       const float total_w = (icon ? icon_sz : 0.0f) + igap + tsz.x;
       const float start_x = pos.x + (tw - total_w) * 0.5f;
       const float cy = pos.y + tab_h * 0.5f;
-      const ImU32 fg = active ? IM_COL32(10, 13, 18, 255) : IM_COL32(236, 242, 250, 255);
+      const ImU32 fg = active ? IM_COL32(8, 10, 14, 255) : IM_COL32(236, 242, 250, 255);
       if (icon) {
         DrawSprite(dl, atlas_, *icon, start_x + icon_sz * 0.5f, cy, icon_sz, fg);
       }
@@ -826,16 +966,33 @@ void TouchOverlay::DrawOptionsHub(ImGuiIO& io, bool in_options_menu) {
 
     ImGui::Separator();
 
-    ImGui::BeginChild("##wos-opt-scroll", ImVec2(0.0f, 0.0f), false,
+    const float footer_h = full_modal ? std::max(24.0f, ImGui::GetFontSize() * 1.45f) : 0.0f;
+    ImGui::BeginChild("##wos-opt-scroll", ImVec2(0.0f, -footer_h), false,
                       ImGuiWindowFlags_AlwaysVerticalScrollbar);
+    int row_cursor = 0;
+    const bool is_focused = full_modal;
     if (active_tab_ == HubTab::kVideo) {
-      DrawVideoTab(io);
+      DrawVideoTab(row_cursor, nav.delta_x, nav.confirm, is_focused);
     } else if (active_tab_ == HubTab::kTouch) {
-      DrawTouchTab();
+      DrawTouchTab(row_cursor, nav.delta_x, nav.confirm, is_focused);
     } else {
-      DrawGameTab();
+      DrawGameTab(row_cursor, nav.delta_x, nav.confirm, is_focused);
     }
+    row_count_ = std::max(1, row_cursor);
+    selected_row_ = std::clamp(selected_row_, 0, row_count_ - 1);
     ImGui::EndChild();
+
+    if (full_modal) {
+      const ImVec2 fp0 = ImGui::GetCursorScreenPos();
+      const float fw = ImGui::GetContentRegionAvail().x;
+      ImDrawList& fdl = *ImGui::GetWindowDrawList();
+      fdl.AddLine(fp0, ImVec2(fp0.x + fw, fp0.y), IM_COL32(150, 168, 194, 75), 1.0f);
+      const float lfsz = ImGui::GetFontSize() * 0.86f;
+      const char* legend = "NAVIGATE    (A) SELECT / CHANGE    (LT/RT) TAB    (B) BACK";
+      const ImVec2 ltsz = hdr_font->CalcTextSizeA(lfsz, FLT_MAX, 0.0f, legend);
+      fdl.AddText(hdr_font, lfsz, ImVec2(fp0.x + 10.0f, fp0.y + (footer_h - ltsz.y) * 0.5f),
+                  IM_COL32(214, 224, 238, 240), legend);
+    }
 
     const ImVec2 wp = ImGui::GetWindowPos();
     const ImVec2 ws = ImGui::GetWindowSize();
@@ -845,21 +1002,25 @@ void TouchOverlay::DrawOptionsHub(ImGuiIO& io, bool in_options_menu) {
   PopNativeCardStyle();
 }
 
-void TouchOverlay::DrawVideoTab(const ImGuiIO& io) {
+void TouchOverlay::DrawVideoTab(int& row_cursor, int nav_delta_x, bool nav_confirm,
+                                bool is_focused) {
   const rex::ui::WindowSize win = ui_->GetWindowSize();
   const rex::gpu::FrameStats stats = QueryActiveFrameStats();
-  const double fps = stats.fps > 0.1 ? stats.fps : static_cast<double>(io.Framerate);
+  const double fps = stats.fps > 0.1 ? stats.fps : static_cast<double>(ImGui::GetIO().Framerate);
   const double ft_ms = stats.frame_time_ms > 0.0 ? stats.frame_time_ms
                                                  : (fps > 0.1 ? 1000.0 / fps : 0.0);
+  const bool scroll_here = false;
 
-  ImGui::Text("Panel: %ux%u  |  Live FPS: %.1f (%.1f ms)", win.width_px, win.height_px, fps, ft_ms);
+  ImGui::TextColored(ImVec4(0.68f, 0.76f, 0.86f, 1.0f), "PANEL %ux%u   |   %.1f FPS (%.1f MS)",
+                     win.width_px, win.height_px, fps, ft_ms);
 
+  DrawNativeSection("PERFORMANCE & DISPLAY");
   bool show_fps = Video().fps_overlay.Get();
-  if (ImGui::Checkbox("Show On-Screen FPS & Frame-Time Counter", &show_fps)) {
-    (void)Video().fps_overlay.Set(show_fps);
+  if (DrawNativeRow("##v_fps_ov", "ON-SCREEN FPS COUNTER", show_fps ? "ON" : "OFF", row_cursor,
+                    selected_row_, nav_delta_x, nav_confirm, is_focused, scroll_here) != 0) {
+    (void)Video().fps_overlay.Set(!show_fps);
   }
 
-  DrawSectionHeader("Android Performance Preset");
   int preset_idx = 0;
   {
     const std::string p = Video().perf_preset.Get();
@@ -869,8 +1030,11 @@ void TouchOverlay::DrawVideoTab(const ImGuiIO& io) {
       preset_idx = 2;
     }
   }
-  if (DrawSegmentedRow("perf_preset", std::array{"Fast (Mobile)", "Balanced", "High Quality"},
-                       preset_idx)) {
+  const std::array preset_names{"FAST (MOBILE)", "BALANCED", "HIGH QUALITY"};
+  if (const int step =
+          DrawNativeRow("##v_preset", "PERFORMANCE PRESET", preset_names[preset_idx], row_cursor,
+                        selected_row_, nav_delta_x, nav_confirm, is_focused, scroll_here)) {
+    preset_idx = WrapIndex(preset_idx, step, 3);
     if (preset_idx == 0) {
       (void)Video().perf_preset.Set("performance");
       (void)WriteSettingText("gpu.resolution_scale_x", "1");
@@ -915,20 +1079,23 @@ void TouchOverlay::DrawVideoTab(const ImGuiIO& io) {
     SaveAllSettingsToConfig();
   }
 
-  DrawSectionHeader("Display & Aspect");
   int aspect_idx = static_cast<int>(wos::hooks::ParseAspectMode(Video().aspect_mode.Get()));
-  if (DrawSegmentedRow("aspect", std::array{"Ultrawide Hor+", "16:9 Classic", "Stretch Fill"},
-                       aspect_idx)) {
+  const std::array aspect_names{"ULTRAWIDE HOR+", "16:9 CLASSIC", "STRETCH FILL"};
+  if (const int step =
+          DrawNativeRow("##v_aspect", "ASPECT RATIO MODE", aspect_names[aspect_idx], row_cursor,
+                        selected_row_, nav_delta_x, nav_confirm, is_focused, scroll_here)) {
+    aspect_idx = WrapIndex(aspect_idx, step, 3);
     const wos::hooks::AspectMode next = static_cast<wos::hooks::AspectMode>(aspect_idx);
     (void)Video().aspect_mode.Set(std::string(wos::hooks::AspectModeName(next)));
   }
 
   bool fmv_fill = Video().fmv_fill.Get();
-  if (ImGui::Checkbox("Expand 16:9 video cutscenes to fill screen", &fmv_fill)) {
-    (void)Video().fmv_fill.Set(fmv_fill);
+  if (DrawNativeRow("##v_fmv", "EXPAND 16:9 CUTSCENES", fmv_fill ? "ON" : "OFF", row_cursor,
+                    selected_row_, nav_delta_x, nav_confirm, is_focused, scroll_here) != 0) {
+    (void)Video().fmv_fill.Set(!fmv_fill);
   }
 
-  DrawSectionHeader("Internal Resolution (Restart App)");
+  DrawNativeSection("RESOLUTION & ANTI-ALIASING");
   int scale_idx = 0;
   {
     const std::string sx_text = ReadSettingText("gpu.resolution_scale_x", "1");
@@ -938,21 +1105,23 @@ void TouchOverlay::DrawVideoTab(const ImGuiIO& io) {
       scale_idx = 2;
     }
   }
-  if (DrawSegmentedRow("res_scale", std::array{"1x (720p)", "2x (1440p)", "3x (2160p)"},
-                       scale_idx)) {
+  const std::array res_names{"1X (720P) *", "2X (1440P) *", "3X (2160P) *"};
+  if (const int step =
+          DrawNativeRow("##v_res", "INTERNAL RESOLUTION", res_names[scale_idx], row_cursor,
+                        selected_row_, nav_delta_x, nav_confirm, is_focused, scroll_here)) {
+    scale_idx = WrapIndex(scale_idx, step, 3);
     const char* vals[] = {"1", "2", "3"};
     (void)WriteSettingText("gpu.resolution_scale_x", vals[scale_idx]);
     (void)WriteSettingText("gpu.resolution_scale_y", vals[scale_idx]);
     restart_needed_ = true;
   }
 
-  DrawSectionHeader("Anti-Aliasing & Texture Filtering");
   bool msaa = ReadSettingText("gpu.xenos.native_2x_msaa", "true") == "true";
-  if (ImGui::Checkbox("Native 2x MSAA", &msaa)) {
-    (void)WriteSettingText("gpu.xenos.native_2x_msaa", msaa ? "true" : "false");
+  if (DrawNativeRow("##v_msaa", "NATIVE 2X MSAA", msaa ? "ON" : "OFF", row_cursor, selected_row_,
+                    nav_delta_x, nav_confirm, is_focused, scroll_here) != 0) {
+    (void)WriteSettingText("gpu.xenos.native_2x_msaa", msaa ? "false" : "true");
   }
 
-  ImGui::TextUnformatted("Post-Process Anti-Aliasing (Restart App)");
   int fxaa_idx = 0;
   {
     const std::string fx = ReadSettingText("gpu.xenos.swap_post_effect", "none");
@@ -962,13 +1131,16 @@ void TouchOverlay::DrawVideoTab(const ImGuiIO& io) {
       fxaa_idx = 2;
     }
   }
-  if (DrawSegmentedRow("post_fx", std::array{"Off", "FXAA", "FXAA+"}, fxaa_idx)) {
+  const std::array fxaa_names{"OFF *", "FXAA *", "FXAA+ *"};
+  if (const int step =
+          DrawNativeRow("##v_fxaa", "POST-PROCESS AA", fxaa_names[fxaa_idx], row_cursor,
+                        selected_row_, nav_delta_x, nav_confirm, is_focused, scroll_here)) {
+    fxaa_idx = WrapIndex(fxaa_idx, step, 3);
     const char* vals[] = {"none", "fxaa", "fxaa_extreme"};
     (void)WriteSettingText("gpu.xenos.swap_post_effect", vals[fxaa_idx]);
     restart_needed_ = true;
   }
 
-  ImGui::TextUnformatted("Anisotropic Filtering");
   int aniso_idx = 0;
   {
     const std::string an = ReadSettingText("gpu.anisotropic_override", "3");
@@ -984,39 +1156,47 @@ void TouchOverlay::DrawVideoTab(const ImGuiIO& io) {
       aniso_idx = 5;
     }
   }
-  if (DrawSegmentedRow("aniso", std::array{"Auto", "Off", "2x", "4x", "8x", "16x"}, aniso_idx)) {
+  const std::array aniso_names{"AUTO", "OFF", "2X", "4X", "8X", "16X"};
+  if (const int step =
+          DrawNativeRow("##v_aniso", "ANISOTROPIC FILTERING", aniso_names[aniso_idx], row_cursor,
+                        selected_row_, nav_delta_x, nav_confirm, is_focused, scroll_here)) {
+    aniso_idx = WrapIndex(aniso_idx, step, 6);
     const char* vals[] = {"-1", "0", "2", "3", "4", "5"};
     (void)WriteSettingText("gpu.anisotropic_override", vals[aniso_idx]);
   }
 
-  DrawSectionHeader("Frame Pacing & Color");
+  DrawNativeSection("FRAME PACING & COLOR");
   bool vsync = ReadSettingText("gpu.vsync", "false") == "true";
-  if (ImGui::Checkbox("VSync (FIFO Display Sync when Mailbox Off)", &vsync)) {
-    (void)WriteSettingText("gpu.vsync", vsync ? "true" : "false");
+  if (DrawNativeRow("##v_vsync", "VSYNC", vsync ? "ON" : "OFF", row_cursor, selected_row_,
+                    nav_delta_x, nav_confirm, is_focused, scroll_here) != 0) {
+    (void)WriteSettingText("gpu.vsync", vsync ? "false" : "true");
   }
 
   bool mailbox = ReadSettingText("gpu.vulkan.allow_present_mode_mailbox", "false") == "true";
-  if (ImGui::Checkbox("Triple-Buffer Mailbox Present (Restart App)", &mailbox)) {
-    (void)WriteSettingText("gpu.vulkan.allow_present_mode_mailbox", mailbox ? "true" : "false");
+  if (DrawNativeRow("##v_mailbox", "MAILBOX PRESENT *", mailbox ? "ON" : "OFF", row_cursor,
+                    selected_row_, nav_delta_x, nav_confirm, is_focused, scroll_here) != 0) {
+    (void)WriteSettingText("gpu.vulkan.allow_present_mode_mailbox", mailbox ? "false" : "true");
     restart_needed_ = true;
   }
 
   bool async_shaders = ReadSettingText("gpu.xenos.async_shader_compilation", "true") == "true";
-  if (ImGui::Checkbox("Async Shader Compilation (No Pipeline Stall)", &async_shaders)) {
-    (void)WriteSettingText("gpu.xenos.async_shader_compilation", async_shaders ? "true" : "false");
+  if (DrawNativeRow("##v_async", "ASYNC SHADER COMPILE", async_shaders ? "ON" : "OFF", row_cursor,
+                    selected_row_, nav_delta_x, nav_confirm, is_focused, scroll_here) != 0) {
+    (void)WriteSettingText("gpu.xenos.async_shader_compilation", async_shaders ? "false" : "true");
   }
 
   bool occl = ReadSettingText("gpu.xenos.occlusion_query_enable", "true") == "true";
-  if (ImGui::Checkbox("Host Occlusion Queries (Disable for Higher Mali FPS)", &occl)) {
-    (void)WriteSettingText("gpu.xenos.occlusion_query_enable", occl ? "true" : "false");
+  if (DrawNativeRow("##v_occl", "OCCLUSION QUERIES", occl ? "ON" : "OFF", row_cursor, selected_row_,
+                    nav_delta_x, nav_confirm, is_focused, scroll_here) != 0) {
+    (void)WriteSettingText("gpu.xenos.occlusion_query_enable", occl ? "false" : "true");
   }
 
   bool page_state = ReadSettingText("gpu.xenos.clear_memory_page_state", "true") == "true";
-  if (ImGui::Checkbox("Refresh GPU Memory Pages at Frame End", &page_state)) {
-    (void)WriteSettingText("gpu.xenos.clear_memory_page_state", page_state ? "true" : "false");
+  if (DrawNativeRow("##v_page", "REFRESH GPU PAGES", page_state ? "ON" : "OFF", row_cursor,
+                    selected_row_, nav_delta_x, nav_confirm, is_focused, scroll_here) != 0) {
+    (void)WriteSettingText("gpu.xenos.clear_memory_page_state", page_state ? "false" : "true");
   }
 
-  ImGui::TextUnformatted("FPS Limit");
   int fps_idx = 0;
   {
     const std::string fl = ReadSettingText("gpu.frame_limit", "0");
@@ -1024,191 +1204,223 @@ void TouchOverlay::DrawVideoTab(const ImGuiIO& io) {
     const double parsed = std::strtod(fl.c_str(), &end);
     if (end != fl.c_str()) {
       switch (static_cast<int>(std::lround(parsed))) {
-        case 30:
-          fps_idx = 1;
-          break;
-        case 45:
-          fps_idx = 2;
-          break;
-        case 60:
-          fps_idx = 3;
-          break;
-        case 90:
-          fps_idx = 4;
-          break;
-        case 120:
-          fps_idx = 5;
-          break;
-        default:
-          break;
+        case 30: fps_idx = 1; break;
+        case 45: fps_idx = 2; break;
+        case 60: fps_idx = 3; break;
+        case 90: fps_idx = 4; break;
+        case 120: fps_idx = 5; break;
+        default: break;
       }
     }
   }
-  if (DrawSegmentedRow("fps_cap", std::array{"Max", "30", "45", "60", "90", "120"}, fps_idx)) {
+  const std::array fps_names{"MAX", "30 FPS", "45 FPS", "60 FPS", "90 FPS", "120 FPS"};
+  if (const int step = DrawNativeRow("##v_fps", "FPS LIMIT", fps_names[fps_idx], row_cursor,
+                                     selected_row_, nav_delta_x, nav_confirm, is_focused,
+                                     scroll_here)) {
+    fps_idx = WrapIndex(fps_idx, step, 6);
     const char* vals[] = {"0", "30", "45", "60", "90", "120"};
     (void)WriteSettingText("gpu.frame_limit", vals[fps_idx]);
   }
 
   if (const auto guest_gamma = wos::hooks::ReadGuestGamma()) {
-    float g = *guest_gamma;
-    ImGui::SetNextItemWidth(-1.0f);
-    if (ImGui::SliderFloat("##guest_gamma", &g, 0.0f, 1.0f, "In-Game Gamma: %.2f")) {
-      (void)wos::hooks::WriteGuestGamma(g);
+    char gbuf[24];
+    std::snprintf(gbuf, sizeof(gbuf), "%.2f", *guest_gamma);
+    if (const int step = DrawNativeRow("##v_gamma", "IN-GAME GAMMA", gbuf, row_cursor,
+                                       selected_row_, nav_delta_x, nav_confirm, is_focused,
+                                       scroll_here)) {
+      const float next_g = std::clamp(*guest_gamma + static_cast<float>(step) * 0.05f, 0.0f, 1.0f);
+      (void)wos::hooks::WriteGuestGamma(next_g);
     }
   }
 
   bool unorm16 = ReadSettingText("gpu.xenos.gamma_render_target_as_unorm16", "true") == "true";
-  if (ImGui::Checkbox("16-bit Gamma Render Target", &unorm16)) {
-    (void)WriteSettingText("gpu.xenos.gamma_render_target_as_unorm16", unorm16 ? "true" : "false");
+  if (DrawNativeRow("##v_unorm16", "16-BIT GAMMA TARGET", unorm16 ? "ON" : "OFF", row_cursor,
+                    selected_row_, nav_delta_x, nav_confirm, is_focused, scroll_here) != 0) {
+    (void)WriteSettingText("gpu.xenos.gamma_render_target_as_unorm16", unorm16 ? "false" : "true");
   }
 
   bool dither = ReadSettingText("gpu.xenos.present_dither", "false") == "true";
-  if (ImGui::Checkbox("Swapchain Dithering", &dither)) {
-    (void)WriteSettingText("gpu.xenos.present_dither", dither ? "true" : "false");
+  if (DrawNativeRow("##v_dither", "SWAPCHAIN DITHERING", dither ? "ON" : "OFF", row_cursor,
+                    selected_row_, nav_delta_x, nav_confirm, is_focused, scroll_here) != 0) {
+    (void)WriteSettingText("gpu.xenos.present_dither", dither ? "false" : "true");
   }
 
   if (restart_needed_) {
     ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.28f, 1.0f),
-                       "Save config and relaunch to apply resolution / FXAA changes.");
+                       "* SAVE CONFIG AND RELAUNCH TO APPLY RESOLUTION / FXAA / MAILBOX.");
   }
 
-  ImGui::Spacing();
-  const float btn_h = std::max(30.0f, ImGui::GetFrameHeight() * 1.15f);
-  if (ImGui::Button("Save Video Settings", ImVec2(-1.0f, btn_h))) {
+  if (DrawNativeRow("##v_save", "SAVE VIDEO SETTINGS", "APPLY", row_cursor, selected_row_,
+                    nav_delta_x, nav_confirm, is_focused, scroll_here, true) != 0) {
     SaveAllSettingsToConfig();
   }
 }
 
-void TouchOverlay::DrawGameTab() {
-  DrawSectionHeader("Live In-Game Options");
-  ImGui::TextWrapped(
-      "These switches read and write Spider-Man: Web of Shadows memory directly, taking effect "
-      "immediately without leaving gameplay.");
-  ImGui::Spacing();
+void TouchOverlay::DrawGameTab(int& row_cursor, int nav_delta_x, bool nav_confirm, bool is_focused) {
+  const bool scroll_here = false;
+  DrawNativeSection("LIVE IN-GAME OPTIONS");
+  ImGui::TextWrapped("Reads and writes Spider-Man: Web of Shadows memory directly.");
 
   if (const auto vib = wos::hooks::ReadGuestVibration()) {
-    bool v = *vib;
-    if (ImGui::Checkbox("Controller Vibration / Haptics", &v)) {
-      (void)wos::hooks::WriteGuestVibration(v);
+    if (DrawNativeRow("##g_vib", "CONTROLLER VIBRATION", *vib ? "ON" : "OFF", row_cursor,
+                      selected_row_, nav_delta_x, nav_confirm, is_focused, scroll_here) != 0) {
+      (void)wos::hooks::WriteGuestVibration(!*vib);
     }
   } else {
-    ImGui::TextDisabled("Vibration state: initializing...");
+    ImGui::TextDisabled("VIBRATION: INITIALIZING...");
   }
 
   if (const auto easy_swing = wos::hooks::ReadGuestEasySwinging()) {
-    bool es = *easy_swing;
-    if (ImGui::Checkbox("Easy Web Swinging", &es)) {
-      (void)wos::hooks::WriteGuestEasySwinging(es);
+    if (DrawNativeRow("##g_swing", "EASY WEB SWINGING", *easy_swing ? "ON" : "OFF", row_cursor,
+                      selected_row_, nav_delta_x, nav_confirm, is_focused, scroll_here) != 0) {
+      (void)wos::hooks::WriteGuestEasySwinging(!*easy_swing);
     }
   } else {
-    ImGui::TextDisabled("Easy Web Swinging: available once profile loads.");
+    ImGui::TextDisabled("EASY WEB SWINGING: AVAILABLE ONCE PROFILE LOADS.");
   }
 
   if (const auto guest_gamma = wos::hooks::ReadGuestGamma()) {
-    float g = *guest_gamma;
-    ImGui::SetNextItemWidth(-1.0f);
-    if (ImGui::SliderFloat("##game_gamma", &g, 0.0f, 1.0f, "In-Game Brightness / Gamma: %.2f")) {
-      (void)wos::hooks::WriteGuestGamma(g);
+    char gbuf[24];
+    std::snprintf(gbuf, sizeof(gbuf), "%.2f", *guest_gamma);
+    if (const int step = DrawNativeRow("##g_gamma", "IN-GAME BRIGHTNESS", gbuf, row_cursor,
+                                       selected_row_, nav_delta_x, nav_confirm, is_focused,
+                                       scroll_here)) {
+      const float next_g = std::clamp(*guest_gamma + static_cast<float>(step) * 0.05f, 0.0f, 1.0f);
+      (void)wos::hooks::WriteGuestGamma(next_g);
     }
   }
 
-  DrawSectionHeader("Display Sync");
+  DrawNativeSection("DISPLAY SYNC");
   const wos::hooks::AspectMode aspect = wos::hooks::ParseAspectMode(Video().aspect_mode.Get());
-  ImGui::Text("Viewport Aspect Mode: %s", wos::hooks::AspectModeName(aspect));
+  ImGui::Text("VIEWPORT ASPECT: %s", wos::hooks::AspectModeName(aspect));
   const auto snap = wos::hooks::CurrentGuestSnapshot();
-  ImGui::Text("3D Projection Patch: %s", snap.memory_ready ? "Active (guest .rdata)" : "Waiting");
+  ImGui::Text("3D PROJECTION PATCH: %s", snap.memory_ready ? "ACTIVE (.RDATA)" : "WAITING");
 }
 
-void TouchOverlay::DrawTouchTab() {
+void TouchOverlay::DrawTouchTab(int& row_cursor, int nav_delta_x, bool nav_confirm,
+                                bool is_focused) {
   TouchSettings& settings = Settings();
-  DrawSectionHeader("Visibility & Feel");
+  const bool scroll_here = false;
+  DrawNativeSection("TOUCH & CAMERA CONTROLS");
 
   bool enabled = settings.enabled.Get();
-  if (ImGui::Checkbox("Enable On-Screen Touch Controls", &enabled)) {
-    (void)settings.enabled.Set(enabled);
+  if (DrawNativeRow("##t_en", "ON-SCREEN TOUCH CONTROLS", enabled ? "ON" : "OFF", row_cursor,
+                    selected_row_, nav_delta_x, nav_confirm, is_focused, scroll_here) != 0) {
+    (void)settings.enabled.Set(!enabled);
   }
+
   bool auto_hide = settings.auto_hide.Get();
-  if (ImGui::Checkbox("Auto-Hide During Menus & Cutscenes", &auto_hide)) {
-    (void)settings.auto_hide.Set(auto_hide);
+  if (DrawNativeRow("##t_hide", "AUTO-HIDE IN MENUS & CUTSCENES", auto_hide ? "ON" : "OFF",
+                    row_cursor, selected_row_, nav_delta_x, nav_confirm, is_focused,
+                    scroll_here) != 0) {
+    (void)settings.auto_hide.Set(!auto_hide);
   }
+
   bool auto_sprint = settings.auto_sprint.Get();
-  if (ImGui::Checkbox("Outer-Rim Auto-Sprint (Left Stick Edge = Sprint)", &auto_sprint)) {
-    (void)settings.auto_sprint.Set(auto_sprint);
+  if (DrawNativeRow("##t_sprint", "LEFT STICK EDGE AUTO-SPRINT", auto_sprint ? "ON" : "OFF",
+                    row_cursor, selected_row_, nav_delta_x, nav_confirm, is_focused,
+                    scroll_here) != 0) {
+    (void)settings.auto_sprint.Set(!auto_sprint);
   }
+
   bool labels = settings.labels.Get();
-  if (ImGui::Checkbox("Show Spider-Man Action Icons", &labels)) {
-    (void)settings.labels.Set(labels);
+  if (DrawNativeRow("##t_labels", "SPIDER-MAN ACTION ICONS", labels ? "ON" : "OFF", row_cursor,
+                    selected_row_, nav_delta_x, nav_confirm, is_focused, scroll_here) != 0) {
+    (void)settings.labels.Set(!labels);
   }
 
-  float opacity = static_cast<float>(settings.opacity.Get());
-  ImGui::SetNextItemWidth(-1.0f);
-  if (ImGui::SliderFloat("##opacity", &opacity, 0.15f, 1.0f, "Button Opacity: %.0f%%")) {
-    (void)settings.opacity.Set(opacity);
+  {
+    const float opacity = static_cast<float>(settings.opacity.Get());
+    char buf[24];
+    std::snprintf(buf, sizeof(buf), "%.0f%%", opacity * 100.0f);
+    if (const int step = DrawNativeRow("##t_op", "BUTTON OPACITY", buf, row_cursor, selected_row_,
+                                       nav_delta_x, nav_confirm, is_focused, scroll_here)) {
+      (void)settings.opacity.Set(std::clamp(opacity + static_cast<float>(step) * 0.05f, 0.15f, 1.0f));
+    }
   }
 
-  float scale = static_cast<float>(settings.scale.Get());
-  ImGui::SetNextItemWidth(-1.0f);
-  if (ImGui::SliderFloat("##scale", &scale, 0.55f, 2.0f, "Global Control Size: %.2fx")) {
-    (void)settings.scale.Set(scale);
+  {
+    const float scale = static_cast<float>(settings.scale.Get());
+    char buf[24];
+    std::snprintf(buf, sizeof(buf), "%.2fX", scale);
+    if (const int step = DrawNativeRow("##t_sc", "GLOBAL CONTROL SIZE", buf, row_cursor,
+                                       selected_row_, nav_delta_x, nav_confirm, is_focused,
+                                       scroll_here)) {
+      (void)settings.scale.Set(std::clamp(scale + static_cast<float>(step) * 0.05f, 0.55f, 2.0f));
+    }
   }
 
-  float deadzone = static_cast<float>(settings.deadzone.Get());
-  ImGui::SetNextItemWidth(-1.0f);
-  if (ImGui::SliderFloat("##deadzone", &deadzone, 0.05f, 0.40f, "Stick Deadzone: %.2f")) {
-    (void)settings.deadzone.Set(deadzone);
+  {
+    const float dz = static_cast<float>(settings.deadzone.Get());
+    char buf[24];
+    std::snprintf(buf, sizeof(buf), "%.2f", dz);
+    if (const int step = DrawNativeRow("##t_dz", "LEFT STICK DEADZONE", buf, row_cursor,
+                                       selected_row_, nav_delta_x, nav_confirm, is_focused,
+                                       scroll_here)) {
+      (void)settings.deadzone.Set(std::clamp(dz + static_cast<float>(step) * 0.02f, 0.05f, 0.40f));
+    }
   }
 
-  float cam_sens = static_cast<float>(settings.camera_sensitivity.Get());
-  ImGui::SetNextItemWidth(-1.0f);
-  if (ImGui::SliderFloat("##cam_sens", &cam_sens, 0.40f, 2.50f, "Camera Sensitivity: %.2fx")) {
-    (void)settings.camera_sensitivity.Set(cam_sens);
+  {
+    const float sens = static_cast<float>(settings.camera_sensitivity.Get());
+    char buf[24];
+    std::snprintf(buf, sizeof(buf), "%.2fX", sens);
+    if (const int step = DrawNativeRow("##t_cam", "TOUCH CAMERA SENSITIVITY", buf, row_cursor,
+                                       selected_row_, nav_delta_x, nav_confirm, is_focused,
+                                       scroll_here)) {
+      (void)settings.camera_sensitivity.Set(
+          std::clamp(sens + static_cast<float>(step) * 0.10f, 0.40f, 2.50f));
+    }
   }
 
-  DrawSectionHeader("Button Layout");
+  DrawNativeSection("BUTTON LAYOUT");
   const Layout layout = controls_.GetLayout();
   if (selected_.empty() || layout.Find(selected_) == nullptr) {
     selected_ = layout.controls.empty() ? std::string{} : layout.controls.front().id;
   }
-  if (ImGui::BeginCombo("Selected Button", selected_.c_str())) {
-    for (const Control& c : layout.controls) {
-      const bool picked = c.id == selected_;
-      if (ImGui::Selectable((c.label.empty() ? c.id : c.label).c_str(), picked)) {
-        selected_ = c.id;
-      }
-      if (picked) {
-        ImGui::SetItemDefaultFocus();
+  if (!layout.controls.empty()) {
+    int sel_idx = 0;
+    for (size_t i = 0; i < layout.controls.size(); ++i) {
+      if (layout.controls[i].id == selected_) {
+        sel_idx = static_cast<int>(i);
+        break;
       }
     }
-    ImGui::EndCombo();
-  }
-  if (const Control* c = layout.Find(selected_)) {
-    float radius = c->radius;
-    ImGui::SetNextItemWidth(-1.0f);
-    if (ImGui::SliderFloat("##btn_radius", &radius, 0.02f, 0.30f, "Button Radius: %.3f")) {
-      controls_.ScaleControl(selected_, radius);
+    const Control& sel = layout.controls[static_cast<size_t>(sel_idx)];
+    const char* sel_name = sel.label.empty() ? sel.id.c_str() : sel.label.c_str();
+    if (const int step = DrawNativeRow("##t_sel", "SELECTED BUTTON", sel_name, row_cursor,
+                                       selected_row_, nav_delta_x, nav_confirm, is_focused,
+                                       scroll_here)) {
+      sel_idx = WrapIndex(sel_idx, step, static_cast<int>(layout.controls.size()));
+      selected_ = layout.controls[static_cast<size_t>(sel_idx)].id;
     }
-    bool visible = c->visible;
-    if (ImGui::Checkbox("Show Selected Button", &visible)) {
-      Layout edited = controls_.GetLayout();
-      if (Control* target = edited.Find(selected_)) {
-        target->visible = visible;
+    if (const Control* c = layout.Find(selected_)) {
+      char rbuf[24];
+      std::snprintf(rbuf, sizeof(rbuf), "%.3f", c->radius);
+      if (const int step = DrawNativeRow("##t_rad", "SELECTED BUTTON SIZE", rbuf, row_cursor,
+                                         selected_row_, nav_delta_x, nav_confirm, is_focused,
+                                         scroll_here)) {
+        controls_.ScaleControl(
+            selected_, std::clamp(c->radius + static_cast<float>(step) * 0.005f, 0.02f, 0.30f));
       }
-      controls_.SetLayout(edited);
+      if (DrawNativeRow("##t_vis", "SHOW SELECTED BUTTON", c->visible ? "ON" : "OFF", row_cursor,
+                        selected_row_, nav_delta_x, nav_confirm, is_focused, scroll_here) != 0) {
+        Layout edited = controls_.GetLayout();
+        if (Control* target = edited.Find(selected_)) {
+          target->visible = !c->visible;
+        }
+        controls_.SetLayout(edited);
+      }
     }
   }
 
-  ImGui::Spacing();
-  const float btn_h = std::max(30.0f, ImGui::GetFrameHeight() * 1.15f);
-  ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.80f, 0.14f, 0.20f, 0.96f));
-  if (ImGui::Button("DRAG & REPOSITION CONTROLS ON SCREEN", ImVec2(-1.0f, btn_h))) {
+  if (DrawNativeRow("##t_edit", "REPOSITION CONTROLS ON SCREEN", "OPEN", row_cursor, selected_row_,
+                    nav_delta_x, nav_confirm, is_focused, scroll_here, true) != 0) {
     (void)settings.enabled.Set(true);
     (void)settings.edit_mode.Set(true);
   }
-  ImGui::PopStyleColor();
-
-  const float half_w = std::max(60.0f, (ImGui::GetContentRegionAvail().x -
-                                        ImGui::GetStyle().ItemSpacing.x) * 0.5f);
-  if (ImGui::Button("Reset Default", ImVec2(half_w, btn_h))) {
+  if (DrawNativeRow("##t_reset", "RESET DEFAULT TOUCH LAYOUT", "RESET", row_cursor, selected_row_,
+                    nav_delta_x, nav_confirm, is_focused, scroll_here, true) != 0) {
     (void)settings.layout.Set(std::string{});
     applied_layout_.clear();
     layout_initialized_ = true;
@@ -1218,8 +1430,8 @@ void TouchOverlay::DrawTouchTab() {
     reset.labels = settings.labels.Get();
     controls_.SetLayout(reset);
   }
-  ImGui::SameLine();
-  if (ImGui::Button("Save Config", ImVec2(half_w, btn_h))) {
+  if (DrawNativeRow("##t_save", "SAVE CONTROLS CONFIG", "SAVE", row_cursor, selected_row_,
+                    nav_delta_x, nav_confirm, is_focused, scroll_here, true) != 0) {
     Layout current = controls_.GetLayout();
     current.opacity = static_cast<float>(settings.opacity.Get());
     current.scale = static_cast<float>(settings.scale.Get());

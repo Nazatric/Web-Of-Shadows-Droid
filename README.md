@@ -14,9 +14,10 @@ Native recompilation port of **Spider-Man: Web of Shadows** (`Title ID: 41560815
   - **Mali-Friendly Defaults (`src/wos/port.cpp`)**: Defaults to `Performance` preset on Android (`gpu.vsync=false`, `gpu.xenos.vblank_rate=60.0`, `gpu.vulkan.allow_present_mode_mailbox=true`, `gpu.frame_limit=60`, `gpu.vulkan.pipeline_creation_threads=2`, `gpu.xenos.occlusion_query_enable=false`, `native_2x_msaa=false`, `readback_memexport=false`, `gamma_render_target_as_unorm16=false`, `anisotropic_override=0`).
 - **Native-Styled `OPTIONS` Hub (`VIDEO & GRAPHICS`, `CONTROLS`, `GAME`) & Live FPS Counter (`src/hooks/menu_options_hooks.cpp`, `src/touch/overlay.cpp`)**:
   - Hooks `UIMainMenu` (`0x82637DC0`, `0x8263C40C`, `0x8263C600`, `0x8263C1D8`) and raises the `UIMainMenu::MoveDown` clamp at `0x825E4B0C` (`WoSMainMenuMoveDownClamp`) from index `4` to `5` so both D-Pad Down from `CREDITS` and direct finger taps on **`OPTIONS`** highlight and open the built-in Options Hub, matching the Pause Menu `OPTIONS` tab and a top-bar gameplay Quick-Options button.
-  - Styled to match Spider-Man: Web of Shadows' smoked-obsidian Xbox 360 HUD (`0 px` chamfered frames, white/crimson active highlights, clear top-center FPS/frame-time badge) and separated cleanly into **VIDEO & GRAPHICS**, **CONTROLS**, and **GAME** (direct guest memory toggles for Vibration `0x82F51388+0x7FE`, Easy Web Swinging `Options+0x6B`, and Gamma `Options+0x6C`).
-- **Spider-Man Context-Aware Hybrid Touch HUD (`src/touch/`)**:
-  - Versioned `Layout` (`v2`) auto-migrating legacy colliding D-pad presets clear of the bottom-left Minimap and bottom-right Suit/Health HUD, floating dynamic left movement stick (`0.0..0.38`, `0.34..0.88`) with outer-rim auto-sprint (`LB`), right-half (`0.48..1.0`, `0.14..1.0`) direct swipe-to-orbit follow-cam, vector directional Ally D-pad chevrons (`0.055..0.135`), smoked-glass Spider-Man action buttons (`SWING`, `JUMP`, `ATTACK`, `STRIKE`, `WEB`, `SENSE`, `DODGE`, `SUIT`, `CAM`, `MAP`, `PAUSE`), interactive layout editor, and read-counted Start/Menu tap pulses.
+  - Styled to match Spider-Man: Web of Shadows' flat smoked-obsidian Xbox 360 HUD (`0 px` sharp frames, solid `#FFFFFF` selection bar with `#000000` uppercase text, `< VALUE >` steppers, bottom `NAVIGATE / (A) SELECT / (LT/RT) TAB / (B) BACK` legend) and **fully navigable via Controller, D-Pad, and Touch**, separated into **VIDEO & GRAPHICS**, **CONTROLS**, and **GAME** (direct guest memory toggles for Vibration `0x82F51388+0x7FE`, Easy Web Swinging `Options+0x6B`, and Gamma `Options+0x6C`).
+- **Dedicated AAA Mobile Touch Controls (`src/touch/`)**:
+  - Versioned `Layout` (`v3`) with **left floating virtual stick ONLY** (`0.0..0.40`, `0.32..0.90`, outer-rim auto-sprint) — **right joystick (`rstick`) completely removed** in favor of direct screen-drag camera look (`0.35..1.0` outside buttons) with instant reversal and zero accidental tap-on-lift.
+  - Ergonomic lower-right thumb arc (`JUMP`, `ATTACK`, `WEB`, `STRIKE`, `DODGE`), upper-right traversal & suit cluster (`SWING`, `SPRINT`, `SENSE`, `SUIT`), compact top-left Ally D-pad, slim top utility strip (`CAM`, `MAP`, `PAUSE`), generous touch hit targets (`>= 0.044 * min(w, h)`), **zero circular tap ripple rings**, and `< Tab` / `Tab >` fixed to emit `LT` / `RT` triggers (`255`) so Pause Menu tab switching works reliably.
 
 ---
 
@@ -29,7 +30,7 @@ The touch overlay adapts automatically using verified guest-memory state (`src/h
 | **Title / Start Screen** | Tap anywhere on screen to send a read-counted `Start` pulse. |
 | **Main Menu & Pause** | Tap any row directly (`NEW GAME` through `OPTIONS`), swipe up/down, or use D-Pad / `Select` / `Back` / `Storage` pills. |
 | **Cutscenes & FMVs** | HUD stays unobtrusive; quick corner `Skip` and `Pause` targets always respond on first tap. |
-| **3D Gameplay** | Left thumb floats anywhere on the left zone (`0.0..0.38`, `0.34..0.88`, clear of the Minimap and upper D-pad) with outer-rim auto-sprint; right half (`0.48..1.0`, `0.14..1.0`) orbits camera anywhere outside the Spider-Man action buttons. |
+| **3D Gameplay** | Left thumb floats anywhere on the left zone (`0.0..0.40`, `0.32..0.90`, clear of the upper D-pad) with outer-rim auto-sprint; direct finger drag anywhere outside buttons (`x >= 0.35`) drives camera look with zero virtual right stick. |
 
 Physical Bluetooth/USB controllers (`sdl3` driver alongside virtual `touch` driver) automatically switch prompt glyphs between touch and controller icons when used.
 

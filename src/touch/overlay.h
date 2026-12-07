@@ -45,11 +45,20 @@ class TouchOverlay final : public rex::ui::DialogBase {
   void DrawControls(ImGuiIO& io, const DrawList& list);
   void DrawContextUi(ImGuiIO& io, const DrawList& list);
   void DrawOptionsHub(ImGuiIO& io, bool in_options_menu);
-  void DrawVideoTab(const ImGuiIO& io);
-  void DrawGameTab();
-  void DrawTouchTab();
+  void DrawVideoTab(int& row_cursor, int nav_delta_x, bool nav_confirm, bool is_focused);
+  void DrawGameTab(int& row_cursor, int nav_delta_x, bool nav_confirm, bool is_focused);
+  void DrawTouchTab(int& row_cursor, int nav_delta_x, bool nav_confirm, bool is_focused);
   void DrawEditor(ImGuiIO& io, const DrawList& list);
   void DrawEditorBar(ImGuiIO& io);
+
+  struct NavInput {
+    int delta_y = 0;
+    int delta_x = 0;
+    int tab_delta = 0;
+    bool confirm = false;
+    bool back = false;
+  };
+  NavInput PollOptionsNav(const ImGuiIO& io);
 
   rex::ui::IUISystem* ui_;
   wos::touch::ControlState& controls_ = wos::touch::Controls();
@@ -68,6 +77,11 @@ class TouchOverlay final : public rex::ui::DialogBase {
   bool options_collapsed_ = false;
   bool restart_needed_ = false;
   HubTab active_tab_ = HubTab::kVideo;
+  int selected_row_ = 0;
+  int row_count_ = 1;
+  uint16_t prev_nav_mask_ = 0;
+  int64_t next_nav_repeat_ms_ = 0;
+  uint16_t held_nav_mask_ = 0;
 
   std::string selected_;  // control under the editor's size slider
   std::string dragging_;  // control being moved

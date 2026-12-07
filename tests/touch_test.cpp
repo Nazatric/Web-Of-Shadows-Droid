@@ -52,9 +52,10 @@ void TestJson() {
 void TestLayout() {
   using namespace wos::touch;
   const Layout layout = DefaultLayout();
-  Check(layout.controls.size() == 18, "default layout has 18 controls");
+  Check(layout.controls.size() == 17, "default layout has 17 controls (no rstick)");
   Check(layout.Find("a") != nullptr && layout.Find("a")->button == kA, "A button");
-  Check(layout.Find("lstick")->IsStick() && layout.Find("rstick")->IsStick(), "two sticks");
+  Check(layout.Find("lstick")->IsStick() && layout.Find("rstick") == nullptr,
+        "only left stick exists; camera is direct touch-drag");
   Check(layout.Find("lt")->kind == ControlKind::kLeftTrigger, "left trigger");
 
   // The Web of Shadows mapping (see the comment above DefaultLayout).
@@ -69,9 +70,10 @@ void TestLayout() {
             layout.Find("dpleft")->button == kDPadLeft && layout.Find("dpright")->button == kDPadRight,
         "D-pad");
   Check(layout.Find("start")->button == kStart && layout.Find("back")->button == kBack, "system buttons");
-  const Control* camera = layout.Find("rstick");
-  Check(camera->floating && camera->zone.Contains(0.75f, 0.6f) && !camera->zone.Contains(0.25f, 0.6f),
-        "the camera is a floating stick over the right half");
+  const Control* lstick = layout.Find("lstick");
+  Check(lstick && lstick->floating && lstick->zone.Contains(0.15f, 0.6f) &&
+            !lstick->zone.Contains(0.75f, 0.6f),
+        "the left stick floats over the left movement zone");
   for (const Control& c : layout.controls) {
     for (const Control& d : layout.controls) {
       Check(&c == &d || c.id != d.id, "control ids are unique");
@@ -222,61 +224,37 @@ void TestState() {
   Check(s.left_trigger == 255 && s.right_trigger == 0 && s.buttons == 0, "left trigger");
   state.PointerUp(6);
 
-  // Touch between controls hits nothing; the smaller control on top of a stick wins.
+  // Touch in empty left area hits nothing; small control wins; direct screen-drag camera works
+  // anywhere on the right/center area without spawning a right stick.
   const Control& r3 = *layout.Find("r3");
-  state.PointerDown(7, 0.40f * w, 0.85f * h);
-  Check(state.PointerTarget(7).empty(), "empty area hits nothing");
+  state.PointerDown(7, 0.10f * w, 0.08f * h);
+  Check(state.PointerTarget(7).empty(), "empty left-top area hits nothing");
   state.PointerUp(7);
   state.PointerDown(8, r3.x * w, r3.y * h);
   Check(state.PointerTarget(8) == "r3", "small control is hit");
   state.PointerUp(8);
 
-  // The floating camera: a touch in the right half that is not a button becomes the right stick,
-  // centered under the finger, so the first movement is relative to where the finger landed.
-  const Control& camera = *layout.Find("rstick");
   const float fx = 0.60f * w;
-  const float fy = 0.50f * h;  // inside the zone, away from the pad's resting place
-  state.PointerDown(10, fx, fy);
-  Check(state.PointerTarget(10) == "rstick", "camera zone takes the finger");
-  s = state.Read();
-  Check(s.thumb_rx == 0 && s.thumb_ry == 0, "camera is centered under the finger");
-  state.PointerMove(10, fx + camera.radius * m, fy);
-  s = state.Read();
-  Check(s.thumb_rx > 30000 && s.buttons == 0, "camera follows the drag");
-  Check(state.PointerTarget(10) == "rstick", "camera keeps its finger");
-  {
-    const DrawList list = state.Snapshot();
-    const DrawItem* item = nullptr;
-    for (const DrawItem& i : list.items) {
-      if (i.control->id == "rstick") {
-        item = &i;
-      }
-    }
-    Check(item != nullptr && item->floating && item->pressed, "snapshot marks the floating stick");
-    CheckNear(item->x, fx, 1e-3f, "snapshot places the pad under the finger");
-    CheckNear(item->y, fy, 1e-3f, "snapshot places the pad under the finger (y)");
-    CheckNear(item->knob_dx, camera.radius * m, 1e-3f, "knob offset in pixels");
-  }
-  // A second finger in the zone does not take the camera over.
-  state.PointerDown(11, 0.70f * w, 0.50f * h);
-  Check(state.PointerTarget(11).empty(), "one finger per stick");
-  state.PointerUp(11);
-  state.PointerUp(10);
-  s = state.Read();
-  Check(s.thumb_rx == 0, "camera returns to center");
-  {
-    const DrawList list = state.Snapshot();
-    for (const DrawItem& i : list.items) {
-      if (i.control->id == "rstick") {
-        CheckNear(i.x, camera.x * w, 1e-3f, "idle camera rests at its layout position");
-        Check(!i.pressed, "idle camera is not pressed");
-      }
-    }
-  }
-  // Outside the zone the same drag is nothing.
-  state.PointerDown(12, 0.45f * w, 0.50f * h);
-  Check(state.PointerTarget(12).empty(), "left half is not the camera");
-  state.PointerUp(12);
+  const float fy = 0.50f * h;
+  state.PointerDown(10, fx, fy, 5000);
+  Check(state.PointerTarget(10) == "camera", "right-side empty area claims direct camera drag");
+  s = state.ReadAt(5005);
+  Check(s.thumb_rx == 0 && s.thumb_ry == 0, "camera drag starts neutral before finger moves");
+  state.PointerMove(10, fx + 0.08f * m, fy, 5010);
+  s = state.ReadAt(5015);
+  Check(s.thumb_rx > 30000 && s.buttons == 0, "camera follows direct touch drag");
+  Check(state.PointerTarget(10) == "camera", "camera keeps its finger");
+  // A second finger does not steal direct camera drag.
+  state.PointerDown(11, 0.70f * w, 0.50f * h, 5020);
+  Check(state.PointerTarget(11).empty(), "one finger per camera drag");
+  state.PointerUp(11, 5025);
+  state.PointerUp(10, 5030);
+  s = state.ReadAt(5035);
+  Check(s.thumb_rx == 0, "camera returns to zero immediately on finger lift");
+  // Far-left empty area outside lstick zone does not claim camera.
+  state.PointerDown(12, 0.25f * w, 0.15f * h, 5040);
+  Check(state.PointerTarget(12).empty(), "far-left top area is not camera");
+  state.PointerUp(12, 5045);
 
   // Disabled: nothing registers.
   state.SetEnabled(false);
@@ -293,10 +271,10 @@ void TestState() {
   state.SetStickDeadzone(ControlState::kStickDeadzone);
 
   state.SetCameraSensitivity(2.0f);
-  state.PointerDown(14, 0.60f * w, 0.50f * h);
-  state.PointerMove(14, 0.60f * w + camera.radius * m * 0.55f, 0.50f * h);
-  Check(state.Read().thumb_rx > 32000, "2.0x camera sensitivity saturates in half distance");
-  state.PointerUp(14);
+  state.PointerDown(14, 0.60f * w, 0.50f * h, 5100);
+  state.PointerMove(14, 0.60f * w + 0.04f * m, 0.50f * h, 5110);
+  Check(state.ReadAt(5110).thumb_rx > 32000, "2.0x camera sensitivity saturates in half distance");
+  state.PointerUp(14, 5120);
   state.SetCameraSensitivity(1.0f);
 
   // Editing layout suppresses pad output while buttons are being dragged.
@@ -307,7 +285,7 @@ void TestState() {
 
   // The draw snapshot mirrors the layout in pixels.
   const DrawList list = state.Snapshot();
-  Check(list.items.size() == 18, "snapshot lists the controls");
+  Check(list.items.size() == 17, "snapshot lists the 17 controls");
   CheckNear(list.items.front().radius, lstick.radius * m, 1e-3, "snapshot radius in pixels");
 }
 
@@ -335,11 +313,10 @@ void TestContextUiModes() {
   Check(state.ReadAt(1035).buttons == 0, "overlay blocker shields touches inside Options panel");
   state.SetUiBlockerRect(0.0f, 0.0f, 0.0f, 0.0f);
 
-  // Tapping anywhere (including top-left) on "PRESS START" fires Start pulse and shows tap ripple.
+  // Tapping anywhere (including top-left) on "PRESS START" fires Start pulse.
   state.PointerDown(2, 0.02f * w, 0.02f * h, 1100);
   state.PointerUp(2, 1120);
   Check(state.ReadAt(1130).buttons == kStart, "start screen tap pulses kStart anywhere on screen");
-  Check(state.SnapshotAt(1150).start_ripple_active, "start screen shows tap ripple");
   Check(state.ReadAt(1300).buttons == 0, "kStart pulse auto-releases");
 
   // 2. Menu mode: Main Menu exposes D-Pad + Back + Storage (Y) + Select (A) without Tab clutter.
@@ -403,14 +380,24 @@ void TestContextUiModes() {
     Check(state.ReadAt(2800).buttons == 0, "D-pad down clears cleanly");
   }
 
-  // Pause menu context reveals < Tab and Tab > pills while keeping D-pad, Back, Select.
+  // Pause menu context reveals < Tab (LT) and Tab > (RT) pills while keeping D-pad, Back, Select.
   GuestSnapshot pause_snap{};
   pause_snap.memory_ready = true;
   pause_snap.pause_widget_visible = true;
   state.SetUiContext(GameUiMode::kMenu, pause_snap, 2820);
   const auto pause_pills = state.SnapshotAt(2820).ui_pills;
-  Check(pause_pills.size() == 8 && find_pill(pause_pills, "ui_menu_tab_prev") != nullptr,
+  const UiPill* tab_prev = find_pill(pause_pills, "ui_menu_tab_prev");
+  const UiPill* tab_next = find_pill(pause_pills, "ui_menu_tab_next");
+  Check(pause_pills.size() == 8 && tab_prev != nullptr && tab_next != nullptr,
         "pause menu exposes < Tab and Tab > pills");
+  if (tab_prev && tab_next) {
+    state.PointerDown(40, tab_prev->nx * w, tab_prev->ny * h, 2825);
+    Check(state.ReadAt(2830).left_trigger == 255, "< Tab emits LT trigger");
+    state.PointerUp(40, 2835);
+    state.PointerDown(41, tab_next->nx * w, tab_next->ny * h, 2840);
+    Check(state.ReadAt(2842).right_trigger == 255, "Tab > emits RT trigger");
+    state.PointerUp(41, 2844);
+  }
 
   // Restore main menu snapshot for direct item tap & swipe checks.
   state.SetUiContext(GameUiMode::kMenu, menu_snap, 2850);
@@ -624,7 +611,7 @@ void TestResponsiveTapsAndMenuHub() {
   // 6. Default-constructed ControlState starts with DefaultLayout() active immediately.
   ControlState fresh;
   fresh.SetWindowSize(w, h);
-  Check(fresh.GetLayout().controls.size() == 18,
+  Check(fresh.GetLayout().controls.size() == 17,
         "fresh ControlState initializes DefaultLayout without waiting for first UI draw");
   Check(!fresh.HasActiveAnimation(14000), "idle fresh ControlState has no active animation");
   const Control* fresh_x = def.Find("x");
@@ -637,23 +624,20 @@ void TestResponsiveTapsAndMenuHub() {
     Check(!fresh.HasActiveAnimation(14350), "animation settles cleanly so idle paint sleeps");
   }
 
-  // 7. Follow-cam re-anchoring on right camera drag: reversing direction turns immediately.
-  if (const Control* camera = def.Find("rstick")) {
+  // 7. Direct camera touch-drag: delta-based turn with instant reversal and zero on lift.
+  {
     state.SetCameraSensitivity(1.0f);
     const float cam_start_x = 0.55f * w;
     const float cam_start_y = 0.50f * h;
     state.PointerDown(51, cam_start_x, cam_start_y, 15000);
-    state.PointerMove(51, cam_start_x + camera->radius * h * 3.0f, cam_start_y, 15020);
-    Check(state.ReadAt(15025).thumb_rx > 32000, "long camera drag saturates right turn");
-    // Move back left by just 0.5x radius from the far-right point (still right of initial touch!):
-    state.PointerMove(51, cam_start_x + camera->radius * h * 2.5f, cam_start_y, 15040);
-    Check(state.ReadAt(15045).thumb_rx > 0, "small reversal re-anchors from edge toward center");
-    state.PointerMove(51, cam_start_x + camera->radius * h * 1.5f, cam_start_y, 15060);
-    Check(state.ReadAt(15065).thumb_rx < -10000,
-          "reversing 1.5x radius from far drag turns left without returning to initial touch");
-    state.PointerUp(51, 15080);
-  } else {
-    Check(false, "default layout has rstick");
+    state.PointerMove(51, cam_start_x + 0.08f * h, cam_start_y, 15010);
+    Check(state.ReadAt(15015).thumb_rx > 30000, "rightward drag turns camera right");
+    // Immediately swipe left from current position: turns left right away!
+    state.PointerMove(51, cam_start_x + 0.02f * h, cam_start_y, 15020);
+    Check(state.ReadAt(15025).thumb_rx < -15000,
+          "reversing drag direction turns left immediately without returning to initial touch");
+    state.PointerUp(51, 15030);
+    Check(state.ReadAt(15035).thumb_rx == 0, "camera zeros on lift");
   }
 
   // 8. ResolveMenuTapAction targets OPTIONS (index 5) cleanly from CREDITS (index 4).
@@ -679,14 +663,15 @@ void TestResponsiveTapsAndMenuHub() {
       R"({"id":"start","x":0.93,"y":0.082}]})";
   const auto migrated = LayoutFromJson(legacy_json);
   Check(migrated.has_value() && migrated->version == kCurrentLayoutVersion,
-        "legacy saved layout migrates to v2");
+        "legacy saved layout migrates to v3");
   if (migrated) {
     CheckNear(migrated->opacity, 0.65f, 1e-4, "migration preserves custom opacity");
     CheckNear(migrated->scale, 1.15f, 1e-4, "migration preserves custom scale");
+    Check(migrated->Find("rstick") == nullptr, "migration strips legacy rstick");
     const Control* dpl = migrated->Find("dpleft");
     const Control* dpr = migrated->Find("dpright");
     Check(dpl && dpr && (dpr->x - dpl->x) >= 0.075f,
-          "migrated v2 D-pad separates LEFT and RIGHT cleanly");
+          "migrated v3 D-pad separates LEFT and RIGHT cleanly");
   }
 }
 
