@@ -1,0 +1,29 @@
+diff --git a/src/gpu/xenos/vulkan/command_processor.cpp b/src/gpu/xenos/vulkan/command_processor.cpp
+index b2d6f4c..8a14c21 100644
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -4803,7 +4803,9 @@ void VulkanCommandProcessor::DestroyPendingDeferredResources() {
+ }
+ 
+ bool VulkanCommandProcessor::CanEndSubmissionImmediately() const {
+-  return !submission_open_ || (!scratch_buffer_used_ && !pipeline_cache_->IsCreatingPipelines());
++  return !submission_open_ ||
++         (!scratch_buffer_used_ && (GetXenosSettings().async_shader_compilation.Get() ||
++                                    !pipeline_cache_->IsCreatingPipelines()));
+ }
+ 
+ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
+diff --git a/src/gpu/xenos/vulkan/pipeline_cache.cpp b/src/gpu/xenos/vulkan/pipeline_cache.cpp
+index 7659bcb..3e9a2b4 100644
+--- a/src/gpu/xenos/vulkan/pipeline_cache.cpp
++++ b/src/gpu/xenos/vulkan/pipeline_cache.cpp
+@@ -529,7 +529,8 @@ void VulkanPipelineCache::EndSubmission() {
+       std::lock_guard<std::mutex> lock(creation_request_lock_);
+       startup_loading = startup_loading_;
+     }
+-    if (startup_loading) {
++    if (startup_loading ||
++        command_processor_.GetXenosSettings().async_shader_compilation.Get()) {
+       creation_request_cond_.notify_one();
+     } else {
+       CreateQueuedPipelinesOnProcessorThread();

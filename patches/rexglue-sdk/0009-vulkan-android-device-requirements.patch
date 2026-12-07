@@ -1,0 +1,172 @@
+diff --git a/docs/site/pages/reference/cvars.md b/docs/site/pages/reference/cvars.md
+index aca2b65..a484e18 100644
+--- a/docs/site/pages/reference/cvars.md
++++ b/docs/site/pages/reference/cvars.md
+@@ -235,8 +235,8 @@ These settings exist while the Vulkan driver is initialized. Declared by `Vulkan
+ | `gpu.vulkan.render_target_path` | `string` | `""` | init only | How render targets are emulated, not a folder. `fsi` uses fragment shader interlock, and `fbo` or empty uses framebuffer objects. Any other value is refused. |
+ | `gpu.vulkan.sparse_shared_memory` | `bool` | `true` | requires restart | Use sparse shared memory. |
+ | `gpu.vulkan.cube_map_edge_filtering_off` | `bool` | `false` |  | Sample cube maps without filtering across the edges of faces. |
+-| `gpu.vulkan.require_geometry_shader` | `bool` | `true` | init only | Require geometryShader support. Turn it off to allow the fallback primitive emulation paths. |
+-| `gpu.vulkan.require_fill_mode_non_solid` | `bool` | `true` | init only | Require fillModeNonSolid support. Turn it off to fall back to solid fill for line and point polygon modes. |
++| `gpu.vulkan.require_geometry_shader` | `bool` | `true` (`false` on Android and macOS) | init only | Require geometryShader support. Turn it off to allow the fallback primitive emulation paths. |
++| `gpu.vulkan.require_fill_mode_non_solid` | `bool` | `true` (`false` on Android and macOS) | init only | Require fillModeNonSolid support. Turn it off to fall back to solid fill for line and point polygon modes. |
+ | `gpu.vulkan.log_debug_messages` | `bool` | `true` |  | Log Vulkan debug messages. |
+ | `gpu.vulkan.render_pass_clear` | `bool` | `true` |  | Clear the render pass during presentation. |
+ | `gpu.vulkan.allow_present_mode_immediate` | `bool` | `true` |  | Allow the immediate present mode, which does not wait for vsync and may tear. With `gpu.vsync` it is used when mailbox is unavailable; disable it and mailbox to present with FIFO. |
+@@ -246,6 +246,7 @@ These settings exist while the Vulkan driver is initialized. Declared by `Vulkan
+ | `gpu.vulkan.prefer_geometry_shader` | `bool` | `true` | init only | When selecting a device automatically, prefer devices that support geometryShader. |
+ | `gpu.vulkan.prefer_fragment_stores_and_atomics` | `bool` | `true` | init only | When selecting a device automatically, prefer devices that support fragmentStoresAndAtomics. |
+ | `gpu.vulkan.prefer_vertex_pipeline_stores_and_atomics` | `bool` | `true` | init only | When selecting a device automatically, prefer devices that support vertexPipelineStoresAndAtomics. |
++| `gpu.vulkan.require_vertex_pipeline_stores_and_atomics` | `bool` | `true` (`false` on Android) | init only | Refuse devices without vertexPipelineStoresAndAtomics (Arm Mali). When false, vertex shader memory export writes are dropped and a warning is logged. |
+ | `gpu.vulkan.prefer_fill_mode_non_solid` | `bool` | `true` | init only | When selecting a device automatically, prefer devices that support fillModeNonSolid. |
+ 
+ ### gpu.d3d12
+@@ -462,6 +463,7 @@ Console commands run from the console overlay. They have dotted names like setti
+ | `xenos.draw_resolution_scaled_texture_offsets` | `gpu.d3d12.draw_resolution_scaled_texture_offsets` |
+ | `vulkan.require_geometry_shader` | `gpu.vulkan.require_geometry_shader` |
+ | `vulkan.require_fill_mode_non_solid` | `gpu.vulkan.require_fill_mode_non_solid` |
++| `vulkan.require_vertex_pipeline_stores_and_atomics` | `gpu.vulkan.require_vertex_pipeline_stores_and_atomics` |
+ | `vulkan.log_debug_messages` | `gpu.vulkan.log_debug_messages` |
+ | `vulkan.render_pass_clear` | `gpu.vulkan.render_pass_clear` |
+ | `vulkan.allow_present_mode_immediate` | `gpu.vulkan.allow_present_mode_immediate` |
+diff --git a/src/gpu/xenos/host/vulkan/vulkan_device.cpp b/src/gpu/xenos/host/vulkan/vulkan_device.cpp
+index aae5dc3..c99e42d 100644
+--- a/src/gpu/xenos/host/vulkan/vulkan_device.cpp
++++ b/src/gpu/xenos/host/vulkan/vulkan_device.cpp
+@@ -76,10 +76,11 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+           std::string_view{properties.deviceName});
+       return nullptr;
+     }
+-    if (!supported_features.vertexPipelineStoresAndAtomics) {
++    if (settings.require_vertex_pipeline_stores_and_atomics.Get() &&
++        !supported_features.vertexPipelineStoresAndAtomics) {
+       REXUI_WARN(
+-          "Vulkan device '{}' doesn't support vertexPipelineStoresAndAtomics, which "
+-          "is required for Vulkan GPU emulation parity",
++          "Vulkan device '{}' doesn't support vertexPipelineStoresAndAtomics, but "
++          "vulkan.require_vertex_pipeline_stores_and_atomics=true",
+           std::string_view{properties.deviceName});
+       return nullptr;
+     }
+diff --git a/src/gpu/xenos/host/vulkan/vulkan_provider.cpp b/src/gpu/xenos/host/vulkan/vulkan_provider.cpp
+index 16c1c49..80d8437 100644
+--- a/src/gpu/xenos/host/vulkan/vulkan_provider.cpp
++++ b/src/gpu/xenos/host/vulkan/vulkan_provider.cpp
+@@ -127,6 +127,34 @@ std::unique_ptr<VulkanProvider> VulkanProvider::Create(const bool with_gpu_emula
+     }
+   }
+ 
++  if (with_gpu_emulation) {
++    // What the device actually has, for the log a player sends: the features the Xenos driver
++    // branches on, and the limits that decide its fallbacks.
++    const VulkanDevice::Properties& chosen = provider->vulkan_device_->GetProperties();
++    REXUI_INFO(
++        "Vulkan device in use: '{}' (API {}.{}.{}, driver 0x{:08x}), features: "
++        "fullDrawIndexUint32 {}, geometryShader {}, tessellationShader {}, "
++        "vertexPipelineStoresAndAtomics {}, fragmentStoresAndAtomics {}, "
++        "fillModeNonSolid {}, shaderClipDistance {}, shaderCullDistance {}, "
++        "imageViewFormatSwizzle {}, uniformBufferStandardLayout {}, scalarBlockLayout {}",
++        std::string_view{chosen.deviceName}, VK_API_VERSION_MAJOR(chosen.apiVersion),
++        VK_API_VERSION_MINOR(chosen.apiVersion), VK_API_VERSION_PATCH(chosen.apiVersion),
++        chosen.driverVersion, chosen.fullDrawIndexUint32, chosen.geometryShader,
++        chosen.tessellationShader, chosen.vertexPipelineStoresAndAtomics,
++        chosen.fragmentStoresAndAtomics, chosen.fillModeNonSolid, chosen.shaderClipDistance,
++        chosen.shaderCullDistance, chosen.imageViewFormatSwizzle,
++        chosen.uniformBufferStandardLayout, chosen.scalarBlockLayout);
++    REXUI_INFO(
++        "Vulkan device limits: maxStorageBufferRange {}, maxPerStageDescriptorSamplers {}, "
++        "maxPerStageDescriptorStorageBuffers {}, maxPerStageDescriptorSampledImages {}, "
++        "maxVertexOutputComponents {}, maxFragmentCombinedOutputResources {}, "
++        "maxImageDimension2D {}",
++        chosen.maxStorageBufferRange, chosen.maxPerStageDescriptorSamplers,
++        chosen.maxPerStageDescriptorStorageBuffers, chosen.maxPerStageDescriptorSampledImages,
++        chosen.maxVertexOutputComponents, chosen.maxFragmentCombinedOutputResources,
++        chosen.maxImageDimension2D);
++  }
++
+   if (with_presentation) {
+     provider->ui_samplers_ = UISamplerSet::Create(provider->vulkan_device_.get());
+     if (!provider->ui_samplers_) {
+diff --git a/src/gpu/xenos/host/vulkan/vulkan_settings.h b/src/gpu/xenos/host/vulkan/vulkan_settings.h
+index d4ef9a5..9ccf49e 100644
+--- a/src/gpu/xenos/host/vulkan/vulkan_settings.h
++++ b/src/gpu/xenos/host/vulkan/vulkan_settings.h
+@@ -58,13 +58,18 @@ class VulkanSettings : public SettingOwner {
+   REX_SETTING(bool, sparse_shared_memory, true, "Use sparse shared memory", kRequiresRestart);
+   REX_SETTING(bool, cube_map_edge_filtering_off, false,
+               "Sample cube maps without edge filtering across faces");
+-  REX_SETTING(bool, require_geometry_shader, !REX_PLATFORM_MAC,
++  REX_SETTING(bool, require_geometry_shader, !REX_PLATFORM_MAC && !REX_PLATFORM_ANDROID,
+               "Require geometryShader support, disable to allow the fallback primitive emulation "
+-              "paths",
++              "paths (off on macOS and Android, where Mali GPUs have no geometry shaders)",
+               kInitOnly);
+-  REX_SETTING(bool, require_fill_mode_non_solid, !REX_PLATFORM_MAC,
++  REX_SETTING(bool, require_fill_mode_non_solid, !REX_PLATFORM_MAC && !REX_PLATFORM_ANDROID,
+               "Require fillModeNonSolid support, disable to allow the fallback to solid fill for "
+-              "line and point polygon modes",
++              "line and point polygon modes (off on macOS and Android, where Mali GPUs lack it)",
++              kInitOnly);
++  REX_SETTING(bool, require_vertex_pipeline_stores_and_atomics, !REX_PLATFORM_ANDROID,
++              "Require vertexPipelineStoresAndAtomics support. Off on Android, where Arm Mali "
++              "devices lack it: vertex shader memory export writes are dropped instead of the "
++              "device being refused",
+               kInitOnly);
+   REX_SETTING(bool, log_debug_messages, true, "Log Vulkan debug messages");
+   REX_SETTING(bool, render_pass_clear, true, "Clear render pass during presentation");
+diff --git a/src/gpu/xenos/vulkan/command_processor.cpp b/src/gpu/xenos/vulkan/command_processor.cpp
+index c78959b..724eea3 100644
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -845,9 +845,10 @@ bool VulkanCommandProcessor::SetupContext() {
+                 "D3D12 parity, but unsupported by the selected device");
+   }
+   if (!device_properties.vertexPipelineStoresAndAtomics) {
+-    REXGPU_FAIL(false,
+-                "Vulkan vertexPipelineStoresAndAtomics is required for GPU emulation and "
+-                "D3D12 parity, but unsupported by the selected device");
++    REXGPU_WARN(
++        "Vulkan vertexPipelineStoresAndAtomics is not supported by the device (Arm Mali, "
++        "for example): vertex shader memory export writes are dropped, as in Xenia. Set "
++        "vulkan.require_vertex_pipeline_stores_and_atomics=true to refuse such a device");
+   }
+   if (!device_properties.geometryShader) {
+     if (vulkan_device->IsGeometryShaderRequired()) {
+@@ -3449,12 +3450,19 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
+   }
+   pipeline_cache_->AnalyzeShaderUCode(*vertex_shader);
+   bool memexport_used_vertex = vertex_shader->GetMemExportEMWritten() != 0;
+-  if (memexport_used_vertex) {
+-    if (!device_properties.vertexPipelineStoresAndAtomics) {
+-      REXGPU_FAIL(false,
+-                  "Vertex shader memexport draw encountered without "
+-                  "vertexPipelineStoresAndAtomics support");
++  if (memexport_used_vertex && !device_properties.vertexPipelineStoresAndAtomics) {
++    // The translator emits no stores for this shader (IsMemExportSupported is false), so
++    // there are no ranges to flush either. Xenia skips them the same way; its conversion of
++    // the shader to a compute shader is a TODO there.
++    if (!memexport_without_vertex_stores_warned_) {
++      memexport_without_vertex_stores_warned_ = true;
++      REXGPU_WARN(
++          "A vertex shader uses memory export, but the device has no "
++          "vertexPipelineStoresAndAtomics: its writes are dropped (logged once)");
+     }
++    memexport_used_vertex = false;
++  }
++  if (memexport_used_vertex) {
+     draw_state::AddMemExportRanges(regs, *vertex_shader, memexport_ranges_);
+   }
+ 
+diff --git a/src/gpu/xenos/vulkan/command_processor.h b/src/gpu/xenos/vulkan/command_processor.h
+index 4285f28..f6a341f 100644
+--- a/src/gpu/xenos/vulkan/command_processor.h
++++ b/src/gpu/xenos/vulkan/command_processor.h
+@@ -798,6 +798,8 @@ class VulkanCommandProcessor : public CommandProcessor {
+   SPIRVShaderTranslator::SystemConstants system_constants_;
+ 
+   std::vector<draw_state::MemExportRange> memexport_ranges_;
++  // Logged once: a draw whose vertex shader uses memory export the device cannot perform.
++  bool memexport_without_vertex_stores_warned_ = false;
+ };
+ 
+ }  // namespace rex::gpu::vulkan

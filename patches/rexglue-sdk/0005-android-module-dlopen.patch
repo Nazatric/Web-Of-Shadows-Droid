@@ -1,0 +1,16 @@
+diff --git a/src/base/library_name.cpp b/src/base/library_name.cpp
+index e02a0b5..57c6405 100644
+--- a/src/base/library_name.cpp
++++ b/src/base/library_name.cpp
+@@ -64,6 +64,11 @@ bool DynamicLibrary::LoadNamed(std::string_view name, SymbolResolution mode) {
+   const std::filesystem::path file_name = rex::detail::LibraryFileName(name);
+   std::vector<std::filesystem::path> folders;
+   const std::filesystem::path found = rex::detail::FindLibraryFile(file_name, folders);
++#if REX_PLATFORM_ANDROID
++  if (found.empty()) {
++    return Load(file_name, mode);
++  }
++#endif
+   return Load(found.empty() ? folders.front() / file_name : found, mode);
+ }
+ 

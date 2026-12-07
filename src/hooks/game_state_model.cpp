@@ -1,0 +1,174 @@
+#include "hooks/game_state_model.h"
+
+#include <algorithm>
+#include <string>
+
+namespace wos::hooks {
+
+bool IsMoviePlaying(const GuestSnapshot& s) noexcept {
+  return (s.movie_player_ptr != 0 && s.movie_state == 1) || s.bink_stream_handle != 0;
+}
+
+GameUiMode ClassifyGuestState(const GuestSnapshot& s) noexcept {
+  if (!s.memory_ready) {
+    return GameUiMode::kUnknown;
+  }
+
+  if (IsMoviePlaying(s)) {
+    // System/error dialogs (for example controller prompt) can overlay a movie.
+    return s.dialog_visible ? GameUiMode::kMenu : GameUiMode::kCutscene;
+  }
+
+  // Menus & dialogs take precedence over background cinematics (for example pausing a cutscene).
+  if (s.dialog_visible || s.main_menu_visible || s.pause_widget_visible ||
+      s.map_or_upgrade_visible) {
+    return GameUiMode::kMenu;
+  }
+
+  if (s.start_screen_visible || s.legal_screen_visible) {
+    return GameUiMode::kStartScreen;
+  }
+
+  const bool cutscene_playing =
+      s.cutscene_active_byte != 0 ||
+      (s.cutscene_debug_off == 0 && s.cutscene_mgr_ptr != 0 && s.cutscene_mgr_playing != 0);
+  if (cutscene_playing) {
+    return GameUiMode::kCutscene;
+  }
+
+  if (s.frontend_ptr == 0) {
+    return GameUiMode::kUnknown;
+  }
+
+  if (s.frontend_state != 0) {
+    // State 1 is initial frontend startup when no menu widget is visible yet.
+    if (s.frontend_state == 1) {
+      return GameUiMode::kStartScreen;
+    }
+    // In UIFrontEnd::Update (0x825e6a90), frontend_state 4 is normal active in-game monitoring
+    // (returns idle whenever IsLoading() is false), whereas states 5/6 are fades or loading screens
+    // while a real load barrier or world-ready gate is active.
+    if (s.frontend_state >= 4) {
+      const bool load_barrier_active =
+          s.game_load_state != 0 || s.world_busy_nodes != 0 || s.fe_load_flag_a != 0 ||
+          s.fe_load_flag_b != 0 || s.fe_load_mask != 0 || !s.world_ready_byte;
+      return load_barrier_active ? GameUiMode::kLoading : GameUiMode::kGameplay;
+    }
+    return GameUiMode::kMenu;
+  }
+
+  return GameUiMode::kGameplay;
+}
+
+const char* GameUiModeName(GameUiMode mode) noexcept {
+  switch (mode) {
+    case GameUiMode::kUnknown:
+      return "unknown";
+    case GameUiMode::kCutscene:
+      return "cutscene";
+    case GameUiMode::kStartScreen:
+      return "start_screen";
+    case GameUiMode::kMenu:
+      return "menu";
+    case GameUiMode::kGameplay:
+      return "gameplay";
+    case GameUiMode::kLoading:
+      return "loading";
+  }
+  return "unknown";
+}
+
+AspectMode ParseAspectMode(std::string_view text) noexcept {
+  if (text == "16:9") {
+    return AspectMode::k16x9Classic;
+  }
+  if (text == "stretch") {
+    return AspectMode::kStretch;
+  }
+  return AspectMode::kUltrawide;
+}
+
+const char* AspectModeName(AspectMode mode) noexcept {
+  switch (mode) {
+    case AspectMode::kUltrawide:
+      return "ultrawide";
+    case AspectMode::k16x9Classic:
+      return "16:9";
+    case AspectMode::kStretch:
+      return "stretch";
+  }
+  return "ultrawide";
+}
+
+PresentAspectPlan ComputePresentAspectPlan(AspectMode mode, bool movie_playing, bool fmv_fill,
+                                           int32_t window_w, int32_t window_h) noexcept {
+  constexpr float kAspect16x9 = 16.0f / 9.0f;
+  switch (mode) {
+    case AspectMode::kStretch:
+      return PresentAspectPlan{false, "", kAspect16x9};
+    case AspectMode::k16x9Classic:
+      return PresentAspectPlan{true, "16:9", kAspect16x9};
+    case AspectMode::kUltrawide:
+      if (window_w <= window_h || window_h <= 0) {
+        return PresentAspectPlan{true, "16:9", kAspect16x9};
+      }
+      if (movie_playing) {
+        return fmv_fill ? PresentAspectPlan{false, "", kAspect16x9}
+                        : PresentAspectPlan{true, "16:9", kAspect16x9};
+      }
+      return PresentAspectPlan{
+          true,
+          std::to_string(window_w) + ":" + std::to_string(window_h),
+          static_cast<float>(window_w) / static_cast<float>(window_h),
+      };
+  }
+  return PresentAspectPlan{};
+}
+
+MenuTapAction ResolveMenuTapAction(const GuestSnapshot& s, float nx, float ny) noexcept {
+  // UIMainMenu page 0 draws evenly spaced text rows at left of screen (x ~ 0.23..0.46):
+  // NEW GAME (0), CONTINUE [date] (1), LOAD GAME (2), VIBRATION (3), CREDITS (4), OPTIONS (5).
+  // Measured directly from device captures: rows begin at y = 0.598 with uniform pitch 0.025.
+  if (s.main_menu_visible && s.main_menu_subpage == 0 && s.main_menu_item_count > 1 &&
+      s.main_menu_selected >= 0) {
+    constexpr float kFirstRowY = 0.598f;
+    constexpr float kRowPitch = 0.025f;
+    const int visible_slots = std::clamp(s.main_menu_item_count, 2, 7);
+    const auto row_y = [](int index) { return kFirstRowY + static_cast<float>(index) * kRowPitch; };
+    const float list_top = kFirstRowY - kRowPitch * 0.65f;
+    const float list_bottom = row_y(visible_slots - 1) + kRowPitch * 0.70f;
+    if (nx >= 0.19f && nx <= 0.58f && ny >= list_top && ny <= list_bottom) {
+      int slot = -1;
+      for (int index = 0; index < visible_slots; ++index) {
+        const float top = (index == 0) ? list_top : (row_y(index) - kRowPitch * 0.5f);
+        const float bottom =
+            (index + 1 == visible_slots) ? list_bottom : (row_y(index) + kRowPitch * 0.5f);
+        if (ny >= top && ny < bottom) {
+          slot = index;
+          break;
+        }
+      }
+      if (slot < 0) {
+        return MenuTapAction{};
+      }
+      const int target = std::max(0, s.main_menu_scroll_top) + slot;
+      return MenuTapAction{
+          .dpad_steps = target - s.main_menu_selected,
+          .send_confirm = true,
+      };
+    }
+    return MenuTapAction{};
+  }
+
+  // On modal confirmation dialogs, tapping in the central dialog band confirms the highlighted
+  // option; dedicated D-pad, Select, Storage, Back, and Tab controls handle explicit navigation.
+  if (s.dialog_visible && nx >= 0.24f && nx <= 0.76f && ny >= 0.28f && ny <= 0.72f) {
+    return MenuTapAction{
+        .dpad_steps = 0,
+        .send_confirm = true,
+    };
+  }
+  return MenuTapAction{};
+}
+
+}  // namespace wos::hooks

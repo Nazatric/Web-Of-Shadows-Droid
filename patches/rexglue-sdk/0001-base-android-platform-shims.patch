@@ -1,0 +1,334 @@
+diff --git a/include/rex/main_android.h b/include/rex/main_android.h
+new file mode 100644
+index 0000000..ed1e971
+--- /dev/null
++++ b/include/rex/main_android.h
+@@ -0,0 +1,18 @@
++/**
++ * @file        main_android.h
++ * @brief       Android API level query for the runtime's dlopen'd libc/libandroid paths
++ *
++ * @license     BSD 3-Clause License
++ *              See LICENSE file in the project root for full license text.
++ */
++
++#pragma once
++
++namespace rex {
++
++/**
++ * Returns the API level of the Android device the process runs on, 0 off Android.
++ */
++int GetAndroidAPILevel();
++
++}  // namespace rex
+diff --git a/src/base/CMakeLists.txt b/src/base/CMakeLists.txt
+index fec2649..f3c56e3 100644
+--- a/src/base/CMakeLists.txt
++++ b/src/base/CMakeLists.txt
+@@ -157,6 +157,8 @@ target_include_directories(
+ 
+ if (APPLE)
+   target_link_libraries(rexbase PRIVATE pthread)
++elseif (ANDROID)
++  target_link_libraries(rexbase PRIVATE log)
+ elseif (UNIX)
+   target_link_libraries(rexbase PRIVATE pthread rt dl)
+ endif ()
+@@ -169,7 +171,7 @@ target_link_libraries(
+ 
+ if (WIN32)
+   target_link_libraries(rexbase PRIVATE winmm ws2_32)
+-else ()
++elseif (NOT ANDROID)
+   find_package(Iconv REQUIRED)
+   target_link_libraries(rexbase PUBLIC Iconv::Iconv)
+ endif ()
+diff --git a/src/base/crash_posix.cpp b/src/base/crash_posix.cpp
+index 51824a1..8d54ad3 100644
+--- a/src/base/crash_posix.cpp
++++ b/src/base/crash_posix.cpp
+@@ -20,7 +20,11 @@
+ #include <cstring>
+ #include <format>
+ 
++#if REX_PLATFORM_ANDROID
++#include <unwind.h>
++#else
+ #include <execinfo.h>
++#endif
+ #include <pthread.h>
+ #include <signal.h>
+ #include <sys/mman.h>
+@@ -355,9 +359,36 @@ std::string_view DescribeCode(u64 address, std::span<char> out) {
+   return {out.data(), std::min(static_cast<size_t>(result.size), out.size())};
+ }
+ 
++#if REX_PLATFORM_ANDROID
++// bionic has no execinfo.h before API 33. libunwind's _Unwind_Backtrace is on every level.
++struct UnwindCapture {
++  void** frames;
++  int capacity;
++  int count = 0;
++};
++
++_Unwind_Reason_Code UnwindFrame(struct _Unwind_Context* context, void* user) {
++  auto* capture = static_cast<UnwindCapture*>(user);
++  if (capture->count >= capture->capacity) {
++    return _URC_END_OF_STACK;
++  }
++  capture->frames[capture->count++] =
++      reinterpret_cast<void*>(_Unwind_GetIP(context));
++  return _URC_NO_REASON;
++}
++
++int CaptureBacktrace(void** frames, int capacity) {
++  UnwindCapture capture{frames, capacity};
++  _Unwind_Backtrace(UnwindFrame, &capture);
++  return capture.count;
++}
++#else
++int CaptureBacktrace(void** frames, int capacity) { return backtrace(frames, capacity); }
++#endif
++
+ void LogBacktrace() {
+   void* frames[kBacktraceFrames] = {};
+-  const int count = backtrace(frames, kBacktraceFrames);
++  const int count = CaptureBacktrace(frames, kBacktraceFrames);
+   for (int i = 0; i < count; ++i) {
+     WriteBacktraceFrame(static_cast<u32>(i), reinterpret_cast<u64>(frames[i]));
+   }
+@@ -365,7 +396,7 @@ void LogBacktrace() {
+ 
+ [[nodiscard]] Result<void> InstallPlatform() {
+   void* primed = nullptr;
+-  backtrace(&primed, 1);
++  CaptureBacktrace(&primed, 1);
+   for (size_t i = 0; i < kReporterSignals.size(); ++i) {
+     struct sigaction current{};
+     if (sigaction(kReporterSignals[i], nullptr, &current) != 0) {
+diff --git a/src/base/memory_posix.cpp b/src/base/memory_posix.cpp
+index 1d7cd9f..bff9986 100644
+--- a/src/base/memory_posix.cpp
++++ b/src/base/memory_posix.cpp
+@@ -30,6 +30,10 @@
+ #include <sys/stat.h>
+ #include <unistd.h>
+ 
++#if REX_PLATFORM_ANDROID
++#include <rex/main_android.h>
++#endif
++
+ #include <rex/logging/log_category.h>
+ #include <rex/math.h>
+ #include <rex/memory/virtual_memory.h>
+@@ -55,7 +59,12 @@ static_assert(sizeof(off_t) == 8);
+ #include <dlfcn.h>
+ #include <sys/ioctl.h>
+ 
+-#include <linux/ashmem.h>
++// The kernel's <linux/ashmem.h> values, which not every NDK sysroot ships. Only the pre-API 26
++// fallback below uses them.
++#define ASHMEM_NAME_DEF "ashmem"
++#define ASHMEM_NAME_LEN 32
++#define ASHMEM_SET_NAME 0x41007701  // _IOW('A', 1, char[32])
++#define ASHMEM_SET_SIZE 0x40087703  // _IOW('A', 2, size_t)
+ 
+ #endif
+ 
+@@ -63,7 +72,7 @@ namespace rex {
+ namespace memory {
+ 
+ /** Builds a shm_open name from a path, hashing long names on macOS (31 character limit). */
+-static std::string BuildSHMName(const std::filesystem::path& path) {
++[[maybe_unused]] static std::string BuildSHMName(const std::filesystem::path& path) {
+   std::string name = path.string();
+   for (char& c : name) {
+     if (c == '/') {
+@@ -334,7 +343,8 @@ bool QueryProtect(void* base_address, size_t& length, PageAccess& access_out) {
+ }
+ 
+ FileMappingHandle CreateFileMappingHandle(const std::filesystem::path& path, size_t length,
+-                                          PageAccess access, [[maybe_unused]] bool commit) {
++                                          [[maybe_unused]] PageAccess access,
++                                          [[maybe_unused]] bool commit) {
+ #if REX_PLATFORM_ANDROID
+   if (android_ASharedMemory_create_) {
+     int sharedmem_fd = android_ASharedMemory_create_(path.c_str(), length);
+@@ -414,7 +424,8 @@ void RemoveStaleFileMappings([[maybe_unused]] std::string_view prefix) {
+ #endif
+ }
+ 
+-void CloseFileMappingHandle(FileMappingHandle handle, const std::filesystem::path& path) {
++void CloseFileMappingHandle(FileMappingHandle handle,
++                            [[maybe_unused]] const std::filesystem::path& path) {
+   close(handle);
+ #if !REX_PLATFORM_ANDROID
+   auto full_path = BuildSHMName(path);
+diff --git a/src/base/threading_posix.cpp b/src/base/threading_posix.cpp
+index 4db2749..93baf2a 100644
+--- a/src/base/threading_posix.cpp
++++ b/src/base/threading_posix.cpp
+@@ -59,6 +59,7 @@ static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only")
+ 
+ #include <rex/assert.h>
+ #include <rex/logging/log_category.h>
++#include <rex/string/text.h>
+ #include <rex/chrono.h>
+ #include <rex/math.h>
+ #include <rex/platform/timer.h>
+@@ -70,6 +71,7 @@ static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only")
+ 
+ #if REX_PLATFORM_ANDROID
+ #include <dlfcn.h>
++#include <android/api-level.h>
+ 
+ #include <rex/main_android.h>
+ #endif
+@@ -116,6 +118,14 @@ __asm__(
+ #endif
+ #endif
+ 
++namespace rex {
++
++#if REX_PLATFORM_ANDROID
++int GetAndroidAPILevel() { return android_get_device_api_level(); }
++#endif
++
++}  // namespace rex
++
+ namespace rex::platform {
+ 
+ #if REX_PLATFORM_ANDROID
+@@ -436,7 +446,7 @@ class WaitRegistration : public NonCopyable {
+ class PosixConditionBase {
+  public:
+   PosixConditionBase() {
+-#if REX_PLATFORM_LINUX
++#if REX_PLATFORM_LINUX && !REX_PLATFORM_ANDROID  // bionic has no robust mutexes
+     pthread_mutexattr_t attr;
+     if (pthread_mutexattr_init(&attr) == 0) {
+       if (pthread_mutexattr_setrobust(&attr, PTHREAD_MUTEX_ROBUST) == 0) {
+@@ -604,7 +614,7 @@ class PosixConditionBase {
+ 
+  private:
+   bool Lock() {
+-#if REX_PLATFORM_LINUX
++#if REX_PLATFORM_LINUX && !REX_PLATFORM_ANDROID  // bionic has no robust mutexes
+     auto native_mutex = static_cast<pthread_mutex_t*>(mutex_.native_handle());
+     const int result = pthread_mutex_lock(native_mutex);
+     if (result == EOWNERDEAD) {
+@@ -1125,8 +1135,8 @@ class PosixCondition<Thread> : public PosixConditionBase {
+           REX_ASSERT_ALWAYS();
+         }
+       } else {
+-        std::lock_guard<std::mutex> lock(android_pre_api_26_name_mutex_);
+-        rex::copy_truncating(result.data(), android_pre_api_26_name_, result.size());
++        std::lock_guard<std::mutex> name_lock(android_pre_api_26_name_mutex_);
++        rex::string::CopyTruncating(result.data(), android_pre_api_26_name_, result.size());
+       }
+ #else
+       if (pthread_getname_np(thread_, result.data(), result.size() - 1) != 0) {
+@@ -1161,7 +1171,7 @@ class PosixCondition<Thread> : public PosixConditionBase {
+       return;
+     }
+     std::lock_guard<std::mutex> lock(android_pre_api_26_name_mutex_);
+-    rex::copy_truncating(android_pre_api_26_name_, name, rex::CountOf(android_pre_api_26_name_));
++    rex::string::CopyTruncating(android_pre_api_26_name_, name, rex::CountOf(android_pre_api_26_name_));
+   }
+ #endif
+ 
+@@ -2169,8 +2179,8 @@ void SetCurrentThreadName(const std::string_view name) {
+   pthread_setname_np(pthread_self(), std::string(name).c_str());
+ #endif
+ #if REX_PLATFORM_ANDROID
+-  if (!g_android_pthread_getname_np && current_thread) {
+-    current_thread->GetCondition().SetAndroidPreAPI26Name(name);
++  if (!g_android_pthread_getname_np && g_current_thread) {
++    g_current_thread->GetCondition().SetAndroidPreAPI26Name(name);
+   }
+ #endif
+ }
+diff --git a/src/base/utf8_posix.cpp b/src/base/utf8_posix.cpp
+index 63d085f..a625410 100644
+--- a/src/base/utf8_posix.cpp
++++ b/src/base/utf8_posix.cpp
+@@ -6,7 +6,11 @@ static_assert(!REX_PLATFORM_WIN32, "This file is POSIX-only");
+ #include <cstdint>
+ #include <string>
+ 
++#if REX_PLATFORM_ANDROID
++// bionic ships no iconv. See the note in Convert.
++#else
+ #include <iconv.h>
++#endif
+ 
+ #include <rex/string/text.h>
+ 
+@@ -14,11 +18,13 @@ namespace rex::string {
+ 
+ namespace {
+ 
++#if !REX_PLATFORM_ANDROID
+ bool IsInvalidConverter(iconv_t converter) {
+   return reinterpret_cast<std::uintptr_t>(converter) == ~std::uintptr_t{0};
+ }
++#endif
+ 
+-size_t UTF8SequenceLength(u8 lead, size_t available) {
++[[maybe_unused]] size_t UTF8SequenceLength(u8 lead, size_t available) {
+   size_t length = 1;
+   if (lead >= 0xF0 && lead <= 0xF7) {
+     length = 4;
+@@ -35,6 +41,13 @@ std::string Convert(const char* to, const char* from, const std::string_view sou
+   if (source.empty()) {
+     return {};
+   }
++#if REX_PLATFORM_ANDROID
++  // Without iconv the text passes through unchanged, as it does below when iconv_open fails.
++  static_cast<void>(to);
++  static_cast<void>(from);
++  static_cast<void>(utf8_source);
++  return std::string(source);
++#else
+   const iconv_t converter = iconv_open(to, from);
+   if (IsInvalidConverter(converter)) {
+     return std::string(source);
+@@ -69,6 +82,7 @@ std::string Convert(const char* to, const char* from, const std::string_view sou
+   }
+   iconv_close(converter);
+   return result;
++#endif
+ }
+ 
+ }  // namespace
+diff --git a/src/filesystem/host_file_posix.cpp b/src/filesystem/host_file_posix.cpp
+index 9a80b9a..a2ac52f 100644
+--- a/src/filesystem/host_file_posix.cpp
++++ b/src/filesystem/host_file_posix.cpp
+@@ -17,6 +17,13 @@
+ #include <rex/filesystem/file_open.h>
+ #include <rex/string/text.h>
+ 
++#if defined(__ANDROID__)
++#include <sys/syscall.h>
++#ifndef RENAME_NOREPLACE
++#define RENAME_NOREPLACE (1 << 0)
++#endif
++#endif
++
+ namespace rex::filesystem {
+ 
+ namespace {
+@@ -55,7 +62,11 @@ int MoveReplace(const std::filesystem::path& from, const std::filesystem::path&
+ 
+ int MoveNoReplace(const std::filesystem::path& from, const std::filesystem::path& to) {
+ #if defined(__linux__)
++#if defined(__ANDROID__)
++  if (syscall(SYS_renameat2, AT_FDCWD, from.c_str(), AT_FDCWD, to.c_str(), RENAME_NOREPLACE) == 0) {
++#else
+   if (renameat2(AT_FDCWD, from.c_str(), AT_FDCWD, to.c_str(), RENAME_NOREPLACE) == 0) {
++#endif
+     return 0;
+   }
+   if (!NoNativeExclusiveMove(errno)) {

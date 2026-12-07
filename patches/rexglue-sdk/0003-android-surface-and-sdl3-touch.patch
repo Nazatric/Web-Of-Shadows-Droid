@@ -1,0 +1,186 @@
+diff --git a/include/rex/platform/native_window.h b/include/rex/platform/native_window.h
+index c30344a..ab62fc7 100644
+--- a/include/rex/platform/native_window.h
++++ b/include/rex/platform/native_window.h
+@@ -21,6 +21,7 @@ struct NativeWindow {
+     kCocoa,   /**< window is an NSWindow pointer and layer a CAMetalLayer pointer. */
+     kWayland, /**< window is a wl_surface pointer and display a wl_display pointer. */
+     kX11,     /**< window is an X11 Window id stored as an integer and display a Display pointer. */
++    kAndroid, /**< window is an ANativeWindow pointer, presented through VK_KHR_android_surface. */
+   };
+   Type type = Type::kNone;
+   void* window = nullptr;
+diff --git a/src/gpu/xenos/host/surface.cpp b/src/gpu/xenos/host/surface.cpp
+index e902a8a..afa3672 100644
+--- a/src/gpu/xenos/host/surface.cpp
++++ b/src/gpu/xenos/host/surface.cpp
+@@ -18,6 +18,8 @@ Surface::TypeIndex NativeSurface::GetType() const {
+       return kTypeIndexXCBWindow;
+     case NativeWindow::Type::kCocoa:
+       return kTypeIndexCAMetalLayer;
++    case NativeWindow::Type::kAndroid:
++      return kTypeIndexAndroidSurface;
+     default:
+       return kTypeIndexWin32HWND;
+   }
+diff --git a/src/gpu/xenos/host/surface.h b/src/gpu/xenos/host/surface.h
+index 00cbec2..ad84731 100644
+--- a/src/gpu/xenos/host/surface.h
++++ b/src/gpu/xenos/host/surface.h
+@@ -36,6 +36,7 @@ class Surface : public rex::NonCopyable {
+     kTypeIndexXCBWindow,
+     kTypeIndexWin32HWND,
+     kTypeIndexCAMetalLayer, /**< Presented via MoltenVK with VK_EXT_metal_surface. */
++    kTypeIndexAndroidSurface, /**< An ANativeWindow through VK_KHR_android_surface. */
+   };
+   /** Bit mask of `TypeIndex` values, 1 bit per surface type. */
+   using TypeFlags = u32;
+@@ -44,6 +45,7 @@ class Surface : public rex::NonCopyable {
+     kTypeFlagXCBWindow = static_cast<TypeFlags>(1) << kTypeIndexXCBWindow,
+     kTypeFlagWin32HWND = static_cast<TypeFlags>(1) << kTypeIndexWin32HWND,
+     kTypeFlagCAMetalLayer = static_cast<TypeFlags>(1) << kTypeIndexCAMetalLayer,
++    kTypeFlagAndroidSurface = static_cast<TypeFlags>(1) << kTypeIndexAndroidSurface,
+   };
+ 
+   virtual ~Surface() = default;
+@@ -104,6 +106,9 @@ class NativeSurface final : public Surface {
+ 
+   void* GetHWND() const { return window_.window; }
+ 
++  /** The ANativeWindow pointer on Android. */
++  void* GetAndroidWindow() const { return window_.window; }
++
+   /** Returns the module instance of the process, null elsewhere. */
+   void* GetHINSTANCE() const;
+ 
+diff --git a/src/gpu/xenos/host/vulkan/vulkan_presenter.cpp b/src/gpu/xenos/host/vulkan/vulkan_presenter.cpp
+index 5645de1..3b86f1e 100644
+--- a/src/gpu/xenos/host/vulkan/vulkan_presenter.cpp
++++ b/src/gpu/xenos/host/vulkan/vulkan_presenter.cpp
+@@ -30,6 +30,9 @@
+ #if REX_PLATFORM_GNU_LINUX
+ #include <X11/Xlib-xcb.h>
+ #endif
++#if REX_PLATFORM_ANDROID
++#include <android/native_window.h>
++#endif
+ #if REX_PLATFORM_MAC
+ #include <rex/utility.h>
+ #endif
+@@ -161,6 +164,11 @@ gpu::Surface::TypeFlags VulkanPresenter::GetSurfaceTypesSupportedByInstance(
+     type_flags |= gpu::Surface::kTypeFlagXCBWindow;
+   }
+ #endif
++#if REX_PLATFORM_ANDROID
++  if (instance_extensions.ext_KHR_android_surface) {
++    type_flags |= gpu::Surface::kTypeFlagAndroidSurface;
++  }
++#endif
+ #if REX_PLATFORM_WIN32
+   if (instance_extensions.ext_KHR_win32_surface) {
+     type_flags |= gpu::Surface::kTypeFlagWin32HWND;
+@@ -319,6 +327,23 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(
+             instance, &surface_create_info, nullptr, &paint_context_.vulkan_surface);
+       } break;
+ #endif
++#if REX_PLATFORM_ANDROID
++      case gpu::Surface::kTypeIndexAndroidSurface: {
++        auto& android_surface = static_cast<const gpu::NativeSurface&>(new_surface);
++        VkAndroidSurfaceCreateInfoKHR surface_create_info;
++        surface_create_info.sType = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR;
++        surface_create_info.pNext = nullptr;
++        surface_create_info.flags = 0;
++        surface_create_info.window =
++            static_cast<ANativeWindow*>(android_surface.GetAndroidWindow());
++        if (!surface_create_info.window) {
++          REXUI_WARN("VulkanPresenter: Android native window is unavailable");
++          return SurfacePaintConnectResult::kFailureSurfaceUnusable;
++        }
++        vulkan_surface_create_result = ifn.vkCreateAndroidSurfaceKHR(
++            instance, &surface_create_info, nullptr, &paint_context_.vulkan_surface);
++      } break;
++#endif
+ #if REX_PLATFORM_WIN32
+       case gpu::Surface::kTypeIndexWin32HWND: {
+         auto& win32_hwnd_surface = static_cast<const gpu::NativeSurface&>(new_surface);
+diff --git a/src/ui/sdl3/sdl3_ui_driver.cpp b/src/ui/sdl3/sdl3_ui_driver.cpp
+index 035393b..10782ec 100644
+--- a/src/ui/sdl3/sdl3_ui_driver.cpp
++++ b/src/ui/sdl3/sdl3_ui_driver.cpp
+@@ -350,6 +350,38 @@ struct SDL3UIDriver::State {
+     }
+   }
+ 
++  void HandleTouch(const SDL_Event& event) const {
++    TouchEvent::Action action = TouchEvent::Action::kMove;
++    switch (event.type) {
++      case SDL_EVENT_FINGER_DOWN:
++        action = TouchEvent::Action::kDown;
++        break;
++      case SDL_EVENT_FINGER_UP:
++        action = TouchEvent::Action::kUp;
++        break;
++      case SDL_EVENT_FINGER_CANCELED:
++        action = TouchEvent::Action::kCancel;
++        break;
++      default:
++        break;
++    }
++    int width = 0;
++    int height = 0;
++    if (window) {
++      SDL_GetWindowSizeInPixels(window, &width, &height);
++      if (width <= 0 || height <= 0) {
++        SDL_GetWindowSize(window, &width, &height);
++        const f32 density = GetPixelDensity();
++        width = static_cast<int>(std::trunc(static_cast<f32>(width) * density));
++        height = static_cast<int>(std::trunc(static_cast<f32>(height) * density));
++      }
++    }
++    TouchEvent e(UIEvent::Type::kTouch, static_cast<u32>(event.tfinger.fingerID), action,
++                 std::trunc(event.tfinger.x * static_cast<f32>(width)),
++                 std::trunc(event.tfinger.y * static_cast<f32>(height)));
++    Deliver(e);
++  }
++
+   void Process(const SDL_Event& event) {
+     if (event.type == wakeup_event) {
+       return;
+@@ -394,6 +426,14 @@ struct SDL3UIDriver::State {
+           HandleMouse(event);
+         }
+         break;
++      case SDL_EVENT_FINGER_DOWN:
++      case SDL_EVENT_FINGER_MOTION:
++      case SDL_EVENT_FINGER_UP:
++      case SDL_EVENT_FINGER_CANCELED:
++        if (event.tfinger.windowID == window_id) {
++          HandleTouch(event);
++        }
++        break;
+       case SDL_EVENT_DROP_FILE:
+         if (event.drop.windowID == window_id) {
+           FileDropEvent e(std::filesystem::path(event.drop.data));
+@@ -422,6 +462,9 @@ Result<void> SDL3UIDriver::Initialize(IDriverContext& context) {
+   s.main_thread = std::this_thread::get_id();
+   REX_TRY_VOID(context.GetSettingsRegistry().Register(*this));
+   SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
++#if REX_PLATFORM_ANDROID
++  SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
++#endif
+   std::string driver = video_driver.Get();
+ #if REX_PLATFORM_MAC
+   if (driver.empty()) {
+@@ -695,6 +738,12 @@ Result<NativeWindow> SDL3UIDriver::GetNativeWindow() const {
+   NativeWindow result;
+   result.sdl = s.window;
+   const SDL_PropertiesID props = SDL_GetWindowProperties(s.window);
++  if (void* native_window =
++          SDL_GetPointerProperty(props, SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr)) {
++    result.type = NativeWindow::Type::kAndroid;
++    result.window = native_window;
++    return result;
++  }
+   if (void* hwnd = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr)) {
+     result.type = NativeWindow::Type::kWin32;
+     result.window = hwnd;

@@ -1,0 +1,54 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 0ca73b9..e05e06f 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -149,6 +149,10 @@ if (NOT WIN32)
+   set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+ endif ()
+ 
++if (ANDROID)
++  add_link_options(-Wl,-z,max-page-size=16384 -Wl,--build-id=sha1)
++endif ()
++
+ # Global compile options
+ add_compile_options(
+   -fno-strict-aliasing
+@@ -183,6 +187,12 @@ if (WIN32)
+   else ()
+     message(FATAL_ERROR "Unsupported Windows architecture: ${REX_TARGET_PROCESSOR}")
+   endif ()
++elseif (ANDROID)
++  if (REX_TARGET_PROCESSOR MATCHES "aarch64|ARM64|arm64")
++    set(REX_PLATFORM "android-arm64")
++  else ()
++    message(FATAL_ERROR "Unsupported Android architecture: ${REX_TARGET_PROCESSOR}")
++  endif ()
+ elseif (UNIX AND NOT APPLE)
+   if (REX_TARGET_PROCESSOR MATCHES "AMD64|x86_64")
+     set(REX_PLATFORM "linux-amd64")
+diff --git a/cmake/rexglue_physical_offset.cmake b/cmake/rexglue_physical_offset.cmake
+index 7ecf016..1567eff 100644
+--- a/cmake/rexglue_physical_offset.cmake
++++ b/cmake/rexglue_physical_offset.cmake
+@@ -18,7 +18,7 @@ endif ()
+ 
+ if (APPLE AND _rex_offset_arm64)
+   set(REX_PHYSICAL_OFFSET_IN_CODE ON)
+-elseif (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND _rex_offset_arm64)
++elseif ((CMAKE_SYSTEM_NAME STREQUAL "Linux" OR ANDROID) AND _rex_offset_arm64)
+   set(_rex_offset_default OFF)
+   if (NOT CMAKE_CROSSCOMPILING)
+     execute_process(
+diff --git a/src/gpu/CMakeLists.txt b/src/gpu/CMakeLists.txt
+index ce26b83..7ba9a85 100644
+--- a/src/gpu/CMakeLists.txt
++++ b/src/gpu/CMakeLists.txt
+@@ -16,7 +16,7 @@ target_include_directories(
+ )
+ rexglue_add_version_resource(rexgpu DESCRIPTION "ReXGlue graphics")
+ 
+-if (NOT WIN32 AND NOT APPLE)
++if (NOT WIN32 AND NOT APPLE AND NOT ANDROID)
+   find_package(PkgConfig REQUIRED)
+   pkg_check_modules(X11_XCB REQUIRED x11-xcb)
+   pkg_check_modules(WAYLAND REQUIRED wayland-client)

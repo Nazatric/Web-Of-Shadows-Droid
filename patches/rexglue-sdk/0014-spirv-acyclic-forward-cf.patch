@@ -1,0 +1,370 @@
+diff --git a/src/gpu/xenos/pipeline/shader/shader.h b/src/gpu/xenos/pipeline/shader/shader.h
+index 29297f7..2fc1b6d 100644
+--- a/src/gpu/xenos/pipeline/shader/shader.h
++++ b/src/gpu/xenos/pipeline/shader/shader.h
+@@ -711,6 +711,7 @@ class REX_GPU_XENOS_API Shader : public rex::NonCopyable {
+   const std::set<u32>& GetMemExportStreamConstants() const { return memexport_stream_constants_; }
+ 
+   const std::set<u32>& GetLabelAddresses() const { return label_addresses_; }
++  bool HasLoopOrBackwardControlFlow() const { return has_loop_or_backward_cf_; }
+ 
+   /** Returns the exclusive upper bound of the indexes of paired control flow instructions. */
+   u32 GetCFPairIndexBound() const { return cf_pair_index_bound_; }
+@@ -821,6 +822,7 @@ class REX_GPU_XENOS_API Shader : public rex::NonCopyable {
+   std::vector<TextureBinding> texture_bindings_;
+   ConstantRegisterMap constant_register_map_ = {};
+   std::set<u32> label_addresses_;
++  bool has_loop_or_backward_cf_ = false;
+   u32 cf_pair_index_bound_ = 0;
+   u32 register_static_address_bound_ = 0;
+   u32 writes_interpolators_ = 0;
+diff --git a/src/gpu/xenos/pipeline/shader/spirv_translator.cpp b/src/gpu/xenos/pipeline/shader/spirv_translator.cpp
+index a2cd826..f22be7f 100644
+--- a/src/gpu/xenos/pipeline/shader/spirv_translator.cpp
++++ b/src/gpu/xenos/pipeline/shader/spirv_translator.cpp
+@@ -158,6 +158,13 @@ void SPIRVShaderTranslator::Reset() {
+   main_switch_next_pc_phi_operands_.clear();
+   main_loop_exit_ = nullptr;
+ 
++  use_acyclic_forward_cf_ = false;
++  forward_needs_post_exec_guard_ = false;
++  forward_current_region_pc_ = 0;
++  var_main_forward_pc_ = spv::NoResult;
++  forward_region_merge_ = nullptr;
++  forward_region_tail_merges_.clear();
++
+   cf_exec_conditional_merge_ = nullptr;
+   cf_instruction_predicate_merge_ = nullptr;
+ }
+@@ -554,20 +561,37 @@ void SPIRVShaderTranslator::StartTranslation() {
+     return;
+   }
+ 
++  const bool rectangle_vertex_loop = IsSPIRVRectangleListVertexLoopEnabled();
++  use_acyclic_forward_cf_ = !GetCurrentShader().GetLabelAddresses().empty() &&
++                            !GetCurrentShader().HasLoopOrBackwardControlFlow();
++  const bool has_main_switch =
++      !use_acyclic_forward_cf_ && !GetCurrentShader().GetLabelAddresses().empty();
++
++  if (use_acyclic_forward_cf_) {
++    var_main_forward_pc_ = builder_->createVariable(
++        spv::NoPrecision, spv::StorageClassFunction, type_int, "xe_var_forward_pc", const_int_0_);
++  }
++
++  main_loop_merge_ = new spv::Block(builder_->getUniqueId(), *function_main_);
++  main_loop_exit_ = main_loop_merge_;
++  if (rectangle_vertex_loop) {
++    main_loop_exit_ = new spv::Block(builder_->getUniqueId(), *function_main_);
++  }
++
++  if (use_acyclic_forward_cf_ && !rectangle_vertex_loop) {
++    main_loop_header_ = nullptr;
++    main_loop_continue_ = nullptr;
++    BeginForwardRegion(0);
++    return;
++  }
++
+   spv::Block& main_loop_pre_header = *builder_->getBuildPoint();
+   main_loop_header_ = &builder_->makeNewBlock();
+   spv::Block& main_loop_body = builder_->makeNewBlock();
+   // Blocks must appear before all blocks they dominate, so this block is added later.
+   main_loop_continue_ = new spv::Block(builder_->getUniqueId(), *function_main_);
+-  main_loop_merge_ = new spv::Block(builder_->getUniqueId(), *function_main_);
+-  main_loop_exit_ = main_loop_merge_;
+-  if (IsSPIRVRectangleListVertexLoopEnabled()) {
+-    main_loop_exit_ = new spv::Block(builder_->getUniqueId(), *function_main_);
+-  }
+   builder_->createBranch(main_loop_header_);
+ 
+-  bool has_main_switch = !GetCurrentShader().GetLabelAddresses().empty();
+-
+   builder_->setBuildPoint(main_loop_header_);
+   spv::Id main_loop_pc_current = spv::NoResult;
+   if (has_main_switch) {
+@@ -586,7 +610,10 @@ void SPIRVShaderTranslator::StartTranslation() {
+   builder_->createBranch(&main_loop_body);
+ 
+   builder_->setBuildPoint(&main_loop_body);
+-  if (has_main_switch) {
++  if (use_acyclic_forward_cf_) {
++    builder_->createStore(const_int_0_, var_main_forward_pc_);
++    BeginForwardRegion(0);
++  } else if (has_main_switch) {
+     main_switch_header_ = builder_->getBuildPoint();
+     main_switch_merge_ = new spv::Block(builder_->getUniqueId(), *function_main_);
+     builder_->createSelectionMerge(main_switch_merge_, spv::SelectionControlDontFlattenMask);
+@@ -608,38 +635,53 @@ void SPIRVShaderTranslator::StartTranslation() {
+ std::vector<u8> SPIRVShaderTranslator::CompleteTranslation() {
+   bool rectangle_vertex_loop = IsSPIRVRectangleListVertexLoopEnabled();
+   if (!is_depth_only_fragment_shader_) {
+-    CloseExecConditionals();
+-    bool has_main_switch = !GetCurrentShader().GetLabelAddresses().empty();
+-    if (!builder_->getBuildPoint()->isTerminated()) {
+-      builder_->createBranch(has_main_switch ? main_switch_merge_ : main_loop_merge_);
+-    }
+-    if (has_main_switch) {
+-      builder_->setBuildPoint(main_switch_header_);
+-      builder_->getBuildPoint()->addInstruction(std::move(main_switch_op_));
+-      function_main_->addBlock(main_switch_merge_);
+-      builder_->setBuildPoint(main_switch_merge_);
+-      builder_->createBranch(main_loop_merge_);
+-    }
+-
+-    function_main_->addBlock(main_loop_continue_);
+-    builder_->setBuildPoint(main_loop_continue_);
+-    if (has_main_switch) {
+-      // OpPhi must be first in the block, and program counter -1 selects no switch case.
+-      if (main_switch_next_pc_phi_operands_.empty()) {
+-        main_switch_next_pc_phi_operands_.push_back(builder_->makeIntConstant(-1));
++    bool has_main_switch =
++        !use_acyclic_forward_cf_ && !GetCurrentShader().GetLabelAddresses().empty();
++    if (use_acyclic_forward_cf_) {
++      EndForwardRegion();
++      if (!builder_->getBuildPoint()->isTerminated()) {
++        builder_->createBranch(main_loop_merge_);
+       }
+-      std::unique_ptr<spv::Instruction> main_loop_pc_next_op = std::make_unique<spv::Instruction>(
+-          main_loop_pc_next_, type_int,
+-          main_switch_next_pc_phi_operands_.size() >= 2 ? spv::OpPhi : spv::OpCopyObject);
+-      for (spv::Id operand : main_switch_next_pc_phi_operands_) {
+-        main_loop_pc_next_op->addIdOperand(operand);
++      if (rectangle_vertex_loop) {
++        function_main_->addBlock(main_loop_continue_);
++        builder_->setBuildPoint(main_loop_continue_);
++        builder_->createBranch(main_loop_header_);
+       }
+-      builder_->getBuildPoint()->addInstruction(std::move(main_loop_pc_next_op));
+-    }
+-    builder_->createBranch(main_loop_header_);
++      function_main_->addBlock(main_loop_merge_);
++      builder_->setBuildPoint(main_loop_merge_);
++    } else {
++      CloseExecConditionals();
++      if (!builder_->getBuildPoint()->isTerminated()) {
++        builder_->createBranch(has_main_switch ? main_switch_merge_ : main_loop_merge_);
++      }
++      if (has_main_switch) {
++        builder_->setBuildPoint(main_switch_header_);
++        builder_->getBuildPoint()->addInstruction(std::move(main_switch_op_));
++        function_main_->addBlock(main_switch_merge_);
++        builder_->setBuildPoint(main_switch_merge_);
++        builder_->createBranch(main_loop_merge_);
++      }
++
++      function_main_->addBlock(main_loop_continue_);
++      builder_->setBuildPoint(main_loop_continue_);
++      if (has_main_switch) {
++        // OpPhi must be first in the block, and program counter -1 selects no switch case.
++        if (main_switch_next_pc_phi_operands_.empty()) {
++          main_switch_next_pc_phi_operands_.push_back(builder_->makeIntConstant(-1));
++        }
++        std::unique_ptr<spv::Instruction> main_loop_pc_next_op = std::make_unique<spv::Instruction>(
++            main_loop_pc_next_, type_int,
++            main_switch_next_pc_phi_operands_.size() >= 2 ? spv::OpPhi : spv::OpCopyObject);
++        for (spv::Id operand : main_switch_next_pc_phi_operands_) {
++          main_loop_pc_next_op->addIdOperand(operand);
++        }
++        builder_->getBuildPoint()->addInstruction(std::move(main_loop_pc_next_op));
++      }
++      builder_->createBranch(main_loop_header_);
+ 
+-    function_main_->addBlock(main_loop_merge_);
+-    builder_->setBuildPoint(main_loop_merge_);
++      function_main_->addBlock(main_loop_merge_);
++      builder_->setBuildPoint(main_loop_merge_);
++    }
+     if (rectangle_vertex_loop) {
+       Modification shader_modification = GetSPIRVShaderModification();
+       u32 clip_distance_count = shader_modification.GetVertexClipDistanceCount();
+@@ -1212,6 +1254,12 @@ void SPIRVShaderTranslator::ProcessLabel(u32 cf_index) {
+ 
+   REX_ASSERT(!GetCurrentShader().GetLabelAddresses().empty());
+ 
++  if (use_acyclic_forward_cf_) {
++    EndForwardRegion();
++    BeginForwardRegion(cf_index);
++    return;
++  }
++
+   CloseExecConditionals();
+ 
+   spv::Function& function = builder_->getBuildPoint()->getParent();
+@@ -1235,8 +1283,18 @@ void SPIRVShaderTranslator::ProcessExecInstructionEnd(const ParsedExecInstructio
+   if (instr.is_end) {
+     CloseInstructionPredication();
+     if (!builder_->getBuildPoint()->isTerminated()) {
+-      builder_->createBranch(GetCurrentShader().GetLabelAddresses().empty() ? main_loop_merge_
+-                                                                            : main_switch_merge_);
++      if (use_acyclic_forward_cf_) {
++        builder_->createStore(builder_->makeIntConstant(INT32_MAX), var_main_forward_pc_);
++        if (cf_exec_conditional_merge_) {
++          builder_->createBranch(cf_exec_conditional_merge_);
++          forward_needs_post_exec_guard_ = true;
++        } else {
++          builder_->createBranch(GetForwardRegionTailTarget());
++        }
++      } else {
++        builder_->createBranch(GetCurrentShader().GetLabelAddresses().empty() ? main_loop_merge_
++                                                                              : main_switch_merge_);
++      }
+     }
+   }
+   UpdateExecConditionals(instr.type, instr.bool_constant_index, instr.condition);
+@@ -1428,6 +1486,17 @@ void SPIRVShaderTranslator::ProcessJumpInstruction(const ParsedJumpInstruction&
+   if (builder_->getBuildPoint()->isTerminated()) {
+     return;
+   }
++  if (use_acyclic_forward_cf_) {
++    builder_->createStore(builder_->makeIntConstant(static_cast<int>(instr.target_address)),
++                          var_main_forward_pc_);
++    if (cf_exec_conditional_merge_) {
++      builder_->createBranch(cf_exec_conditional_merge_);
++      forward_needs_post_exec_guard_ = true;
++    } else {
++      builder_->createBranch(GetForwardRegionTailTarget());
++    }
++    return;
++  }
+   main_switch_next_pc_phi_operands_.push_back(
+       builder_->makeIntConstant(static_cast<int>(instr.target_address)));
+   main_switch_next_pc_phi_operands_.push_back(builder_->getBuildPoint()->getId());
+@@ -3118,10 +3187,66 @@ void SPIRVShaderTranslator::CloseExecConditionals() {
+     inner_block.getParent().addBlock(cf_exec_conditional_merge_);
+     builder_->setBuildPoint(cf_exec_conditional_merge_);
+     cf_exec_conditional_merge_ = nullptr;
++    if (use_acyclic_forward_cf_ && forward_needs_post_exec_guard_) {
++      forward_needs_post_exec_guard_ = false;
++      EmitForwardRegionPostJumpGuard();
++    }
+   }
+   cf_exec_predicate_written_ = false;
+ }
+ 
++void SPIRVShaderTranslator::BeginForwardRegion(u32 region_pc) {
++  forward_current_region_pc_ = region_pc;
++  forward_needs_post_exec_guard_ = false;
++  forward_region_tail_merges_.clear();
++  forward_region_merge_ = new spv::Block(builder_->getUniqueId(), *function_main_);
++  spv::Block& region_entry = builder_->makeNewBlock();
++  spv::Id pc_val = builder_->createLoad(var_main_forward_pc_, spv::NoPrecision);
++  spv::Id should_run = builder_->createBinOp(
++      spv::OpSLessThanEqual, type_bool, pc_val,
++      builder_->makeIntConstant(static_cast<int>(region_pc)));
++  builder_->createSelectionMerge(forward_region_merge_, spv::SelectionControlMaskNone);
++  builder_->createConditionalBranch(should_run, &region_entry, forward_region_merge_);
++  builder_->setBuildPoint(&region_entry);
++}
++
++spv::Block* SPIRVShaderTranslator::GetForwardRegionTailTarget() const {
++  return forward_region_tail_merges_.empty() ? forward_region_merge_
++                                             : forward_region_tail_merges_.back();
++}
++
++void SPIRVShaderTranslator::EmitForwardRegionPostJumpGuard() {
++  spv::Block* post_tail = new spv::Block(builder_->getUniqueId(), *function_main_);
++  spv::Block& cont_block = builder_->makeNewBlock();
++  forward_region_tail_merges_.push_back(post_tail);
++  spv::Id pc_val = builder_->createLoad(var_main_forward_pc_, spv::NoPrecision);
++  spv::Id keep_running = builder_->createBinOp(
++      spv::OpSLessThanEqual, type_bool, pc_val,
++      builder_->makeIntConstant(static_cast<int>(forward_current_region_pc_)));
++  builder_->createSelectionMerge(post_tail, spv::SelectionControlMaskNone);
++  builder_->createConditionalBranch(keep_running, &cont_block, post_tail);
++  builder_->setBuildPoint(&cont_block);
++}
++
++void SPIRVShaderTranslator::EndForwardRegion() {
++  CloseExecConditionals();
++  if (!builder_->getBuildPoint()->isTerminated()) {
++    builder_->createBranch(GetForwardRegionTailTarget());
++  }
++  for (size_t idx = forward_region_tail_merges_.size(); idx > 0; --idx) {
++    spv::Block* tail = forward_region_tail_merges_[idx - 1];
++    function_main_->addBlock(tail);
++    builder_->setBuildPoint(tail);
++    spv::Block* next_target =
++        (idx > 1) ? forward_region_tail_merges_[idx - 2] : forward_region_merge_;
++    builder_->createBranch(next_target);
++  }
++  forward_region_tail_merges_.clear();
++  function_main_->addBlock(forward_region_merge_);
++  builder_->setBuildPoint(forward_region_merge_);
++  forward_region_merge_ = nullptr;
++}
++
+ spv::Id SPIRVShaderTranslator::GetStorageAddressingIndex(
+     InstructionStorageAddressingMode addressing_mode, u32 storage_index, bool is_float_constant) {
+   const Shader::ConstantRegisterMap& constant_register_map =
+diff --git a/src/gpu/xenos/pipeline/shader/spirv_translator.h b/src/gpu/xenos/pipeline/shader/spirv_translator.h
+index 362bf01..ad3b653 100644
+--- a/src/gpu/xenos/pipeline/shader/spirv_translator.h
++++ b/src/gpu/xenos/pipeline/shader/spirv_translator.h
+@@ -640,6 +640,14 @@ class SPIRVShaderTranslator : public ShaderTranslator {
+   void CloseInstructionPredication();
+   /** Closes conditionals opened by exec and the instructions within it, but not by labels. */
+   void CloseExecConditionals();
++  /** Opens an acyclic forward-CF guarded region active while xe_var_forward_pc <= region_pc. */
++  void BeginForwardRegion(u32 region_pc);
++  /** Returns the active merge block for exiting the current acyclic forward-CF region. */
++  spv::Block* GetForwardRegionTailTarget() const;
++  /** Emits a nested pc <= region_pc guard after closing a conditional jump in acyclic forward CF. */
++  void EmitForwardRegionPostJumpGuard();
++  /** Closes the current acyclic forward-CF region and links all nested post-jump tail blocks. */
++  void EndForwardRegion();
+ 
+   spv::Id GetStorageAddressingIndex(InstructionStorageAddressingMode addressing_mode,
+                                     u32 storage_index, bool is_float_constant = false);
+@@ -1237,6 +1245,13 @@ class SPIRVShaderTranslator : public ShaderTranslator {
+   spv::Block* main_switch_merge_;
+   std::vector<spv::Id> main_switch_next_pc_phi_operands_;
+ 
++  bool use_acyclic_forward_cf_ = false;
++  bool forward_needs_post_exec_guard_ = false;
++  u32 forward_current_region_pc_ = 0;
++  spv::Id var_main_forward_pc_ = spv::NoResult;
++  spv::Block* forward_region_merge_ = nullptr;
++  std::vector<spv::Block*> forward_region_tail_merges_;
++
+   /** Block after the open exec conditional, not yet added to the function. */
+   spv::Block* cf_exec_conditional_merge_;
+   /** Block after the open instruction predicate conditional, not yet added to the function. */
+diff --git a/src/gpu/xenos/pipeline/shader/translator.cpp b/src/gpu/xenos/pipeline/shader/translator.cpp
+index a5649f3..98a7509 100644
+--- a/src/gpu/xenos/pipeline/shader/translator.cpp
++++ b/src/gpu/xenos/pipeline/shader/translator.cpp
+@@ -44,6 +44,7 @@ void Shader::AnalyzeUcode(string::StringBuffer& ucode_disasm_buffer, const std::
+     return;
+   }
+ 
++  has_loop_or_backward_cf_ = false;
+   cf_pair_index_bound_ = static_cast<u32>(ucode_dwords_.size() / 3);
+   for (u32 i = 0; i < cf_pair_index_bound_; ++i) {
+     ControlFlowInstruction cf_ab[2];
+@@ -56,15 +57,25 @@ void Shader::AnalyzeUcode(string::StringBuffer& ucode_disasm_buffer, const std::
+       switch (cf.GetOpcode()) {
+         case ControlFlowOpcode::kCondCall:
+           label_addresses_.insert(cf.cond_call.GetAddress());
++          has_loop_or_backward_cf_ = true;
+           break;
+-        case ControlFlowOpcode::kCondJmp:
+-          label_addresses_.insert(cf.cond_jmp.GetAddress());
++        case ControlFlowOpcode::kReturn:
++          has_loop_or_backward_cf_ = true;
+           break;
++        case ControlFlowOpcode::kCondJmp: {
++          const u32 target_address = cf.cond_jmp.GetAddress();
++          label_addresses_.insert(target_address);
++          if (target_address <= i * 2 + j) {
++            has_loop_or_backward_cf_ = true;
++          }
++        } break;
+         case ControlFlowOpcode::kLoopStart:
+           label_addresses_.insert(cf.loop_start.GetAddress());
++          has_loop_or_backward_cf_ = true;
+           break;
+         case ControlFlowOpcode::kLoopEnd:
+           label_addresses_.insert(cf.loop_end.GetAddress());
++          has_loop_or_backward_cf_ = true;
+           break;
+         default:
+           break;

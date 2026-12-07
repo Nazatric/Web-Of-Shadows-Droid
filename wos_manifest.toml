@@ -1,0 +1,19 @@
+# ReXGlue project manifest: what `rexglue codegen` recompiles.
+#
+# Paths are relative to this file. game/default.xex is the Xbox 360 executable of Spider-Man: Web of
+# Shadows (Title ID 41560815) that the player supplies; it is not part of this repository. The
+# output goes to generated/wos, which CMakeLists.txt reads (rexglue_project(wos OUTPUT_DIR
+# generated/wos)).
+#
+# The [entrypoint.functions] and [entrypoint.analysis] tables stay empty until a first codegen run on
+# the executable says which functions the discovery misses; PORT_PROGRESS.md tracks that.
+
+[project]
+name = "wos"
+game_root = "game"
+hook_sources = ["src/hooks"]
+
+[entrypoint]
+file_path = "game/default.xex"
+out_directory_path = "generated/wos"
+includes = []

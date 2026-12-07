@@ -1,0 +1,77 @@
+diff --git a/src/base/host_alloc.cpp b/src/base/host_alloc.cpp
+index 1f28167..b5ea69c 100644
+--- a/src/base/host_alloc.cpp
++++ b/src/base/host_alloc.cpp
+@@ -26,6 +26,9 @@
+ #if REX_PLATFORM_WIN32
+ #include <malloc.h>
+ #endif
++#if REX_PLATFORM_ANDROID
++#include <malloc.h>  // malloc_usable_size
++#endif
+ 
+ namespace rex::memory {
+ 
+@@ -37,6 +40,14 @@ constexpr bool kChecks = false;
+ constexpr bool kChecks = true;
+ #endif
+ 
++// Android: blocks are plain malloc blocks, with no Header in front of the user pointer. See the
++// comment on AllocBlock.
++#if REX_PLATFORM_ANDROID
++constexpr bool kPlainBlocks = true;
++#else
++constexpr bool kPlainBlocks = false;
++#endif
++
+ constexpr size_t kHeaderSize = 16;
+ constexpr size_t kTagCount = kMaxTags;
+ constexpr u32 kLiveMagic = 0xA110C8ED;
+@@ -268,6 +279,20 @@ void* AllocBlock(size_t size, size_t align, detail::AllocType type) noexcept {
+   if (size > kSizeMask || size > SIZE_MAX - effective - kHeaderSize) {
+     return nullptr;
+   }
++  if constexpr (kPlainBlocks) {
++    // Every DSO in an Android process that hands out memory does so as a plain malloc block. The rex
++    // libraries are not the only ones touching std::string storage: libc++_shared.so's extern-template
++    // members allocate through its own operator new, so a Header here would be read as a foreign
++    // header there (or theirs here) and the freed address would be derived from garbage. Blocks are
++    // therefore plain, and DeleteBlock is free(ptr). The allocation is still counted; the free is
++    // counted with the size a sized deallocation reports, 0 otherwise.
++    void* user = BackendAlloc(size, effective);
++    if (!user) {
++      return nullptr;
++    }
++    CountAlloc(t_thread.tag, size);
++    return user;
++  }
+   const size_t offset = effective;
+   void* base = BackendAlloc(offset + size, effective);
+   if (!base) {
+@@ -303,8 +328,13 @@ void HostFree(void* ptr, size_t size, size_t align) noexcept {
+ }
+ 
+ size_t HostSize(const void* ptr) noexcept {
++#if REX_PLATFORM_ANDROID
++  // Plain blocks keep no record of the requested size; report what malloc will.
++  return ptr ? malloc_usable_size(const_cast<void*>(ptr)) : 0;
++#else
+   const Header* header = reinterpret_cast<const Header*>(static_cast<const u8*>(ptr) - kHeaderSize);
+   return static_cast<size_t>(header->packed & kSizeMask);
++#endif
+ }
+ 
+ HostStats GetHostStats() noexcept {
+@@ -408,6 +438,12 @@ void DeleteBlock(void* ptr, size_t size, AllocType type) noexcept {
+   if (!ptr) {
+     return;
+   }
++  if constexpr (kPlainBlocks) {
++    // Nothing precedes ptr: no header to read, no validation to do, no address to derive.
++    CountFree(t_thread.tag, size);
++    std::free(ptr);
++    return;
++  }
+   Header* header = HeaderOf(ptr);
+   if constexpr (kChecks) {
+     if (reinterpret_cast<uintptr_t>(ptr) % kHeaderSize != 0 || header->magic != kLiveMagic) {

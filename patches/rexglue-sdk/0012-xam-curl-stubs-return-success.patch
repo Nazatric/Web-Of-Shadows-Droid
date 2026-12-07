@@ -1,0 +1,31 @@
+diff --git a/src/kernel/xam/xam_stub.cpp b/src/kernel/xam/xam_stub.cpp
+index 3779451..4ceaa77 100644
+--- a/src/kernel/xam/xam_stub.cpp
++++ b/src/kernel/xam/xam_stub.cpp
+@@ -22,16 +22,16 @@ REX_EXPORT_STUB(__imp__CreateEventA);
+ REX_EXPORT_STUB(__imp__CreateMutexA);
+ REX_EXPORT_STUB(__imp__CreateThread);
+ REX_EXPORT_STUB(__imp__CreateWaitableTimerA);
+-REX_EXPORT_STUB(__imp__CurlCloseCacheEntry);
+-REX_EXPORT_STUB(__imp__CurlCreateCacheEntry);
+-REX_EXPORT_STUB(__imp__CurlEnumerateCacheEntry);
+-REX_EXPORT_STUB(__imp__CurlOpenCacheEntry);
+-REX_EXPORT_STUB(__imp__CurlOpenTitleBackingFile);
+-REX_EXPORT_STUB(__imp__CurlReadCacheEntryContent);
+-REX_EXPORT_STUB(__imp__CurlReadCacheEntryHeaders);
+-REX_EXPORT_STUB(__imp__CurlSetCacheEntryExpireTime);
+-REX_EXPORT_STUB(__imp__CurlWipeBackingFiles);
+-REX_EXPORT_STUB(__imp__CurlWriteCacheEntryContent);
++REX_EXPORT_STUB_RETURN(__imp__CurlCloseCacheEntry, 0);
++REX_EXPORT_STUB_RETURN(__imp__CurlCreateCacheEntry, 0);
++REX_EXPORT_STUB_RETURN(__imp__CurlEnumerateCacheEntry, 0);
++REX_EXPORT_STUB_RETURN(__imp__CurlOpenCacheEntry, 0);
++REX_EXPORT_STUB_RETURN(__imp__CurlOpenTitleBackingFile, 0);
++REX_EXPORT_STUB_RETURN(__imp__CurlReadCacheEntryContent, 0);
++REX_EXPORT_STUB_RETURN(__imp__CurlReadCacheEntryHeaders, 0);
++REX_EXPORT_STUB_RETURN(__imp__CurlSetCacheEntryExpireTime, 0);
++REX_EXPORT_STUB_RETURN(__imp__CurlWipeBackingFiles, 0);
++REX_EXPORT_STUB_RETURN(__imp__CurlWriteCacheEntryContent, 0);
+ REX_EXPORT_STUB(__imp__D3DDevice_Clear);
+ REX_EXPORT_STUB(__imp__D3DDevice_CreateIndexBuffer);
+ REX_EXPORT_STUB(__imp__D3DDevice_CreatePixelShader);

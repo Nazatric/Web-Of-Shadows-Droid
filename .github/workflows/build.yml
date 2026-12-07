@@ -1,0 +1,375 @@
+name: Build
+
+# Builds the Android arm64 APK on every push, pull request and tag, and publishes a release
+# on v* tags. The recompiled title needs the player's default.xex: the file in game/ (the
+# repository) is used when present, else the WOS_GAME_* secrets point at a release asset
+# scripts/fetch-game.sh decrypts; with neither, the jobs build the SDK and the port sources only
+# and say so. See BUILDING.md.
+
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  GAME_NAME: Spiderman-Web-Of-Shadows
+  NDK_VERSION: 30.0.16248370
+  CMAKE_VERSION: 3.31.6
+  LLVM_VERSION: 22.1.8
+  SCCACHE_VERSION: 0.13.0
+
+permissions:
+  contents: write
+
+jobs:
+  tests:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Touch model tests
+            os: ubuntu-24.04
+          # The arm64 fiber context switch (SDK patch 0007) runs here: the touch model's tests
+          # run too, and the test's own logic is the same as on x86_64.
+          - name: Fiber switch tests (arm64 Linux)
+            os: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true   # the SDK (this project's only submodule): the fiber test compiles its sources
+      - name: Apply the SDK patches
+        if: runner.arch == 'ARM64'
+        run: scripts/ci/annotate.sh scripts/apply-sdk-patches.sh
+      - name: Configure
+        run: |
+          extra=""
+          if [ "$RUNNER_ARCH" = ARM64 ]; then extra="-DREXSDK_DIR=third_party/rexglue-sdk"; fi
+          scripts/ci/annotate.sh cmake -S . -B out/tests -G Ninja -DWOS_BUILD_TESTS=ON -DWOS_TOUCH_TESTS_ONLY=ON $extra
+      - name: Build and run
+        run: |
+          scripts/ci/annotate.sh cmake --build out/tests --target wos_touch_test wos_runtime_test
+          if [ "$RUNNER_ARCH" = ARM64 ]; then
+            scripts/ci/annotate.sh cmake --build out/tests --target wos_fiber_ucontext_test
+          fi
+          scripts/ci/annotate.sh ctest --test-dir out/tests --output-on-failure
+
+      # The script that decrypts the game archive only runs once the owner provides one, so its
+      # logic is exercised here against a synthetic archive: both archive layouts, a wrong key,
+      # and a missing secret. The download itself needs a real release asset.
+      - name: The game fetch script
+        run: scripts/ci/annotate.sh scripts/ci/test-fetch-game.sh
+
+      # The sums a release publishes, in both shapes the workflow writes them.
+      - name: The checksum script
+        run: scripts/ci/annotate.sh scripts/ci/test-sha256sums.sh
+
+  # Codegen is the step a title build cannot do without, and its recipe (clang 20 from apt.llvm.org,
+  # libstdc++ headers from a GCC install) only runs once the game files are available. This job
+  # runs it on every push, so the day the owner supplies the dump is not the day it breaks.
+  host-tool:
+    name: Host codegen tool (Linux x64)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Apply the SDK patches
+        run: scripts/ci/annotate.sh scripts/apply-sdk-patches.sh
+
+      - name: Build and run rexglue
+        shell: bash
+        run: scripts/ci/annotate.sh scripts/ci/build-host-tool.sh
+
+  android:
+    name: Android arm64 APK
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Apply the SDK patches
+        run: scripts/ci/annotate.sh scripts/apply-sdk-patches.sh
+
+      - name: Fetch the game files
+        id: game
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WOS_GAME_RELEASE: ${{ secrets.WOS_GAME_RELEASE }}
+          WOS_GAME_ASSET: ${{ secrets.WOS_GAME_ASSET }}
+          WOS_GAME_KEY: ${{ secrets.WOS_GAME_KEY }}
+        run: |
+          if [ -f game/default.xex ]; then
+            # The owner put the executable into the repository (game/ is ignored otherwise): the
+            # build reads it from the checkout, and no release asset or secret is needed.
+            echo "game=present" >> "$GITHUB_OUTPUT"
+            echo "game: present (game/default.xex from the repository)"
+            sha256sum game/default.xex
+          elif [ -z "${WOS_GAME_RELEASE:-}" ] || [ -z "${WOS_GAME_ASSET:-}" ] || [ -z "${WOS_GAME_KEY:-}" ]; then
+            echo "game=absent" >> "$GITHUB_OUTPUT"; echo "game: absent (no WOS_GAME_* secrets)"
+          else
+            scripts/fetch-game.sh | tee /tmp/game.log
+            echo "game=$(tail -n1 /tmp/game.log | awk '{print $2}')" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.14.3'
+          # SDL's android-project (inside the SDK's SDL3 submodule) ships a wrapper jar that is
+          # not ours to validate; this project has no wrapper of its own.
+          validate-wrappers: false
+
+      - name: Set up the Android SDK and NDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'ndk;${{ env.NDK_VERSION }} cmake;${{ env.CMAKE_VERSION }} platforms;android-34 build-tools;34.0.0'
+          log-accepted-android-sdk-licenses: false
+
+      # scripts/ci/build-host-tool.sh is the whole recipe; the "Host codegen tool" job runs the
+      # same script on every push, so the toolchain this step needs is known to work before a
+      # title build ever asks for it.
+      - name: Build the host rexglue tool (codegen runs on the host)
+        if: steps.game.outputs.game == 'present'
+        shell: bash
+        run: scripts/ci/annotate.sh scripts/ci/build-host-tool.sh
+
+      - name: Codegen
+        if: steps.game.outputs.game == 'present'
+        shell: bash
+        run: |
+          scripts/ci/annotate.sh "$WOS_HOST_TOOL" codegen wos_manifest.toml
+          test -f generated/wos/wos_init.h
+
+      - name: Prepare the signing key
+        id: signing
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/wos-release.keystore"
+            echo "file=$RUNNER_TEMP/wos-release.keystore" >> "$GITHUB_OUTPUT"
+            echo "A release key was provided; the APK is signed for distribution."
+          else
+            echo "No ANDROID_KEYSTORE_BASE64 secret; the APK is signed with the debug key."
+          fi
+
+      - name: Build the APK
+        if: steps.game.outputs.game == 'present'
+        shell: bash
+        env:
+          WOS_KEYSTORE_FILE: ${{ steps.signing.outputs.file }}
+          WOS_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          WOS_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          WOS_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          case "$GITHUB_REF" in
+            refs/tags/*) code="${{ github.run_number }}" ;;
+            *) version="$version.${{ github.run_number }}"; code="${{ github.run_number }}" ;;
+          esac
+          export WOS_VERSION_NAME="$version" WOS_VERSION_CODE="$code"
+          # The launcher compares the disc's executable with the one this build recompiled, so a
+          # player's ISO of another version is refused instead of running against mismatched code.
+          mkdir -p android/app/src/main/assets
+          sha256sum game/default.xex | awk '{print $1}' \
+            > android/app/src/main/assets/wos-expected-xex.sha256
+          (cd android && ../scripts/ci/annotate.sh gradle --no-daemon \
+            :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease)
+          # The reader's tests are the evidence that the extraction a player relies on works; a run
+          # where Gradle found no tests would be silent, so the count is read from the results.
+          results=android/app/build/test-results/testDebugUnitTest
+          count="$(grep -h -o 'tests="[0-9]*"' "$results"/TEST-*.xml | grep -o '[0-9]\+' \
+                   | awk '{sum += $1} END {print sum + 0}')"
+          echo "XboxIsoExtractorTest: $count test(s) ran"
+          echo "XboxIsoExtractor: $count test(s) ran" >> "$GITHUB_STEP_SUMMARY"
+          [ "$count" -ge 7 ]
+
+      - name: Build the port sources only
+        if: steps.game.outputs.game != 'present'
+        shell: bash
+        run: |
+          scripts/ci/annotate.sh cmake -S . -B out/port -G Ninja -DCMAKE_TOOLCHAIN_FILE="$ANDROID_HOME/ndk/$NDK_VERSION/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-26 -DANDROID_STL=c++_shared \
+            -DREXSDK_DIR=third_party/rexglue-sdk -DWOS_BUILD_TITLE=OFF -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          echo "NDK: $ANDROID_HOME/ndk/$NDK_VERSION"
+          # The default target: every SDK library and module for arm64, then the port sources.
+          # -k 0 keeps ninja going past failures, so one run reports every error it can reach.
+          scripts/ci/annotate.sh cmake --build out/port -- -k 0
+
+      - name: Build the Android shell without the title
+        # The same Gradle build as below, with WOS_BUILD_TITLE=OFF: it exercises the AGP
+        # configuration, SDL's Java classes, the manifest and resources, the NDK-driven CMake
+        # build of the port code and the signing setup. The APK it makes has no libmain.so and is
+        # not packaged; it only proves the shell builds.
+        if: steps.game.outputs.game != 'present'
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          case "$GITHUB_REF" in
+            refs/tags/*) code="${{ github.run_number }}" ;;
+            *) version="$version.${{ github.run_number }}"; code="${{ github.run_number }}" ;;
+          esac
+          export WOS_VERSION_NAME="$version" WOS_VERSION_CODE="$code"
+          # testDebugUnitTest reads disc images the test builds itself: the ISO extraction a player
+          # relies on, checked on the host JVM. assembleDebug is the APK this run can offer.
+          (cd android && ../scripts/ci/annotate.sh gradle --no-daemon \
+            :app:testDebugUnitTest :app:assembleDebug)
+          test -f android/app/build/outputs/apk/debug/app-debug.apk
+          # The reader's tests are the evidence that the extraction a player relies on works; a run
+          # where Gradle found no tests would be silent, so the count is read from the results.
+          results=android/app/build/test-results/testDebugUnitTest
+          count="$(grep -h -o 'tests="[0-9]*"' "$results"/TEST-*.xml | grep -o '[0-9]\+' \
+                   | awk '{sum += $1} END {print sum + 0}')"
+          echo "XboxIsoExtractorTest: $count test(s) ran"
+          echo "XboxIsoExtractor: $count test(s) ran" >> "$GITHUB_STEP_SUMMARY"
+          [ "$count" -ge 7 ]
+
+      - name: Package
+        shell: bash
+        run: |
+          name="$GAME_NAME-Android-ARM64"
+          rm -rf "$name" && mkdir -p "$name"
+          apk=android/app/build/outputs/apk/release/app-release.apk
+          debug_apk=android/app/build/outputs/apk/debug/app-debug.apk
+          if [ "${{ steps.game.outputs.game }}" = present ] && [ -f "$apk" ]; then
+            cp "$apk" "$name/$name.apk"
+            [ -f "$debug_apk" ] && cp "$debug_apk" "$name/$name-debug.apk"
+            # What the APK carries, as an annotation: the native libraries (libmain.so and the SDK's
+            # runtime modules, which the game loads by name) and the executable's hash asset are
+            # what a first run depends on, and an annotation is readable without the artefact.
+            libs="$(unzip -Z1 "$apk" | grep '^lib/arm64-v8a/' | sed 's#^lib/arm64-v8a/##' | sort | tr '\n' ' ')"
+            assets="$(unzip -Z1 "$apk" | grep '^assets/' | tr '\n' ' ')"
+            printf '::notice title=APK native libraries::%s\n' "$libs"
+            printf '::notice title=APK assets::%s\n' "$assets"
+            unzip -Z1 "$apk" | grep '^lib/arm64-v8a/' | sed 's#^lib/arm64-v8a/#- #' >> "$GITHUB_STEP_SUMMARY"
+            cat > "$name/README.txt" <<'EOF'
+          Spider-Man: Web of Shadows (Xbox 360 version, recompiled) for Android arm64.
+
+          Install the APK and open it: allow "All files access" when it asks (it makes the folder
+          Internal storage/WOB), choose the ISO of your own Xbox 360 copy in the file picker, wait
+          while it is extracted into WOB/game (about 8 GiB free are needed; the ISO itself can be
+          deleted afterwards), then press Play. Later launches start the game at once. If anything
+          goes wrong, the logs are in WOB/LOGS.
+          The disc's executable is checked against the one this build recompiled, so another
+          version of the game is refused rather than run against mismatched code.
+
+          Vulkan 1.1 and Android 8 (API 26) or newer are required. The touch controls are drawn over
+          the game; open the in-game Options menu (Main Menu -> Options or Pause -> Options) to
+          configure Video & Display (Hor+ ultrawide, 16:9 FMV, resolution/AA/FPS) and Touch
+          Controls / layout editor. USB and Bluetooth pads work alongside.
+
+          $name-debug.apk is the same game in a debuggable build, for bug reports.
+          EOF
+            echo "Built with the title linked (default.xex recompiled)."
+          else
+            # No title code in this build, but the launcher and its ISO extraction are the real
+            # ones: the debug APK is offered so the setup a player goes through can be tried.
+            cp "$debug_apk" "$name/$name-debug.apk"
+            cat > "$name/README.txt" <<'EOF'
+          $name-debug.apk is the app without the game's code: this run had no default.xex to
+          recompile, so the SDK, the port sources and the Android shell were built for arm64 (the
+          job log shows it) and no title is linked.
+
+          What works in it: install it, open it, choose the ISO of your own Xbox 360 copy in
+          Android's file picker, and watch it extract the disc into the app's private storage
+          (about 8 GiB free are needed). The launcher then says the build holds no game code, and
+          Play stays disabled. Put default.xex in game/ (in the repository, or through the
+          WOS_GAME_* secrets, BUILDING.md) to build the APK that plays.
+          EOF
+            echo "Port code only: the debug APK without the title (no game files in this run)."
+          fi
+          scripts/ci/sha256sums.sh "$name"
+
+      - name: Build summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "## Android arm64"
+            echo
+            echo "- Game files: ${{ steps.game.outputs.game }}"
+            echo "- NDK: $NDK_VERSION, CMake: $CMAKE_VERSION, arm64-v8a, minSdk 26"
+            echo "- Signing: ${{ steps.signing.outputs.file != '' && 'release key (ANDROID_KEYSTORE_* secrets)' || 'debug key' }}"
+            echo "- Artifact: \`$GAME_NAME-Android-ARM64\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload
+        if: always() && hashFiles(format('{0}-Android-ARM64/**', env.GAME_NAME)) != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.GAME_NAME }}-Android-ARM64
+          path: ${{ env.GAME_NAME }}-Android-ARM64/
+          if-no-files-found: error
+
+  checksums:
+    name: Checksums
+    needs: [android]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      # The listing is written by scripts/ci/sha256sums.sh, which the tests job checks.
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          path: artifacts
+      - name: SHA-256 of every file
+        run: |
+          mkdir -p artifacts
+          cd artifacts
+          "$GITHUB_WORKSPACE/scripts/ci/sha256sums.sh"
+          {
+            echo "## SHA-256"
+            echo
+            echo '```'
+            cat SHA256SUMS.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.GAME_NAME }}-SHA256SUMS
+          path: artifacts/SHA256SUMS.txt
+
+  release:
+    name: Release
+    needs: [android, checksums]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Zip the folders
+        run: |
+          for dir in artifacts/*/; do
+            name="$(basename "$dir")"
+            [ "$name" = "$GAME_NAME-SHA256SUMS" ] && continue
+            (cd "$dir" && zip -qr "../$name.zip" .)
+          done
+          ls -la artifacts
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/*.zip
+            artifacts/$GAME_NAME-SHA256SUMS/SHA256SUMS.txt
+          generate_release_notes: true

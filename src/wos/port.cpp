@@ -1,0 +1,265 @@
+#include "wos/port.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <filesystem>
+#include <string>
+#include <string_view>
+
+#include <imgui.h>
+
+#include <rex/logging/log_category.h>
+#include <rex/setting.h>
+#include <rex/string/text.h>
+
+#include "hooks/hooks.h"
+#include "touch/controls.h"
+#include "touch/listener.h"
+#include "touch/module.h"
+#include "touch/overlay.h"
+#include "touch/settings.h"
+#include "wos/video_settings.h"
+
+namespace wos {
+
+namespace {
+
+const rex::CLIAction kActions[] = {
+    {kActionHostRoot, "Folder for the app's files (Android: the internal storage folder)"},
+    {kActionHostGame, "Folder with the game files (Android: the shared storage folder)"},
+};
+
+void LoadCrispOverlayFont(rex::ui::IUISystem& ui) {
+  if (ui.IsHeadless()) {
+    return;
+  }
+  const rex::ui::WindowSize win = ui.GetWindowSize();
+  ImGuiIO& io = ui.GetImGuiIO();
+  float density = 1.0f;
+  if (win.width_px > 0 && io.DisplaySize.x > 0.0f) {
+    density = static_cast<float>(win.width_px) / io.DisplaySize.x;
+  }
+  // imgui_host leaves DisplayFramebufferScale at 1.0 while scaling DisplaySize onto the physical
+  // swapchain, so oversampling by the window-to-logical ratio keeps glyphs crisp on QHD+ panels.
+  const int oversample = std::clamp(static_cast<int>(std::lround(density)), 2, 4);
+
+  static constexpr std::array<const char*, 7> kFontCandidates = {
+#if defined(__ANDROID__)
+      "/system/fonts/RobotoStatic-Regular.ttf",
+      "/system/fonts/Roboto-Regular.ttf",
+      "/system/fonts/DroidSans.ttf",
+      "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+      nullptr,
+      nullptr,
+      nullptr,
+#elif defined(_WIN32)
+      "C:\\Windows\\Fonts\\segoeui.ttf",
+      "C:\\Windows\\Fonts\\arial.ttf",
+      nullptr,
+      nullptr,
+      nullptr,
+      nullptr,
+      nullptr,
+#else
+      "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+      "/usr/share/fonts/TTF/DejaVuSans.ttf",
+      "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+      "/system/fonts/RobotoStatic-Regular.ttf",
+      "/system/fonts/Roboto-Regular.ttf",
+      nullptr,
+      nullptr,
+#endif
+  };
+
+  ImFontAtlas& fonts = ui.GetFonts();
+  for (const char* path : kFontCandidates) {
+    if (!path) {
+      continue;
+    }
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec)) {
+      continue;
+    }
+    ImFontConfig cfg;
+    cfg.OversampleH = oversample;
+    cfg.OversampleV = oversample;
+    cfg.PixelSnapH = false;
+    static const ImWchar kLatinRanges[] = {0x0020, 0x00FF, 0};
+    if (ImFont* loaded = fonts.AddFontFromFileTTF(path, 15.5f, &cfg, kLatinRanges)) {
+      io.FontDefault = loaded;
+      REXLOG_INFO("wos: loaded vector UI font '{}' (oversample {}x, density {:.2f}x)", path,
+                  oversample, density);
+      return;
+    }
+  }
+}
+
+}  // namespace
+
+Port::Port() = default;
+
+Port::~Port() = default;
+
+void Port::SetTitleDefault(rex::SettingsRegistry& settings, std::string_view name,
+                           std::string_view text, bool log_failure) {
+  if (auto set = settings.SetText(rex::SettingLayer::kTitle, name, text); !set && log_failure) {
+    REXLOG_WARN("wos: could not default {}: {}", name, set.error().message);
+  }
+}
+
+void Port::SetAppRoot(rex::SettingsRegistry& settings, const std::filesystem::path& root) {
+  // The SDK's default log folder is <app.root>/logs; the host's folder names it LOGS, so a player
+  // with a file manager finds the game's log next to the launcher's.
+  SetTitleDefault(settings, "app.root", rex::string::PathToUTF8(root), true);
+  SetTitleDefault(settings, "app.log_root", rex::string::PathToUTF8(root / "LOGS"), true);
+  // Enable persistent SPIR-V / Xenos shader storage so Vulkan pipelines do not recompile on every run.
+  std::error_code ec;
+  const std::filesystem::path cache_dir = root / "cache";
+  std::filesystem::create_directories(cache_dir, ec);
+  SetTitleDefault(settings, "app.cache_root", rex::string::PathToUTF8(cache_dir), true);
+}
+
+rex::Result<void> Port::Configure(rex::SettingsRegistry& settings) {
+  if (auto registered = settings.Register(touch::Settings()); !registered) {
+    return registered;
+  }
+  if (auto registered = settings.Register(Video()); !registered) {
+    return registered;
+  }
+
+  // The touch pad first in hid.drivers, then the SDK's SDL3 driver for USB and Bluetooth pads.
+  // The input system serves a driver a connected code module registers before it looks for a
+  // plugin of the same name, so "touch" never reaches a plugin lookup.
+#if defined(__ANDROID__)
+  SetTitleDefault(settings, "hid.drivers", "touch,sdl3", true);
+#elif defined(_WIN32)
+  SetTitleDefault(settings, "hid.drivers", WOS_TOUCH_DEFAULT_ENABLED ? "touch,xinput,sdl3" : "xinput,sdl3", true);
+  SetTitleDefault(settings, "hid.mnk_mode", "true", false);
+  SetTitleDefault(settings, "hid.mnk_mouse", "true", false);
+#else
+  SetTitleDefault(settings, "hid.drivers", WOS_TOUCH_DEFAULT_ENABLED ? "touch,sdl3" : "sdl3", true);
+  SetTitleDefault(settings, "hid.mnk_mode", "true", false);
+  SetTitleDefault(settings, "hid.mnk_mouse", "true", false);
+#endif
+  // Every pad, the touch pad included, feeds user 0: the game has one player.
+  SetTitleDefault(settings, "hid.shared_pads", "true", false);
+
+  // Keep INFO-level state transitions (UI mode, loading gates) flushed immediately to disk on Android
+  // so force-closes never leave truncated diagnostic logs in RAM.
+  SetTitleDefault(settings, "log.flush_level", "info", false);
+  // Upstream Web of Shadows issues draw calls / shader textures with invalid fetch constants;
+  // ReXGlue drops those draws/textures when false (see PORTING_ANALYSIS.md).
+  SetTitleDefault(settings, "gpu.xenos.allow_invalid_fetch_constants", "true", false);
+
+#if defined(__ANDROID__)
+  // Performance-first Mali-G720 / mobile defaults: disable expensive GPU->CPU memexport
+  // readbacks, halve EDRAM MSAA/gamma RT bandwidth, and skip forced anisotropic filtering while
+  // preserving the exact flags required for Bink FMV / 2D UI buffer updates
+  // (clear_memory_page_state=true, execute_unclipped_draw_vs_on_cpu=true, and
+  // gpu.vulkan.async_skip_incomplete_frames=false).
+  SetTitleDefault(settings, "gpu.vulkan.async_skip_incomplete_frames", "false", false);
+  SetTitleDefault(settings, "gpu.vulkan.pipeline_creation_threads", "2", false);
+  SetTitleDefault(settings, "gpu.vulkan.allow_present_mode_mailbox", "true", false);
+  SetTitleDefault(settings, "gpu.vsync", "false", false);
+  SetTitleDefault(settings, "gpu.frame_limit", "60", false);
+  SetTitleDefault(settings, "gpu.xenos.vblank_rate", "60.0", false);
+  SetTitleDefault(settings, "gpu.xenos.occlusion_query_enable", "false", false);
+  SetTitleDefault(settings, "gpu.xenos.readback_memexport", "false", false);
+  SetTitleDefault(settings, "gpu.xenos.native_2x_msaa", "false", false);
+  SetTitleDefault(settings, "gpu.xenos.gamma_render_target_as_unorm16", "false", false);
+  SetTitleDefault(settings, "gpu.anisotropic_override", "0", false);
+#endif
+
+  // Paths reach the settings as UTF-8 text, whatever the native encoding is.
+  if (!paths_.app_root.empty()) {
+    SetAppRoot(settings, paths_.app_root);
+  }
+  if (paths_.game_root) {
+    SetTitleDefault(settings, "title.game_root", rex::string::PathToUTF8(*paths_.game_root), true);
+  } else if (auto game = DesktopGameFolder()) {
+    SetTitleDefault(settings, "title.game_root", rex::string::PathToUTF8(*game), false);
+  }
+
+  // The launcher's arguments (--wos-host-root, --wos-host-game) arrive after this, in Action.
+  REXLOG_INFO("wos: title defaults set (game root '{}', app root '{}' before the command line)",
+              paths_.game_root ? rex::string::PathToUTF8(*paths_.game_root) : std::string{"<sdk default>"},
+              paths_.app_root.empty() ? std::string{"<sdk default>"} : rex::string::PathToUTF8(paths_.app_root));
+  return rex::Ok();
+}
+
+std::span<const rex::CLIAction> Port::Actions() const { return kActions; }
+
+rex::Result<void> Port::Action(const rex::CLIActionHit& hit) {
+  if (hit.action.name == kActionHostRoot) {
+    paths_.app_root = hit.option.value ? std::filesystem::path(*hit.option.value) : std::filesystem::path{};
+  } else if (hit.action.name == kActionHostGame) {
+    paths_.game_root = hit.option.value ? std::optional<std::filesystem::path>(std::filesystem::path(*hit.option.value))
+                                       : std::nullopt;
+  } else {
+    return rex::Err<void>(rex::ErrorCategory::kConfig,
+                          std::string{"unknown action --"} + std::string(hit.action.name));
+  }
+  // Written after the title layer of OnConfigure, still below the config file, the environment and
+  // the command line: the layers are ranks, not the order of the writes.
+  rex::SettingsRegistry& settings = REX_SETTINGS();
+  if (!paths_.app_root.empty()) {
+    SetAppRoot(settings, paths_.app_root);
+  }
+  if (paths_.game_root) {
+    SetTitleDefault(settings, "title.game_root", rex::string::PathToUTF8(*paths_.game_root), true);
+  }
+  REXLOG_INFO("wos: host folders from the command line: app root '{}', game root '{}'",
+              paths_.app_root.empty() ? std::string{"<none>"} : rex::string::PathToUTF8(paths_.app_root),
+              paths_.game_root ? rex::string::PathToUTF8(*paths_.game_root) : std::string{"<none>"});
+  return rex::Ok();
+}
+
+void Port::RegisterModules(std::vector<rex::IModule*>& modules) {
+  touch_module_ = touch::MakeTouchInputModule();
+  modules.push_back(touch_module_.get());
+}
+
+rex::Result<void> Port::Init(rex::ui::IUISystem& ui, rex::gpu::IGraphicsSystem* graphics) {
+  SetActiveGraphicsSystem(graphics);
+  LoadCrispOverlayFont(ui);
+  const rex::ui::OverlayConfig overlays[] = {
+      {touch::kOverlayName, rex::KeyChord{}, &touch::TouchOverlay::Create},
+  };
+  if (auto added = ui.AddOverlays(overlays); !added) {
+    return added;
+  }
+  touch_listener_ = std::make_unique<touch::TouchListener>();
+  listener_guard_ = std::make_unique<rex::ScopeGuard>(ui.AddEventListener(*touch_listener_));
+  // Keep the overlay registered & active even if touch controls are toggled off so Options-menu
+  // integration and dynamic aspect/video sync keep working for physical-controller players too.
+  ui.ShowOverlay(touch::kOverlayName, true);
+
+  // The video mode is the size the title renders at (1280x720 on Android); the window is the
+  // phone's panel in its current orientation and is known only once the window is up. The overlay
+  // reads it from the UI system on every frame and logs it the first time it has it.
+  const rex::VideoMode mode = ui.GetVideoMode();
+  const rex::ui::WindowSize window = ui.GetWindowSize();
+  REXLOG_INFO("wos: video mode {}x{}, window {}x{}, touch controls {}", mode.width, mode.height,
+              window.width_px, window.height_px, touch::Settings().enabled.Get() ? "on" : "off");
+  return rex::Ok();
+}
+
+rex::Result<void> Port::TitleLaunch(rex::kernel::TitleRuntime& title) {
+  hooks::Install(title);
+  title_loaded_ = true;
+  return rex::Ok();
+}
+
+void Port::Shutdown() {
+  SetActiveGraphicsSystem(nullptr);
+  if (title_loaded_) {
+    hooks::Remove();
+    title_loaded_ = false;
+  }
+  listener_guard_.reset();
+  touch_listener_.reset();
+  touch_module_.reset();
+}
+
+}  // namespace wos

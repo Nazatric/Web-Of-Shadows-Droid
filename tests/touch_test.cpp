@@ -1,0 +1,707 @@
+// Tests for the touch model with the standard library only: JSON round trips, layout defaults and
+// merging, pointer-to-pad mapping with multiple fingers. Run with ctest (-DWOS_BUILD_TESTS=ON) or
+// directly: c++ -std=c++23 -Isrc tests/touch_test.cpp src/touch/json.cpp src/touch/layout.cpp
+// src/touch/state.cpp && ./a.out
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+
+#include "touch/json.h"
+#include "touch/layout.h"
+#include "touch/sprites.h"
+#include "touch/state.h"
+
+namespace {
+
+int g_failures = 0;
+
+void Check(bool condition, const char* what) {
+  if (!condition) {
+    ++g_failures;
+    std::fprintf(stderr, "FAIL: %s\n", what);
+  }
+}
+
+void CheckNear(float a, float b, float tolerance, const char* what) {
+  Check(std::fabs(a - b) <= tolerance, what);
+}
+
+void TestJson() {
+  const auto parsed = wos::touch::json::Parse(
+      R"({"a": 1.5, "b": [true, null, "x\"y", {"c": -2}], "d": "\u00e9"})");
+  Check(parsed.value.has_value(), "json parses");
+  Check(parsed.value->IsObject(), "json root is an object");
+  CheckNear((*parsed.value)["a"].AsNumber(), 1.5, 1e-9, "number member");
+  Check((*parsed.value)["b"].IsArray() && (*parsed.value)["b"].AsArray().size() == 4, "array size");
+  Check((*parsed.value)["b"].AsArray()[0].AsBool(), "bool member");
+  Check((*parsed.value)["b"].AsArray()[1].IsNull(), "null member");
+  Check((*parsed.value)["b"].AsArray()[2].AsString() == "x\"y", "escaped string");
+  Check((*parsed.value)["b"].AsArray()[3]["c"].AsNumber() == -2.0, "nested object");
+  Check((*parsed.value)["d"].AsString() == "\xc3\xa9", "\\u escape to UTF-8");
+  Check((*parsed.value)["missing"].IsNull(), "missing member is null");
+  Check(!wos::touch::json::Parse("{\"a\":}").value.has_value(), "malformed json rejected");
+  Check(!wos::touch::json::Parse("[1] 2").value.has_value(), "trailing text rejected");
+  Check(wos::touch::json::Write(*parsed.value) ==
+            R"({"a":1.5,"b":[true,null,"x\"y",{"c":-2}],"d":"é"})",
+        "json writes back minified");
+}
+
+void TestLayout() {
+  using namespace wos::touch;
+  const Layout layout = DefaultLayout();
+  Check(layout.controls.size() == 18, "default layout has 18 controls");
+  Check(layout.Find("a") != nullptr && layout.Find("a")->button == kA, "A button");
+  Check(layout.Find("lstick")->IsStick() && layout.Find("rstick")->IsStick(), "two sticks");
+  Check(layout.Find("lt")->kind == ControlKind::kLeftTrigger, "left trigger");
+
+  // The Web of Shadows mapping (see the comment above DefaultLayout).
+  Check(layout.Find("x")->button == kX && layout.Find("y")->button == kY && layout.Find("b")->button == kB,
+        "X, Y and B buttons");
+  Check(layout.Find("rt")->kind == ControlKind::kRightTrigger, "RT swings: an analog trigger");
+  Check(layout.Find("lb")->button == kLeftShoulder && layout.Find("rb")->button == kRightShoulder,
+        "shoulders");
+  Check(layout.Find("l3")->button == kLeftThumb && layout.Find("r3")->button == kRightThumb,
+        "stick clicks: suit switch and camera re-center");
+  Check(layout.Find("dpup")->button == kDPadUp && layout.Find("dpdown")->button == kDPadDown &&
+            layout.Find("dpleft")->button == kDPadLeft && layout.Find("dpright")->button == kDPadRight,
+        "D-pad");
+  Check(layout.Find("start")->button == kStart && layout.Find("back")->button == kBack, "system buttons");
+  const Control* camera = layout.Find("rstick");
+  Check(camera->floating && camera->zone.Contains(0.75f, 0.6f) && !camera->zone.Contains(0.25f, 0.6f),
+        "the camera is a floating stick over the right half");
+  for (const Control& c : layout.controls) {
+    for (const Control& d : layout.controls) {
+      Check(&c == &d || c.id != d.id, "control ids are unique");
+    }
+  }
+
+  // Every default control has a sprite in the atlas, sticks their knob and highlight too, and the
+  // labels their glyphs.
+  for (const Control& c : layout.controls) {
+    const sprites::Sprite* shape = sprites::Find(sprites::ShapeFor(c));
+    Check(shape != nullptr, "default control has a sprite");
+    if (c.IsStick()) {
+      Check(sprites::Find(sprites::NubFor(shape->name)) != nullptr, "stick has a knob");
+      Check(sprites::Find(sprites::NubHighlightFor(shape->name)) != nullptr, "knob has a highlight");
+    } else {
+      Check(sprites::Find(sprites::HighlightFor(shape->name)) != nullptr, "shape has a highlight");
+    }
+    if (!c.label.empty() && (c.button & (kDPadUp | kDPadDown | kDPadLeft | kDPadRight)) == 0 &&
+        !c.IsStick()) {
+      Check(sprites::Find(sprites::GlyphFor(c.label)) != nullptr, "label has a glyph");
+    }
+  }
+  Check(sprites::ShapeFor(*layout.Find("dpleft")) == "dpad_element_west", "D-pad left is the west arrow");
+  Check(sprites::GlyphFor("rt") == "icon_wos_swing" && sprites::GlyphFor("SWING") == "icon_wos_swing" &&
+            sprites::GlyphFor("ATTACK") == "icon_wos_melee" && sprites::GlyphFor("A") == "icon_button_a",
+        "glyphs by action label or legacy label, whatever the case");
+  Check(sprites::Find("icon_prev") != nullptr && sprites::Find("icon_next") != nullptr &&
+            sprites::Find("icon_video") != nullptr && sprites::Find("icon_game_start") != nullptr &&
+            sprites::Find("icon_cog") != nullptr &&
+            sprites::Find("icon_free_settings") != nullptr &&
+            sprites::Find("icon_free_gamepad") != nullptr &&
+            sprites::Find("icon_free_camera") != nullptr &&
+            sprites::Find("icon_free_shield") != nullptr,
+        "SVG-rasterized menu and curated PNG Light HUD/Options icons exist in atlas");
+  Check(sprites::Find("button_circle")->w == 256 && sprites::Find("joystick_circle_pad_d")->w == 512 &&
+            sprites::Find("icon_wos_swing")->w == 256,
+        "sprites are high-DPI vector resolution (256px buttons/icons, 512px stick pads)");
+  Check(sprites::GlyphColor("A") == 0x6CCB5F && sprites::GlyphColor("B") == 0xEB5345 &&
+            sprites::GlyphColor("X") == 0x4A8DF0 && sprites::GlyphColor("Y") == 0xF2C33C,
+        "face button glyph colours");
+  Check(sprites::GlyphColor("SWING") == 0xFFFFFF && sprites::GlyphFor("nothing") == "", "unknown labels");
+  Check(sprites::Find("no_such_sprite") == nullptr, "unknown sprite");
+  Check(!sprites::All().empty() && sprites::kAtlasWidth > 0 && sprites::kAtlasHeight > 0, "atlas table");
+
+  const std::string text = LayoutToJson(layout);
+  const auto back = LayoutFromJson(text);
+  Check(back.has_value(), "layout json parses");
+  Check(back->controls.size() == layout.controls.size(), "layout round trip keeps the controls");
+  Check(text.find("\"label\":\"SUIT\"") != std::string::npos, "labels are written");
+  Check(text.find("\"sprite\":\"button_circle_wide\"") != std::string::npos, "sprites are written");
+  Check(text.find("\"floating\":true") != std::string::npos && text.find("\"zone\"") != std::string::npos,
+        "floating sticks and zones are written");
+  for (const Control& c : layout.controls) {
+    const Control* other = back->Find(c.id);
+    Check(other != nullptr, "control survives the round trip");
+    if (other) {
+      Check(other->kind == c.kind && other->button == c.button, "kind and button survive");
+      Check(other->label == c.label && other->sprite == c.sprite, "label and sprite survive");
+      Check(other->floating == c.floating && other->zone.x0 == c.zone.x0 && other->zone.x1 == c.zone.x1,
+            "floating and zone survive");
+      CheckNear(other->x, c.x, 1e-6, "x survives");
+      CheckNear(other->y, c.y, 1e-6, "y survives");
+      CheckNear(other->radius, c.radius, 1e-6, "radius survives");
+    }
+  }
+
+  // A partial document keeps the defaults for what it does not say.
+  const auto partial = LayoutFromJson(R"({"controls":[{"id":"a","x":0.5,"y":0.5}]})");
+  Check(partial.has_value(), "partial layout parses");
+  Check(partial->controls.size() == layout.controls.size(), "partial layout fills the defaults");
+  CheckNear(partial->Find("a")->x, 0.5f, 1e-6, "partial layout applies its values");
+  Check(partial->Find("a")->button == kA, "partial layout keeps the button");
+  Check(!LayoutFromJson("[]").has_value(), "a non-object is not a layout");
+  Check(!LayoutFromJson("garbage").has_value(), "garbage is not a layout");
+}
+
+void TestState() {
+  using namespace wos::touch;
+  ControlState state;
+  state.SetLayout(DefaultLayout());
+  const float w = 2400.0f;
+  const float h = 1080.0f;
+  const float m = std::min(w, h);
+  state.SetWindowSize(w, h);
+
+  // Before the window size is known nothing registers.
+  ControlState unsized;
+  unsized.SetLayout(DefaultLayout());
+  unsized.PointerDown(99, 0.5f * w, 0.5f * h);
+  Check(unsized.PointerTarget(99).empty(), "no window size, no hits");
+
+  Check(state.Read().buttons == 0, "idle pad is neutral");
+
+  const Layout layout = state.GetLayout();  // a copy: Find points into it
+  const Control& a = *layout.Find("a");
+  const Control& lstick = *layout.Find("lstick");
+  const Control& b = *layout.Find("b");
+
+  // One finger on A, one on the left stick, moved up and right, one on B: three pointers.
+  state.PointerDown(1, a.x * w, a.y * h);
+  PadState s = state.Read();
+  Check(s.buttons == kA, "A press");
+
+  state.PointerDown(2, lstick.x * w, lstick.y * h);
+  state.PointerMove(2, lstick.x * w + lstick.radius * m, lstick.y * h - lstick.radius * m);
+  s = state.Read();
+  Check(s.buttons == kA, "stick pointer does not press buttons");
+  // The offset (r, -r) clamps to (1/sqrt2, -1/sqrt2) on the unit circle; the deadzone rescales the
+  // rest onto the full range.
+  const float expected = (std::sqrt(0.5f) - ControlState::kStickDeadzone) / (1.0f - ControlState::kStickDeadzone);
+  CheckNear(s.thumb_lx / 32767.0f, expected, 0.01, "left stick x, clamped to the circle");
+  CheckNear(s.thumb_ly / 32767.0f, expected, 0.01, "left stick y points up on screen");
+  Check(s.thumb_rx == 0 && s.thumb_ry == 0, "right stick idle");
+
+  state.PointerDown(3, b.x * w, b.y * h);
+  s = state.Read();
+  Check(s.buttons == (kA | kB), "two buttons held together");
+
+  state.PointerUp(1);
+  s = state.Read();
+  Check(s.buttons == kB, "releasing A keeps B");
+  Check(state.PointerTarget(2) == "lstick", "stick pointer still tracked");
+
+  state.PointerUp(2);
+  s = state.Read();
+  Check(s.thumb_lx == 0 && s.thumb_ly == 0, "stick returns to center");
+
+  // A second finger on a stick the first one holds is ignored, and the first keeps control.
+  state.PointerDown(4, lstick.x * w, lstick.y * h);
+  state.PointerDown(5, lstick.x * w + 10, lstick.y * h);
+  state.PointerMove(5, lstick.x * w - lstick.radius * m, lstick.y * h);
+  Check(state.Read().thumb_lx == 0, "second stick finger ignored");
+  state.PointerMove(4, lstick.x * w - lstick.radius * m, lstick.y * h);
+  Check(state.Read().thumb_lx < -30000, "first stick finger still drives it");
+
+  // Deadzone.
+  state.PointerMove(4, lstick.x * w + lstick.radius * m * 0.1f, lstick.y * h);
+  Check(state.Read().thumb_lx == 0, "small stick offsets are inside the deadzone");
+
+  state.ReleaseAll();
+  s = state.Read();
+  Check(s.buttons == 0 && s.thumb_lx == 0, "release all is neutral");
+
+  // Triggers.
+  const Control& lt = *layout.Find("lt");
+  state.PointerDown(6, lt.x * w, lt.y * h);
+  s = state.Read();
+  Check(s.left_trigger == 255 && s.right_trigger == 0 && s.buttons == 0, "left trigger");
+  state.PointerUp(6);
+
+  // Touch between controls hits nothing; the smaller control on top of a stick wins.
+  const Control& r3 = *layout.Find("r3");
+  state.PointerDown(7, 0.40f * w, 0.85f * h);
+  Check(state.PointerTarget(7).empty(), "empty area hits nothing");
+  state.PointerUp(7);
+  state.PointerDown(8, r3.x * w, r3.y * h);
+  Check(state.PointerTarget(8) == "r3", "small control is hit");
+  state.PointerUp(8);
+
+  // The floating camera: a touch in the right half that is not a button becomes the right stick,
+  // centered under the finger, so the first movement is relative to where the finger landed.
+  const Control& camera = *layout.Find("rstick");
+  const float fx = 0.60f * w;
+  const float fy = 0.50f * h;  // inside the zone, away from the pad's resting place
+  state.PointerDown(10, fx, fy);
+  Check(state.PointerTarget(10) == "rstick", "camera zone takes the finger");
+  s = state.Read();
+  Check(s.thumb_rx == 0 && s.thumb_ry == 0, "camera is centered under the finger");
+  state.PointerMove(10, fx + camera.radius * m, fy);
+  s = state.Read();
+  Check(s.thumb_rx > 30000 && s.buttons == 0, "camera follows the drag");
+  Check(state.PointerTarget(10) == "rstick", "camera keeps its finger");
+  {
+    const DrawList list = state.Snapshot();
+    const DrawItem* item = nullptr;
+    for (const DrawItem& i : list.items) {
+      if (i.control->id == "rstick") {
+        item = &i;
+      }
+    }
+    Check(item != nullptr && item->floating && item->pressed, "snapshot marks the floating stick");
+    CheckNear(item->x, fx, 1e-3f, "snapshot places the pad under the finger");
+    CheckNear(item->y, fy, 1e-3f, "snapshot places the pad under the finger (y)");
+    CheckNear(item->knob_dx, camera.radius * m, 1e-3f, "knob offset in pixels");
+  }
+  // A second finger in the zone does not take the camera over.
+  state.PointerDown(11, 0.70f * w, 0.50f * h);
+  Check(state.PointerTarget(11).empty(), "one finger per stick");
+  state.PointerUp(11);
+  state.PointerUp(10);
+  s = state.Read();
+  Check(s.thumb_rx == 0, "camera returns to center");
+  {
+    const DrawList list = state.Snapshot();
+    for (const DrawItem& i : list.items) {
+      if (i.control->id == "rstick") {
+        CheckNear(i.x, camera.x * w, 1e-3f, "idle camera rests at its layout position");
+        Check(!i.pressed, "idle camera is not pressed");
+      }
+    }
+  }
+  // Outside the zone the same drag is nothing.
+  state.PointerDown(12, 0.45f * w, 0.50f * h);
+  Check(state.PointerTarget(12).empty(), "left half is not the camera");
+  state.PointerUp(12);
+
+  // Disabled: nothing registers.
+  state.SetEnabled(false);
+  state.PointerDown(9, a.x * w, a.y * h);
+  Check(state.Read().buttons == 0, "disabled pad stays neutral");
+  state.SetEnabled(true);
+
+  // Configurable deadzone & camera drag sensitivity.
+  state.SetStickDeadzone(0.10f);
+  state.PointerDown(13, lstick.x * w, lstick.y * h);
+  state.PointerMove(13, lstick.x * w + lstick.radius * m * 0.15f, lstick.y * h);
+  Check(state.Read().thumb_lx > 0, "lowered deadzone accepts 15% stick tilt");
+  state.PointerUp(13);
+  state.SetStickDeadzone(ControlState::kStickDeadzone);
+
+  state.SetCameraSensitivity(2.0f);
+  state.PointerDown(14, 0.60f * w, 0.50f * h);
+  state.PointerMove(14, 0.60f * w + camera.radius * m * 0.55f, 0.50f * h);
+  Check(state.Read().thumb_rx > 32000, "2.0x camera sensitivity saturates in half distance");
+  state.PointerUp(14);
+  state.SetCameraSensitivity(1.0f);
+
+  // Editing layout suppresses pad output while buttons are being dragged.
+  state.SetEditingLayout(true);
+  state.PointerDown(15, a.x * w, a.y * h);
+  Check(state.Read().buttons == 0, "editing layout pauses pad output");
+  state.SetEditingLayout(false);
+
+  // The draw snapshot mirrors the layout in pixels.
+  const DrawList list = state.Snapshot();
+  Check(list.items.size() == 18, "snapshot lists the controls");
+  CheckNear(list.items.front().radius, lstick.radius * m, 1e-3, "snapshot radius in pixels");
+}
+
+void TestContextUiModes() {
+  using namespace wos::touch;
+  using namespace wos::hooks;
+
+  ControlState state;
+  state.SetLayout(DefaultLayout());
+  const float w = 2400.0f;
+  const float h = 1080.0f;
+  state.SetWindowSize(w, h);
+
+  // 1. Start Screen: tapping anywhere (outside handle) pulses Start.
+  GuestSnapshot start_snap{};
+  start_snap.memory_ready = true;
+  start_snap.start_screen_visible = true;
+  state.SetUiContext(GameUiMode::kStartScreen, start_snap, 1000);
+  Check(state.SnapshotAt(1000).ui_pills.size() == 1, "start screen exposes prompt pill");
+
+  // No corner "..." icon blocking Start Screen taps; UI blocker rect still shields Options cards.
+  state.SetUiBlockerRect(0.55f, 0.15f, 0.96f, 0.90f);
+  state.PointerDown(1, 0.70f * w, 0.50f * h, 1010);
+  state.PointerUp(1, 1030);
+  Check(state.ReadAt(1035).buttons == 0, "overlay blocker shields touches inside Options panel");
+  state.SetUiBlockerRect(0.0f, 0.0f, 0.0f, 0.0f);
+
+  // Tapping anywhere (including top-left) on "PRESS START" fires Start pulse and shows tap ripple.
+  state.PointerDown(2, 0.02f * w, 0.02f * h, 1100);
+  state.PointerUp(2, 1120);
+  Check(state.ReadAt(1130).buttons == kStart, "start screen tap pulses kStart anywhere on screen");
+  Check(state.SnapshotAt(1150).start_ripple_active, "start screen shows tap ripple");
+  Check(state.ReadAt(1300).buttons == 0, "kStart pulse auto-releases");
+
+  // 2. Menu mode: Main Menu exposes D-Pad + Back + Storage (Y) + Select (A) without Tab clutter.
+  GuestSnapshot menu_snap{};
+  menu_snap.memory_ready = true;
+  menu_snap.main_menu_visible = true;
+  menu_snap.main_menu_subpage = 0;
+  menu_snap.main_menu_item_count = 5;
+  menu_snap.main_menu_selected = 0;
+  state.SetUiContext(GameUiMode::kMenu, menu_snap, 2000);
+  const auto menu_pills = state.SnapshotAt(2000).ui_pills;
+  Check(menu_pills.size() == 7,
+        "main menu exposes 4 D-pad arrows, Back, Storage (Y), and Select (A)");
+
+  auto find_pill = [](const std::vector<UiPill>& pills, std::string_view id) -> const UiPill* {
+    for (const UiPill& p : pills) {
+      if (p.id == id) return &p;
+    }
+    return nullptr;
+  };
+  Check(find_pill(menu_pills, "ui_menu_tab_prev") == nullptr,
+        "main menu hides irrelevant Pause tabs");
+  Check(find_pill(menu_pills, "ui_menu_storage") != nullptr,
+        "main menu exposes Storage (Y) button");
+
+  // Quick tap on Back registers immediately on PointerDown, holds minimum pulse, leaves press_flash.
+  const UiPill* back_pill = find_pill(menu_pills, "ui_menu_back");
+  Check(back_pill != nullptr, "menu Back pill present");
+  if (back_pill) {
+    state.PointerDown(3, back_pill->nx * w, back_pill->ny * h, 2010);
+    Check((state.ReadAt(2012).buttons & kB) != 0, "menu Back asserts kB immediately on down");
+    state.PointerUp(3, 2025);
+    Check((state.ReadAt(2050).buttons & kB) != 0, "quick tap on Back retains minimum pulse");
+    const auto flash_snap = state.SnapshotAt(2090);
+    const UiPill* flashed = find_pill(flash_snap.ui_pills, "ui_menu_back");
+    Check(flashed != nullptr && flashed->press_flash > 0.2f,
+          "menu pill retains visible press_flash after release");
+    Check(state.ReadAt(2200).buttons == 0, "Back pulse clears cleanly");
+    const auto faded_snap = state.SnapshotAt(2300);
+    const UiPill* faded = find_pill(faded_snap.ui_pills, "ui_menu_back");
+    Check(faded != nullptr && faded->press_flash == 0.0f, "press_flash decays back to zero");
+  }
+
+  // Rapid double-tap on Select (A) produces two edges separated by a clean zero gap.
+  if (const UiPill* sel = find_pill(menu_pills, "ui_menu_confirm")) {
+    state.PointerDown(30, sel->nx * w, sel->ny * h, 2320);
+    state.PointerUp(30, 2335);
+    Check((state.ReadAt(2340).buttons & kA) != 0, "first Select tap asserts kA");
+    state.PointerDown(31, sel->nx * w, sel->ny * h, 2360);
+    state.PointerUp(31, 2375);
+    Check(state.ReadAt(2380).buttons == 0, "re-tap inserts clean release gap");
+    Check((state.ReadAt(2415).buttons & kA) != 0, "second Select tap rises cleanly");
+    Check(state.ReadAt(2600).buttons == 0, "second Select tap releases cleanly");
+  }
+
+  // Main menu D-pad down arrow works directly.
+  if (const UiPill* dp_down = find_pill(menu_pills, "ui_menu_dp_down")) {
+    state.PointerDown(32, dp_down->nx * w, dp_down->ny * h, 2620);
+    Check((state.ReadAt(2625).buttons & kDPadDown) != 0, "Kenney menu D-pad down asserts kDPadDown");
+    state.PointerUp(32, 2650);
+    Check(state.ReadAt(2800).buttons == 0, "D-pad down clears cleanly");
+  }
+
+  // Pause menu context reveals < Tab and Tab > pills while keeping D-pad, Back, Select.
+  GuestSnapshot pause_snap{};
+  pause_snap.memory_ready = true;
+  pause_snap.pause_widget_visible = true;
+  state.SetUiContext(GameUiMode::kMenu, pause_snap, 2820);
+  const auto pause_pills = state.SnapshotAt(2820).ui_pills;
+  Check(pause_pills.size() == 8 && find_pill(pause_pills, "ui_menu_tab_prev") != nullptr,
+        "pause menu exposes < Tab and Tab > pills");
+
+  // Restore main menu snapshot for direct item tap & swipe checks.
+  state.SetUiContext(GameUiMode::kMenu, menu_snap, 2850);
+
+  // Tap the 4th menu row (index 3, y = 0.673 in the even 0.598 + 0.025*i grid) from selected=0
+  // -> steps down 3 times, then kA.
+  state.PointerDown(4, 0.30f * w, 0.673f * h, 2900);
+  state.PointerUp(4, 2910);
+  std::vector<uint16_t> menu_sequence;
+  for (int i = 0; i < 24; ++i) {
+    menu_sequence.push_back(state.ReadAt(2920 + i * 60).buttons);
+  }
+  int down_runs = 0;
+  bool prev_down = false;
+  bool saw_confirm = false;
+  for (uint16_t buttons : menu_sequence) {
+    const bool down = (buttons & kDPadDown) != 0;
+    if (down && !prev_down) {
+      ++down_runs;
+    }
+    if ((buttons & kA) != 0) {
+      saw_confirm = true;
+    }
+    prev_down = down;
+  }
+  uint16_t last_nonzero = 0;
+  for (uint16_t buttons : menu_sequence) {
+    if (buttons != 0) {
+      last_nonzero = buttons;
+    }
+  }
+  Check(down_runs == 3, "menu tap queues one DPadDown per row, separated by releases");
+  Check(saw_confirm, "menu tap ends with kA confirm");
+  Check((last_nonzero & kA) != 0, "kA confirm is the last edge of the menu tap");
+  Check(menu_sequence.back() == 0, "menu tap sequence completes cleanly");
+
+  // Swipe up in menu -> queues DPadUp without kA confirm.
+  state.PointerDown(5, 0.45f * w, 0.70f * h, 3450);
+  state.PointerMove(5, 0.45f * w, 0.50f * h, 3470);
+  state.PointerUp(5, 3480);
+  Check(state.ReadAt(3485).buttons == kDPadUp, "menu swipe emits directional step");
+  Check(state.ReadAt(3700).buttons == 0, "menu swipe does not confirm on lift");
+
+  // 3. Cutscene mode: hidden visually initially; center tap reveals Skip (A) & Pause (Start);
+  // direct tap in Skip/Pause corner triggers immediately on tap #1 without swallowing it!
+  GuestSnapshot cs_snap{};
+  cs_snap.memory_ready = true;
+  cs_snap.cutscene_active_byte = 1;
+  state.SetUiContext(GameUiMode::kCutscene, cs_snap, 4000);
+  Check(!state.SnapshotAt(4000).cutscene_hud_visible, "cutscene HUD starts hidden");
+
+  // Direct tap on hidden Skip (A) corner acts immediately on tap 1.
+  const auto hidden_pills = state.SnapshotAt(4000).ui_pills;
+  Check(hidden_pills.size() == 2, "cutscene exposes Skip and Pause hit targets");
+  const UiPill* skip_pill = find_pill(hidden_pills, "ui_cutscene_skip");
+  const UiPill* pause_pill = find_pill(hidden_pills, "ui_cutscene_pause");
+  Check(skip_pill != nullptr && pause_pill != nullptr, "Skip (A) and Pause (Start) present");
+  if (skip_pill) {
+    state.PointerDown(40, skip_pill->nx * w, skip_pill->ny * h, 4010);
+    Check((state.ReadAt(4015).buttons & kA) != 0,
+          "direct tap on Skip triggers kA immediately even when HUD was hidden");
+    Check(state.SnapshotAt(4020).cutscene_hud_visible, "tapping Skip also reveals HUD");
+    state.PointerUp(40, 4030);
+    Check(state.ReadAt(4200).buttons == 0, "Skip pulse clears cleanly");
+  }
+
+  // Wait past auto-hide (4000ms), then center tap reveals without triggering Skip or Pause.
+  Check(!state.SnapshotAt(8500).cutscene_hud_visible, "cutscene HUD auto-hides after timeout");
+  state.PointerDown(6, 0.50f * w, 0.50f * h, 8600);
+  state.PointerUp(6, 8620);
+  Check(state.ReadAt(8630).buttons == 0, "center cutscene tap reveals controls instead of skipping");
+  Check(state.SnapshotAt(8650).cutscene_hud_visible, "cutscene HUD visible after center tap");
+  if (pause_pill) {
+    state.PointerDown(7, pause_pill->nx * w, pause_pill->ny * h, 8700);
+    state.PointerUp(7, 8720);
+    Check(state.ReadAt(8740).buttons == kStart, "tapping Pause pill pulses kStart");
+  }
+
+  // 4. Loading mode: the title's loading screen can wait on a button, so confirm/back stay
+  //    tappable instead of swallowing every touch.
+  GuestSnapshot load_snap{};
+  load_snap.memory_ready = true;
+  load_snap.frontend_ptr = 0x40100000u;
+  load_snap.frontend_state = 5;
+  state.SetUiContext(GameUiMode::kLoading, load_snap, 9000);
+  const auto load_pills = state.SnapshotAt(9000).ui_pills;
+  Check(load_pills.size() == 2, "kLoading offers Continue and Back");
+  const UiPill* continue_pill = nullptr;
+  for (const UiPill& p : load_pills) {
+    if (p.id == "ui_load_continue") {
+      continue_pill = &p;
+    }
+  }
+  Check(continue_pill != nullptr && continue_pill->button == kA, "Continue pill maps to A");
+  state.PointerDown(8, 0.50f * w, 0.50f * h, 9010);
+  state.PointerUp(8, 9030);
+  Check(state.ReadAt(9035).buttons == 0, "kLoading ignores taps away from the pills");
+  if (continue_pill) {
+    state.PointerDown(9, continue_pill->nx * w, continue_pill->ny * h, 9050);
+    state.PointerUp(9, 9060);
+    Check(state.ReadAt(9070).buttons == kA, "tapping Continue on the loading screen presses A");
+  }
+}
+
+void TestResponsiveTapsAndMenuHub() {
+  using namespace wos::touch;
+  using namespace wos::hooks;
+  ControlState state;
+  constexpr float w = 1280.0f;
+  constexpr float h = 720.0f;
+  state.SetWindowSize(w, h);
+  state.SetLayout(DefaultLayout());
+
+  auto find_pill = [](const std::vector<UiPill>& pills, std::string_view id) -> const UiPill* {
+    for (const UiPill& p : pills) {
+      if (p.id == id) return &p;
+    }
+    return nullptr;
+  };
+
+  // 1. Slow frame stall (>200ms) never drops a quick Skip tap before ReadAt samples it once.
+  GuestSnapshot cs_snap{};
+  cs_snap.memory_ready = true;
+  cs_snap.cutscene_active_byte = 1;
+  state.SetUiContext(GameUiMode::kCutscene, cs_snap, 10000);
+  const UiPill* skip_pill = find_pill(state.SnapshotAt(10000).ui_pills, "ui_cutscene_skip");
+  Check(skip_pill != nullptr, "cutscene skip pill available for slow-poll test");
+  if (skip_pill) {
+    state.PointerDown(10, skip_pill->nx * w, skip_pill->ny * h, 10010);
+    state.PointerUp(10, 10025);
+    // Simulate guest stalled 280ms past min_hold_ms before polling input once.
+    Check((state.ReadAt(10305).buttons & kA) != 0,
+          "quick Skip tap survives 280ms frame stall until sampled once");
+    // Ensure a subsequent poll past min_hold_ms releases cleanly.
+    Check(state.ReadAt(10450).buttons == 0, "Skip tap releases after being read and held");
+
+    // Re-tap before any poll saw tap #1 delivers immediately without a 35ms zero delay.
+    state.PointerDown(11, skip_pill->nx * w, skip_pill->ny * h, 10500);
+    state.PointerUp(11, 10515);
+    state.PointerDown(12, skip_pill->nx * w, skip_pill->ny * h, 10540);
+    Check((state.ReadAt(10545).buttons & kA) != 0,
+          "re-tap while unpolled asserts kA on very next poll without gap stall");
+    state.PointerUp(12, 10555);
+    // Once sampled at least once, a quick re-tap enforces a >=1 read 0-gap edge transition.
+    state.PointerDown(13, skip_pill->nx * w, skip_pill->ny * h, 10565);
+    Check((state.ReadAt(10570).buttons & kA) == 0, "polled re-tap inserts clean 0-edge gap");
+    Check((state.ReadAt(10620).buttons & kA) != 0, "polled re-tap reasserts kA after gap");
+    state.PointerUp(13, 10630);
+    Check(state.ReadAt(10800).buttons == 0, "re-tap releases cleanly");
+  }
+
+  // 2. PulseButton survives a slow frame stall before ReadAt samples it once.
+  GuestSnapshot menu_snap{};
+  menu_snap.memory_ready = true;
+  menu_snap.main_menu_visible = true;
+  menu_snap.main_menu_subpage = 0;
+  menu_snap.main_menu_item_count = 5;
+  menu_snap.main_menu_selected = 0;
+  state.SetUiContext(GameUiMode::kMenu, menu_snap, 11000);
+  state.PulseButton(kA, 90, 11010);
+  Check(state.ReadAt(11300).buttons == kA, "slow-polled PulseButton still delivers once");
+  Check(state.ReadAt(11316).buttons == 0, "slow-polled PulseButton clears on next read");
+
+  // 3. Continuous circular D-pad hub has no dead zones between cardinal arrows.
+  const float dp_cx = 0.115f * w;
+  const float dp_cy = 0.780f * h;
+  const float dp_r = std::max(54.0f, h * 0.145f);
+  state.PointerDown(20, dp_cx - dp_r * 0.35f, dp_cy - dp_r * 0.55f, 12100);
+  Check((state.ReadAt(12105).buttons & kDPadUp) != 0,
+        "tapping upper quadrant inside menu D-pad hub triggers kDPadUp with no dead zone");
+  const auto dp_snap = state.SnapshotAt(12105);
+  const UiPill* up_pill = find_pill(dp_snap.ui_pills, "ui_menu_dp_up");
+  Check(up_pill != nullptr && up_pill->pressed && up_pill->press_flash > 0.99f,
+        "active menu D-pad pill reports pressed and full click flash");
+  state.PointerUp(20, 12120);
+  Check(state.ReadAt(12300).buttons == 0, "menu D-pad hub tap releases cleanly");
+
+  // 4. Ultra-fast gameplay button down+up before ReadAt() still delivers 1 poll cleanly.
+  state.SetUiContext(GameUiMode::kGameplay, GuestSnapshot{.memory_ready = true}, 12400);
+  const Layout def = DefaultLayout();
+  const Control* x_btn = def.Find("x");
+  Check(x_btn != nullptr, "default layout has X button");
+  if (x_btn) {
+    state.PointerDown(30, x_btn->x * w, x_btn->y * h, 12410);
+    state.PointerUp(30, 12418);
+    Check((state.ReadAt(12422).buttons & kX) != 0,
+          "fast gameplay button tap before ReadAt is not lost");
+    Check(state.SnapshotAt(12425).items.size() == def.controls.size(),
+          "gameplay snapshot stays valid after quick tap");
+    Check(state.ReadAt(12500).buttons == 0, "fast gameplay latch clears after release window");
+  }
+
+  // 5. Outer-rim auto-sprint on floating left stick asserts kLeftShoulder when enabled.
+  const Control* ls = def.Find("lstick");
+  Check(ls != nullptr && ls->floating && ls->zone.Contains(0.145f, 0.665f),
+        "left stick floats inside left movement zone");
+  if (ls) {
+    state.SetAutoSprint(true);
+    const float sx = 0.145f * w;
+    const float sy = 0.665f * h;
+    state.PointerDown(40, sx, sy, 13000);
+    state.PointerMove(40, sx + ls->radius * h * 0.96f, sy, 13010);
+    Check((state.ReadAt(13015).buttons & kLeftShoulder) != 0,
+          "pushing left stick to outer rim triggers Sprint (kLeftShoulder)");
+    state.SetAutoSprint(false);
+    Check((state.ReadAt(13020).buttons & kLeftShoulder) == 0,
+          "disabling auto-sprint stops asserting kLeftShoulder");
+    state.PointerUp(40, 13030);
+  }
+
+  // 6. Default-constructed ControlState starts with DefaultLayout() active immediately.
+  ControlState fresh;
+  fresh.SetWindowSize(w, h);
+  Check(fresh.GetLayout().controls.size() == 18,
+        "fresh ControlState initializes DefaultLayout without waiting for first UI draw");
+  Check(!fresh.HasActiveAnimation(14000), "idle fresh ControlState has no active animation");
+  const Control* fresh_x = def.Find("x");
+  if (fresh_x) {
+    fresh.PointerDown(50, fresh_x->x * w, fresh_x->y * h, 14010);
+    Check((fresh.ReadAt(14015).buttons & kX) != 0, "fresh ControlState registers gameplay press");
+    Check(fresh.HasActiveAnimation(14020), "active press keeps animation alive");
+    fresh.PointerUp(50, 14030);
+    Check(fresh.HasActiveAnimation(14100), "recent release flash keeps animation alive");
+    Check(!fresh.HasActiveAnimation(14350), "animation settles cleanly so idle paint sleeps");
+  }
+
+  // 7. Follow-cam re-anchoring on right camera drag: reversing direction turns immediately.
+  if (const Control* camera = def.Find("rstick")) {
+    state.SetCameraSensitivity(1.0f);
+    const float cam_start_x = 0.55f * w;
+    const float cam_start_y = 0.50f * h;
+    state.PointerDown(51, cam_start_x, cam_start_y, 15000);
+    state.PointerMove(51, cam_start_x + camera->radius * h * 3.0f, cam_start_y, 15020);
+    Check(state.ReadAt(15025).thumb_rx > 32000, "long camera drag saturates right turn");
+    // Move back left by just 0.5x radius from the far-right point (still right of initial touch!):
+    state.PointerMove(51, cam_start_x + camera->radius * h * 2.5f, cam_start_y, 15040);
+    Check(state.ReadAt(15045).thumb_rx > 0, "small reversal re-anchors from edge toward center");
+    state.PointerMove(51, cam_start_x + camera->radius * h * 1.5f, cam_start_y, 15060);
+    Check(state.ReadAt(15065).thumb_rx < -10000,
+          "reversing 1.5x radius from far drag turns left without returning to initial touch");
+    state.PointerUp(51, 15080);
+  } else {
+    Check(false, "default layout has rstick");
+  }
+
+  // 8. ResolveMenuTapAction targets OPTIONS (index 5) cleanly from CREDITS (index 4).
+  GuestSnapshot opt_snap = menu_snap;
+  opt_snap.main_menu_item_count = 6;
+  opt_snap.main_menu_selected = 4;
+  const MenuTapAction opt_tap = ResolveMenuTapAction(opt_snap, 0.30f, 0.722f);
+  Check(opt_tap.dpad_steps == 1 && opt_tap.send_confirm,
+        "tapping row 5 OPTIONS from CREDITS emits +1 D-pad step and confirm");
+
+  // 9. Legacy v0/v1 saved full layouts with narrow overlapping D-Pad auto-upgrade to v2 spacing.
+  const char* legacy_json =
+      R"({"opacity":0.65,"scale":1.15,"labels":true,"controls":[)"
+      R"({"id":"lstick","x":0.145,"y":0.56,"r":0.105,"zone":[0,0.24,0.38,0.88]},)"
+      R"({"id":"l3","x":0.655,"y":0.72},{"id":"dpup","x":0.105,"y":0.232},)"
+      R"({"id":"dpdown","x":0.105,"y":0.332},{"id":"dpleft","x":0.077,"y":0.282},)"
+      R"({"id":"dpright","x":0.133,"y":0.282},{"id":"rt","x":0.925,"y":0.385},)"
+      R"({"id":"lt","x":0.72,"y":0.39},{"id":"lb","x":0.835,"y":0.365},)"
+      R"({"id":"rb","x":0.72,"y":0.54},{"id":"y","x":0.855,"y":0.525},)"
+      R"({"id":"x","x":0.79,"y":0.675},{"id":"b","x":0.938,"y":0.615},)"
+      R"({"id":"a","x":0.905,"y":0.775},{"id":"rstick","x":0.58,"y":0.72},)"
+      R"({"id":"r3","x":0.785,"y":0.082},{"id":"back","x":0.855,"y":0.082},)"
+      R"({"id":"start","x":0.93,"y":0.082}]})";
+  const auto migrated = LayoutFromJson(legacy_json);
+  Check(migrated.has_value() && migrated->version == kCurrentLayoutVersion,
+        "legacy saved layout migrates to v2");
+  if (migrated) {
+    CheckNear(migrated->opacity, 0.65f, 1e-4, "migration preserves custom opacity");
+    CheckNear(migrated->scale, 1.15f, 1e-4, "migration preserves custom scale");
+    const Control* dpl = migrated->Find("dpleft");
+    const Control* dpr = migrated->Find("dpright");
+    Check(dpl && dpr && (dpr->x - dpl->x) >= 0.075f,
+          "migrated v2 D-pad separates LEFT and RIGHT cleanly");
+  }
+}
+
+}  // namespace
+
+int main() {
+  TestJson();
+  TestLayout();
+  TestState();
+  TestContextUiModes();
+  TestResponsiveTapsAndMenuHub();
+  if (g_failures != 0) {
+    std::fprintf(stderr, "%d failure(s)\n", g_failures);
+    return EXIT_FAILURE;
+  }
+  std::printf("touch tests passed\n");
+  return EXIT_SUCCESS;
+}

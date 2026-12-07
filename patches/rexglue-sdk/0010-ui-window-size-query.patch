@@ -1,0 +1,44 @@
+diff --git a/include/rex/ui/ui_system.h b/include/rex/ui/ui_system.h
+index 22bcf05..20ebcef 100644
+--- a/include/rex/ui/ui_system.h
++++ b/include/rex/ui/ui_system.h
+@@ -175,6 +175,12 @@ REX_DECLARE_INTERFACE(IUISystem, 3)
+   /** Returns the video mode built from ui.resolution and ui.video_mode_*. Any thread. */
+   virtual VideoMode GetVideoMode() const = 0;
+ 
++  /**
++   * Returns the window's client area in pixels, the space mouse and touch events are in. Zero
++   * before the window opened. UI thread.
++   */
++  virtual ui::WindowSize GetWindowSize() const = 0;
++
+   /**
+    * Returns the window's native handles, for a project that presents with its own renderer, or
+    * kNotFound when the window is not open.
+diff --git a/src/ui/ui_system.cpp b/src/ui/ui_system.cpp
+index da86138..47e839c 100644
+--- a/src/ui/ui_system.cpp
++++ b/src/ui/ui_system.cpp
+@@ -75,6 +75,10 @@ bool UISystem::HasWindow() const {
+   return state_->window_open.load();
+ }
+ 
++ui::WindowSize UISystem::GetWindowSize() const {
++  return ui::WindowSize{state_->window_width, state_->window_height};
++}
++
+ bool UISystem::IsFocused() const {
+   return state_->window_open.load() && state_->focused.load();
+ }
+diff --git a/src/ui/ui_system.h b/src/ui/ui_system.h
+index f0be5b9..50b5679 100644
+--- a/src/ui/ui_system.h
++++ b/src/ui/ui_system.h
+@@ -57,6 +57,7 @@ class UISystem final : public rex::ui::IUISystem, public IUIControl, public IUIT
+   bool HasWindow() const override;
+   bool IsFocused() const override;
+   VideoMode GetVideoMode() const override;
++  ui::WindowSize GetWindowSize() const override;
+   [[nodiscard]] Result<NativeWindow> GetNativeWindow() const override;
+   void RaiseWindow() override;
+   bool IsUIThread() const override;

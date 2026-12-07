@@ -1,0 +1,137 @@
+diff --git a/src/gpu/xenos/vulkan/pipeline_cache.cpp b/src/gpu/xenos/vulkan/pipeline_cache.cpp
+index 43aabbb..7659bcb 100644
+--- a/src/gpu/xenos/vulkan/pipeline_cache.cpp
++++ b/src/gpu/xenos/vulkan/pipeline_cache.cpp
+@@ -17,6 +17,7 @@
+ #include <xxhash.h>
+ #include <array>
+ #include <atomic>
++#include <chrono>
+ #include <cstdint>
+ #include <cstring>
+ #include <memory>
+@@ -178,6 +179,9 @@ bool VulkanPipelineCache::Initialize() {
+           static_cast<u32>(command_processor_.GetVulkanSettings().pipeline_creation_threads.Get()),
+           logical_processor_count);
+     }
++    for (size_t i = 0; i < creation_thread_count; ++i) {
++      in_flight_pipelines_.emplace_back();
++    }
+     for (size_t i = 0; i < creation_thread_count; ++i) {
+       std::unique_ptr<rex::platform::Thread> creation_thread =
+           rex::platform::Thread::Create({}, [this, i]() { CreationThread(i); });
+@@ -544,7 +548,38 @@ void VulkanPipelineCache::EndSubmission() {
+       }
+       if (await_creation_completion_event) {
+         creation_request_cond_.notify_one();
+-        rex::platform::Wait(creation_completion_event_.get(), false);
++        u32 wait_secs = 0;
++        while (rex::platform::Wait(creation_completion_event_.get(), false,
++                                   std::chrono::milliseconds(2000)) ==
++               rex::platform::WaitResult::kTimeout) {
++          wait_secs += 2;
++          std::string active_desc;
++          size_t busy = 0;
++          size_t queued = 0;
++          {
++            std::lock_guard<std::mutex> lock(creation_request_lock_);
++            busy = creation_threads_busy_;
++            queued = creation_queue_.size();
++            for (size_t i = 0; i < in_flight_pipelines_.size(); ++i) {
++              const auto& info = in_flight_pipelines_[i];
++              if (!info.active) {
++                continue;
++              }
++              active_desc += std::format(
++                  " [t{}: vs={:016X} ps={:016X} topo={} geom={} tess={} rp=0x{:08X}]",
++                  i, info.vertex_shader_hash, info.pixel_shader_hash, info.topo, info.geom,
++                  info.tess_mode, info.render_pass_key);
++            }
++            if (busy == 0 && queued == 0) {
++              creation_completion_set_event_ = false;
++              break;
++            }
++          }
++          REXGPU_WARN(
++              "VulkanPipelineCache::EndSubmission stalled {}s waiting on {} pipeline thread(s) "
++              "({} queued):{}",
++              wait_secs, busy, queued, active_desc);
++        }
+       }
+     }
+   }
+@@ -564,6 +599,7 @@ void VulkanPipelineCache::Shutdown() {
+       rex::platform::Wait(thread.get(), false);
+     }
+     creation_threads_.clear();
++    in_flight_pipelines_.clear();
+   }
+   {
+     std::lock_guard<std::mutex> lock(creation_request_lock_);
+@@ -3140,9 +3176,35 @@ void VulkanPipelineCache::CreationThread(size_t thread_index) {
+       creation_arguments = creation_queue_.top();
+       creation_queue_.pop();
+       ++creation_threads_busy_;
++      if (thread_index < in_flight_pipelines_.size() && creation_arguments.pipeline) {
++        const auto& desc = creation_arguments.pipeline->first;
++        in_flight_pipelines_[thread_index] = InFlightPipelineInfo{
++            true,
++            desc.vertex_shader_hash,
++            desc.pixel_shader_hash,
++            desc.render_pass_key.key,
++            static_cast<u32>(desc.primitive_topology),
++            static_cast<u32>(desc.geometry_shader),
++            static_cast<u32>(desc.tessellation_mode),
++        };
++      }
+     }
+ 
++    const auto compile_start = std::chrono::steady_clock::now();
+     bool created = CreatePipeline(creation_arguments);
++    const auto compile_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
++                                std::chrono::steady_clock::now() - compile_start)
++                                .count();
++    if (compile_ms >= 500 && creation_arguments.pipeline) {
++      const auto& desc = creation_arguments.pipeline->first;
++      REXGPU_INFO(
++          "VulkanPipelineCache: t{} slow pipeline vs={:016X} ps={:016X} (topo={} geom={} "
++          "tess={} rp=0x{:08X}) took {} ms (ok={})",
++          thread_index, desc.vertex_shader_hash, desc.pixel_shader_hash,
++          static_cast<u32>(desc.primitive_topology), static_cast<u32>(desc.geometry_shader),
++          static_cast<u32>(desc.tessellation_mode), desc.render_pass_key.key, compile_ms,
++          created);
++    }
+     if (!created) {
+       bool has_placeholder =
+           creation_arguments.pipeline->second.is_placeholder.load(std::memory_order_acquire);
+@@ -3158,6 +3220,9 @@ void VulkanPipelineCache::CreationThread(size_t thread_index) {
+ 
+     {
+       std::lock_guard<std::mutex> lock(creation_request_lock_);
++      if (thread_index < in_flight_pipelines_.size()) {
++        in_flight_pipelines_[thread_index].active = false;
++      }
+       --creation_threads_busy_;
+     }
+   }
+diff --git a/src/gpu/xenos/vulkan/pipeline_cache.h b/src/gpu/xenos/vulkan/pipeline_cache.h
+index c052436..18962ed 100644
+--- a/src/gpu/xenos/vulkan/pipeline_cache.h
++++ b/src/gpu/xenos/vulkan/pipeline_cache.h
+@@ -427,6 +427,16 @@ class VulkanPipelineCache {
+   bool creation_completion_set_event_ = false;
+   size_t creation_threads_shutdown_from_ = SIZE_MAX;
+   std::vector<std::unique_ptr<rex::platform::Thread>> creation_threads_;
++  struct InFlightPipelineInfo {
++    bool active = false;
++    u64 vertex_shader_hash = 0;
++    u64 pixel_shader_hash = 0;
++    u32 render_pass_key = 0;
++    u32 topo = 0;
++    u32 geom = 0;
++    u32 tess_mode = 0;
++  };
++  std::vector<InFlightPipelineInfo> in_flight_pipelines_;
+ };
+ 
+ }  // namespace rex::gpu::vulkan

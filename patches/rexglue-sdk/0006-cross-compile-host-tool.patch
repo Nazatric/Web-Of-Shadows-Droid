@@ -1,0 +1,46 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 0ca73b9..4d13fd7 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -315,7 +315,11 @@ add_subdirectory(src/xam)
+ add_subdirectory(src/xbdm)
+ add_subdirectory(src/app)
+ add_subdirectory(src/codegen)
+-add_subdirectory(src/rexglue)
++if (CMAKE_CROSSCOMPILING)
++  add_subdirectory(src/rexglue EXCLUDE_FROM_ALL)
++else ()
++  add_subdirectory(src/rexglue)
++endif ()
+ rexglue_group_object_libraries()
+ include(cmake/rexglue_sdk.cmake)
+ 
+diff --git a/cmake/rexglue_project.cmake b/cmake/rexglue_project.cmake
+index 8bba6f6..fd6e26e 100644
+--- a/cmake/rexglue_project.cmake
++++ b/cmake/rexglue_project.cmake
+@@ -94,12 +94,23 @@ macro (rexglue_project name)
+   if (REXGLUE_RECOMP_MAX_FILE_SIZE)
+     set(_rexglue_codegen_max_file_size MAX_FILE_SIZE "${REXGLUE_RECOMP_MAX_FILE_SIZE}")
+   endif ()
++  if (CMAKE_CROSSCOMPILING)
++    if (NOT REXGLUE_HOST_TOOL)
++      # A project that builds without the codegen step (no title yet) never runs the tool.
++      message(WARNING "A cross build cannot run the rexglue tool it builds for the target. Set "
++                      "REXGLUE_HOST_TOOL to a host rexglue executable before building a target "
++                      "that depends on codegen.")
++    endif ()
++    set(_rexglue_codegen_tool "${REXGLUE_HOST_TOOL}")
++  else ()
++    set(_rexglue_codegen_tool "$<TARGET_FILE:rex::rexglue>")
++  endif ()
+   rexglue_add_codegen(
+     ${name}_codegen
+     MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/${name}_manifest.toml"
+     OUTPUT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/${_rexglue_project_OUTPUT_DIR}"
+     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+-    TOOL $<TARGET_FILE:rex::rexglue> ${_rexglue_codegen_max_file_size}
++    TOOL ${_rexglue_codegen_tool} ${_rexglue_codegen_max_file_size}
+     SOURCES ${REXGLUE_ENTRYPOINT_GENERATED_SOURCES}
+   )
+ 

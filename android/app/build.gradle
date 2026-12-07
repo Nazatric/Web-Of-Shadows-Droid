@@ -1,0 +1,101 @@
+
+plugins {
+    id 'com.android.application'
+}
+
+// The CI passes the version; a local build gets a development version.
+def versionNameValue = System.getenv('WOS_VERSION_NAME') ?: '0.1.0'
+def versionCodeValue = (System.getenv('WOS_VERSION_CODE') ?: '1').toInteger()
+
+// The signing key, from the environment (CI secrets). Without it the release build is signed with
+// the debug key, which installs for testing but is not a distribution build.
+def keystoreFile = System.getenv('WOS_KEYSTORE_FILE')
+def hasKeystore = keystoreFile != null && !keystoreFile.isEmpty() && file(keystoreFile).exists()
+
+// A title build needs generated/wos from a codegen run on the player's default.xex, and a cross
+// build needs a host rexglue tool for the codegen step. Without both the native build is skipped
+// and the CI reports "port code only" (see BUILDING.md).
+def titleLinked = file('../../generated/wos/wos_init.h').exists() && (System.getenv('WOS_HOST_TOOL') ?: '') != ''
+def hostTool = System.getenv('WOS_HOST_TOOL') ?: ''
+
+android {
+    namespace 'io.github.nazatric.wos'
+    compileSdk 34
+    ndkVersion '30.0.16248370'   // NDK r30, Clang 21: the SDK needs Clang 20 or newer
+
+    defaultConfig {
+        applicationId 'io.github.nazatric.wos'
+        minSdk 26
+        targetSdk 34
+        versionCode versionCodeValue
+        versionName versionNameValue
+        ndk {
+            abiFilters 'arm64-v8a'
+        }
+        externalNativeBuild {
+            cmake {
+                arguments '-DANDROID_STL=c++_shared',
+                          '-DCMAKE_BUILD_TYPE=RelWithDebInfo',
+                          "-DREXSDK_DIR=${file('../../third_party/rexglue-sdk')}",
+                          "-DWOS_BUILD_TITLE=${titleLinked ? 'ON' : 'OFF'}",
+                          "-DREXGLUE_HOST_TOOL=${hostTool}"
+                if (titleLinked) {
+                    targets 'main'
+                }
+            }
+        }
+    }
+
+    signingConfigs {
+        if (hasKeystore) {
+            release {
+                storeFile file(keystoreFile)
+                storePassword System.getenv('WOS_KEYSTORE_PASSWORD')
+                keyAlias System.getenv('WOS_KEY_ALIAS')
+                keyPassword System.getenv('WOS_KEY_PASSWORD')
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            signingConfig = hasKeystore ? signingConfigs.release : signingConfigs.debug
+        }
+        debug {
+            debuggable true
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    externalNativeBuild {
+        cmake {
+            path file('../../CMakeLists.txt')
+            version '3.31.6'
+        }
+    }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
+    }
+
+    sourceSets {
+        main {
+            // SDL's Java classes come from the SDK's SDL3 submodule.
+            java.srcDirs += "${file('../../third_party/rexglue-sdk')}/thirdparty/sdl3/android-project/app/src/main/java"
+        }
+    }
+}
+
+dependencies {
+    implementation 'androidx.core:core:1.13.1'
+    // XboxIsoExtractorTest builds disc images of its own and reads them back; it runs on the host
+    // JVM (gradle :app:testDebugUnitTest), no device needed.
+    testImplementation 'junit:junit:4.13.2'
+}

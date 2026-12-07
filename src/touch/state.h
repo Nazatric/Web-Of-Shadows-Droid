@@ -1,0 +1,257 @@
+// Pointer events in, Xbox 360 pad state out. The UI thread calls the Pointer* functions with pixel
+// coordinates; the title thread calls Read. A mutex separates the two, so Read never blocks for long
+// and the UI thread never waits on the game.
+
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <deque>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+#include "hooks/game_state_model.h"
+#include "touch/layout.h"
+
+namespace wos::touch {
+
+/** Which input the player reached for last: shapes the glyphs and wording of the contextual UI. */
+enum class InputModality : uint8_t {
+  kTouch = 0,
+  kController = 1,
+};
+
+struct PadState {
+  uint16_t buttons = 0;
+  uint8_t left_trigger = 0;
+  uint8_t right_trigger = 0;
+  int16_t thumb_lx = 0;
+  int16_t thumb_ly = 0;
+  int16_t thumb_rx = 0;
+  int16_t thumb_ry = 0;
+};
+
+/** Contextual pill button rendered in non-gameplay states (Start Screen, Menu, Cutscene). */
+struct UiPill {
+  std::string id;
+  std::string label;
+  std::string icon;
+  uint16_t button = 0;
+  float nx = 0.0f;  // Normalized center x [0, 1]
+  float ny = 0.0f;  // Normalized center y [0, 1]
+  float nw = 0.0f;  // Normalized width [0, 1]
+  float nh = 0.0f;  // Normalized height [0, 1]
+  bool pressed = false;
+  bool is_dpad = false;
+  float press_flash = 0.0f;  // 0..1 active glow & bounce decay after press/release
+};
+
+/** What the overlay draws: every control in pixels with its live state. */
+struct DrawItem {
+  const Control* control = nullptr;
+  float x = 0.0f;
+  float y = 0.0f;
+  float radius = 0.0f;
+  bool pressed = false;
+  float press_flash = 0.0f;  // 0..1 active glow & bounce decay after press/release
+  float knob_dx = 0.0f;  /**< Stick: knob offset from the center, in pixels. */
+  float knob_dy = 0.0f;
+  bool floating = false; /**< Stick: x and y are where the finger landed, not the layout position. */
+};
+
+struct DrawList {
+  std::vector<DrawItem> items;
+  std::vector<UiPill> ui_pills;
+  wos::hooks::GameUiMode ui_mode = wos::hooks::GameUiMode::kGameplay;
+  InputModality modality = InputModality::kTouch;
+  bool cutscene_hud_visible = false;
+  float cutscene_hud_alpha = 0.0f;
+  bool start_ripple_active = false;
+  float start_ripple_nx = 0.5f;
+  float start_ripple_ny = 0.5f;
+  float start_ripple_alpha = 0.0f;
+  float width = 0.0f;   /**< The window size the items are in. */
+  float height = 0.0f;
+  float opacity = 0.55f;
+  bool labels = true;
+  float scale = 1.0f;
+};
+
+class ControlState {
+ public:
+  // Stick travel below this fraction of the radius reads as zero.
+  static constexpr float kStickDeadzone = 0.18f;
+  static constexpr int64_t kCutsceneRevealMs = 4000;
+  static constexpr int64_t kPressFlashMs = 190;
+
+  static int64_t NowMs();
+
+  void SetLayout(const Layout& layout);
+  Layout GetLayout() const;
+
+  /** Enables or disables the pad. While disabled Read returns a neutral state. */
+  void SetEnabled(bool enabled);
+
+  /** Temporarily pauses pad output & pointer presses while dragging controls in the layout editor. */
+  void SetEditingLayout(bool editing);
+
+  /** Normalized ImGui panel bounds [x0, y0, x1, y1] that consume taps instead of forwarding to game UI. */
+  void SetUiBlockerRect(float nx0, float ny0, float nx1, float ny1);
+
+  void SetStickDeadzone(float deadzone);
+  float GetStickDeadzone() const;
+
+  void SetCameraSensitivity(float sensitivity);
+  float GetCameraSensitivity() const;
+
+  void SetAutoSprint(bool enabled);
+  bool GetAutoSprint() const;
+
+  /** Updates active UI mode & guest UI snapshot from guest-memory observer. */
+  void SetUiContext(wos::hooks::GameUiMode mode, const wos::hooks::GuestSnapshot& snapshot,
+                    int64_t now_ms = NowMs());
+  wos::hooks::GameUiMode UiMode() const;
+
+  /** Records that the player just touched the screen (switch glyphs to touch prompts). */
+  void NotifyTouchInput(int64_t now_ms = NowMs());
+  /** Records that a physical controller reported input (switch glyphs to controller prompts). */
+  void NotifyControllerInput(int64_t now_ms = NowMs());
+  InputModality Modality() const;
+
+  /** The window size in physical pixels, which the pointer coordinates are in. */
+  void SetWindowSize(float width, float height);
+
+  // UI thread. x and y in physical pixels.
+  void PointerDown(uint32_t pointer_id, float x, float y, int64_t now_ms = NowMs());
+  void PointerMove(uint32_t pointer_id, float x, float y, int64_t now_ms = NowMs());
+  void PointerUp(uint32_t pointer_id, int64_t now_ms = NowMs());
+  /** Releases every pointer, for a window that lost focus or a surface that was destroyed. */
+  void ReleaseAll();
+
+  /** Queues a brief synthetic button pulse (or zero-button release gap). */
+  void PulseButton(uint16_t button, int64_t duration_ms = 110, int64_t now_ms = NowMs());
+  /** Queues D-pad navigation steps + optional kA confirm pulse. */
+  void QueueMenuAction(const wos::hooks::MenuTapAction& action, int64_t now_ms = NowMs());
+
+  /** The id of the control or UI pill a pointer is on, empty for none. UI thread. */
+  std::string PointerTarget(uint32_t pointer_id) const;
+
+  // Title thread.
+  PadState Read() const { return ReadAt(NowMs()); }
+  PadState ReadAt(int64_t now_ms) const;
+
+  // UI thread, for the overlay.
+  DrawList Snapshot() const { return SnapshotAt(NowMs()); }
+  DrawList SnapshotAt(int64_t now_ms) const;
+  bool HasActiveAnimation(int64_t now_ms = NowMs()) const;
+
+  /** Moves a control to a new center (normalized), from the layout editor. */
+  void MoveControl(std::string_view id, float x, float y);
+  void ScaleControl(std::string_view id, float radius);
+
+ private:
+  struct Active {
+    std::string control;
+    bool stick = false;
+    float center_x = 0.0f;
+    float center_y = 0.0f;
+    float radius = 0.0f;
+    float down_x = 0.0f;
+    float down_y = 0.0f;
+    int64_t down_ms = 0;
+    float max_travel_px = 0.0f;
+  };
+
+  struct UiPointer {
+    std::string pill_id;
+    uint16_t pill_button = 0;
+    float down_x = 0.0f;
+    float down_y = 0.0f;
+    float last_step_x = 0.0f;
+    float last_step_y = 0.0f;
+    bool swiped = false;
+    bool blocked_by_overlay = false;
+  };
+
+  struct StickValue {
+    float dx = 0.0f;
+    float dy = 0.0f;
+  };
+
+  struct TimedPulse {
+    uint16_t buttons = 0;
+    int64_t duration_ms = 0;
+    int min_reads = 1;
+  };
+
+  struct LatchedPill {
+    std::string id;
+    uint16_t button = 0;
+    int64_t gap_until_ms = 0;
+    int64_t release_at_ms = 0;
+    int64_t min_hold_ms = 0;
+    int remaining_gap_reads = 0;
+    int remaining_press_reads = 1;
+    int reads_emitted = 0;
+    bool pointer_held = false;
+  };
+
+  struct GameplayLatch {
+    std::string id;
+    ControlKind kind = ControlKind::kButton;
+    uint16_t button = 0;
+    int remaining_reads = 1;
+  };
+
+  void ClearActiveTouchesLocked();
+  void PumpPulsesLocked(int64_t now_ms) const;
+  void PruneUiLatchesLocked(int64_t now_ms) const;
+  void TriggerPillLatchLocked(std::string id, uint16_t button, int64_t min_hold_ms, int64_t now_ms,
+                              int min_reads = 1);
+  float ComputeFlashLocked(std::string_view id, bool pressed, int64_t now_ms) const;
+  void QueuePulseLocked(uint16_t button, int64_t duration_ms, int64_t now_ms, int min_reads = 1);
+  std::vector<UiPill> BuildUiPillsLocked(int64_t now_ms) const;
+  float HitRadius(const Control& c) const;
+  const Control* HitTest(float x, float y) const;
+
+  mutable std::mutex mutex_;
+  Layout layout_ = DefaultLayout();
+  float width_ = 0.0f;
+  float height_ = 0.0f;
+  bool enabled_ = true;
+  bool editing_layout_ = false;
+  bool auto_sprint_ = false;
+  float stick_deadzone_ = kStickDeadzone;
+  float camera_sensitivity_ = 1.0f;
+  Zone ui_blocker_{};
+  wos::hooks::GameUiMode ui_mode_ = wos::hooks::GameUiMode::kGameplay;
+  wos::hooks::GuestSnapshot guest_snapshot_{};
+  InputModality modality_ = InputModality::kTouch;
+  int64_t last_touch_ms_ = 0;
+  int64_t last_controller_ms_ = 0;
+  int64_t cutscene_controls_until_ms_ = 0;
+  int64_t start_ripple_until_ms_ = 0;
+  float start_ripple_nx_ = 0.5f;
+  float start_ripple_ny_ = 0.5f;
+  int64_t last_cam_tap_ms_ = 0;
+
+  std::unordered_map<uint32_t, Active> active_;
+  std::unordered_map<uint32_t, UiPointer> ui_active_;
+  std::unordered_map<std::string, int> presses_;  // control/pill id -> pointers on it
+  mutable std::unordered_map<std::string, int> press_reads_;
+  mutable std::vector<GameplayLatch> gameplay_latches_;
+  mutable std::vector<LatchedPill> ui_latches_;
+  mutable std::unordered_map<std::string, int64_t> last_press_ms_;
+  std::array<StickValue, 2> sticks_;              // [0] left, [1] right, unit circle
+  std::unordered_map<std::string, int> stick_by_control_;
+
+  mutable std::deque<TimedPulse> pulses_;
+  mutable int64_t pulse_end_ms_ = 0;
+  mutable int pulse_reads_ = 0;
+};
+
+}  // namespace wos::touch

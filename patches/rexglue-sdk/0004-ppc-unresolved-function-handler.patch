@@ -1,0 +1,59 @@
+diff --git a/include/rex/ppc/kernel_hook.h b/include/rex/ppc/kernel_hook.h
+index 3da73fb..a3381c9 100644
+--- a/include/rex/ppc/kernel_hook.h
++++ b/include/rex/ppc/kernel_hook.h
+@@ -44,4 +44,19 @@ struct KernelHooks {
+  */
+ REX_PPC_API void SetKernelHooks(const KernelHooks* hooks);
+ 
++/**
++ * A project's handler for an indirect call to a guest address that no recompiled function covers,
++ * such as a leaf function that the function table of the image omits. It returns the host function
++ * to run, or null when it has none.
++ */
++using UnresolvedFunctionHandler = PPCFunc* (*)(u32 guest_address);
++
++/**
++ * Sets the handler that ResolveFunction asks after the kernel hooks and before it returns the
++ * trap function.
++ *
++ * @param handler The handler, null for none.
++ */
++REX_PPC_API void SetUnresolvedFunctionHandler(UnresolvedFunctionHandler handler);
++
+ }  // namespace rex::ppc
+diff --git a/src/ppc/kernel_hook.cpp b/src/ppc/kernel_hook.cpp
+index fc3d3e6..a50c43a 100644
+--- a/src/ppc/kernel_hook.cpp
++++ b/src/ppc/kernel_hook.cpp
+@@ -14,6 +14,7 @@ namespace rex::ppc {
+ namespace {
+ 
+ std::atomic<const KernelHooks*> g_hooks{nullptr};
++std::atomic<UnresolvedFunctionHandler> g_unresolved{nullptr};
+ 
+ const KernelHooks* GetHooks() {
+   return g_hooks.load(std::memory_order_acquire);
+@@ -30,6 +31,10 @@ void SetKernelHooks(const KernelHooks* hooks) {
+   g_hooks.store(hooks, std::memory_order_release);
+ }
+ 
++void SetUnresolvedFunctionHandler(UnresolvedFunctionHandler handler) {
++  g_unresolved.store(handler, std::memory_order_release);
++}
++
+ BoundThread GetBoundThread() {
+   const KernelHooks* hooks = GetHooks();
+   if (hooks == nullptr || hooks->get_bound_thread == nullptr) {
+@@ -45,6 +50,11 @@ PPCFunc* ResolveFunction(u32 guest_address) {
+       return func;
+     }
+   }
++  if (UnresolvedFunctionHandler handler = g_unresolved.load(std::memory_order_acquire)) {
++    if (PPCFunc* func = handler(guest_address)) {
++      return func;
++    }
++  }
+   return &InvalidFunctionTrap;
+ }
+ 

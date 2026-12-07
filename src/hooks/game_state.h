@@ -1,0 +1,49 @@
+// Runtime guest-memory sampler and controlled state accessors for Spider-Man: Web of Shadows.
+
+#pragma once
+
+#include <optional>
+
+#include "hooks/game_state_model.h"
+
+namespace rex::kernel {
+class GuestMemory;
+}
+
+namespace wos::hooks {
+
+/** Samples all verified guest state addresses from the supplied memory view. */
+GuestSnapshot SampleGuestSnapshot(const rex::kernel::GuestMemory& memory) noexcept;
+
+/** Refreshes the cached snapshot from REX_GUEST_MEMORY() if a title is active. */
+void RefreshProcessGameState() noexcept;
+
+/** Clears cached state (call when unloading or shutting down the title). */
+void ResetProcessGameState() noexcept;
+
+/** Latest cached UI mode derived from guest memory. */
+GameUiMode CurrentGameUiMode() noexcept;
+
+/** True when PauseRoot is open on tab 2 (ui_shell_options) via Pause or Main Menu. */
+bool IsInOptionsMenu() noexcept;
+
+/** Latest cached guest snapshot (used for UIMainMenu hit-testing and menu navigation). */
+GuestSnapshot CurrentGuestSnapshot() noexcept;
+
+/**
+ * Patches the guest 16:9 aspect constant in .rdata (used by camera projection and viewport)
+ * whenever the effective presentation aspect changes.
+ */
+void SyncGuestAspectRatio(float aspect) noexcept;
+
+/** Reads/writes live OPT_GAMMA_CORRECTION on OptionsStruct (+0x6C) when profile data is ready. */
+std::optional<float> ReadGuestGamma() noexcept;
+bool WriteGuestGamma(float gamma) noexcept;
+
+/** Reads/writes live Easy Swinging (+0x6B) and Controller Vibration (+0x7FE) in guest memory. */
+std::optional<bool> ReadGuestEasySwinging() noexcept;
+bool WriteGuestEasySwinging(bool enabled) noexcept;
+std::optional<bool> ReadGuestVibration() noexcept;
+bool WriteGuestVibration(bool enabled) noexcept;
+
+}  // namespace wos::hooks

@@ -1,0 +1,59 @@
+# Game files: never committed. The player supplies the Xbox 360 dump (default.xex and the game's
+# data files) under game/. See game/README.md.
+game/*
+!game/README.md
+*.xex
+*.xex.*
+*.iso
+*.god
+*.pak
+*.bik
+*.xbtf
+*.xbs
+*.svgz
+
+# Codegen output: 18k+ generated C++ files derived from the executable above.
+generated/
+
+# Build trees
+out/
+build/
+cmake-build-*/
+
+# Android
+android/.gradle/
+android/.cxx/
+android/**/build/
+android/local.properties
+android/*.keystore
+android/*.jks
+*.apk
+*.apk.idsig
+*.aab
+*.apks
+
+# Logs & Kenney zip archives kept locally
+LOGS/
+*.zip
+
+# Keys and encrypted uploads
+*.keystore
+*.jks
+*.p12
+*.tar.enc
+*.zip.enc
+
+# Encrypted title archive used by CI (see BUILDING.md)
+wos-game.tar.enc
+
+# Local research notes kept in the workspace, not part of the port.
+Gemini 4hydrogen memories.md
+
+# IDE / OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
+
+# Written by the CI when it builds with the game: the launcher compares a disc's executable with it.
+android/app/src/main/assets/wos-expected-xex.sha256
