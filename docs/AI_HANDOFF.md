@@ -517,3 +517,26 @@ Swing".
   `0001…0012` in order and skips ones already present.
 - Do not commit `game/`, `generated/`, logs, zips, or the Gemini research file.
 - The user's priority order: **reach gameplay → responsive touch → context-correct prompts**.
+
+---
+
+## 10. Controls/UI reverse engineering (2026-12-07, new)
+
+`docs/RE_INPUT_AND_MENUS.md` is the current, self-contained record for input, menus and the
+"SENSE freeze". Headlines:
+
+- The title never locks input. "All controls stopped" = the title is showing its front-end
+  **curtain** and ignoring the pad. The port's `kLoading` classification is truthful.
+- Pressing LT/SENSE starts the hidden spider-sense transition: `Curtain_Show` (`0x82606BE8`)
+  sets `0x82DBBD56 = 1`; the hide at `0x8274106C` only runs when the gameplay variable
+  **`gv_hidden_spidey_sense_unlocked`** (`0x8206167C`) is non-zero. Nothing sets it here, so the
+  screen stays black, with `mask=0x0`, `state=0`, every slot job at `4`, `world_ready=1`.
+- Containment: `fe_flags=0/1` (A=loading panel, B=curtain) plus `frontend+0x27C` tells the two
+  apart in one log line. The Continue/Back pills are only valid for flag **A**.
+- Second lock, port-side: `ControlState::ReadAt` returns an empty pad while
+  `options_nav_active_ && options_consume_guest_nav_` (`state.cpp:872`), and that early return is
+  **before** the pills. A stale `IsMainMenuOptionsOpen()` therefore mutes everything and makes
+  Continue/Back taps log as hits with no effect. Log those flags on every transition.
+- Settings audit: `present_letterbox` / `present_dither` are read only by the desktop presenter
+  (`host/presenter.cpp`), so those Android rows are suspect no-ops; `allow_present_mode_mailbox`
+  is swapchain-time (restart).
