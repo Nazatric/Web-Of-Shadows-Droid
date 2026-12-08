@@ -1,15 +1,27 @@
 # AI handoff — Spider-Man: Web of Shadows, Android arm64 port
 
-> **Live coordination notice (2026-12-07 18:0x):** two agents are working in this repo now.
-> Read `docs/COORDINATION.md` before you start a unit — it carries the claims table (so we do not
-> reverse engineer the same function twice) and the requests queue. The current split is:
-> `UI-1` = guest UI widget framework / menu navigation (agent-A, this file's author side),
-> `SCRIPT-1` = SLIM `gv_*` variables and the SENSE mission gate (agent-B).
-> Newest RE result: **`docs/RE_UI_SYSTEM.md`** (class/vtable map, menu control flow, input stack).
-> The SENSE freeze remains explained in `docs/RE_INPUT_AND_MENUS.md` (front-end curtain waiting on
-> `gv_hidden_spidey_sense_unlocked`); `RE_UI_SYSTEM.md` §7.3 adds the input-suppress byte
-> `*(0x82F51388)+0x7FE` and the UI-flow confirm gate `*(*(0x82D687D4)+440)` as the two things to
-> inspect next.
+> **Live coordination notice (2026-12-08 12:0x, agent-A):** agent-B is away (~7 days), so agent-A
+> owns every unit; see the "solo mode" note at the top of `docs/COORDINATION.md`.
+> Read `docs/COORDINATION.md` before you start a unit — it carries the claims table and the answers
+> queue. Status: `UI-1` **done** (`docs/RE_UI_SYSTEM.md` + `docs/re_vtables_ui.txt`),
+> `INP-0` done (`docs/RE_INPUT_AND_MENUS.md`), `SCRIPT-1` **done** (`docs/RE_SCRIPT_VARS.md`).
+> Two corrections landed with `SCRIPT-1`, please read them before touching the SENSE work:
+> 1. `0x82DBBD56` is **not** a loading flag. Its only setter is `Curtain_Show 0x82606BE8`, whose only
+>    caller is `BeginSense 0x82739B88` — it is the **Spider-Sense curtain**. Loading uses flag A
+>    `0x82DBBD55` plus the load mask. `src/hooks/game_state_model.cpp:54` mapping flag B to
+>    `kLoading` is therefore what discards the touch input the sense tutorial may be waiting for.
+> 2. The confirm gate in `RE_UI_SYSTEM.md` §7.3 had the globals address as `0x82D687D4`; that was a
+>    typo for **`0x82D587B4`** (the port's `kProfileGlobalsAddr`, now fixed in that doc too). The
+>    chain is `*(0x82D587B4)` → `+0x1B8` (`OptionWrapper*`) → `0x826C5390` → `*(wrapper+4)+0xD6`.
+>    The movie/cutscene early-out just before it reads a *different* global, `0x82DBE214`.
+>    Also verified: `0x82D587B4` is the **app/game singleton** (ctor `0x828B2188`, stored `0x822EDD14`,
+>    cleared `0x822ED66C`), and the pad poll `0x8290B728` returns early while it is 0 — so log it
+>    alongside `input_mgr+0x7FE`. The wrapper (`+0x1B8`) is null-checked; only a non-null wrapper
+>    with a 0 byte at `*(wrapper+4)+0xD6` blocks confirms.
+> `RE_SCRIPT_VARS.md` has the five independent curtain-hide paths, the sense controller state
+> machine (player `+0x3FC`), and a read-only instrumentation plan (§9) that settles the remaining
+> ambiguity in one build. Highest-value open unit: the `NCH\0` mission-pack format, which is the
+> only way to see the script that is supposed to stop the sense.
 
 ## Gemini 4 Hydrogen — 2026-12-06 Session Handoff (READ THIS FIRST!)
 

@@ -209,9 +209,19 @@ Primary vtable `0x820454E4`: `+0x00` dtor `0x8264A598`, `+0x04` `0x825FA9B0`, `+
 ### 4.2 Confirm (`0x8263C208`) — the whole main-menu decision tree
 
 1. If MoviePlayer exists and is `playing == 1` → return (no input in cutscenes).
-2. Read `*(0x82D687D4)` = **UI flow manager**; take `flow+440` and call `0x826C5390(ui)` which
-   returns `*(ui+4)+214` (a byte). If that byte is 0 → return (UI flow is not accepting confirms).
-3. Get the selected row from the list widget: `this+24` → `vt[0x19C]()`. Switch:
+2. Read `*(0x82D587B4)` = the **app/game singleton** (the object constructed at `0x828B2188`; the
+   port calls this address `kProfileGlobalsAddr`, a misnomer — see `RE_SCRIPT_VARS.md` §8.4); take
+   `game+440` (`+0x1B8`) = the `OptionWrapper*`. If the wrapper is **0** the gate is skipped
+   (`0x8263C264`), otherwise `0x826C5390(wrapper)` returns `*(wrapper+4)+214` (a byte, `+0xD6`);
+   if that byte is 0 → return (front-end not accepting confirms).
+   *(Earlier revisions of this doc wrote `0x82D687D4`; that was a typo. The step-1 movie check reads a
+   different global, `0x82DBE214`. See `RE_SCRIPT_VARS.md` §8.4.)*
+3. Dispatch on the active sub-page: `0x8263C280 lwz 11,72(this)`; if `> 6` → common exit
+   `0x8263C554`, else jump through the 7-entry table at `0x8263C2A8` =
+   `{0x8263C2C4, 0x8263C46C, 0x8263C4B0, 0x8263C4F4, 0x8263C554, 0x8263C440, 0x8263C518}`.
+   Sub-page 0 (`0x8263C2C4`) is the main-menu row switch: get the selected row from `this+24` →
+   `vt[0x19C]()`; **row 0** is handled inline, rows `1..4` branch to the cases below, anything else
+   exits. Switch:
 
 | Row | Handler | Effect (observed) |
 | --- | --- | --- |
@@ -354,7 +364,8 @@ The guest does not call them directly; it uses two wrappers:
 **Poll `0x8290B728`** (this is the function to hook for "is the guest reading input"):
 
 ```
-if (*(0x82D687D4) /*ui flow mgr*/ || this+64) ...   // device enabled checks
+if (*(0x82D587B4) == 0) return;                    // app/game singleton not created yet
+if (this+64 != 0) return;                          // pad device disabled
 if (this+68 == 0) this->vt[0x30]();                // optional re-init
 *(u32*)(this+24)  = *(u32*)(this+8);               // previous = current
 *(u32*)(this+28)  = *(u32*)(this+12);
@@ -365,6 +376,11 @@ this+88 = 0;
 if (memcmp(this+12, this+28, 8) != 0 && *(u16*)(this+12) != 0)
     input_mgr[2060] = this+72;                    // "last active user", for button glyphs
 ```
+
+Verified guard sequence (`0x8290B738`..`0x8290B760`): `lis 11,0x82D6` + `lwz 11,-30796(11)`
+(→ `0x82D587B4`), `cmplwi`/`bt EQ` → epilogue when that global is **0**; then `lwz 11,64(this)` /
+`cmpwi` / `bf EQ` → epilogue when `this+64 != 0`. So the poll silently produces no input whenever
+the app object does not exist yet or the pad device is flagged off.
 
 Layout of the pad block is the standard `X_INPUT_STATE`: `+8` packet, `+12` buttons (u16),
 `+14` triggers, `+16` thumbLX/LY… so `this+8` is a 16-byte state copied to `this+24`.
@@ -410,7 +426,7 @@ That means:
 1. A touch tap on "Select" is indistinguishable (inside the guest) from an A press — good.
 2. If the guest ignores it, the cause is **not** the injection path. Check, in order:
    `input_mgr+0x7FE` suppression, the MoviePlayer gate `movie+4 == 1`, the UI-flow byte
-   `*(*(0x82D687D4)+440)+4)+0xD6`, and finally the port-side `ControlState::ReadAt` modal early
+   `*(*(*(0x82D587B4)+0x1B8)+4)+0xD6`, and finally the port-side `ControlState::ReadAt` modal early
    return (`src/touch/state.cpp:872`).
 3. Do **not** write `input_mgr+0x7FE` from the port to "force" menus to work; that flag is also used
    by the curtain transition, and clearing it during the SENSE curtain will change the script
@@ -467,8 +483,11 @@ Do **not** hook `0x8264A498` (empty stub), `0x825CDA08`/`0x825CDA10` (intentiona
    the string table at runtime (row names are string ids, not ASCII).
 3. `input_mgr+0x7FE` during the SENSE curtain: does the curtain set it before showing? If yes, the
    port must ensure its own "back" path clears it via `0x8273FA38` rather than writing the byte.
-4. Whether `*(0x82D687D4)+440` (UI flow object) has a null/valid slot in this port at first boot;
-   `0x826C5390` returning 0 would silently disable every confirm, matching "menu ignores taps".
+4. `*(0x82D587B4)+0x1B8` (the `OptionWrapper*`) is null-checked in both the confirm path
+   (`0x8263C264`) and the wrapper `0x825E4BC8` (`0x825E4C04`); a **null** wrapper *skips* the
+   interaction gate (confirm proceeds), while a non-null wrapper whose `*(wrapper+4)+0xD6` byte is 0
+   silently drops every confirm. So log the wrapper, `*(wrapper+4)` and that byte; the failure mode
+   is "wrapper present but byte 0", not "wrapper missing".
 5. Exact semantics of `xenon_input_device+64/+68/+72` (device index vs enabled flag vs user index).
 
 Cross-check with the other agent before implementing anything from §7.3/§8: those are the two areas

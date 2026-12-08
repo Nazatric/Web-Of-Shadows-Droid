@@ -10,12 +10,15 @@ are flat-image addresses (base `0x82000000`); the decoded guest image used here 
 1. The title has **no input lock**. It polls XAM every frame and always sees the virtual pad. What
    users call "controls stopped responding" is the title *ignoring the pad* while a front-end
    transition is up.
-2. The Sense freeze is a **front-end curtain**: pressing LT/SENSE starts a scripted "hidden
-   spider-sense" transition that sets `0x82DBBD56 = 1`, blacks the screen and then waits — forever,
-   in this port — for the gameplay variable **`gv_hidden_spidey_sense_unlocked`** to become
-   non-zero. Nothing sets that variable, so the curtain never lifts. The port's `kLoading`
-   classification is *correct*; the Continue/Back pills are a **false affordance** in that state
-   (only the real loading screen, flag A / load mask, accepts A).
+2. The Sense freeze is a **front-end curtain**: the script command
+   `slf__spiderman_lock_spider_senses_on` → `SenseController::Start` → `BeginSense` →
+   `Curtain_Show` sets `0x82DBBD56 = 1` and blacks the screen. It comes back down through one of five
+   teardown paths (script `senses_off`/`senses_reset`, an external `EndSense`, the update teardown, or
+   the state-0 auto timeline whose hide request is gated on `gv_hidden_spidey_sense_unlocked`).
+   `Curtain_Show` has **one** caller and `0x82DBBD56` **one** setter, so flag B is the Sense curtain,
+   *not* a loading flag — the port's `kLoading` mapping for it is wrong, and it is what discards the
+   touch input the script may be waiting for. The Continue/Back pills are therefore a **false
+   affordance**. See `docs/RE_SCRIPT_VARS.md` for the five paths and the ranked causes.
 3. There is a second, port-only way to mute every control: `ControlState::ReadAt` returns an empty
    pad whenever `options_nav_active_ && options_consume_guest_nav_`, and that early return happens
    **before** the loading/contextual pills are applied. So if `IsMainMenuOptionsOpen()` ever stays
@@ -91,10 +94,22 @@ monitoring**, not "loading". State 4 + a gate is loading; state 4 + no gate is g
 
 ### 2.1 What the two front-end flags actually are (observed, new)
 
+> **Correction 2026-12-08 (unit `SCRIPT-1`, see `docs/RE_SCRIPT_VARS.md`).** The table below is right
+> about the mechanics but wrong about flag B's owner. A full-image store scan for `0x82DBBD56`
+> yields **three** stores: `0x82606C0C` (`Curtain_Show` sets 1), `0x82606D44` (`Curtain_Hide`
+> clears 0) and `0x8263EB50` (front-end init, writes 0). `Curtain_Show 0x82606BE8` has **one**
+> caller in the whole image: `0x82739C30` inside `BeginSense 0x82739B88`, the Spider-Sense
+> controller. So flag B means "the **Spider-Sense** curtain is up" — it is not a loading flag at
+> all. Loading uses flag A plus the load mask at `fe+0x2D4`.
+> The functions named "CurtainUI::Show/Hide/Update" further down are really
+> `SenseController::BeginSense / RequestHide / EndSense / Update`; `RequestHide` (`0x82739C50`)
+> only sets `+0x15`, it does not hide. Full mapping and the five independent hide paths are in
+> `docs/RE_SCRIPT_VARS.md` §2–§3.
+
 | Address | Meaning | Writers |
 | --- | --- | --- |
-| `0x82DBBD55` | **loading screen visible** (the title's "Loading" panel) | `0x82606AF8` sets 1; siblings `0x82606A18`/`0x82606A80` set 1 too. Other writers: `0x8260E168`, `0x8263EB4C` (value not yet decoded) |
-| `0x82DBBD56` | **curtain / black fade visible** (no panel) | `0x82606BE8` sets 1, `0x82606D20` clears 0. Other writer: `0x8263EB50` (value not decoded) |
+| `0x82DBBD55` | **loading screen visible** (the title's "Loading" panel) | `0x82606AF8` sets 1; siblings `0x82606A18`/`0x82606A80` set 1 too. Other writers: `0x8260E168`, `0x8263EB4C` |
+| `0x82DBBD56` | **SENSE curtain visible** (black fade, no panel) | `0x82606BE8` sets 1 (only caller: `BeginSense 0x82739C30`), `0x82606D20` clears 0, `0x8263EB50` clears 0 at front-end init |
 
 Disassembly of the writers:
 
@@ -117,7 +132,16 @@ the image base. The only `0x82……` value in the sampler is the global slot
 
 ---
 
-## 3. Case study: the SENSE (LT) freeze — root cause found
+## 3. Case study: the SENSE (LT) freeze — the curtain is one of five gates, not one variable
+
+> **Correction 2026-12-08 (unit `SCRIPT-1`).** This section was written from a partial read of the
+> update. What survives: the device evidence (§3.1) and the variable read at `0x82741044`. What does
+> not: the claim that the variable is *the* gate. The real structure is
+> `SenseController::Update 0x82740E98` with a state at `+0x10`
+> (`0` idle/auto, `1` on, `2` stopping); the variable appears only in the **state-0** branch, and the
+> call at `0x8274106C` is `RequestHide` (sets `+0x15`), not a hide. `Curtain_Hide` has five other
+> call sites that never read the variable. Read `docs/RE_SCRIPT_VARS.md` §2.2–§3 instead of the
+> "Therefore…" paragraph below.
 
 ### 3.1 Device evidence (`LOGS/Spiderman Web Of Shadows_003.log`, 17:30:59)
 
@@ -158,31 +182,41 @@ A reaches the title and dismisses it — because flag A / mask is the loading *s
 
 ### 3.2 Why the curtain never lifts (observed disassembly)
 
-Curtain show/hide is **front-end state**, not the mission loader:
+Curtain show/hide is **front-end state**, not the mission loader, and it is owned by the
+Spider-Sense controller (player `+0x3FC`):
 
 ```
-0x82739B88  CurtainUI::Show(this, u8 instantaneous)        sets +0x14=1, fades, calls
-                                                          Curtain_Show(*(0x82DBBF34), flag)
-0x82739C50  CurtainUI::Hide(this, u8 instantaneous)        → 0x82606D20  (flag B = 0)
-0x82740F20… CurtainUI::Update()  (state at +0x10: 0 hidden, 1 active/visible, 2 closed)
+0x82739B88  SenseController::BeginSense(bool)   +0x14=1, fades in, calls
+                                                Curtain_Show(*(0x82DBBF34), flag) -> flag B = 1
+0x82739C50  SenseController::RequestHide(bool)  posts an event, sets +0x15 = 1 (does NOT hide)
+0x82739CE0  SenseController::EndSense(r4, r5)   clears flags, timer = 0, calls Curtain_Hide
+0x82740E98  SenseController::Update()           state at +0x10: 0 idle/auto, 1 on, 2 stopping
 ```
 
-The only call sites of `Show` are inside that update (`0x82739D4C`, `0x82740FA4`, `0x82741000`), so
-the curtain is driven entirely by this UI object. The **hide** is at `0x8274106C`, and it is gated
-by three checks in a row (`0x82740FB8` state-1 branch):
+`Curtain_Show` is called from **one** site (`0x82739C30`, inside `BeginSense`); `BeginSense` is
+reached from `Start` (`0x82739D38`, driven by the SLIM command
+`slf__spiderman_lock_spider_senses_on`) and from two sites inside the update. `Curtain_Hide`
+(`0x82606D20`) is reached from **five** independent teardown paths (`0x82739D2C`, `0x82739DC4`,
+`0x82739E58`, `0x82740E90`, `0x82741130`) plus `0x827475C8`; none of them needs the variable.
 
-1. `0x82660D70(*(owner+0x520) + 0x1728, 0)` — bool: low bit of `u16@+0x4A` of the load/world manager.
-2. a fade timer (`+0x0C`) vs constants at `0x82061500` / `0x82001A58`.
-3. `[owner->vtbl + 0x4C4]()` must be **non-zero**, and then:
+The state-0 timeline is the only place the variable appears, and there are **four** gates before the
+"hide request" at `0x8274106C`:
+
+1. `0x82660D70(*(owner+0x520) + 0x1728, 0)` — a bitfield getter on a state block. If non-zero the
+   timer is reset and the whole timeline is skipped (so a permanently-true result freezes it too).
+2. a fade timer (`+0x0C`) crossing `0.3f` (`0x82061500`) → re-runs `BeginSense`, and crossing `1.0f`
+   (`0x82001A58`) → the hide block.
+3. `[owner->vtbl + 0x4C4]()` must be **non-zero** (`0x82741034`).
+4. finally:
 
 ```
 0x82741044  lwz 3, *(0x82F71C78)          ; gameplay-variable manager
 0x8274104C  addi 4, 10, 5756              ; 0x8206167C
 0x82741054  bl 0x8296B7A8                 ; get variable by name
-0x82741058  lbz 9, 0(3)
+0x82741058  lbz 9, 0(3)                   ; no null check: a miss faults the guest
 0x8274105C  cmplwi 6, 9, 0
-0x82741060  beq 0x82741070                ; value == 0  →  skip Hide
-0x8274106C  bl 0x82739C50                 ; value != 0  →  Hide(1)
+0x82741060  beq 0x82741070                ; value == 0  →  skip the hide request
+0x8274106C  bl 0x82739C50                 ; value != 0  →  RequestHide(1)
 ```
 
 and `0x8206167C` is:
@@ -191,34 +225,47 @@ and `0x8206167C` is:
 gv_hidden_spidey_sense_unlocked
 ```
 
-(`0x8296B7A8` = `manager+0x10` → tail call `0x82974D28`, a name→variable lookup; the same pattern is
-used by the generic expression evaluator at `0x82743F74` / `0x8274D008`, which read `gv_*` floats.)
+(`0x8296B7A8` = `manager+0x10` → tail call `0x82974D28`, a name→variable lookup that returns `0` on a
+miss, `li 3,0` at `0x82974D9C`.)
 
-**Therefore:** the title's "hidden spider-sense" front-end transition is *designed* to fade back in
-only once the gameplay script variable `gv_hidden_spidey_sense_unlocked` is non-zero. In this port
-the mission/SLIM script that should set it never runs (or never reaches that line), so pressing
-SENSE leaves the front end permanently curtained. That is a **game-state deadlock, not an input
-bug**.
+**Therefore (revised):** the state-0 timeline is *designed* to request the recede only once the
+gameplay script variable `gv_hidden_spidey_sense_unlocked` is non-zero — but the normal end of the
+sense is `Stop`/`EndSense` from the mission script, which is unconditional. If the script never
+issues it, the curtain stays whatever the variable says. That is a **script/state deadlock** (or the
+state-0 sub-case), not proof of a variable bug; §3.3 is how to tell them apart. Also note the lookup
+has no null guard, so "variable missing" would show up as a **fault**, not as a silent freeze — and
+`runtime.protect_zero` defaults to true and is locked, so the miss really does fault.
 
-**Inferred (needs one device run to confirm):** the LT press is what starts it. The fade began 0.9 s
-after `pointer down -> lt`, at a point where `mission=4`, `state=0`, no movie, no cutscene. To rule
-out coincidence, press SENSE in free roam away from objectives and watch for flag B.
+**Inferred (needs one device run to confirm):** the LT press is what starts it. The fade began 0.86 s
+after `pointer down -> lt`, at a point where `mission=4`, `state=0`, no movie, no cutscene. Note that
+the script path `Start → BeginSense` is *instantaneous*, while the state-0 timeline shows the curtain
+at its `0.3 s` crossing, so the gap slightly favours the timeline; it does not settle it. To rule out
+coincidence, press SENSE in free roam away from objectives and watch for flag B.
 
 ### 3.3 Cheap confirmation experiments (in priority order)
 
+0. **No rebuild: connect a physical pad and repeat.** The touch overlay's `kLoading` policy drop is
+   port-side, so a Bluetooth/USB pad reaches the guest directly. If the curtain lifts after pressing
+   the button the tutorial asks for, the freeze is the port's input policy (see `RE_SCRIPT_VARS.md`
+   §7 H1); if it does not, the guest really is stuck in `SenseController` state 1.
 1. **Log the flag pair + state every second** (already partly there): add `fe_flags`, `mask`,
    `state`, `frontend+0x27C` to the 1 Hz `wos: loading` line even when the mode is not loading, and
    log transitions of `0x82DBBD55/56` with a backtrace-free "who" hint (call site address is not
    available without a write watchpoint, so log the frame's mode + pad state instead).
-2. **Read the variable live**: hook `0x82741054` (at `REX_MIDASM_AT … 0x82741058, before`) and log
-   `*(u8*)ctx.r3.u32` for `gv_hidden_spidey_sense_unlocked`. If it is `0` while curtained, the
-   diagnosis is proven.
-3. **Force the variable** (diagnostic only): after the lookup, write `1` to that byte and see the
-   curtain lift within a fade. If it lifts, the whole lockup is explained and any future fix can be
-   "satisfy the tutorial gate" instead of poking the fade.
-4. Only then decide policy: a root-cause fix is to make the mission script run (or to have the port
-   complete the tutorial flag when the title requests the hidden-sense transition), **not** to clear
-   `0x82DBBD56` unconditionally.
+2. **Log the SenseController fields** (`player+0x3FC`: `+0x10` state, `+0x14` showing, `+0x15` hide
+   requested, `+0x0C` timer, `+0x1C` elapsed). `state == 1 && +0x15 == 0` ⇒ the script never stopped
+   it (H1); `state == 0` with the timer past 1.0 ⇒ one of the four state-0 gates suppressed it (H2).
+   The player pointer is `*(*(*(0x82F51288)+0x120)+0x1C)` exactly as `0x827D6908` computes it.
+3. **Read the variable live**: hook `0x82741054` (at `REX_MIDASM_AT … 0x82741058, before`) and log
+   `*(u8*)ctx.r3.u32` for `gv_hidden_spidey_sense_unlocked`. If it is `0` while curtained, gate 4 is
+   satisfied — but that alone does not prove it is the *firing* gate, because three others precede
+   it.
+4. **Force the variable** (diagnostic only): after the lookup, write `1` to that byte and see whether
+   `RequestHide` alone lowers the curtain. `RequestHide` only sets `+0x15`; whether anything consumes
+   `+0x15` is itself an open question (§2.2 of `RE_SCRIPT_VARS.md`), so a negative result here is not
+   conclusive either.
+5. Only then decide policy: a root-cause fix is to make the mission script run (or to keep gameplay
+   input alive while flag B is up), **not** to clear `0x82DBBD56` unconditionally.
 
 ### 3.4 Why the pills are a false affordance in this state
 

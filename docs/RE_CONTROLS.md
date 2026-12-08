@@ -110,7 +110,7 @@ Plus two global gates and a world barrier:
 
 | Address | Meaning |
 | --- | --- |
-| `0x82D587B4` | profile globals; `+0x1B8` → OptionsWrapper; `+0x04` → `OptionsStruct*` |
+| `0x82D587B4` | app/game singleton (ctor `0x828B2188`, `kProfileGlobalsAddr` in the port); `+0x1B8` → OptionsWrapper; `+0x04` → `OptionsStruct*` |
 | `OptionsStruct + 0x6B` | "easy swinging" byte |
 | `OptionsStruct + 0x6C` | gamma (`OPT_GAMMA_CORRECTION`, big-endian float) |
 | `0x8206E73C` | 16:9 aspect float used by camera projection and viewport |
