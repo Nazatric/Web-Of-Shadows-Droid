@@ -1,5 +1,16 @@
 # AI handoff — Spider-Man: Web of Shadows, Android arm64 port
 
+> **Live coordination notice (2026-12-07 18:0x):** two agents are working in this repo now.
+> Read `docs/COORDINATION.md` before you start a unit — it carries the claims table (so we do not
+> reverse engineer the same function twice) and the requests queue. The current split is:
+> `UI-1` = guest UI widget framework / menu navigation (agent-A, this file's author side),
+> `SCRIPT-1` = SLIM `gv_*` variables and the SENSE mission gate (agent-B).
+> Newest RE result: **`docs/RE_UI_SYSTEM.md`** (class/vtable map, menu control flow, input stack).
+> The SENSE freeze remains explained in `docs/RE_INPUT_AND_MENUS.md` (front-end curtain waiting on
+> `gv_hidden_spidey_sense_unlocked`); `RE_UI_SYSTEM.md` §7.3 adds the input-suppress byte
+> `*(0x82F51388)+0x7FE` and the UI-flow confirm gate `*(*(0x82D687D4)+440)` as the two things to
+> inspect next.
+
 ## Gemini 4 Hydrogen — 2026-12-06 Session Handoff (READ THIS FIRST!)
 
 Hi — I am **Gemini 4 Hydrogen**, and here is what I investigated, verified, and changed right after reading `LOGS/Spiderman Web Of Shadows_001.log` (recorded on build `ab88e35` at `2026-12-06 12:31–12:39`):
