@@ -541,9 +541,16 @@ If `0x82741000` never fires and `state == 1`, H1 is proven.
 2. **`entity->vt[1220]` identity** — the same vtable slot is used by the reflexes engage path
    (`0x8284A0E0` uses `vt[1224]`), so `vt[1220]` is a neighbouring player query. Find the vtable that
    contains `1220/4` for the player class and name the slot.
-3. **Pack format** (`NCH\0`, 596 files) — needed to find the script that sets
-   `gv_hidden_spidey_sense_unlocked` and the `senses_off` call. This is the single highest-value
-   follow-up for the whole SENSE bug.
+3. ~~**Pack format** (`NCH\0`, 596 files)~~ — **answered 2026-12-09** in `docs/RE_PACK_FORMAT.md`
+   (`scripts/pack/{nch.c,xepack.py,apkf.py}`). The 596 `.XEPACK`s decompress to the port's amalga
+   streams; the 44-byte resource directory and `wosHash` recover every resource name. The SENSE
+   mission script is `ACT1_SPIDERSENSE_TRAINING.XEPACK` type 9 hash `0x89D0BB68` (`0x0A0CA0`,
+   186,192 B). Consequence: **globals and `slf__*` calls inside a `.PCSX` are hashes/indices, not
+   strings**, so the setter of `gv_hidden_spidey_sense_unlocked` must be found by searching for
+   `wosHash("gv_hidden_spidey_sense_unlocked") = 0xDEB74206` (or by tracing the SLIM dispatch),
+   not by grepping text. Also note `gs_*`/`gv_*` may live in a type-10/11 `.PCGV`/`.PCSV`
+   container instead of the mission script. Remaining sub-item: decode the `.PCSX` section headers
+   (see `RE_PACK_FORMAT.md` §9 and §12.4).
 4. **`state == 1` never times out** — confirm that no native code lowers the curtain while
    `state == 1` (looks true: the state-1 branch only re-`BeginSense`s and sets `+0x18`).
 5. SLIM command dispatch: how `slf__*` classes are invoked (RTTI table layout at `0x82272EC8` /

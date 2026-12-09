@@ -480,7 +480,11 @@ Do **not** hook `0x8264A498` (empty stub), `0x825CDA08`/`0x825CDA10` (intentiona
 
 1. Logical action → XInput mask table (see §8). Needed only if the port wants to expose remapping.
 2. Which sub-page id corresponds to which visible row label; resolve by stepping `0x8263C208` with
-   the string table at runtime (row names are string ids, not ASCII).
+   the string table at runtime (row names are string ids, not ASCII). **Partial answer 2026-12-09:**
+   the label table itself is now extracted — `docs/RE_LANG_STRINGS.md` + `docs/re_lang_english.tsv`
+   (5050 ordered strings from `GLOBALTEXT_ENGLISH.XEPACK` type 5). The shipped `.LANG` carries a
+   **zeroed 5050×4 id table** at `+0x30`, i.e. ids are resolved at load time; the remaining unknown is
+   only the mapping rule the loader uses to fill that table (likely "index = load order").
 3. `input_mgr+0x7FE` during the SENSE curtain: does the curtain set it before showing? If yes, the
    port must ensure its own "back" path clears it via `0x8273FA38` rather than writing the byte.
 4. `*(0x82D587B4)+0x1B8` (the `OptionWrapper*`) is null-checked in both the confirm path
