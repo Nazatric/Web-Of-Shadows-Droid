@@ -659,6 +659,8 @@ bool DrawNativeSection(const char* title) {
 // Set for one frame when the pad moved the selection, so the row pane follows the cursor without
 // hijacking the player's own mouse-wheel scrolling on the other frames.
 bool g_pending_row_scroll = false;
+// Set when a row was clicked, so the pane takes the focus off the section list on a touch tap.
+bool g_row_clicked = false;
 
 int DrawNativeRow(const char* id, const char* label, const char* value_text, int& row_cursor,
                   int& selected_row, int nav_delta_x, bool nav_confirm, bool is_focused,
@@ -673,6 +675,7 @@ int DrawNativeRow(const char* id, const char* label, const char* value_text, int
   const bool hovered = ImGui::IsItemHovered();
   if (clicked) {
     selected_row = idx;
+    g_row_clicked = true;
   }
 
   const bool selected = is_focused && (selected_row == idx);
@@ -968,8 +971,11 @@ const std::vector<SaveEntry>& CachedSaveFiles(bool refresh) {
     ec.clear();
     const auto written = std::filesystem::last_write_time(it->path(), ec);
     if (!ec) {
-      const auto sys = std::chrono::system_clock::now() +
-                       (written - std::filesystem::file_time_type::clock::now());
+      // C++17 has no clock_cast: convert the file clock delta into the system clock's duration
+      // before adding it, or the two durations (ns vs us) will not convert on libc++.
+      const auto delta = std::chrono::duration_cast<std::chrono::system_clock::duration>(
+          written - std::filesystem::file_time_type::clock::now());
+      const auto sys = std::chrono::system_clock::now() + delta;
       const std::time_t tt = std::chrono::system_clock::to_time_t(sys);
       std::tm tm_buf{};
 #if defined(_WIN32)
@@ -1006,6 +1012,7 @@ void DrawAchievementRow(const char* id, const wos::hooks::AchievementEntry& entr
   const bool hovered = ImGui::IsItemHovered();
   if (clicked) {
     selected_row = idx;
+    g_row_clicked = true;
   }
   const bool selected = is_focused && selected_row == idx;
   if (selected && g_pending_row_scroll) {
@@ -1044,12 +1051,17 @@ void DrawAchievementRow(const char* id, const wos::hooks::AchievementEntry& entr
       selected ? IM_COL32(8, 10, 14, 255)
                : (entry.unlocked ? IM_COL32(236, 242, 250, 255) : IM_COL32(150, 164, 184, 235));
   const float label_x = badge.x + badge_r + 10.0f;
-  dl.AddText(font, fsz, ImVec2(label_x, cy - fsz * 0.62f), fg_label, entry.label.c_str());
 
   char score[32];
   std::snprintf(score, sizeof(score), "%u G", entry.gamerscore);
   const ImVec2 ssz = font->CalcTextSizeA(fsz, FLT_MAX, 0.0f, score);
-  dl.AddText(font, fsz, ImVec2(p1.x - ssz.x - 14.0f, cy - ssz.y * 0.5f),
+  const float score_x = p1.x - ssz.x - 14.0f;
+
+  dl.PushClipRect(ImVec2(label_x, p0.y), ImVec2(score_x - 8.0f, p1.y), true);
+  dl.AddText(font, fsz, ImVec2(label_x, cy - fsz * 0.62f), fg_label, entry.label.c_str());
+  dl.PopClipRect();
+
+  dl.AddText(font, fsz, ImVec2(score_x, cy - ssz.y * 0.5f),
              selected ? IM_COL32(8, 10, 14, 255)
                       : (entry.unlocked ? IM_COL32(236, 120, 128, 255)
                                         : IM_COL32(126, 140, 158, 220)),
@@ -1769,7 +1781,8 @@ void TouchOverlay::DrawOptionsHub(ImGuiIO& io, bool in_options_menu) {
   ImGui::SetNextWindowSize(ImVec2(w, h), ImGuiCond_Always);
   ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
   if (ImGui::Begin("##wos-options-hub", nullptr,
-                   kPanelWindow | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
+                   kPanelWindow | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse |
+                       ImGuiWindowFlags_NoNav)) {
     ImDrawList& dl = *ImGui::GetWindowDrawList();
     ImFont* font = ImGui::GetFont();
 
@@ -1829,7 +1842,7 @@ void TouchOverlay::DrawOptionsHub(ImGuiIO& io, bool in_options_menu) {
     const float side_y = top + 4.0f;
     ImGui::SetCursorScreenPos(ImVec2(margin, side_y));
     ImGui::BeginChild("##wos-menu-sections", ImVec2(side_w, content_bottom - side_y), false,
-                      ImGuiWindowFlags_NoScrollbar);
+                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoNav);
     for (int i = 0; i < section_count; ++i) {
       const bool active = static_cast<int>(active_section_) == i;
       const ImVec2 p0 = ImGui::GetCursorScreenPos();
@@ -1861,7 +1874,8 @@ void TouchOverlay::DrawOptionsHub(ImGuiIO& io, bool in_options_menu) {
     ImGui::EndChild();
 
     ImGui::SetCursorScreenPos(ImVec2(content_x, body_top));
-    ImGui::BeginChild("##wos-menu-rows", ImVec2(content_w, content_bottom - body_top), false);
+    ImGui::BeginChild("##wos-menu-rows", ImVec2(content_w, content_bottom - body_top), false,
+                      ImGuiWindowFlags_NoNav);
     if (section_changed_) {
       ImGui::SetScrollY(0.0f);
       section_changed_ = false;
@@ -1872,6 +1886,10 @@ void TouchOverlay::DrawOptionsHub(ImGuiIO& io, bool in_options_menu) {
                     pane_focused && nav.confirm, pane_focused);
     row_count_ = std::max(1, row_cursor);
     selected_row_ = std::clamp(selected_row_, 0, row_count_ - 1);
+    if (g_row_clicked) {
+      g_row_clicked = false;
+      focus_ = MenuFocus::kPane;
+    }
     g_pending_row_scroll = false;
     ImGui::EndChild();
 

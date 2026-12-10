@@ -501,8 +501,8 @@ Swing".
    `0.599..0.722` (see §6b's row table) — outside that band the tap is deliberately ignored.
 5. **Verify modality prompts.** Tap the screen, then press a real pad: the pills should switch
    glyph sets and log `touch: input switched to …`.
-6. Only after gameplay is reached: tune the in-game layout (`touch.layout` JSON / the Options →
-   Touch editor), and check performance.
+6. Only after gameplay is reached: tune the in-game layout (`touch.layout` JSON / `Options →
+   CONTROLS → REPOSITION CONTROLS ON SCREEN`), and check performance.
 
 ---
 

@@ -216,7 +216,7 @@ simply streaming slowly. The 1 Hz `wos: loading … io_read+=…` line was added
 | `src/touch/listener.cpp` | `IUIEventListener`: SDL `TouchEvent` → `ControlState`; focus loss releases everything. |
 | `src/touch/driver.cpp` | The virtual pad; also forwards loose-gamepad activity as controller modality. |
 | `src/touch/module.cpp` | Registers the driver as `hid.drivers=touch` and installs the diagnostic sink. |
-| `src/touch/overlay.cpp` | ImGui overlay: draws controls and pills, layout editor, Options → Touch tab. |
+| `src/touch/overlay.cpp` | ImGui overlay: draws controls and pills, layout editor, the twelve-section Options menu (`docs/RE_UI_SYSTEM.md` §11). |
 | `src/touch/sprites.cpp`, `kenney_sprites.cpp`, `kenney_atlas.png` | Kenney sprite atlas and lookup. |
 | `src/touch/log.h` | Header-only `Diag()` sink so the model stays SDK-free. |
 | `src/hooks/game_state_model.h` / `.cpp` | Guest addresses, snapshot struct, UI classification. |

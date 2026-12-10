@@ -1,6 +1,7 @@
 // The touch controls overlay: draws touch controls and contextual UI pills over the game, keeps
-// presentation/guest aspect synced for unstretched Hor+ ultrawide fullscreen, and hosts the native
-// Video & Touch Options hub whenever the player opens the in-game Options menu.
+// presentation/guest aspect synced for unstretched Hor+ ultrawide fullscreen, and hosts the port's
+// own full-screen Options menu (PLAY … EXIT, see docs/RE_UI_SYSTEM.md §11) whenever the player opens
+// the guest's Options page, the main menu's OPTIONS row, or the gameplay gear button.
 
 #pragma once
 

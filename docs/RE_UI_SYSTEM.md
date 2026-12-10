@@ -496,3 +496,69 @@ Do **not** hook `0x8264A498` (empty stub), `0x825CDA08`/`0x825CDA10` (intentiona
 
 Cross-check with the other agent before implementing anything from §7.3/§8: those are the two areas
 where a wrong write can regress the Sense fix.
+
+---
+
+## 11. The native Options menu (UI-2, implemented)
+
+The port does **not** re-implement the guest's Options pages. It replaces them with one overlay menu
+drawn by ImGui above the guest frame, and it is the only UI the port owns. This section records how
+the menu is wired so the next unit does not re-derive it.
+
+**Files.** `src/touch/overlay.cpp` (`TouchOverlay::DrawOptionsHub` + one `Draw*Section` per page),
+`src/touch/overlay.h` (`MenuSection`, `MenuFocus`, menu state), `src/touch/state.cpp`
+(`ReadUiNavPad`, `SetOptionsNavActive`, `SetUiBlockerRect`, `PulseButton`).
+
+**Two ways in, one menu.**
+
+| Entry | Test | Where it comes from |
+| --- | --- | --- |
+| In game: the pause menu's Options tab | `wos::hooks::IsInOptionsMenu()` | `PauseRoot+0x34 == kPauseOptionsTabIndex`, read from `*(0x82F51298)+0x128` (see §5) |
+| Main menu: the OPTIONS row | `wos::hooks::IsMainMenuOptionsOpen()` | `UIMainMenu::confirm 0x8263C208` was hooked; sub-page stored at `UIMainMenu+0x1A8` |
+| Gameplay: the gear button | `quick_options_open_` | the overlay's own touch button, top utility row |
+
+The menu is a full-screen modal: the sidebar lists PLAY, GAME, SAVES, ACHIEVEMENTS, CHEATS, DISPLAY,
+GRAPHICS, AUDIO, CONTROLS, TWEAKS, MODS, EXIT (`MenuSection`, `kCount = 12`), the right pane carries
+the section title, the crimson underline, the scrollable rows and the CLOSE button, and the bottom
+bar repeats `ARROWS NAVIGATE / ENTER SELECT / (B) BACK / (LB/RB) SECTION`.
+
+**Navigation model.** `PollOptionsNav` builds one mask from the loose gamepad, the touch nav pad and
+the keyboard, with a 340 ms first repeat and a 115 ms tail, then reports `delta_x/delta_y`,
+`tab_delta` (LB/RB **and** LT/RT), `confirm` (A/Enter) and `back` (B/Escape). Focus starts on the
+sidebar: up/down changes the section, A drops into the pane, left/right steps the focused row's
+value, B returns to the sidebar and a second B closes. While the menu is up the overlay calls
+`SetOptionsNavActive(true, true)`, which makes `ControlState::Read` return zero for the guest, so the
+pause menu behind never sees the same press. Every row is also an `InvisibleButton`, so touch works
+with no separate code path.
+
+**Rows are real data only.** Nothing in the menu is a placeholder:
+
+| Section | Source |
+| --- | --- |
+| PLAY | `CurrentGuestSnapshot()` (mission/load/sub state, front-end state, world-ready byte), `CurrentGameUiMode()` |
+| GAME | `ReadGuestVibration` (`input_mgr+0x7FE`), `ReadGuestGamma` (`OptionsStruct+0x6C`) |
+| SAVES | filesystem scan of `REX_PATHS().user_root` for `save*` files (size + mtime), rescan button |
+| ACHIEVEMENTS | `TitleRuntime::GetAchievementManager().ListAchievements()` (XDBF), 3 s cache, G badge row |
+| CHEATS | `ReadGuestEasySwinging` (`OptionsStruct+0x6B`), touch `auto_sprint` |
+| DISPLAY | `wos.aspect_mode` + `SyncAspectSettings`, `wos.fmv_fill`, `wos.fps_overlay`, `gpu.resolution_scale_x/y`, `ui.video_mode_refresh_rate` |
+| GRAPHICS | `wos.perf_preset` (writes the group below), `gpu.xenos.native_2x_msaa`, `gpu.xenos.swap_post_effect`, `gpu.anisotropic_override`, `gpu.xenos.gamma_render_target_as_unorm16`, `gpu.vsync`, `gpu.vulkan.allow_present_mode_mailbox`, `gpu.frame_limit`, `gpu.xenos.async_shader_compilation`, `gpu.xenos.occlusion_query_enable`, `gpu.xenos.clear_memory_page_state`, `gpu.xenos.present_dither` |
+| AUDIO | `apu.mute`, `apu.gain`, `apu.mute_unfocused`, `apu.peak_limit`, `apu.center`, `apu.surround`, `apu.lfe`, `apu.force_stereo` |
+| CONTROLS | `touch.*` (overlay, opacity, scale, deadzone, camera sensitivity, layout/editor), `hid.left_stick_deadzone`, `hid.right_stick_deadzone` |
+| TWEAKS | `gpu.xenos.vblank_rate`, the guest snapshot diagnostics (front-end, load/mission, curtain flags A/B, load mask, busy world nodes), `REX_PATHS().cache_root` |
+| MODS | directory listing of `<config_file dir>/mods` |
+| EXIT | `rex::app::RequestRestart()`, `rex::app::RequestShutdown(0)`, each armed by a second press within 4 s |
+
+Every section that writes a setting also carries `SAVE SETTINGS TO CONFIG`; closing the menu calls
+`SaveAllSettingsToConfig()` unconditionally.
+
+**Handing the screen back in game.** The guest's own pause Options page is still underneath. Closing
+the port menu with B or CLOSE therefore (a) releases `SetOptionsNavActive(false, false)`, (b) pulses
+Back (`kB`, 140 ms) so the guest leaves its Options tab, and (c) hides the overlay for at most 1.6 s.
+If the pulse is swallowed and `IsInOptionsMenu()` is still true after that, the overlay reopens rather
+than leaving a dead screen. The main-menu case needs no pulse: `CloseMainMenuOptions()` writes the
+sub-page back to 0.
+
+**Values that need a relaunch** are flagged in code (`restart_needed_`) and the underlying settings
+declare it themselves: `kRequiresRestart` on `gpu.resolution_scale_x/y`, `ui.video_mode_*`,
+`gpu.xenos.swap_post_effect`; `kInitOnly` on `apu.force_stereo`. Writing them live is still safe —
+the registry keeps the value and reports restart-pending.
