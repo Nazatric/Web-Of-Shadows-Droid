@@ -2,12 +2,16 @@
 
 #pragma once
 
+#include <cstdint>
 #include <optional>
+#include <string>
+#include <vector>
 
 #include "hooks/game_state_model.h"
 
 namespace rex::kernel {
 class GuestMemory;
+class TitleRuntime;
 }
 
 namespace wos::hooks {
@@ -20,6 +24,9 @@ void RefreshProcessGameState() noexcept;
 
 /** Clears cached state (call when unloading or shutting down the title). */
 void ResetProcessGameState() noexcept;
+
+/** Stores the runtime the achievements and diagnostics read from. Null when unloaded. */
+void SetActiveTitleRuntime(rex::kernel::TitleRuntime* title) noexcept;
 
 /** Latest cached UI mode derived from guest memory. */
 GameUiMode CurrentGameUiMode() noexcept;
@@ -45,5 +52,22 @@ std::optional<bool> ReadGuestEasySwinging() noexcept;
 bool WriteGuestEasySwinging(bool enabled) noexcept;
 std::optional<bool> ReadGuestVibration() noexcept;
 bool WriteGuestVibration(bool enabled) noexcept;
+
+/** One entry of the title's achievement catalog, as the runtime loaded it from the XDBF. */
+struct AchievementEntry {
+  std::string label;
+  std::string description;
+  uint32_t gamerscore = 0;
+  bool unlocked = false;
+};
+
+/**
+ * The title's achievements with unlock state. The list is cached for a few seconds, so calling it
+ * every frame from the options menu is cheap. Empty before the title loads or when it has none.
+ */
+const std::vector<AchievementEntry>& ListAchievements();
+
+/** Drops the achievement cache, so the next ListAchievements reflects a new unlock. */
+void InvalidateAchievements();
 
 }  // namespace wos::hooks

@@ -31,10 +31,27 @@ class TouchOverlay final : public rex::ui::DialogBase {
   bool WantsExclusiveInput() const override { return false; }
 
  private:
-  enum class HubTab : uint8_t {
-    kVideo = 0,
-    kGame = 1,
-    kTouch = 2,
+  /** Sidebar sections of the native Web of Shadows options menu, in on-screen order. */
+  enum class MenuSection : uint8_t {
+    kPlay = 0,
+    kGame,
+    kSaves,
+    kAchievements,
+    kCheats,
+    kDisplay,
+    kGraphics,
+    kAudio,
+    kControls,
+    kTweaks,
+    kMods,
+    kExit,
+    kCount,
+  };
+
+  /** Which column owns the D-pad: the section list or the row pane. */
+  enum class MenuFocus : uint8_t {
+    kSidebar = 0,
+    kPane = 1,
   };
 
   explicit TouchOverlay(rex::ui::IUISystem& ui) : ui_(&ui) {}
@@ -45,9 +62,21 @@ class TouchOverlay final : public rex::ui::DialogBase {
   void DrawControls(ImGuiIO& io, const DrawList& list);
   void DrawContextUi(ImGuiIO& io, const DrawList& list);
   void DrawOptionsHub(ImGuiIO& io, bool in_options_menu);
-  void DrawVideoTab(int& row_cursor, int nav_delta_x, bool nav_confirm, bool is_focused);
-  void DrawGameTab(int& row_cursor, int nav_delta_x, bool nav_confirm, bool is_focused);
-  void DrawTouchTab(int& row_cursor, int nav_delta_x, bool nav_confirm, bool is_focused);
+  void CloseOptionsMenu();
+  void DrawSectionBody(MenuSection section, int& row_cursor, int nav_delta_x, bool nav_confirm,
+                       bool is_focused);
+  void DrawPlaySection(int& row_cursor, int nav_delta_x, bool nav_confirm, bool is_focused);
+  void DrawGameSection(int& row_cursor, int nav_delta_x, bool nav_confirm, bool is_focused);
+  void DrawSavesSection(int& row_cursor, int nav_delta_x, bool nav_confirm, bool is_focused);
+  void DrawAchievementsSection(int& row_cursor, int nav_delta_x, bool nav_confirm, bool is_focused);
+  void DrawCheatsSection(int& row_cursor, int nav_delta_x, bool nav_confirm, bool is_focused);
+  void DrawDisplaySection(int& row_cursor, int nav_delta_x, bool nav_confirm, bool is_focused);
+  void DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool nav_confirm, bool is_focused);
+  void DrawAudioSection(int& row_cursor, int nav_delta_x, bool nav_confirm, bool is_focused);
+  void DrawControlsSection(int& row_cursor, int nav_delta_x, bool nav_confirm, bool is_focused);
+  void DrawTweaksSection(int& row_cursor, int nav_delta_x, bool nav_confirm, bool is_focused);
+  void DrawModsSection(int& row_cursor, int nav_delta_x, bool nav_confirm, bool is_focused);
+  void DrawExitSection(int& row_cursor, int nav_delta_x, bool nav_confirm, bool is_focused);
   void DrawEditor(ImGuiIO& io, const DrawList& list);
   void DrawEditorBar(ImGuiIO& io);
 
@@ -74,9 +103,15 @@ class TouchOverlay final : public rex::ui::DialogBase {
   std::string last_present_aspect_;
 
   bool was_in_options_ = false;
-  bool options_collapsed_ = false;
   bool restart_needed_ = false;
-  HubTab active_tab_ = HubTab::kVideo;
+  bool menu_hidden_ = false;
+  int64_t menu_hidden_until_ms_ = 0;
+  MenuSection active_section_ = MenuSection::kGame;
+  MenuFocus focus_ = MenuFocus::kSidebar;
+  bool section_changed_ = false;
+  bool close_requested_ = false;
+  int exit_confirm_ = 0;  // 0 none, 1 restart, 2 quit
+  int64_t exit_confirm_deadline_ms_ = 0;
   int selected_row_ = 0;
   int row_count_ = 1;
   uint16_t prev_nav_mask_ = 0;

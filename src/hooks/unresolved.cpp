@@ -268,6 +268,7 @@ void InterpretUnresolvedFunction(PPCContext& ctx, rex::u8* base) {
 
 void Install(rex::kernel::TitleRuntime& title) {
   ResetProcessGameState();
+  SetActiveTitleRuntime(&title);
   REXLOG_INFO("wos: runtime hooks installed for title {:08X} (null guard + PPC fallback interpreter)",
               title.GetTitleID());
   rex::ppc::SetUnresolvedFunctionHandler(&ResolveUnresolved);
