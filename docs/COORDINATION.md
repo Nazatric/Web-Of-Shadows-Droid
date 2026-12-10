@@ -29,7 +29,7 @@ Protocol (keep it short):
 | agent-A (this one) | `PACK-1` | `.XEPACK` / `NCH\0` / LZO block format, stream header, 44-byte resource directory, `wosHash`, inner `APKF`, `amalga.toc`. Output: `docs/RE_PACK_FORMAT.md` + `scripts/pack/{nch.c,xepack.py,apkf.py}` | done (2026-12-09) |
 | agent-A (this one) | `LANG-1` | `.LANG` (type 5) string table: record format, index/length table, `~token` logical action list, SENSE tutorial block. Output: `docs/RE_LANG_STRINGS.md` + `docs/re_lang_english.tsv` | done (2026-12-09) |
 | agent-A (this one) | `INPUT-1` | guest pad→script input path: `xenon_input_device` vt `0x82075BF8`, `get_axis_value 0x8290AAE8` (25-entry table `0x8290AB28`), 76-byte script button records, accessors `0x82660D70`/`0x826721D0`. Output: `docs/RE_CONTROLS.md` §10 | done (2026-12-10) |
-| agent-A (this one) | `UI-2` | the port's own Options menu: `src/touch/overlay.cpp` (`DrawOptionsHub`, 12 `Draw*Section`), `src/touch/overlay.h`, `src/hooks/game_state.{h,cpp}` (title runtime + achievement catalog). Output: `docs/RE_UI_SYSTEM.md` §11 | done (committed `c3833aa`) |
+| agent-A (this one) | `UI-2` | the port's own Options menu: `src/touch/overlay.cpp` (`DrawOptionsHub`, 12 `Draw*Section`), `src/touch/overlay.h`, `src/hooks/game_state.{h,cpp}` (title runtime + achievement catalog). Output: `docs/RE_UI_SYSTEM.md` §11 | done (committed `c3833aa`; CI green `48483867103`) |
 
 ## Finished
 

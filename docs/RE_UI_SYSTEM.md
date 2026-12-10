@@ -562,3 +562,18 @@ sub-page back to 0.
 declare it themselves: `kRequiresRestart` on `gpu.resolution_scale_x/y`, `ui.video_mode_*`,
 `gpu.xenos.swap_post_effect`; `kInitOnly` on `apu.force_stereo`. Writing them live is still safe —
 the registry keeps the value and reports restart-pending.
+
+**Validating on device (needs a real run).** The menu needs no guest write to show, so the checks are
+all observation:
+
+1. Pause menu → `OPTIONS` tab: the port menu must cover the guest page and the log must show no
+   `wos: could not set …` lines while stepping rows. A warning here means a wrong setting key.
+2. D-pad moves the sidebar; `A` enters the pane; left/right steps the focused value; `B` returns to
+   the sidebar and a second `B` hands the screen back (the guest's `PauseRoot+0x34` leaves
+   `kPauseOptionsTabIndex`). LB/RB and LT/RT cycle sections.
+3. Main menu → `OPTIONS` row: the same menu opens, and `CLOSE` writes `UIMainMenu+0x1A8` back to 0
+   without pulsing Back, so the main menu reappears on the same row.
+4. The gameplay gear button opens the same menu; `PLAY → CLOSE OPTIONS MENU` is the touch path out.
+5. `SAVES` must list the real `save_data_*` files (size + mtime) under `REX_PATHS().user_root`.
+   `ACHIEVEMENTS` is legitimately empty until the title has loaded its XDBF; `RELOAD` re-reads it.
+6. `EXIT → QUIT TO ANDROID` needs a second press within 4 s; a single press only arms it.
