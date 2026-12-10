@@ -150,24 +150,31 @@ Fields:
 | `0x82739B40` | `Reset` | flags `+14/15/16 = 0`, timer `= 0`, **state `= 0`** (also the ctor tail) |
 | `0x82739B88` | `BeginSense(bool)` | returns early if `state == 2`. Optional event via entity `vt[228]`, sets `+0x14 = 1`, `+0x04 = +0x08`, `+0x1C = 0`, entity `vt[172](1)`, then **`Curtain_Show(fe, arg)`** (`0x82739C2C`) and `0x82830058()`. |
 | `0x82739C50` | `RequestHide(bool)` | returns if `state == 2`; posts an event, sets `+0x15 = 1` (**does not hide**) |
-| `0x82739CE0` | `EndSense(r4=1, r5=0)` | returns if `+0x14 == 0`; returns if `state == 1 && r5 != 0`; clears `+14/15/16`, timer `= 0`, **`Curtain_Hide`** |
+| `0x82739CE0` | `EndSense(r4=1, r5=0)` | returns if `+0x14 == 0`; returns if `state == 1 && r5 != 0`; clears `+14/15/16`, timer `= 0`, **`Curtain_Hide`** (r4 is unused by the body) |
 | `0x82739D38` | `Start(bool)` | `BeginSense(bool)` then **state `= 1`** |
-| `0x82739D70` | `Stop(bool)` | if `+0x14 == 0 && state != 1`: clear flags, timer `= 0`, `Curtain_Hide`; **state `= 2`** |
-| `0x82739E00` | `StopNow(bool)` | if `+0x14 != 0 && state != 1`: clear flags, timer `= 0`, `Curtain_Hide`; **state `= 0`** |
-| `0x82739E88` | `IsActive()` | `state == 1 \|\| state == 2` |
+| `0x82739D70` | `Stop(bool)` | returns if `+0x14 == 0` **or `state == 1`**; otherwise clears flags/timer, **`Curtain_Hide`**, then **state `= 2`** (bool arg unused) |
+| `0x82739E00` | `StopNow(bool)` | if `+0x14 == 0` **or `state == 1`**: only sets **state `= 0`** (no hide); otherwise clears flags/timer, **`Curtain_Hide`**, state `= 0` (bool arg unused) |
+| `0x82739E88` | `IsActive()` | `state == 1 \|\| state == 2` (`bclr 4,26` is `bnelr`) |
 
 Only `0x82739E88` has a code caller outside the class (`0x82547384`, a HUD/query site).
 
 ### 2.2 SLIM script commands that drive it
 
 These are `slf__*` command implementations (arg block read as `*(*(4)-4)`, a float compared to 0 to
-build the bool):
+build the bool). **The handler↔name mapping below is now proven 1:1** (see §2.3.1):
 
 | address | command (RTTI) | call |
 | --- | --- | --- |
-| `0x827D68D0` | `slf__spiderman_lock_spider_senses_on__num__t` / `..._senses...` | `Start(arg > 0)` |
-| `0x827D6948` | `slf__..._senses_off__num__t` | `Stop(arg > 0)` |
-| `0x827D69C0` | `slf__..._senses_reset__num__t` | `StopNow(arg > 0)` |
+| `0x827D68D0` | `slf__spiderman_lock_spider_senses_on__num__t` | `Start(arg > 0)` |
+| `0x827D6948` | `slf__spiderman_lock_spider_senses_off__num__t` | `Stop(arg > 0)` |
+| `0x827D69C0` | `slf__spiderman_unlock_spider_senses__num__t` | `StopNow(arg > 0)` |
+| `0x82795058` | `slf__spiderman_is_spider_senses_on__t` | returns `1.0f` if flag A (`0x82DBBD55`) is set or `sense+0x14` (showing) != 0, else `0.0f` |
+
+**Critical guard (why script `off` may not work):** `Stop` (`senses_off`) returns immediately when
+`state == 1`, and `StopNow` (`unlock_spider_senses`) only sets `state = 0` without hiding when
+`state == 1`. Only `EndSense(_, 0)` — external ability teardown, update state-2, or the 60 s
+fallback — actually lowers the curtain while `state == 1`. So a mission that calls `senses_on` and
+then waits for `senses_off` can leave the curtain up forever if the controller is still in state 1.
 
 Related strings that exist in the image but are **not** referenced by code (so they are data / event
 names used by script or by hash lookup): `ACTIVATE_SPIDEY_SENSE 0x82037FD0`,
@@ -175,8 +182,8 @@ names used by script or by hash lookup): `ACTIVATE_SPIDEY_SENSE 0x82037FD0`,
 `SPIDEY_SENSE_ENABLE 0x8205EB08`, `start_spidersense 0x8203BAF0`, `exit_spidersense 0x8203BB04`,
 `SpideySenseTransition 0x820916F4` (an FX name), `SM_SpideySense*` (FX/gameplay names).
 `slf__spiderman_unlock_spider_senses__num__t` exists as an RTTI class
-(`.?AVslf__spiderman_unlock_spider_senses__num__t` @ `0x82CC5DF8`) — it is the most likely mechanism
-for setting the flag, but its body is dispatched indirectly and does not reference the name string.
+(`.?AVslf__spiderman_unlock_spider_senses__num__t` @ `0x82CC5DF8`) and resolves to handler
+`0x827D69C0`, which force-clears the curtain (state `= 0`).
 
 ### 2.3 Per-frame update `0x82740E98`
 
@@ -184,12 +191,15 @@ Preamble gates (any failure jumps to the teardown at `0x827410EC`):
 
 ```
 0x82740EB4  entity->vt[296]()            ; nonzero -> teardown
-0x82740ED4  0x82520808(world); 0x823A4D98()   ; zero -> teardown
+0x82740ED4  0x82520808(entity->[+8]); 0x823A4D98()   ; zero -> teardown
 0x82740EF0  entity->vt[388]()            ; nonzero -> teardown
-0x82740F10  0x82896F88(*(0x82051288))    ; zero -> teardown
-0x82740F28  world->vt[304]()             ; zero -> teardown
+0x82740F10  0x82896F88(*(0x82F51288))    ; zero -> teardown
+0x82740F28  entity->[+8]->vt[304]()      ; zero -> teardown
 0x82740F4C  switch (+0x10)
 ```
+(verified 2026-12-09: `lis -32011` = `0x82F50000` + `4744` = `0x82F51288`; the earlier
+`0x82051288` in this doc was a typo. `entity->[+8]` is a *second* object embedded in the
+owner, not the world.)
 
 Teardown (`0x827410EC`): if `state != 1 && +0x14`, clear flags, timer `= 0`, `Curtain_Hide`.
 
@@ -198,7 +208,7 @@ Dispatch (PowerPC: `cmplwi cr6` -> BI 24 = LT, 25 = GT, 26 = EQ):
 | state | address | body |
 | --- | --- | --- |
 | `0` | `0x82740FB8` | **auto timeline** (see below) |
-| `1` | `0x82740F90` | if `+0x14 == 0`: `BeginSense(1)`; then `+0x18 = 200.0`. **No hide logic at all.** |
+| `1` | `0x82740F90` | if `+0x14 != 0`: `BeginSense(1)`; then `+0x18 = 200.0`. **No hide logic at all.** |
 | `2` | `0x82740F64` | if `+0x14 != 0`: `EndSense(1,0)` (which hides); then `+0x18 = 0.0` |
 | `>=3` | `0x82741134` | return |
 
@@ -227,7 +237,107 @@ Constants used above: `0x82061500 = 0.3f`, `0x82001A58 = 1.0f`, `0x82061508 = 20
 `entity->[0x520] + 0x1728` and returns bit 0 / 0 through a small bit-twiddle; siblings
 `0x82660DB8` / `0x82660E00` return floats `+0x24` / `+0x28` of the same object, i.e. it is a
 generic "state block" getter. **Its exact meaning is unresolved** and it is the one gate that can
-freeze the timeline forever (it resets the timer every frame).
+freeze the timeline forever (it resets the timer every frame). Note it only resets `+0x0C`
+(the 0.3 s/1.0 s timeline); the elapsed/60 s fallback at `0x82741098` is **not** reset by it.
+
+### 2.3.1 Instruction-level confirmation (2026-12-09, all observed in `wos2.asm`)
+
+PowerPC branch decoding used below: `bt 24/25/26` = LT/GT/EQ of CR6, `bf 24/25/26` = not-LT/GT/EQ.
+
+**GATE A** (`0x82660D70(entity->[0x520]+0x1728, 0)`) returns a bool only for this call shape:
+
+```
+0x82660D70  if (arg != 0) goto 0x82660DA8           ; arg==0 is the only tested path here
+0x82660D7C  lhz 11, 0x4A(r3)                        ; 16-bit flag word
+0x82660D84  rlwinm 10,11,0,20,27 ; rlwinm 10,10,0,27,20   ; r10 = word & 0x0810
+0x82660D8C  if (10 != 0) return 0
+0x82660D94  rlwinm 11,11,20,31,31                   ; r11 = bit 11 of word
+0x82660D98  if (r11 != 0) return 0
+0x82660DA8  return (bit0 of the word)
+```
+
+so for our call it is exactly `return (word & 0x001) && (word & 0x0810) == 0`, i.e. "**bit 0 set,
+bits 4 and 11 clear**" (the second bit-11 test is redundant once `word & 0x810 == 0`). This is a
+*generic* state-block flag, not a sense-specific one.
+
+**State-0 constants** are big-endian f32 in `.rdata`; re-read from `wos_decoded2.img`:
+
+| address | value |
+| --- | --- |
+| `0x82061500` | `0.3f` |
+| `0x82001A58` | `1.0f` |
+| `0x82061510` | `60.0f` |
+| `0x82001A54` | `2.0f` |
+| `0x82061508` | `200.0f` |
+| `0x820039EC` | `100.0f` |
+| `0x82001A5C` | `0.0f` |
+
+**GATE D polarity (important):** `0x82741044` loads `*(0x82F71C78)` and the address
+`0x8206167C` (`gv_hidden_spidey_sense_unlocked`), calls `0x8296B7A8`, then
+`lbz 9,0(3)` + `cmplwi 9,0` + `bt 26` -> skips `RequestHide`. So
+
+```
+if (vt[1220](owner) != 0 && *gv != 0) RequestHide(sense, 1);
+```
+
+i.e. the auto-hide **requires the variable to be nonzero**. If the mission never creates that global
+(or creates it as 0), the state-0 timeline can only end via the 60 s `EndSense` fallback, and a
+controller left in **state 1 has no timeline at all**.
+
+**Who can put the controller in state 1:** only `Start 0x82739D38` (it calls `BeginSense(sense,bool)`
+then writes `+0x10 = 1`), and `Start` has exactly **one** caller: `0x827D692C`, inside the SLIM
+command handler `0x827D68D0`. That handler:
+
+```
+0x827D68D0  pop 1 float arg;  bool show = (arg > 0.0f)        ; 0x820039D8
+            player = get(*(*(0x82F51288)+288) + 28, 11)       ; 0x822C65F0
+            if (player + 0x3FC != 0) Start(player+0x3FC, show)
+```
+
+Siblings in the same command block (same shape, same player lookup):
+
+| handler | RTTI command | effect |
+| --- | --- | --- |
+| `0x827D68D0` | `slf__spiderman_lock_spider_senses_on__num__t` | `Start(sense, arg > 0)` -> state 1 + `BeginSense` (curtain **shown**) |
+| `0x827D6948` | `slf__spiderman_lock_spider_senses_off__num__t` | `Stop(sense, arg > 0)` -> state 2 (teardown next frame, curtain hidden now) |
+| `0x827D69C0` | `slf__spiderman_unlock_spider_senses__num__t` | `StopNow(sense, arg > 0)` -> state 0 via `0x82739E00` |
+| `0x82795058` | `slf__spiderman_is_spider_senses_on__t` | returns `1.0f` if flag A (`0x82DBBD55`) is set or `sense+0x14` (showing) != 0, else `0.0f` |
+| `0x82794FD8` | `slf__spiderman_is_spider_reflexes_on__t` | returns `1.0f` if the **reflexes** controller (`+0x3D4`) has `+0x24 != 0`, else `0.0f` |
+
+**Handler -> RTTI name table (verified 2026-12-09).** The command table at `0x82067294..` is an array
+of 8-byte records laid out **`{descriptor_ptr, handler_ptr}`** (descriptor first!). Each descriptor's
+`+0x0C` points 8 bytes before a `".?AVslf__…@@"` type name. The sense/reflexes records are:
+
+| descriptor | name | handler |
+| --- | --- | --- |
+| `0x82272B78` | (precedes `set_desired_mode`) | `0x827D6778` |
+| `0x82272BC4` | `slf__spiderman_set_desired_mode__num__vector3d__t` | `0x827D67E0` |
+| `0x82272C10` | `slf__spiderman_get_mode__t` | `0x82794DC0` |
+| `0x82272C5C` | `slf__spiderman_lock_mode__num__t` | `0x827D6850` |
+| `0x82272CA8` | `slf__spiderman_is_mode_locked__t` | `0x82794E38` |
+| `0x82272CF4` | `slf__spiderman_lock_spider_reflexes_on__t` | `0x82794EC0` |
+| `0x82272D40` | `slf__spiderman_lock_spider_reflexes_off__t` | `0x82794F18` |
+| `0x82272D8C` | `slf__spiderman_unlock_spider_reflexes__t` | `0x82794F78` |
+| `0x82272DD8` | `slf__spiderman_is_spider_reflexes_on__t` | `0x82794FD8` |
+| `0x82272E24` | `slf__spiderman_lock_spider_senses_on__num__t` | `0x827D68D0` |
+| `0x82272E70` | `slf__spiderman_lock_spider_senses_off__num__t` | `0x827D6948` |
+| `0x82272EBC` | `slf__spiderman_unlock_spider_senses__num__t` | `0x827D69C0` |
+| `0x82272F08` | `slf__spiderman_is_spider_senses_on__t` | `0x82795058` |
+| `0x82272F54` | `slf__set_spider_reflexes_depletion_rate__num__t` | `0x827D6A38` |
+| `0x82272FA0` | `slf__set_spider_reflexes_recharge_rate__num__t` | `0x827D6A98` |
+
+Every row was cross-checked against the handler body: `lock_mode` stores a bool at player `+0x250`;
+`is_mode_locked` reads it; `get_mode` reads the mode word (`+0x244`); the sense trio calls
+`Start/Stop/StopNow` exactly as named. This resolves the earlier apparent contradiction (the
+`{handler,descriptor}` reading was shifted by one word).
+
+**Consequence for the freeze (facts only):** the shipped game can only raise the Sense curtain from
+script code (there is no native "sense button" call site into `Start`). Once `Start` ran, `state == 1`
+and the Update never times out; only a later script command, player teardown, or the four preamble
+gates can drop the curtain. A port that (a) maps flag B to a loading state that swallows input and
+(b) cannot deliver the script event that follows the L2 hold will therefore sit behind the curtain
+**forever** — exactly the observed `fe_flags=0/1` + flat input. Fixing the port mapping of flag B is
+the correct fix; poking `0x82DBBD56` is not (it desyncs `state`).
 
 ### 2.4 The sibling controller (Spider-Reflexes, `+0x3D4`)
 
@@ -315,7 +425,7 @@ Stop routes, in order of likelihood during gameplay:
 
 1. `SLIM slf__…_senses_off(num)` -> `Stop 0x82739D70` -> state 2 -> next frame state-2 branch ->
    `EndSense` -> `Curtain_Hide`. **No variable involved.**
-2. `SLIM slf__…_senses_reset(num)` -> `StopNow 0x82739E00` -> state 0 (+ hide if it was showing).
+2. `SLIM slf__…_unlock_spider_senses(num)` -> `StopNow 0x82739E00` -> state 0 (+ hide if it was showing).
 3. `EndSense 0x82739CE0` from outside: `0x827615DC`, `0x828A9100`, `0x828BC2E0` (other ability/state
    teardowns), plus `0x82740F7C`, `0x827410C0` in the update.
 4. Update teardown `0x827410EC` (preamble gate fails while `state != 1`).
@@ -383,7 +493,7 @@ That is the cheapest experiment available without a rebuild (see §9.0).
 
 **Hypothesis 1 (most likely): the mission script never reaches `sense_off`.**
 `Start` puts the controller in state 1, whose update has **no hide path at all**; the only ways out
-are the script's `senses_off`/`senses_reset` commands or an external `EndSense`. A script that waits
+are the script's `senses_off`/`unlock_spider_senses` commands or an external `EndSense`. A script that waits
 for player input therefore hangs forever once the port stops delivering input (touch) or if the
 script's condition references something this port breaks. Predicts: curtain stays up indefinitely,
 guest keeps animating underneath, no fault. Fits the log exactly.
@@ -578,7 +688,7 @@ If `0x82741000` never fires and `state == 1`, H1 is proven.
 82740E98  per-frame update              82741044..8274106C  variable gate
 827410EC  update teardown (hide)        82740808..82740D18  reflexes controller
 828D3070/828D3080  frame call sites (+0x3D4 / +0x3FC)
-827D68D0 / 827D6948 / 827D69C0  SLIM senses on / off / reset
+827D68D0 / 827D6948 / 827D69C0  SLIM senses on / off / unlock
 8284A0B0 / 8284A138 / 8284A1C8  player ability engage / disengage / drain
 
 ; curtain

@@ -308,3 +308,119 @@ always wins immediately.
    - `PauseRoot` (`*(0x82DBBF34 + 0x128)`, tab switcher `0x825F2110`) switches tabs via **`LT` (`left_trigger = 255`) and `RT` (`right_trigger = 255`)**, not `LB`/`RB`. `BuildUiPillsLocked` and `ReadAt` (`src/touch/state.cpp`) now emit `left_trigger`/`right_trigger = 255` for `< Tab` and `Tab >`.
    - Removed the right virtual joystick (`rstick`) from `DefaultLayout()` (`v3`) and `LayoutFromJson` migration; replaced with delta-based direct screen camera drag (`cam_active_`, 65 ms decay, instant zero on `PointerUp`).
    - Removed all circular tap ripple rings (`start_ripple_active`, `dp_bg_r`, `halo_r`), raised minimum touch hit radii (`0.044 * min(w, h)` for buttons), and redesigned `TouchOverlay` Options Hub into a native Web of Shadows row-list UI (`#FFFFFF` selection bar, `#000000` text) navigable via Controller, D-Pad, and Touch.
+
+## 10. Guest input internals (verified 2026-12-10 in `wos2.asm`)
+
+This is the *title-side* half of the input path: how the Xbox 360 build turns a raw XInput pad into
+script-visible button state. It matters for the port because the port's `left_trigger`/`right_trigger`/
+`buttons` words are copied straight into these structures, so an incorrect bit mapping silently
+breaks gameplay actions (Sense, web-strike, dodge) rather than failing loudly.
+
+### 10.1 `input_device` class family
+
+| RTTI vtable | COL | class |
+| --- | --- | --- |
+| `0x82075BF8` | `0x8227C170` | `xenon_input_device` |
+| `0x82CDD110` | — | `input_device` COL |
+| `0x82CDD12C` | — | `xenon_input_mgr` COL |
+| `0x82CDD14C` | — | `xenon_input_device` COL |
+
+Virtual slot `+0x44` is `0x8290AAE8` = `get_axis_value(index, pad?, buttons, axes)`. It is a
+`switch` on `index` compiled to a **25-entry** jump table at **`0x8290AB28`** (byte offsets from the
+table base). Note: an earlier revision of `RE_UI_SYSTEM.md` cited `0x82D0AB18`; that address is
+`FF00FF00` padding and was a typo — the real table is `0x8290AB28`.
+
+### 10.2 Index map (authoritative)
+
+| idx | meaning | source |
+| --- | --- | --- |
+| 0 | D-pad X | `buttons & 0x004 -> -1`, `buttons & 0x008 -> +1` |
+| 1 | D-pad Y | `buttons & 0x001 -> -1`, `buttons & 0x002 -> +1` |
+| 2 | left stick X | `axes[+0x00]` high half, overridden by D-pad X |
+| 3 | left stick Y | `axes[+0x02]` low half, **negated**, overridden by D-pad Y |
+| 4 | `axes[+0x00]` | clamped |
+| 5 | `axes[+0x02]` | negated, clamped |
+| 6 | left thumbbutton (L3) | `buttons & 0x040` |
+| 7 | `axes[+0x04]` | clamped |
+| 8 | `axes[+0x06]` | negated, clamped |
+| 9 | right thumbbutton (R3) | `buttons & 0x080` |
+| 10, 11, 14, 17 | always `0.0` | — |
+| 12 | A | `buttons & 0x1000` |
+| 13 | B | `buttons & 0x2000` |
+| 15 | X | `buttons & 0x4000` |
+| 16 | Y | `buttons & 0x8000` |
+| 18 | byte at `pad+2` × C | (trigger-ish, scaled) |
+| 19 | byte at `pad+3` × C | — |
+| 20 | RB | `buttons & 0x200` |
+| 21 | LB | `buttons & 0x100` |
+| 22 | START | `buttons & 0x010` |
+| 23 | BACK | `buttons & 0x020` |
+| 24 | `*(this + 0x40) != 0` | internal flag |
+
+The bit assignments are exactly the XInput layout the port already uses:
+
+```
+0x0001 up   0x0002 down  0x0004 left  0x0008 right
+0x0010 start 0x0020 back 0x0040 L3    0x0080 R3
+0x0100 LB   0x0200 RB    0x1000 A    0x2000 B    0x4000 X   0x8000 Y
+```
+
+So any port-side remap (touch button -> guest `buttons` word) is provable: set the bit the guest reads.
+
+### 10.3 Analog normalization `0x8290AA58`
+
+```
+if (|raw| < 7000)              return 0.0f;
+return sign(raw) * (|raw| - 7000) / 25767;   // then clamp to +/-1 at 0x8290AD58
+```
+
+Constants live at `0x82075BD4` (`1/25767`), `0x82075BD8` / `0x82075BDC` (`-7000` / `+7000`).
+Practical range: `7000..32767` maps to `0..1`, i.e. a ~21 % hardware deadzone. The port's
+`touch.deadzone` therefore stacks on top of this; keep it small when emulating a stick.
+
+### 10.4 Script-visible button records (76 bytes)
+
+Scripts never see raw pad bits. Each entity has a button-id byte at `entity+0x0C`, indexing an array
+of **76-byte records**:
+
+* array base = `*(*(0x82F512A8) + 288) + 28` (global `0x822C65F0` getter), stored in
+  `script_controller+1308`;
+* sub-struct at `record+0x10`;
+* status word `u16` at `record+0x10+0x4A`;
+* `record+0x08` = enabled byte;
+* `record+0x18` = f32 value, `+0x20`, `+0x24`, `+0x28`, `+0x3C` = threshold (deadzone).
+
+Semantics of the status word (verified in the three accessor bodies):
+
+* **bit 0** = pressed;
+* **`word & 0x810`** = *suppressed* (bits 4 and 11). Scripts/abilities set these to block input
+  (e.g. during a cutscene, a grab, or the Sense tutorial's forced sequence).
+
+### 10.5 Accessors
+
+SLF registration table at `0x82066174` is an array of 8-byte `{COL_ptr, thunk_ptr}` pairs:
+
+| command COL | thunk | target | returns |
+| --- | --- | --- | --- |
+| `0x82268F4C` | `0x827C1FE0` | `0x826721D0` | analog value (`+0x18`), 0 when suppressed, deadzone-remapped through `+0x3C` |
+| `0x82268F98` | `0x827C2080` | `0x82660D70` | pressed bool |
+| `0x82268FE4` | `0x827C2130` | `0x82660DB8` | held time (`+0x24`) |
+| `0x82269030` | `0x827C21D0` | inline bit test | was-triggered bool |
+| `0x8226907C` | `0x827C22A0` | reads `0x82DBBD54` | (pair) |
+
+`0x82660D70` is the **generic** button-pressed predicate used by *all* script button queries —
+it is not Sense-specific:
+
+```
+if (arg != 0)             goto raw;
+word = *(u16*)(this + 0x4A);
+if (word & 0x810)         return 0;
+return word & 1;
+```
+
+`sibling 0x82660DB8` (`+0x24`) and `0x82660E00` (`+0x28`) reuse exactly this predicate.
+
+**Port consequence:** if a gameplay action works when tapped but not when held (or vice versa), check
+whether the port is writing the *suppression* bits (`0x810`) of the record it emulates, not the pad
+bits. The guest sets them itself during scripted sequences; the port must not "help" by clearing
+them.

@@ -295,6 +295,42 @@ calls are compiled to hashes/indices. So:
   That value is **not** present in the SENSE mission `.PCSX` we extracted, i.e. this script does not
   name that global itself (consistent with it being set by a different mission / a `.PCGV` container).
 
+### 9.1 The record table (256 entries, verified 2026-12-10)
+
+Immediately after the magic/version/section fields, at **`+0x9A8`**, there is a fixed array of
+**256 records with a 44-byte stride**:
+
+```
++0x00 u32 hashA      ; unresolved (does not match wosHash of any name in image, packs, or payload)
++0x04 u32 hashB      ; == wosHash(name)  <-- confirmed for puppet-state records
++0x08 u32 0
++0x0C u32 0
++0x10 u32 size
++0x14 u32 flags
++0x18 u16 a
++0x1A u16 b          ; observed 0x0009 (script?) or 0x000D (animation?)
++0x1C .. +0x2B       ; zero, 12 bytes
+```
+
+Confirmed `hashB` values (`wosHash(name)`):
+
+| record | name | `hashB` |
+| --- | --- | --- |
+| 7 | `puppet_stop` | `0xF8EAB823` |
+| 10 | `puppet_dead_stop` | `0xAC271750` |
+| 11 | `puppet_success_stop` | `0xE94E013B` |
+| 12 | `puppet_failure_stop` | `0x88CE528A` |
+| 15 | `puppet_threat_stop` | `0xF78A798A` |
+| 16 | `puppet_external_stop` | `0x324BE5A5` |
+
+These are the animation "puppet" stop states the mission graph transitions between; the record table is
+how a name-less payload still references them. `hashA` is still unknown; because it appears in *no*
+string table, treat it as a structural id (possibly an owner/parent hash or a schema id) rather than a
+name hash.
+
+Note on magic scanning: a naive scan for `0x15BADBAD` also hits ASCII payload text, so magic-only
+record detection is unreliable — always validate with the surrounding stride/`hashB` invariants.
+
 ## 10. How to reproduce
 
 ```bash

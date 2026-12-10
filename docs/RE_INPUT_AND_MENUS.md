@@ -13,7 +13,7 @@ are flat-image addresses (base `0x82000000`); the decoded guest image used here 
 2. The Sense freeze is a **front-end curtain**: the script command
    `slf__spiderman_lock_spider_senses_on` → `SenseController::Start` → `BeginSense` →
    `Curtain_Show` sets `0x82DBBD56 = 1` and blacks the screen. It comes back down through one of five
-   teardown paths (script `senses_off`/`senses_reset`, an external `EndSense`, the update teardown, or
+   teardown paths (script `senses_off`/`unlock_spider_senses`, an external `EndSense`, the update teardown, or
    the state-0 auto timeline whose hide request is gated on `gv_hidden_spidey_sense_unlocked`).
    `Curtain_Show` has **one** caller and `0x82DBBD56` **one** setter, so flag B is the Sense curtain,
    *not* a loading flag — the port's `kLoading` mapping for it is wrong, and it is what discards the
