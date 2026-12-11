@@ -31,7 +31,9 @@ void SetActiveTitleRuntime(rex::kernel::TitleRuntime* title) noexcept;
 /** Latest cached UI mode derived from guest memory. */
 GameUiMode CurrentGameUiMode() noexcept;
 
-/** True when PauseRoot is open on tab 2 (ui_shell_options) via Pause or Main Menu. */
+/** True when the guest pause menu is showing its OPTIONS tab. This is only a signal for the
+ * overlay: opening the port menu also needs the player to move onto that tab (or press Y), so
+ * pressing Start always shows the game's own pause menu. */
 bool IsInOptionsMenu() noexcept;
 
 /** Latest cached guest snapshot (used for UIMainMenu hit-testing and menu navigation). */

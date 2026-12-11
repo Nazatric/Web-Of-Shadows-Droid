@@ -509,13 +509,43 @@ the menu is wired so the next unit does not re-derive it.
 `src/touch/overlay.h` (`MenuSection`, `MenuFocus`, menu state), `src/touch/state.cpp`
 (`ReadUiNavPad`, `SetOptionsNavActive`, `SetUiBlockerRect`, `PulseButton`).
 
-**Two ways in, one menu.**
+**Two ways in, one menu — and Start belongs to the game.**
 
 | Entry | Test | Where it comes from |
 | --- | --- | --- |
-| In game: the pause menu's Options tab | `wos::hooks::IsInOptionsMenu()` | `PauseRoot+0x34 == kPauseOptionsTabIndex`, read from `*(0x82F51298)+0x128` (see §5) |
+| In game: move onto the pause menu's OPTIONS tab | `snapshot.pause_visible_byte` + `pause_active_tab == kPauseOptionsTabIndex`, **edge only** | `PauseRoot+0x10..0x14` tabs, `+0x30` shown, `+0x34` tab index (see §5) |
+| In game: Y while the pause menu is up | one-frame rising edge on `kY` | the pause menu has no Y action, so it is a free button there |
 | Main menu: the OPTIONS row | `wos::hooks::IsMainMenuOptionsOpen()` | `UIMainMenu::confirm 0x8263C208` was hooked; sub-page stored at `UIMainMenu+0x1A8` |
 | Gameplay: the gear button | `quick_options_open_` | the overlay's own touch button, top utility row |
+
+The port menu has an **explicit open flag** (`TouchOverlay::options_open_`). Before UI-3 the menu
+opened whenever `PauseRoot+0x34 == 2`, which meant pressing Start never showed the game's own pause
+menu — the port menu replaced it. Now Start always reaches the guest: the flag is only raised when
+the player *moves onto* the OPTIONS tab (the tab changes to 2 while the pause menu was already up),
+when they press Y there, or from the main menu row / gear button. The flag drops as soon as the pause
+menu and main menu are both closed, so closing the game's pause menu closes ours too.
+
+**The look is the shipped UI.** `src/wos/ui_assets.{h,cpp}` decodes the game's own textures and bitmap
+font out of `game/packs/GAME.XEPACK` (`wos/asset_pack`, see `docs/RE_PACK_FORMAT.md` §13) and
+registers them as ImGui user textures. Nothing is drawn with the Android system font any more:
+`TouchOverlay`'s helpers (`MenuText`, `MenuNote`, `MenuParagraph`) draw every string per-glyph from
+the `i_positec` atlas, with `ImGui`'s text path kept only as a fallback for an unreadable pack.
+
+| Element | Source |
+| --- | --- |
+| Banner | `ui_hud_pattern_hive` tiled over `spiderbg`, then darkened towards the edges |
+| Wordmark (left) / character art (right) | `ui_shell_legal_title_en` / `ui_shell_loading_murals` |
+| Banner rule | solid `ui_shell_red` (191,32,0) plus a 1 px white hairline |
+| Sidebar | `ui_shell_panel_black_opa` with a dark vertical gradient, 1 px frame |
+| Selected row / sidebar item | `ui_shell_white_opa` lifted to white, red accent bar, black ink |
+| Selector boxes | `ui_shell_panel_black_opa` + hairline border, `<` `>` arrows in the font |
+| Achievement rows | framed slot with the `G` badge, title + description, right-aligned `NN G` |
+| Legend bar | real 360 glyphs cropped from `ui_buttons_flat_1..4` (d-pad, A, B, LB), switching to words when the last input was a tap/drag |
+
+Text sizes are derived from the overlay font size (`MenuBase()`), so the menu keeps its proportions at
+any resolution. The FPS/resolution readout is gone from the menu: `DrawFpsHud` is not called while it
+is up.
+
 
 The menu is a full-screen modal: the sidebar lists PLAY, GAME, SAVES, ACHIEVEMENTS, CHEATS, DISPLAY,
 GRAPHICS, AUDIO, CONTROLS, TWEAKS, MODS, EXIT (`MenuSection`, `kCount = 12`), the right pane carries
@@ -551,12 +581,16 @@ with no separate code path.
 Every section that writes a setting also carries `SAVE SETTINGS TO CONFIG`; closing the menu calls
 `SaveAllSettingsToConfig()` unconditionally.
 
-**Handing the screen back in game.** The guest's own pause Options page is still underneath. Closing
-the port menu with B or CLOSE therefore (a) releases `SetOptionsNavActive(false, false)`, (b) pulses
-Back (`kB`, 140 ms) so the guest leaves its Options tab, and (c) hides the overlay for at most 1.6 s.
-If the pulse is swallowed and `IsInOptionsMenu()` is still true after that, the overlay reopens rather
-than leaving a dead screen. The main-menu case needs no pulse: `CloseMainMenuOptions()` writes the
-sub-page back to 0.
+**Handing the screen back in game.** The guest's own pause menu never went away: our menu is drawn on
+top of it, so closing it is just `options_open_ = false`. No Back pulse is generated, because one
+would also step the guest's pause menu back a page (and, from the root page, close it entirely).
+`swallow_until_release_` keeps `SetOptionsNavActive(true, true)` in force until the B/Back press that
+closed the menu is released, so the guest never sees that press either. The main-menu case calls
+`CloseMainMenuOptions()`, which writes the sub-page back to 0.
+
+The overlay is *not* hidden behind a timer any more: there is no `menu_hidden_` state to fall out of
+sync with the guest. `IsInOptionsMenu()` (the pause tab test) is now only an input signal, so it can
+stay true for as long as the guest page does without dragging the port menu back on screen.
 
 **Values that need a relaunch** are flagged in code (`restart_needed_`) and the underlying settings
 declare it themselves: `kRequiresRestart` on `gpu.resolution_scale_x/y`, `ui.video_mode_*`,

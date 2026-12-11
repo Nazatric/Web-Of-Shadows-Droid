@@ -26,6 +26,7 @@ inline constexpr std::string_view kOverlayName = "touch";
 class TouchOverlay final : public rex::ui::DialogBase {
  public:
   static std::unique_ptr<rex::ui::IDialog> Create(rex::ui::IUISystem& ui);
+  ~TouchOverlay() override;
 
   bool Draw(ImGuiIO& io) override;
   bool NeedsContinuousPaint() const override;
@@ -64,6 +65,12 @@ class TouchOverlay final : public rex::ui::DialogBase {
   void DrawContextUi(ImGuiIO& io, const DrawList& list);
   void DrawOptionsHub(ImGuiIO& io, bool in_options_menu);
   void CloseOptionsMenu();
+  /** True while B / Escape / the pad's right face button is held. */
+  bool BackHeld() const;
+  /** One-frame rising edge on Y, the pause menu's port-menu entry. */
+  bool PadOptionsEntryPressed();
+  /** Hands navigation back to the guest, holding it off until the closing press is released. */
+  void ReleaseGuestNav();
   void DrawSectionBody(MenuSection section, int& row_cursor, int nav_delta_x, bool nav_confirm,
                        bool is_focused);
   void DrawPlaySection(int& row_cursor, int nav_delta_x, bool nav_confirm, bool is_focused);
@@ -105,8 +112,13 @@ class TouchOverlay final : public rex::ui::DialogBase {
 
   bool was_in_options_ = false;
   bool restart_needed_ = false;
-  bool menu_hidden_ = false;
-  int64_t menu_hidden_until_ms_ = 0;
+  // Our menu's own open flag: the pause menu, the main menu row and the gear all set it, and Back
+  // clears it. Nothing about the guest's pause tab opens the menu on its own.
+  bool options_open_ = false;
+  bool pause_visible_prev_ = false;
+  int32_t last_pause_tab_ = -1;
+  bool prev_entry_down_ = false;      // Y, the pause menu entry, for its rising edge
+  bool swallow_until_release_ = false;  // the press that closed the menu must not reach the guest
   MenuSection active_section_ = MenuSection::kGame;
   MenuFocus focus_ = MenuFocus::kSidebar;
   bool section_changed_ = false;
@@ -118,6 +130,7 @@ class TouchOverlay final : public rex::ui::DialogBase {
   uint16_t prev_nav_mask_ = 0;
   int64_t next_nav_repeat_ms_ = 0;
   uint16_t held_nav_mask_ = 0;
+  int64_t last_pointer_ms_ = 0;  // last frame the mouse/touch moved, for the legend bar
 
   std::string selected_;  // control under the editor's size slider
   std::string dragging_;  // control being moved

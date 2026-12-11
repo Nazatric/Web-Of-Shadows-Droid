@@ -381,3 +381,88 @@ work is still ours.
    generated ALS name (hash of a derived name).
 6. `.SLIM` (82) / `.SLIMLIST` (83) exist as a resource type; no SENSE-pack resource uses them. Decide
    whether the "SLIM" scripts are `.PCSX` (type 9) and the `.SLIM` type is the dev/source variant.
+
+---
+
+## 13. The UI pack: `game/packs/GAME.XEPACK` → TEX and FONT
+
+This is what the port's own options menu draws with (`src/wos/asset_pack.{h,cpp}`, the ImGui half in
+`src/wos/ui_assets.{h,cpp}`). It is the same container as every other pack — NCH blocks over one
+amalga stream — but the payload is the game's UI.
+
+```
+GAME.XEPACK   34,931,764 B (the NCH APKF record)   -> 36,868,096 B of amalga stream
+  the type-25 record (0x1D8000, size 34,931,764) is the APKF archive: 2,203 files
+```
+
+Locating the archive: scan the stream from `0x40` in steps of 4 for a 28-byte resource record whose
+`typeId` (offset +4) is 25 and whose `dataOffset +dataSize` stays inside the stream, then check the
+`APKF` magic at that offset. The largest such record is the UI pack. (`GAME.XEPACK` also carries the
+usual small resources; the APKF is the only one that matters here.)
+
+### 13.1 TEX — 132-byte header + Xenos tiled DXT
+
+Every `TEX` file has two components: `c0` (132 B header) and `c1` (pixels). The header is
+big-endian and ends in a **fetch constant** the GPU would consume:
+
+| offset | field |
+| --- | --- |
+| `+0x30` | `d0`: bit 31 = tiled, bits 22..30 = pitch (in 8-pixel blocks) |
+| `+0x34` | `d1`: bits 0..5 = format (`0x12` DXT1, `0x14` DXT5), bits 6..7 = endian swap |
+| `+0x38` | `d2`: bits 0..12 = width-1, bits 13..25 = height-1 |
+| `+0x40` | `d4`: bits 6..9 = mip count |
+| `+0x44` | `d5`: bits 9..10 = dimension, bit 11 = packed mips |
+
+Addressing (validated: the C++ and the Python reference produce identical RGBA for every UI texture):
+
+```
+pitch_blocks = max(pitch * 8, 32)
+outer = (((y >> 5) * (pitch_blocks >> 5) + (x >> 5)) << 6)
+inner = (((y >> 1) & 7) << 3) | (x & 7)
+bank  = (y >> 4) & 1
+pipe  = ((x >> 3) & 3) ^ (((y >> 3) & 1) << 1)
+offset = (outer | inner) * block_bytes + ((y & 1) << 4) + (pipe << 6) + (bank << 11)
+```
+
+with `block_bytes` 8 (DXT1) or 16 (DXT5). 16-bit words are byte-swapped before decoding (the
+`endian` field is 1 on this title). Small payloads are allocation-padded (8/16/32 KB), so a missing
+tail block must decode as transparent rather than fail.
+
+The menu uses only these, all of which the pack really contains:
+
+| name | size | what it is |
+| --- | --- | --- |
+| `ui_shell_legal_title_en` | 512×128 | the SPIDER-MAN / WEB OF SHADOWS wordmark (black-keyed, additive in game) |
+| `ui_shell_loading_murals` | 512×128 | the Spider-Man character art used on loading/pause banners |
+| `ui_hud_pattern_hive` | 64×64 | the chain-mail/honeycomb banner fill (tileable) |
+| `spiderbg` | 128×128 | the radial web backdrop (black-keyed) |
+| `ui_shell_panel_black_opa` | 32×32 | (57,57,57) at 46% — panel backing |
+| `ui_shell_white_opa` | 32×32 | white at 67% — list selection |
+| `ui_shell_red` / `ui_shell_white` | 32×32 | solid (191,32,0) / solid white accent fills |
+| `ui_shell_divider` | 32×32 | red + blue vertical bars |
+| `ui_buttons_flat_1..4` | 256×256 | the 360 button glyph sheets: XY/AB, LS/RS+d-pad+arrows, LT/RT, LB/RB |
+| `i_positec` | 512×512 | the bitmap UI font atlas (DXT5) |
+
+### 13.2 FONT — metrics + atlas rects
+
+One component, 9,920 B:
+
+```
+count = (size - 0x40) / 44
+glyph record (28 B, little-endian floats): x, y, w, h, page?, y_offset, advance
+then count × 16 B: four floats per glyph (uv rect / bearing, not needed by the port)
+```
+
+`glyphs[i]` is `U+0020 + i` (224 glyphs, `0x20`..`0xFF`). `y_offset` is the ink's top inside the text
+row; the baseline is `y_offset + h`'s histogram mode = **42**, the row height declared at `+0x24` is
+**49**. Drawing: `scale = size / (baseline - top)` with `top = 0`, ink at
+`(pen, y + y_offset * scale)`, pen advanced by `advance * scale`.
+
+Other FONTs in the pack (`i_ministry_buttons`, four more) follow the same layout.
+
+### 13.3 What the pack does *not* have
+
+There are no achievement thumbnails (`achiev*`, `trophy`, `badge` — nothing) and no per-achievement
+art: the only images are the publisher logos (`ui_shell_legal_logo_*`) and `i_credits_sm2_logo`. The
+menu therefore frames a `G` badge for the achievement artwork slot instead of inventing art.
+

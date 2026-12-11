@@ -142,6 +142,8 @@ add_library(
   src/wos/port.cpp
   src/wos/paths.cpp
   src/wos/video_settings.cpp
+  src/wos/asset_pack.cpp
+  src/wos/ui_assets.cpp
   src/startup_selftest.cpp
   src/touch/sprites.cpp
   src/touch/kenney_sprites.cpp

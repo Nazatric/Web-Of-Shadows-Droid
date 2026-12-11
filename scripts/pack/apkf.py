@@ -90,8 +90,16 @@ def main(argv):
     if len(argv) < 2:
         sys.exit(__doc__)
     path = argv[1]
-    off = int(argv[2], 0) if len(argv) > 2 and not argv[2].startswith("--") else 0
-    sz = int(argv[3], 0) if len(argv) > 3 and not argv[3].startswith("--") else None
+
+    def _num(value):
+        try:
+            return int(value, 0)
+        except (TypeError, ValueError):
+            return None
+
+    off = _num(argv[2]) if len(argv) > 2 else None
+    sz = _num(argv[3]) if len(argv) > 3 else None
+    off = 0 if off is None else off
     data = open(path, "rb").read()
     data = data[off:off + sz] if sz else data[off:]
     a = APKF(data)
@@ -104,6 +112,7 @@ def main(argv):
                                   f["hdr"]["type"].to_bytes(4, "big")[::-1].decode("latin1", "replace"))
                 if len(f["segs"]) > 1:
                     base += ".c%d" % i
+                base = base.replace("\x00", "").replace("/", "_").replace("\\", "_")
                 open(os.path.join(outdir, base + ".bin"), "wb").write(data[s:e])
             print(f["name"], f["sizes"])
     else:
