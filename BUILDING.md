@@ -180,12 +180,9 @@ distribution); a keystore alone is not used, because Gradle would fail in `:app:
 reading the key. Without the game secrets the jobs build the port code only and say so in the
 summary.
 
-`android/app/build.gradle` already accepts both spellings, but the workflow's `env:` block still
-passes only `secrets.ANDROID_*`. `docs/ci-release-signing.patch` is that one-step update; apply it
-with the GitHub web editor, or with a token that has the `workflow` scope
-(`gh auth refresh -s workflow && git apply docs/ci-release-signing.patch`). Until then, name the
-secrets `ANDROID_KEYSTORE_PASSWORD` / `ANDROID_KEY_ALIAS` / `ANDROID_KEY_PASSWORD` so the existing
-workflow finds them.
+The workflow and `android/app/build.gradle` accept both spellings, so either set works:
+`KEYSTORE_PASSWORD` / `KEY_ALIAS` / `KEY_PASSWORD` or the older
+`ANDROID_KEYSTORE_PASSWORD` / `ANDROID_KEY_ALIAS` / `ANDROID_KEY_PASSWORD`.
 
 ### Providing the executable to CI (owner only)
 

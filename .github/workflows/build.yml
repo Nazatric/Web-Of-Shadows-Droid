@@ -164,13 +164,16 @@ jobs:
         shell: bash
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD || secrets.KEYSTORE_PASSWORD }}
         run: |
-          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+          # The keystore and its password together are what a release build needs; either alone
+          # would only fail inside :app:packageRelease, so both are checked here.
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ]; then
             printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/wos-release.keystore"
             echo "file=$RUNNER_TEMP/wos-release.keystore" >> "$GITHUB_OUTPUT"
             echo "A release key was provided; the APK is signed for distribution."
           else
-            echo "No ANDROID_KEYSTORE_BASE64 secret; the APK is signed with the debug key."
+            echo "No ANDROID_KEYSTORE_BASE64 + KEYSTORE_PASSWORD secret; the APK is signed with the debug key."
           fi
 
       - name: Build the APK
@@ -178,9 +181,9 @@ jobs:
         shell: bash
         env:
           WOS_KEYSTORE_FILE: ${{ steps.signing.outputs.file }}
-          WOS_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          WOS_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          WOS_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          WOS_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD || secrets.KEYSTORE_PASSWORD }}
+          WOS_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS || secrets.KEY_ALIAS || 'release' }}
+          WOS_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD || secrets.KEY_PASSWORD || secrets.KEYSTORE_PASSWORD }}
         run: |
           version="${GITHUB_REF_NAME#v}"
           case "$GITHUB_REF" in
