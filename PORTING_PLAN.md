@@ -77,7 +77,7 @@ PORT_PROGRESS.md; this file is the plan of record. Task IDs are stable.
 | Task | Output |
 |---|---|
 | WOS-CI-01 | `.github/workflows/build.yml`: tests, Android, Windows, checksums, release on `v*`; push/PR/tag/dispatch triggers; build summary |
-| WOS-CI-02 | Optional signing from secrets `ANDROID_KEYSTORE_BASE64`/`ANDROID_KEYSTORE_PASSWORD`/`ANDROID_KEY_ALIAS`/`ANDROID_KEY_PASSWORD` (falls back to the debug key) — see PORT_PROGRESS.md for the exact wiring |
+| WOS-CI-02 | Optional signing from `ANDROID_KEYSTORE_BASE64` + `KEYSTORE_PASSWORD`/`KEY_ALIAS`/`KEY_PASSWORD` or the `ANDROID_`-prefixed names (falls back to the debug key) — see PORT_PROGRESS.md for the exact wiring |
 | WOS-CI-03 | Optional title build from the owner's encrypted game archive (`WOS_GAME_RELEASE`, `WOS_GAME_ASSET`, `WOS_GAME_KEY`) via `scripts/fetch-game.sh` |
 | WOS-CI-04 | `scripts/ci/annotate.sh`: a failed step's error lines (and its log's tail) as annotations, the only part of a job this sandbox can read |
 | WOS-CI-05 | A job that builds and runs the host `rexglue` tool on every push (`scripts/ci/build-host-tool.sh`), so codegen's toolchain is verified before a title build needs it |
