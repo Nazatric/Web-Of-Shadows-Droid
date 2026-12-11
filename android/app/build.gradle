@@ -8,9 +8,14 @@ def versionNameValue = System.getenv('WOS_VERSION_NAME') ?: '0.1.0'
 def versionCodeValue = (System.getenv('WOS_VERSION_CODE') ?: '1').toInteger()
 
 // The signing key, from the environment (CI secrets). Without it the release build is signed with
-// the debug key, which installs for testing but is not a distribution build.
+// the debug key, which installs for testing but is not a distribution build. The key also needs its
+// alias and password: a keystore file alone would only make Gradle fail in :app:packageRelease.
 def keystoreFile = System.getenv('WOS_KEYSTORE_FILE')
-def hasKeystore = keystoreFile != null && !keystoreFile.isEmpty() && file(keystoreFile).exists()
+def keystorePassword = System.getenv('WOS_KEYSTORE_PASSWORD')
+def keyAliasValue = System.getenv('WOS_KEY_ALIAS') ?: 'release'
+def keyPasswordValue = System.getenv('WOS_KEY_PASSWORD') ?: keystorePassword
+def hasKeystore = keystoreFile != null && !keystoreFile.isEmpty() && file(keystoreFile).exists() &&
+        keystorePassword != null && !keystorePassword.isEmpty()
 
 // A title build needs generated/wos from a codegen run on the player's default.xex, and a cross
 // build needs a host rexglue tool for the codegen step. Without both the native build is skipped
@@ -50,9 +55,9 @@ android {
         if (hasKeystore) {
             release {
                 storeFile file(keystoreFile)
-                storePassword System.getenv('WOS_KEYSTORE_PASSWORD')
-                keyAlias System.getenv('WOS_KEY_ALIAS')
-                keyPassword System.getenv('WOS_KEY_PASSWORD')
+                storePassword keystorePassword
+                keyAlias keyAliasValue
+                keyPassword keyPasswordValue
             }
         }
     }

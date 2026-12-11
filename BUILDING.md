@@ -93,7 +93,9 @@ Without `WOS_HOST_TOOL` or `generated/wos/wos_init.h`, `android/app/build.gradle
 native build with `WOS_BUILD_TITLE=OFF`, which compiles the port sources for arm64 but produces
 no `libmain.so`; there is then nothing to run. Signing: the release build uses the debug key
 unless `WOS_KEYSTORE_FILE`, `WOS_KEYSTORE_PASSWORD`, `WOS_KEY_ALIAS` and `WOS_KEY_PASSWORD` are
-set (CI maps `ANDROID_KEYSTORE_BASE64` to the file; see below). When the CI has the game, it also
+set (CI maps `ANDROID_KEYSTORE_BASE64` to the file and accepts `KEYSTORE_PASSWORD`/`KEY_ALIAS`/
+`KEY_PASSWORD`; the alias defaults to `release` and the key password to the keystore password).
+When the CI has the game, it also
 writes the SHA-256 of the `default.xex` it recompiled into `android/app/src/main/assets/wos-expected-xex.sha256`
 (git-ignored; a hash, never the executable), which the launcher compares the player's disc against.
 
@@ -166,16 +168,24 @@ Artifacts: `Spiderman-Web-Of-Shadows-Android-ARM64`, `Spiderman-Web-Of-Shadows-W
 | Secret | Purpose |
 |---|---|
 | `ANDROID_KEYSTORE_BASE64` | PKCS12/JKS keystore, base64 (`base64 -w0 wos.keystore`) |
-| `ANDROID_KEYSTORE_PASSWORD` | keystore password |
-| `ANDROID_KEY_ALIAS` | key alias |
-| `ANDROID_KEY_PASSWORD` | key password |
+| `KEYSTORE_PASSWORD` (or `ANDROID_KEYSTORE_PASSWORD`) | keystore password — a release build needs this one |
+| `KEY_ALIAS` (or `ANDROID_KEY_ALIAS`) | key alias; defaults to `release` |
+| `KEY_PASSWORD` (or `ANDROID_KEY_PASSWORD`) | key password; defaults to the keystore password |
 | `WOS_GAME_RELEASE` | tag of the release that holds the encrypted game archive (e.g. `game-v1`) |
 | `WOS_GAME_ASSET` | the archive's file name (e.g. `wos-game.tar.enc`) |
 | `WOS_GAME_KEY` | the passphrase the archive was encrypted with |
 
-Without the keystore secrets the APK is signed with the debug key (installable, not for
-distribution). Without the game secrets the jobs build the port code only and say so in the
+Without the keystore **and** its password the APK is signed with the debug key (installable, not for
+distribution); a keystore alone is not used, because Gradle would fail in `:app:packageRelease`
+reading the key. Without the game secrets the jobs build the port code only and say so in the
 summary.
+
+`android/app/build.gradle` already accepts both spellings, but the workflow's `env:` block still
+passes only `secrets.ANDROID_*`. `docs/ci-release-signing.patch` is that one-step update; apply it
+with the GitHub web editor, or with a token that has the `workflow` scope
+(`gh auth refresh -s workflow && git apply docs/ci-release-signing.patch`). Until then, name the
+secrets `ANDROID_KEYSTORE_PASSWORD` / `ANDROID_KEY_ALIAS` / `ANDROID_KEY_PASSWORD` so the existing
+workflow finds them.
 
 ### Providing the executable to CI (owner only)
 
