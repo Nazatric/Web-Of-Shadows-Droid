@@ -1948,6 +1948,8 @@ void TouchOverlay::DrawOptionsHub(ImGuiIO& io, bool in_options_menu) {
 
   // The shipped textures and bitmap font are decoded once, on the first frame the menu is up: one
   // 35 MB decompression behind the loading screen, then a cached ~3 MB atlas on later launches.
+  // `title.game_root` is the folder the player picked (the host sets it on Android); the config
+  // folder is only a desktop fallback, and the skin refuses a folder without the pack.
   if (!ui::Global().ready()) {
     const std::filesystem::path app_root = REX_PATHS().config_file.Get().parent_path();
     std::string cache_dir;
@@ -1957,11 +1959,10 @@ void TouchOverlay::DrawOptionsHub(ImGuiIO& io, bool in_options_menu) {
     } else if (!app_root.empty()) {
       cache_dir = (app_root / "cache").string();
     }
-    bool loaded = !app_root.empty() && ui::Global().Ensure(app_root.string(), cache_dir);
-    if (!loaded) {
-      const std::string configured = ReadSettingText("title.game_root");
-      if (!configured.empty()) {
-        (void)ui::Global().Ensure(configured, cache_dir);
+    const std::string configured = ReadSettingText("title.game_root");
+    if (configured.empty() || !ui::Global().Ensure(configured, cache_dir)) {
+      if (!app_root.empty()) {
+        (void)ui::Global().Ensure(app_root.string(), cache_dir);
       }
     }
   }

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <filesystem>
 
 #include <imgui_internal.h>  // ImTextureData, ImGui::RegisterUserTexture (ImGui 1.92's texture API)
 #include <rex/logging/log_category.h>
@@ -61,6 +62,15 @@ bool Skin::Ensure(const std::string& game_root, const std::string& cache_dir) {
     return true;
   }
   if (failed_ || game_root.empty() || !ImGui::GetCurrentContext()) {
+    return false;
+  }
+  // A folder without the pack is not a failure, it is the wrong folder: the caller may be trying
+  // the config folder before the game folder the player picked. Only an unreadable pack is final,
+  // so a second Ensure with the real root still works.
+  std::error_code ec;
+  const std::filesystem::path pack_path =
+      std::filesystem::path(game_root) / "game" / "packs" / "GAME.XEPACK";
+  if (!std::filesystem::exists(pack_path, ec)) {
     return false;
   }
   std::string error;
