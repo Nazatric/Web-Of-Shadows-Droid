@@ -127,7 +127,7 @@ index c1bd5ba..6469958 100644
    SharedMemory::GlobalWatchHandle scaled_resolve_global_watch_handle_ = nullptr;
  
 diff --git a/src/gpu/xenos/shared_memory.cpp b/src/gpu/xenos/shared_memory.cpp
-index ef3cff1..5ca72d0 100644
+index ef3cff1..845cdeb 100644
 --- a/src/gpu/xenos/shared_memory.cpp
 +++ b/src/gpu/xenos/shared_memory.cpp
 @@ -10,6 +10,7 @@
@@ -167,7 +167,7 @@ index ef3cff1..5ca72d0 100644
 +        mask &= (UINT64_C(1) << ((page_last & 63) + 1)) - 1;
 +      }
 +      const u64 bits =
-+          std::atomic_ref<const u64>(system_page_flags_valid_[b]).load(std::memory_order_acquire);
++          std::atomic_ref<u64>(system_page_flags_valid_[b]).load(std::memory_order_acquire);
 +      if ((bits & mask) != mask) {
 +        all_valid = false;
 +        break;
