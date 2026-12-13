@@ -379,6 +379,31 @@ REX_MIDASM_HOOK(WoSPauseOptionsAppendRow, (PPCContext& ctx)) {
 }
 REX_MIDASM_AT(WoSPauseOptionsAppendRow, 0x825F9AB8, before, ctx);
 
+// IGO3DScrapbook_Options::ShouldHighlightSlot (0x825CB7B8) compares the unadjusted selected row
+// `*(this+384)` directly against scene highlight slot `0..8` (`cmpw cr6, r10, r5` at 0x825CB81C).
+// Because `UIMenuList` (`*(this+352)`) only has 9 visible slots (0..8), selecting row 9 (PORT
+// OPTIONS) scrolls `top_index` (`*(list+176)`) to 1, placing row 9 into visual slot 8 (9 - 1).
+// Subtract `top_index` here so the selected row highlights at its actual visual slot `0..8`.
+REX_MIDASM_HOOK(WoSPauseOptionsHighlightRowAdjust, (PPCContext& ctx)) {
+  if (!wos::hooks::PauseMenuHasOptionsItem()) {
+    return;
+  }
+  rex::kernel::ThreadState* thread = rex::kernel::ThreadState::Get();
+  if (!thread || !thread->GetAddressSpace()) {
+    return;
+  }
+  const rex::kernel::MemoryView view(*thread->GetAddressSpace());
+  const auto list_ptr = view.TryLoad<rex::u32>(ctx.r3.u32 + 352u);
+  if (!list_ptr || *list_ptr == 0u) {
+    return;
+  }
+  const auto top_index = view.TryLoad<rex::i32>(*list_ptr + 176u);
+  if (top_index && *top_index > 0) {
+    ctx.r10.s64 = static_cast<int64_t>(ctx.r10.s32 - *top_index);
+  }
+}
+REX_MIDASM_AT(WoSPauseOptionsHighlightRowAdjust, 0x825CB81C, before, ctx);
+
 // IGO3DScrapbook_Options::SwitchSubPanel (0x825F9D50) dispatches rows 0..7 via jump table and 8 via Storage Device.
 // When row 9 (PORT OPTIONS) is confirmed, open our native port Options overlay and return cleanly without
 // launching a guest subpanel, keeping the Pause Menu intact underneath.

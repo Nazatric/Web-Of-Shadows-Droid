@@ -40,6 +40,92 @@ bool ScreenBlended(std::string_view name) {
   return name == kTitleWordmark || name == kWebBackdrop;
 }
 
+float CubicCatmullRomWeight(float x) {
+  x = std::abs(x);
+  if (x <= 1.0f) {
+    return (1.5f * x - 2.5f) * x * x + 1.0f;
+  }
+  if (x < 2.0f) {
+    return ((-0.5f * x + 2.5f) * x - 4.0f) * x + 2.0f;
+  }
+  return 0.0f;
+}
+
+// Upsamples small 720p banner art (512x128) cleanly with Catmull-Rom bicubic filtering plus a
+// gentle edge-aware unsharp pass so edges stay crisp on 1440p+ mobile panels.
+void SupersampleBanner2x(std::vector<uint8_t>& rgba, int& w, int& h) {
+  if (w <= 0 || h <= 0 || rgba.size() < static_cast<size_t>(w) * h * 4) {
+    return;
+  }
+  const int nw = w * 2;
+  const int nh = h * 2;
+  std::vector<uint8_t> up(static_cast<size_t>(nw) * nh * 4, 0);
+  auto sample = [&](int sx, int sy, int c) -> float {
+    sx = std::clamp(sx, 0, w - 1);
+    sy = std::clamp(sy, 0, h - 1);
+    return static_cast<float>(rgba[(static_cast<size_t>(sy) * w + sx) * 4 + c]);
+  };
+  for (int y = 0; y < nh; ++y) {
+    const float fy = (static_cast<float>(y) + 0.5f) * 0.5f - 0.5f;
+    const int iy = static_cast<int>(std::floor(fy));
+    const float wy[4] = {
+        CubicCatmullRomWeight(fy - (iy - 1)),
+        CubicCatmullRomWeight(fy - iy),
+        CubicCatmullRomWeight(fy - (iy + 1)),
+        CubicCatmullRomWeight(fy - (iy + 2)),
+    };
+    for (int x = 0; x < nw; ++x) {
+      const float fx = (static_cast<float>(x) + 0.5f) * 0.5f - 0.5f;
+      const int ix = static_cast<int>(std::floor(fx));
+      const float wx[4] = {
+          CubicCatmullRomWeight(fx - (ix - 1)),
+          CubicCatmullRomWeight(fx - ix),
+          CubicCatmullRomWeight(fx - (ix + 1)),
+          CubicCatmullRomWeight(fx - (ix + 2)),
+      };
+      float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+      for (int ky = 0; ky < 4; ++ky) {
+        const float wky = wy[ky];
+        for (int kx = 0; kx < 4; ++kx) {
+          const float weight = wky * wx[kx];
+          const float a = sample(ix + kx - 1, iy + ky - 1, 3);
+          for (int c = 0; c < 3; ++c) {
+            acc[c] += sample(ix + kx - 1, iy + ky - 1, c) * (a / 255.0f) * weight;
+          }
+          acc[3] += a * weight;
+        }
+      }
+      const float alpha = std::clamp(acc[3], 0.0f, 255.0f);
+      const size_t dst = (static_cast<size_t>(y) * nw + x) * 4;
+      if (alpha > 1.0f) {
+        const float inv_a = 255.0f / alpha;
+        for (int c = 0; c < 3; ++c) {
+          up[dst + c] = static_cast<uint8_t>(std::clamp(std::lround(acc[c] * inv_a), 0L, 255L));
+        }
+      }
+      up[dst + 3] = static_cast<uint8_t>(std::clamp(std::lround(alpha), 0L, 255L));
+    }
+  }
+  std::vector<uint8_t> sharp = up;
+  for (int y = 1; y + 1 < nh; ++y) {
+    for (int x = 1; x + 1 < nw; ++x) {
+      const size_t idx = (static_cast<size_t>(y) * nw + x) * 4;
+      for (int c = 0; c < 4; ++c) {
+        const float center = static_cast<float>(up[idx + c]);
+        const float blur = 0.25f * (static_cast<float>(up[idx - 4 + c]) +
+                                    static_cast<float>(up[idx + 4 + c]) +
+                                    static_cast<float>(up[idx - static_cast<size_t>(nw) * 4 + c]) +
+                                    static_cast<float>(up[idx + static_cast<size_t>(nw) * 4 + c]));
+        const float val = center + (c == 3 ? 0.25f : 0.35f) * (center - blur);
+        sharp[idx + c] = static_cast<uint8_t>(std::clamp(std::lround(val), 0L, 255L));
+      }
+    }
+  }
+  rgba = std::move(sharp);
+  w = nw;
+  h = nh;
+}
+
 }  // namespace
 
 Skin::~Skin() { Release(); }
@@ -88,11 +174,16 @@ bool Skin::Ensure(const std::string& game_root, const std::string& cache_dir) {
       continue;
     }
     std::vector<uint8_t> pixels = source.rgba;
+    int tex_w = source.width;
+    int tex_h = source.height;
     if (ScreenBlended(entry.first)) {
       ScreenToAlpha(pixels);
     }
+    if (entry.first == kTitleWordmark || entry.first == kTitleArt) {
+      SupersampleBanner2x(pixels, tex_w, tex_h);
+    }
     ImTextureData* texture = IM_NEW(ImTextureData);
-    texture->Create(ImTextureFormat_RGBA32, source.width, source.height);
+    texture->Create(ImTextureFormat_RGBA32, tex_w, tex_h);
     std::memcpy(texture->GetPixels(), pixels.data(), pixels.size());
     texture->UseColors = true;
     texture->SetStatus(ImTextureStatus_WantCreate);
@@ -101,8 +192,8 @@ bool Skin::Ensure(const std::string& game_root, const std::string& cache_dir) {
 
     SkinTexture& slot = registered_[entry.first];
     slot.ref = texture->GetTexRef();
-    slot.width = source.width;
-    slot.height = source.height;
+    slot.width = tex_w;
+    slot.height = tex_h;
   }
   if (!atlas_->missing.empty()) {
     std::string names;

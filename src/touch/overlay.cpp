@@ -574,6 +574,9 @@ bool TouchOverlay::Draw(ImGuiIO& io) {
     section_changed_ = true;
     exit_confirm_ = 0;
     restart_needed_ = false;
+    g_rows_swipe = {};
+    g_sidebar_swipe = {};
+    g_pending_save_deadline_ms = 0;
   }
   was_in_options_ = in_options;
 
@@ -860,6 +863,131 @@ bool g_pending_row_scroll = false;
 // Set when a row was clicked, so the pane takes the focus off the section list on a touch tap.
 bool g_row_clicked = false;
 
+// Natural finger-drag + inertia scrolling state with ~14 dp vertical-vs-horizontal touch-slop
+// gating so vertical swipes scroll cleanly without nudging sliders or triggering row taps.
+struct SwipeScrollState {
+  bool active = false;
+  bool dragging_v = false;
+  bool dragging_h = false;
+  bool just_released_drag = false;
+  float start_x = 0.0f;
+  float start_y = 0.0f;
+  float last_x = 0.0f;
+  float last_y = 0.0f;
+  float horiz_accum = 0.0f;
+  float velocity_y = 0.0f;
+  int64_t last_ms = 0;
+};
+
+SwipeScrollState g_rows_swipe;
+SwipeScrollState g_sidebar_swipe;
+SwipeScrollState* g_active_swipe = nullptr;
+int g_active_horiz_steps = 0;
+bool g_setting_changed_this_frame = false;
+int64_t g_pending_save_deadline_ms = 0;
+
+void BeginChildSwipe(SwipeScrollState& state, const ImGuiIO& io, int64_t now_ms,
+                     float scrollbar_margin) {
+  state.just_released_drag = false;
+  g_active_swipe = &state;
+  g_active_horiz_steps = 0;
+
+  constexpr float kTouchSlop = 12.0f;     // ~14 dp at 3.25x Android logical scale
+  constexpr float kHorizStepPx = 22.0f;   // logical px per horizontal scrub step
+
+  const ImVec2 win_pos = ImGui::GetWindowPos();
+  const ImVec2 win_size = ImGui::GetWindowSize();
+  const float hit_w = std::max(0.0f, win_size.x - scrollbar_margin);
+  const bool in_pane = io.MousePos.x >= win_pos.x && io.MousePos.x < win_pos.x + hit_w &&
+                       io.MousePos.y >= win_pos.y && io.MousePos.y < win_pos.y + win_size.y;
+
+  if (ImGui::IsMouseClicked(ImGuiMouseButton_Left) && in_pane) {
+    state.active = true;
+    state.dragging_v = false;
+    state.dragging_h = false;
+    state.start_x = io.MousePos.x;
+    state.start_y = io.MousePos.y;
+    state.last_x = io.MousePos.x;
+    state.last_y = io.MousePos.y;
+    state.horiz_accum = 0.0f;
+    state.velocity_y = 0.0f;
+    state.last_ms = now_ms;
+  }
+
+  if (state.active) {
+    if (ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+      const float dx_total = io.MousePos.x - state.start_x;
+      const float dy_total = io.MousePos.y - state.start_y;
+      if (!state.dragging_v && !state.dragging_h) {
+        const float abs_x = std::fabs(dx_total);
+        const float abs_y = std::fabs(dy_total);
+        if (abs_y > kTouchSlop && abs_y >= abs_x * 1.15f) {
+          state.dragging_v = true;
+          state.last_y = io.MousePos.y;
+          state.last_ms = now_ms;
+        } else if (abs_x > kTouchSlop && abs_x > abs_y * 1.15f) {
+          state.dragging_h = true;
+          state.last_x = io.MousePos.x;
+          state.horiz_accum = 0.0f;
+        }
+      }
+      if (state.dragging_v) {
+        const float dy = io.MousePos.y - state.last_y;
+        const float max_scroll = ImGui::GetScrollMaxY();
+        if (max_scroll > 0.0f) {
+          ImGui::SetScrollY(std::clamp(ImGui::GetScrollY() - dy, 0.0f, max_scroll));
+        }
+        const float dt_ms = static_cast<float>(std::clamp<int64_t>(now_ms - state.last_ms, 4, 80));
+        const float inst_v = (-dy * 1000.0f) / dt_ms;
+        state.velocity_y = state.velocity_y * 0.4f + inst_v * 0.6f;
+        state.last_y = io.MousePos.y;
+        state.last_ms = now_ms;
+      } else if (state.dragging_h) {
+        state.horiz_accum += io.MousePos.x - state.last_x;
+        state.last_x = io.MousePos.x;
+        while (state.horiz_accum >= kHorizStepPx) {
+          ++g_active_horiz_steps;
+          state.horiz_accum -= kHorizStepPx;
+        }
+        while (state.horiz_accum <= -kHorizStepPx) {
+          --g_active_horiz_steps;
+          state.horiz_accum += kHorizStepPx;
+        }
+      }
+    } else {
+      state.just_released_drag = state.dragging_v || state.dragging_h;
+      if (!state.dragging_v || std::fabs(state.velocity_y) < 40.0f) {
+        state.velocity_y = 0.0f;
+      }
+      state.active = false;
+      state.dragging_v = false;
+      state.dragging_h = false;
+      state.horiz_accum = 0.0f;
+    }
+  }
+}
+
+void EndChildSwipe(SwipeScrollState& state, const ImGuiIO& io) {
+  if (!state.active && std::fabs(state.velocity_y) > 12.0f) {
+    const float max_scroll = ImGui::GetScrollMaxY();
+    if (max_scroll > 0.0f) {
+      const float dt = std::clamp(io.DeltaTime, 0.001f, 0.05f);
+      const float cur = ImGui::GetScrollY();
+      const float next = std::clamp(cur + state.velocity_y * dt, 0.0f, max_scroll);
+      ImGui::SetScrollY(next);
+      if (next <= 0.0f || next >= max_scroll) {
+        state.velocity_y = 0.0f;
+      } else {
+        state.velocity_y *= std::exp(-7.5f * dt);
+      }
+    } else {
+      state.velocity_y = 0.0f;
+    }
+  }
+  g_active_swipe = nullptr;
+  g_active_horiz_steps = 0;
+}
+
 int DrawNativeRow(const char* id, const char* label, const char* value_text, int& row_cursor,
                   int& selected_row, int nav_delta_x, bool nav_confirm, bool is_focused,
                   bool scroll_here, bool is_action = false) {
@@ -871,9 +999,22 @@ int DrawNativeRow(const char* id, const char* label, const char* value_text, int
   const ImVec2 p0 = ImGui::GetCursorScreenPos();
   const ImVec2 p1(p0.x + avail_w, p0.y + row_h);
 
-  const bool clicked = ImGui::InvisibleButton(id, ImVec2(avail_w, row_h));
-  const bool hovered = ImGui::IsItemHovered();
+  const bool swipe_blocking =
+      g_active_swipe != nullptr &&
+      (g_active_swipe->dragging_v || g_active_swipe->dragging_h ||
+       g_active_swipe->just_released_drag);
+  const bool raw_clicked = ImGui::InvisibleButton(id, ImVec2(avail_w, row_h));
+  const bool clicked = raw_clicked && !swipe_blocking;
+  const bool hovered = ImGui::IsItemHovered() && !swipe_blocking;
   if (clicked) {
+    selected_row = idx;
+    g_row_clicked = true;
+  }
+
+  const bool horiz_scrub_here =
+      !is_action && g_active_swipe != nullptr && g_active_swipe->dragging_h &&
+      g_active_swipe->start_y >= p0.y && g_active_swipe->start_y < p1.y;
+  if (horiz_scrub_here) {
     selected_row = idx;
     g_row_clicked = true;
   }
@@ -884,7 +1025,10 @@ int DrawNativeRow(const char* id, const char* label, const char* value_text, int
   }
 
   int step = 0;
-  if (clicked) {
+  if (horiz_scrub_here && g_active_horiz_steps != 0) {
+    step = g_active_horiz_steps;
+    g_active_horiz_steps = 0;
+  } else if (clicked) {
     if (is_action) {
       step = 1;
     } else {
@@ -899,6 +1043,9 @@ int DrawNativeRow(const char* id, const char* label, const char* value_text, int
     } else if (nav_confirm) {
       step = 1;
     }
+  }
+  if (step != 0 && !is_action) {
+    g_setting_changed_this_frame = true;
   }
 
   const ui::Skin& skin = MenuSkin();
@@ -1452,7 +1599,7 @@ void TouchOverlay::DrawDisplaySection(int& row_cursor, int nav_delta_x, bool nav
         break;
       }
     }
-    const int step = DrawNativeRow("##d_res", "INTERNAL RESOLUTION", kScaleLabels[idx], row_cursor,
+    const int step = DrawNativeRow("##d_res", "INTERNAL RESOLUTION *", kScaleLabels[idx], row_cursor,
                                    selected_row_, nav_delta_x, nav_confirm, is_focused, false);
     if (step != 0) {
       idx = WrapIndex(idx, step, 3);
@@ -1466,8 +1613,9 @@ void TouchOverlay::DrawDisplaySection(int& row_cursor, int nav_delta_x, bool nav
                         "%.0f HZ", 10.0, 24.0, 240.0, row_cursor, selected_row_, nav_delta_x,
                         nav_confirm, is_focused);
 
+  MenuNoteF("ASPECT RATIO, FPS COUNTER & REFRESH RATE APPLY IMMEDIATELY.");
   if (restart_needed_) {
-    MenuWarn("* Save the configuration and relaunch to apply the resolution change.");
+    MenuWarn("* INTERNAL RESOLUTION CHANGES APPLY AFTER RELAUNCH (1X CLAMPED ON NON-SPARSE GPUS).");
   }
 }
 
@@ -1485,6 +1633,10 @@ void TouchOverlay::DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool na
   if (DrawChoiceSettingRow("##v_preset", "PERFORMANCE PRESET", "wos.perf_preset", kPresetValues,
                            kPresetLabels, 3, row_cursor, selected_row_, nav_delta_x, nav_confirm,
                            is_focused) != 0) {
+    const std::string prev_scale = ReadSettingText("gpu.resolution_scale_x", "1");
+    const std::string prev_msaa = ReadSettingText("gpu.xenos.native_2x_msaa", "false");
+    const std::string prev_unorm =
+        ReadSettingText("gpu.xenos.gamma_render_target_as_unorm16", "false");
     const std::string preset = Video().perf_preset.Get();
     if (preset == "performance") {
       (void)WriteSettingText("gpu.resolution_scale_x", "1");
@@ -1520,20 +1672,24 @@ void TouchOverlay::DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool na
       (void)WriteSettingText("gpu.xenos.occlusion_query_enable", "true");
       (void)WriteSettingText("gpu.xenos.async_shader_compilation", "true");
     }
-    restart_needed_ = true;
+    if (ReadSettingText("gpu.resolution_scale_x", "1") != prev_scale ||
+        ReadSettingText("gpu.xenos.native_2x_msaa", "false") != prev_msaa ||
+        ReadSettingText("gpu.xenos.gamma_render_target_as_unorm16", "false") != prev_unorm) {
+      restart_needed_ = true;
+    }
   }
 
   DrawNativeSection("ANTI-ALIASING & FILTERING");
-  DrawToggleSettingRow("##v_msaa", "NATIVE 2X MSAA", "gpu.xenos.native_2x_msaa", true, row_cursor,
-                       selected_row_, nav_delta_x, nav_confirm, is_focused);
+  if (DrawToggleSettingRow("##v_msaa", "NATIVE 2X MSAA *", "gpu.xenos.native_2x_msaa", true,
+                           row_cursor, selected_row_, nav_delta_x, nav_confirm, is_focused) != 0) {
+    restart_needed_ = true;
+  }
 
   static constexpr const char* kFxaaValues[] = {"none", "fxaa", "fxaa_extreme"};
   static constexpr const char* kFxaaLabels[] = {"OFF", "FXAA", "FXAA+"};
-  if (DrawChoiceSettingRow("##v_fxaa", "POST-PROCESS AA", "gpu.xenos.swap_post_effect", kFxaaValues,
-                           kFxaaLabels, 3, row_cursor, selected_row_, nav_delta_x, nav_confirm,
-                           is_focused) != 0) {
-    restart_needed_ = true;
-  }
+  (void)DrawChoiceSettingRow("##v_fxaa", "POST-PROCESS AA", "gpu.xenos.swap_post_effect",
+                             kFxaaValues, kFxaaLabels, 3, row_cursor, selected_row_, nav_delta_x,
+                             nav_confirm, is_focused);
 
   static constexpr const char* kAnisoValues[] = {"-1", "0", "2", "3", "4", "5"};
   static constexpr const char* kAnisoLabels[] = {"AUTO", "OFF", "2X", "4X", "8X", "16X"};
@@ -1541,18 +1697,17 @@ void TouchOverlay::DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool na
                              kAnisoValues, kAnisoLabels, 6, row_cursor, selected_row_, nav_delta_x,
                              nav_confirm, is_focused);
 
-  DrawToggleSettingRow("##v_unorm16", "16-BIT GAMMA TARGET",
-                       "gpu.xenos.gamma_render_target_as_unorm16", true, row_cursor, selected_row_,
-                       nav_delta_x, nav_confirm, is_focused);
+  if (DrawToggleSettingRow("##v_unorm16", "16-BIT GAMMA TARGET *",
+                           "gpu.xenos.gamma_render_target_as_unorm16", true, row_cursor,
+                           selected_row_, nav_delta_x, nav_confirm, is_focused) != 0) {
+    restart_needed_ = true;
+  }
 
   DrawNativeSection("FRAME PACING");
   DrawToggleSettingRow("##v_vsync", "VSYNC", "gpu.vsync", false, row_cursor, selected_row_,
                        nav_delta_x, nav_confirm, is_focused);
-  if (DrawToggleSettingRow("##v_mailbox", "MAILBOX PRESENT", "gpu.vulkan.allow_present_mode_mailbox",
-                           false, row_cursor, selected_row_, nav_delta_x, nav_confirm,
-                           is_focused) != 0) {
-    restart_needed_ = true;
-  }
+  DrawToggleSettingRow("##v_mailbox", "MAILBOX PRESENT", "gpu.vulkan.allow_present_mode_mailbox",
+                       false, row_cursor, selected_row_, nav_delta_x, nav_confirm, is_focused);
   static constexpr const char* kFpsLimitValues[] = {"0", "30", "45", "60", "90", "120"};
   static constexpr const char* kFpsLimitLabels[] = {"MAX", "30 FPS", "45 FPS",
                                                     "60 FPS", "90 FPS", "120 FPS"};
@@ -1571,8 +1726,9 @@ void TouchOverlay::DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool na
   DrawToggleSettingRow("##v_dither", "SWAPCHAIN DITHERING", "gpu.xenos.present_dither", false,
                        row_cursor, selected_row_, nav_delta_x, nav_confirm, is_focused);
 
+  MenuNoteF("POST-AA, ANISO, VSYNC, MAILBOX, FPS LIMIT & PIPELINE FLAGS APPLY LIVE.");
   if (restart_needed_) {
-    MenuWarn("* Save the configuration and relaunch to apply the marked changes.");
+    MenuWarn("* MSAA / 16-BIT GAMMA / RESOLUTION CHANGES APPLY AFTER RELAUNCH.");
   }
 }
 
@@ -1879,23 +2035,18 @@ void TouchOverlay::DrawOptionsHub(ImGuiIO& io, bool in_options_menu) {
       g_menu_pixel_ratio =
           std::clamp(static_cast<float>(win.width_px) / io.DisplaySize.x, 1.0f, 8.0f);
       ui::Global().SetPixelRatio(g_menu_pixel_ratio);
+      static bool s_logged_ui_scale = false;
+      if (!s_logged_ui_scale && g_menu_pixel_ratio > 1.05f) {
+        s_logged_ui_scale = true;
+        REXLOG_INFO(
+            "wos: options UI physical={}x{} logical={}x{} fb_scale=({:.2f},{:.2f}) font_px={:.1f}",
+            win.width_px, win.height_px, static_cast<int>(io.DisplaySize.x),
+            static_cast<int>(io.DisplaySize.y), io.DisplayFramebufferScale.x,
+            io.DisplayFramebufferScale.y, MenuBase() * g_menu_pixel_ratio);
+      }
     }
   }
   const float accent_w = MenuPx(4.0f);
-  // The pack's art is authored at 720p-ish sizes (512x128 wordmark, 64x64 hive tile). Drawing any of
-  // it larger than its own pixel count would only interpolate it, so every placement is clamped to
-  // one device pixel per texel while keeping its aspect ratio.
-  auto native_fit = [](const ui::SkinTexture& texture, float want_w,
-                       float want_h) -> ImVec2 {
-    if (!texture.valid() || want_w <= 0.0f || want_h <= 0.0f) {
-      return ImVec2(want_w, want_h);
-    }
-    const float ratio = std::max(1.0f, MenuPixelRatio());
-    const float nat_w = static_cast<float>(texture.width) / ratio;
-    const float nat_h = static_cast<float>(texture.height) / ratio;
-    const float scale = std::min({1.0f, nat_w / want_w, nat_h / want_h});
-    return ImVec2(want_w * scale, want_h * scale);
-  };
 
   const float w = io.DisplaySize.x;
   const float h = io.DisplaySize.y;
@@ -1989,16 +2140,13 @@ void TouchOverlay::DrawOptionsHub(ImGuiIO& io, bool in_options_menu) {
                                IM_COL32(2, 3, 5, 150), IM_COL32(2, 3, 5, 40),
                                IM_COL32(2, 3, 5, 40));
 
-    const float logo_h = std::min({header_h * 0.66f, w * 0.11f});
+    const float logo_h = std::min({header_h * 0.72f, w * 0.11f});
     const ui::SkinTexture& wordmark = skin.Texture(ui::kTitleWordmark);
     if (wordmark.valid()) {
-      // Never magnify the 512x128 wordmark: at one device pixel per texel it is as sharp as the
-      // shipped art gets, and blowing it up only adds interpolation.
       const float logo_w = logo_h * static_cast<float>(wordmark.width) /
                            static_cast<float>(wordmark.height);
-      const ImVec2 logo = native_fit(wordmark, logo_w, logo_h);
-      skin.Image(dl, ui::kTitleWordmark, ImVec2(margin + 4.0f, (header_h - logo.y) * 0.5f),
-                 ImVec2(margin + 4.0f + logo.x, (header_h + logo.y) * 0.5f),
+      skin.Image(dl, ui::kTitleWordmark, ImVec2(margin + 4.0f, (header_h - logo_h) * 0.5f),
+                 ImVec2(margin + 4.0f + logo_w, (header_h + logo_h) * 0.5f),
                  IM_COL32(255, 255, 255, 255));
     } else {
       MenuText(dl, ImVec2(margin + 6.0f, (header_h - MenuLineHeight(header_h * 0.34f)) * 0.5f),
@@ -2009,8 +2157,7 @@ void TouchOverlay::DrawOptionsHub(ImGuiIO& io, bool in_options_menu) {
     if (art.valid()) {
       const float art_h = header_h * 1.02f;
       const float art_w = art_h * static_cast<float>(art.width) / static_cast<float>(art.height);
-      const ImVec2 mural = native_fit(art, art_w, art_h);
-      skin.Image(dl, ui::kTitleArt, ImVec2(w - margin - mural.x, header_h - mural.y),
+      skin.Image(dl, ui::kTitleArt, ImVec2(w - margin - art_w, header_h - art_h),
                  ImVec2(w - margin, header_h), IM_COL32(255, 255, 255, 240));
     }
 
@@ -2036,19 +2183,23 @@ void TouchOverlay::DrawOptionsHub(ImGuiIO& io, bool in_options_menu) {
                       ImVec2(side_w - 16.0f, body_bottom - body_top - 14.0f), false,
                       ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoNav);
     {
+      BeginChildSwipe(g_sidebar_swipe, io, now_ms, 0.0f);
+      const bool sidebar_swipe_blocking =
+          g_sidebar_swipe.dragging_v || g_sidebar_swipe.dragging_h ||
+          g_sidebar_swipe.just_released_drag;
       ImDrawList& sdl = *ImGui::GetWindowDrawList();
       for (int i = 0; i < section_count; ++i) {
         const bool active = static_cast<int>(active_section_) == i;
         const ImVec2 p0 = ImGui::GetCursorScreenPos();
         const float row_w = ImGui::GetContentRegionAvail().x;
-        ImGui::InvisibleButton(kMenuSectionIds[i], ImVec2(std::max(40.0f, row_w), item_h));
-        if (ImGui::IsItemClicked()) {
+        if (ImGui::InvisibleButton(kMenuSectionIds[i], ImVec2(std::max(40.0f, row_w), item_h)) &&
+            !sidebar_swipe_blocking) {
           active_section_ = static_cast<MenuSection>(i);
           selected_row_ = 0;
           section_changed_ = true;
           focus_ = MenuFocus::kPane;
         }
-        const bool hovered = ImGui::IsItemHovered();
+        const bool hovered = ImGui::IsItemHovered() && !sidebar_swipe_blocking;
         if (active && focus_ == MenuFocus::kSidebar && g_pending_row_scroll) {
           ImGui::SetScrollHereY(0.5f);
         }
@@ -2069,6 +2220,7 @@ void TouchOverlay::DrawOptionsHub(ImGuiIO& io, bool in_options_menu) {
         MenuText(sdl, ImVec2(p0.x + 15.0f, p0.y + (item_h - 2.0f - item_line) * 0.5f),
                  kMenuSectionNames[i], item_size, label_col);
       }
+      EndChildSwipe(g_sidebar_swipe, io);
     }
     ImGui::EndChild();
     PopMenuScrollbarStyle();
@@ -2095,8 +2247,11 @@ void TouchOverlay::DrawOptionsHub(ImGuiIO& io, bool in_options_menu) {
                       ImGuiWindowFlags_NoNav);
     if (section_changed_) {
       ImGui::SetScrollY(0.0f);
+      g_rows_swipe = {};
       section_changed_ = false;
     }
+    g_setting_changed_this_frame = false;
+    BeginChildSwipe(g_rows_swipe, io, now_ms, 14.0f);
     int row_cursor = 0;
     const bool pane_focused = focus_ == MenuFocus::kPane;
     DrawSectionBody(active_section_, row_cursor, pane_focused ? nav.delta_x : 0,
@@ -2108,6 +2263,13 @@ void TouchOverlay::DrawOptionsHub(ImGuiIO& io, bool in_options_menu) {
       focus_ = MenuFocus::kPane;
     }
     g_pending_row_scroll = false;
+    EndChildSwipe(g_rows_swipe, io);
+    if (g_setting_changed_this_frame) {
+      g_pending_save_deadline_ms = now_ms + 350;
+    } else if (g_pending_save_deadline_ms != 0 && now_ms >= g_pending_save_deadline_ms) {
+      g_pending_save_deadline_ms = 0;
+      SaveAllSettingsToConfig();
+    }
     ImGui::EndChild();
     PopMenuScrollbarStyle();
     ImGui::PopStyleVar();
