@@ -27,6 +27,9 @@ class Port final {
   Port();
   ~Port();
 
+  /** True when the player configured Native Plume Vulkan instead of emulated Xenos. */
+  bool UseNativeRenderer() const noexcept;
+
   /** App::OnConfigure: register the touch settings and set the port's title-layer defaults. */
   [[nodiscard]] rex::Result<void> Configure(rex::SettingsRegistry& settings);
   /** App::GetActions: the host path actions, see paths.h. */

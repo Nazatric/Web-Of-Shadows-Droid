@@ -25,6 +25,7 @@ option(WOS_BUILD_TITLE
 option(WOS_TOUCH_ON_DESKTOP "Offer the touch controls on desktop builds too" OFF)
 option(WOS_BUILD_TESTS "Build the touch model tests (tests/, standard library only)" OFF)
 option(WOS_TOUCH_TESTS_ONLY "WOS_BUILD_TESTS without the SDK: the touch model is standard C++" OFF)
+option(WOS_ENABLE_NATIVE_RENDERER "Build the native Plume Vulkan renderer" ${ANDROID})
 
 # ---------------------------------------------------------------------------
 # The arm64 fiber context switch of SDK patch 0007, run on a Linux arm64 host (the same kernel
@@ -128,6 +129,7 @@ add_library(
   src/hooks/game_state_model.cpp
   src/hooks/hash_table.cpp
   src/hooks/menu_options_hooks.cpp
+  src/hooks/native_renderer_hooks.cpp
   src/hooks/ppc_interpreter.cpp
   src/hooks/unresolved.cpp
   src/touch/json.cpp
@@ -203,6 +205,138 @@ if (REXSDK_DIR)
 endif ()
 
 # ---------------------------------------------------------------------------
+# Native Plume Vulkan renderer (Android primary path, runtime toggleable to Xenos fallback)
+# ---------------------------------------------------------------------------
+if (WOS_ENABLE_NATIVE_RENDERER)
+  find_program(WOS_DXC NAMES dxc dxc-linux
+               HINTS "$ENV{WOS_DXC}" "$ENV{WOS_DXC_DIR}" "/usr/local/bin"
+               REQUIRED)
+  get_filename_component(wos_dxc_dir "${WOS_DXC}" DIRECTORY)
+  set(wos_dxc_lib_env "${wos_dxc_dir}/../lib:${wos_dxc_dir}/../../lib/x64:$ENV{LD_LIBRARY_PATH}")
+
+  set(wos_eot_gen "${CMAKE_CURRENT_BINARY_DIR}/wos_eot_gen")
+  set(wos_eot_src "${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/native/eot/src")
+  set(wos_eot_hlsl "${wos_eot_src}/gpu/shaders/hlsl")
+  file(MAKE_DIRECTORY "${wos_eot_gen}/shaders")
+  file(GLOB wos_eot_hlsli "${wos_eot_hlsl}/*.hlsli")
+  set(wos_eot_shader_headers)
+  foreach (shader
+           copy_vs:vs_6_0 imgui_vs:vs_6_0 blit_ps:ps_6_0 copy_depth_ps:ps_6_0
+           copy_depth_f24_ps:ps_6_0 imgui_ps:ps_6_0 taa_ps:ps_6_0
+           velocity_resolve_2x_ps:ps_6_0 velocity_resolve_4x_ps:ps_6_0 velocity_resolve_8x_ps:ps_6_0
+           resolve_msaa_color_2x_ps:ps_6_0 resolve_msaa_color_4x_ps:ps_6_0 resolve_msaa_color_8x_ps:ps_6_0
+           resolve_msaa_depth_2x_ps:ps_6_0 resolve_msaa_depth_4x_ps:ps_6_0 resolve_msaa_depth_8x_ps:ps_6_0
+           derive_depth_stencil_2x_ps:ps_6_0 derive_depth_stencil_4x_ps:ps_6_0 derive_depth_stencil_8x_ps:ps_6_0)
+    string(REPLACE ":" ";" parts "${shader}")
+    list(GET parts 0 stem)
+    list(GET parts 1 profile)
+    set(arguments -spirv -fvk-use-dx-layout)
+    if (profile MATCHES "^vs")
+      list(APPEND arguments -fvk-invert-y)
+    endif ()
+    set(header "${wos_eot_gen}/shaders/${stem}.hlsl.spirv.h")
+    add_custom_command(
+      OUTPUT "${header}"
+      COMMAND ${CMAKE_COMMAND} -E env "LD_LIBRARY_PATH=${wos_dxc_lib_env}"
+              "${WOS_DXC}" -T ${profile} -HV 2021 -all-resources-bound -Wno-ignored-attributes
+              ${arguments} -I "${wos_eot_hlsl}" -Fh "${header}" "${wos_eot_hlsl}/${stem}.hlsl"
+              -Vn "g_${stem}_spirv"
+      DEPENDS "${wos_eot_hlsl}/${stem}.hlsl" ${wos_eot_hlsli}
+      COMMENT "wos: compiling native renderer shader ${stem}.hlsl (${profile}, SPIR-V)"
+      VERBATIM)
+    list(APPEND wos_eot_shader_headers "${header}")
+  endforeach ()
+
+  set(wos_shader_cache_cpp "${wos_eot_gen}/wos_shader_cache.cpp")
+  add_custom_command(
+    OUTPUT "${wos_shader_cache_cpp}"
+    COMMAND sh -c "gzip -dc \"${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/wos_shader_cache.cpp.gz\" > \"${wos_shader_cache_cpp}\""
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/wos_shader_cache.cpp.gz"
+    COMMENT "wos: decompressing pre-translated WoS SPIR-V shader cache"
+    VERBATIM)
+
+  add_library(wos_eot_shader_cache OBJECT "${wos_shader_cache_cpp}")
+  target_include_directories(wos_eot_shader_cache PRIVATE "${wos_eot_src}/gpu/shaders")
+  target_compile_options(wos_eot_shader_cache PRIVATE -O0 -w -fvisibility=hidden)
+
+  set(wos_plume_dir "${CMAKE_CURRENT_SOURCE_DIR}/third_party/plume")
+  add_library(wos_plume OBJECT "${wos_plume_dir}/plume_vulkan.cpp")
+  target_include_directories(
+    wos_plume PRIVATE
+    "${wos_plume_dir}"
+    "${wos_plume_dir}/contrib/volk"
+    "${wos_plume_dir}/contrib/Vulkan-Headers/include"
+    "${wos_plume_dir}/contrib/VulkanMemoryAllocator/include"
+  )
+  target_compile_definitions(wos_plume PRIVATE NDEBUG NOMINMAX WIN32_LEAN_AND_MEAN)
+  if (ANDROID)
+    target_compile_definitions(wos_plume PRIVATE VK_USE_PLATFORM_ANDROID_KHR)
+  endif ()
+  target_compile_options(wos_plume PRIVATE -O3 -w -fvisibility=hidden)
+
+  set(wos_zstd_dir "${CMAKE_CURRENT_SOURCE_DIR}/third_party/zstd")
+  file(GLOB wos_zstd_sources "${wos_zstd_dir}/common/*.c" "${wos_zstd_dir}/decompress/*.c")
+  add_library(wos_eot_zstd OBJECT ${wos_zstd_sources})
+  target_include_directories(wos_eot_zstd PRIVATE "${wos_zstd_dir}" "${wos_zstd_dir}/common")
+  target_compile_definitions(wos_eot_zstd PRIVATE ZSTD_DISABLE_ASM ZSTD_TRACE=0 XXH_NAMESPACE=ZSTD_)
+  target_compile_options(wos_eot_zstd PRIVATE -O3 -w -fvisibility=hidden)
+
+  set(wos_eot_sources
+      gpu/settings.cpp gpu/device.cpp gpu/frame_ring.cpp gpu/present.cpp gpu/imgui_overlay.cpp
+      gpu/format.cpp gpu/textures.cpp gpu/surfaces.cpp gpu/vertex_layout.cpp gpu/draw.cpp
+      gpu/render_thread.cpp gpu/resolve.cpp gpu/trace.cpp gpu/pipeline/pipeline_cache.cpp
+      gpu/gpu_timing.cpp gpu/memory_report.cpp gpu/pipeline/pso_records.cpp
+      gpu/pipeline/pso_precache.cpp gpu/pipeline/pso_predictor.cpp gpu/taa.cpp
+      gpu/shaders/guest_shaders.cpp gpu/hooks/state.cpp gpu/hooks/resource.cpp
+      platform/display.cpp)
+  list(TRANSFORM wos_eot_sources PREPEND "${wos_eot_src}/")
+  add_library(
+    wos_eot OBJECT
+    ${wos_eot_sources}
+    ${wos_eot_shader_headers}
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/smolv/smolv.cpp")
+  set_source_files_properties(
+    "${wos_eot_src}/gpu/hooks/state.cpp"
+    "${wos_eot_src}/gpu/hooks/resource.cpp"
+    PROPERTIES COMPILE_OPTIONS "-include;${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/native/eot/wos_eot_names.h")
+  set(wos_eot_includes
+      "${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/native/compat"
+      "${wos_eot_src}"
+      "${wos_eot_gen}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/third_party/smolv"
+      "${wos_zstd_dir}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/third_party/renderdoc"
+      "${wos_plume_dir}"
+      "${wos_plume_dir}/contrib/volk"
+      "${wos_plume_dir}/contrib/Vulkan-Headers/include"
+      "${wos_plume_dir}/contrib/VulkanMemoryAllocator/include"
+      "${REXSDK_DIR}/include"
+      "${REXSDK_DIR}/thirdparty/xxHash"
+      "${REXSDK_DIR}/thirdparty/fmt/include")
+  rexglue_apply_target_settings(wos_eot)
+  target_link_libraries(wos_eot PRIVATE rex::sdk)
+  target_include_directories(wos_eot BEFORE PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/native/compat")
+  target_include_directories(wos_eot SYSTEM PRIVATE ${wos_eot_includes})
+  target_compile_definitions(wos_eot PRIVATE NDEBUG NOMINMAX WIN32_LEAN_AND_MEAN PLUME_NO_VOLK_IMPLEMENTATION)
+  target_compile_options(wos_eot PRIVATE -O3 -w -fvisibility=hidden)
+
+  target_sources(
+    wos_common PRIVATE
+    src/gpu/native/compat/cvar_compat.cpp
+    src/gpu/native/native_renderer.cpp
+    src/gpu/native/native_overlay_renderer.cpp)
+  set_source_files_properties(
+    src/gpu/native/compat/cvar_compat.cpp
+    src/gpu/native/native_renderer.cpp
+    src/gpu/native/native_overlay_renderer.cpp
+    src/hooks/native_renderer_hooks.cpp
+    PROPERTIES
+    INCLUDE_DIRECTORIES "${wos_eot_includes}"
+    COMPILE_OPTIONS "-w")
+  target_compile_definitions(wos_common PRIVATE WOS_ENABLE_NATIVE_RENDERER=1 PLUME_NO_VOLK_IMPLEMENTATION)
+endif ()
+
+# ---------------------------------------------------------------------------
 # The host
 # ---------------------------------------------------------------------------
 # Android's Gradle plugin names the output folders itself; it packages what lands there. Desktop
@@ -232,7 +366,16 @@ if (WOS_BUILD_TITLE)
                                                   WOS_GAME_TITLE="${WOS_GAME_TITLE}")
   if (ANDROID)
     rexglue_setup_target(main)
-    target_link_libraries(main PRIVATE log dl)
+    if (WOS_ENABLE_NATIVE_RENDERER)
+      target_sources(
+        main PRIVATE
+        $<TARGET_OBJECTS:wos_plume>
+        $<TARGET_OBJECTS:wos_eot>
+        $<TARGET_OBJECTS:wos_eot_zstd>
+        $<TARGET_OBJECTS:wos_eot_shader_cache>)
+      target_compile_definitions(main PRIVATE WOS_ENABLE_NATIVE_RENDERER=1)
+    endif ()
+    target_link_libraries(main PRIVATE log dl android)
     # The host never links SDL3 - the provider modules load it at runtime - but SDL_main.h's rename
     # of main to SDL_main needs SDL's headers, and its generated SDL_config.h lives in SDL's build
     # tree: both are the SDL3::Headers interface target's include directories, nothing to link.

@@ -35,6 +35,9 @@
 #include "wos/paths.h"
 #include "wos/ui_assets.h"
 #include "wos/video_settings.h"
+#if defined(WOS_ENABLE_NATIVE_RENDERER)
+#include "gpu/native/native_renderer.h"
+#endif
 
 namespace wos::touch {
 
@@ -542,15 +545,27 @@ void TouchOverlay::SyncAspectSettings(bool movie_playing) {
       mode, movie_playing, fmv_fill, static_cast<int32_t>(win.width_px),
       static_cast<int32_t>(win.height_px));
 
-  if (!aspect_initialized_ || plan.letterbox != last_letterbox_) {
-    if (WriteSettingText("gpu.xenos.present_letterbox", plan.letterbox ? "true" : "false")) {
-      last_letterbox_ = plan.letterbox;
+  if (
+#if defined(WOS_ENABLE_NATIVE_RENDERER)
+      !native_renderer::Enabled()
+#else
+      true
+#endif
+  ) {
+    if (!aspect_initialized_ || plan.letterbox != last_letterbox_) {
+      if (WriteSettingText("gpu.xenos.present_letterbox", plan.letterbox ? "true" : "false")) {
+        last_letterbox_ = plan.letterbox;
+      }
     }
-  }
-  if (!aspect_initialized_ || plan.present_aspect != last_present_aspect_) {
-    if (WriteSettingText("gpu.xenos.present_aspect", plan.present_aspect)) {
-      last_present_aspect_ = plan.present_aspect;
+    if (!aspect_initialized_ || plan.present_aspect != last_present_aspect_) {
+      if (WriteSettingText("gpu.xenos.present_aspect", plan.present_aspect)) {
+        last_present_aspect_ = plan.present_aspect;
+      }
     }
+  } else {
+#if defined(WOS_ENABLE_NATIVE_RENDERER)
+    native_renderer::SyncSettings();
+#endif
   }
   aspect_initialized_ = true;
 
@@ -1627,7 +1642,17 @@ void TouchOverlay::DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool na
                                                  : (fps > 0.1 ? 1000.0 / fps : 0.0);
   MenuNoteF("%.1f FPS   %.1f MS", fps, ft_ms);
 
-  DrawNativeSection("PERFORMANCE PRESET");
+  DrawNativeSection("RENDERER & PRESET");
+#if defined(WOS_ENABLE_NATIVE_RENDERER)
+  static constexpr const char* kRendererValues[] = {"native_vulkan", "xenos_fallback"};
+  static constexpr const char* kRendererLabels[] = {"NATIVE VULKAN (FAST)", "XENOS (COMPAT)"};
+  if (DrawChoiceSettingRow("##v_renderer", "RENDERER *", "wos.renderer", kRendererValues,
+                           kRendererLabels, 2, row_cursor, selected_row_, nav_delta_x,
+                           nav_confirm, is_focused) != 0) {
+    SaveAllSettingsToConfig();
+    restart_needed_ = true;
+  }
+#endif
   static constexpr const char* kPresetValues[] = {"performance", "balanced", "quality"};
   static constexpr const char* kPresetLabels[] = {"FAST (MOBILE)", "BALANCED", "HIGH QUALITY"};
   if (DrawChoiceSettingRow("##v_preset", "PERFORMANCE PRESET", "wos.perf_preset", kPresetValues,
@@ -1704,16 +1729,24 @@ void TouchOverlay::DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool na
   }
 
   DrawNativeSection("FRAME PACING");
-  DrawToggleSettingRow("##v_vsync", "VSYNC", "gpu.vsync", false, row_cursor, selected_row_,
-                       nav_delta_x, nav_confirm, is_focused);
+  if (DrawToggleSettingRow("##v_vsync", "VSYNC", "gpu.vsync", false, row_cursor, selected_row_,
+                           nav_delta_x, nav_confirm, is_focused) != 0) {
+#if defined(WOS_ENABLE_NATIVE_RENDERER)
+    native_renderer::SyncSettings();
+#endif
+  }
   DrawToggleSettingRow("##v_mailbox", "MAILBOX PRESENT", "gpu.vulkan.allow_present_mode_mailbox",
                        false, row_cursor, selected_row_, nav_delta_x, nav_confirm, is_focused);
   static constexpr const char* kFpsLimitValues[] = {"0", "30", "45", "60", "90", "120"};
   static constexpr const char* kFpsLimitLabels[] = {"MAX", "30 FPS", "45 FPS",
                                                     "60 FPS", "90 FPS", "120 FPS"};
-  (void)DrawChoiceSettingRow("##v_limit", "FPS LIMIT", "gpu.frame_limit", kFpsLimitValues,
-                             kFpsLimitLabels, 6, row_cursor, selected_row_, nav_delta_x,
-                             nav_confirm, is_focused);
+  if (DrawChoiceSettingRow("##v_limit", "FPS LIMIT", "gpu.frame_limit", kFpsLimitValues,
+                           kFpsLimitLabels, 6, row_cursor, selected_row_, nav_delta_x,
+                           nav_confirm, is_focused) != 0) {
+#if defined(WOS_ENABLE_NATIVE_RENDERER)
+    native_renderer::SyncSettings();
+#endif
+  }
 
   DrawNativeSection("XENOS PIPELINE");
   DrawToggleSettingRow("##v_async", "ASYNC SHADER COMPILE",

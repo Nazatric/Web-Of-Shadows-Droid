@@ -30,6 +30,14 @@ class VideoSettings final : public rex::SettingOwner {
 #endif
               "Graphics performance preset: performance, balanced, or quality",
               rex::Allowed("performance", "balanced", "quality"));
+  REX_SETTING(std::string, renderer,
+#if defined(__ANDROID__)
+              "native_vulkan",
+#else
+              "xenos_fallback",
+#endif
+              "Graphics backend: native_vulkan (Plume native D3D hooks) or xenos_fallback",
+              rex::Allowed("native_vulkan", "xenos_fallback"), rex::kInitOnly);
 };
 
 VideoSettings& Video();

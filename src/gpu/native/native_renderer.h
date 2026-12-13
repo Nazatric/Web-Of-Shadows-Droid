@@ -1,0 +1,33 @@
+#pragma once
+
+#include <rex/gpu/graphics_system.h>
+#include <rex/types.h>
+
+namespace rex::ui {
+class IUISystem;
+}  // namespace rex::ui
+
+namespace wos::native_renderer {
+
+/** True if native Plume Vulkan should run instead of emulated Xenos for this process. */
+bool ShouldEnableAtBoot() noexcept;
+
+/** True once the native Plume Vulkan renderer has been initialized and is active. */
+bool Enabled() noexcept;
+
+/** Starts native Plume Vulkan device, shader cache, PSO precache, and UI overlay bridge. */
+bool Start(rex::ui::IUISystem& ui);
+
+/** Stops and frees native renderer resources cleanly on app exit. */
+void Shutdown();
+
+/** Pushes live video/graphics settings from REX_SETTINGS() into eot cvars. */
+void SyncSettings();
+
+/** Records a Swap interval for FPS / frame-time telemetry on the native renderer path. */
+void RecordSwapTiming() noexcept;
+
+/** Returns latest smoothed FPS and frame time for the HUD badge. */
+rex::gpu::FrameStats GetFrameStats() noexcept;
+
+}  // namespace wos::native_renderer

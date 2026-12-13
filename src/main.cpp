@@ -33,6 +33,13 @@ class WoSApp final : public rex::app::TitleApp {
   WoSApp() : TitleApp(WOS_GAME_TITLE, kPPCImageConfig) {}
 
  protected:
+  [[nodiscard]] rex::app::AppSysRequirements GetRequirements() const override {
+    rex::app::AppSysRequirements req = TitleApp::GetRequirements();
+    if (port_.UseNativeRenderer()) {
+      req.graphics_family = rex::GraphicsFamily::kNone;
+    }
+    return req;
+  }
   [[nodiscard]] rex::Result<void> OnConfigure(rex::SettingsRegistry& settings) override {
     return port_.Configure(settings);
   }
@@ -45,7 +52,7 @@ class WoSApp final : public rex::app::TitleApp {
   }
   [[nodiscard]] rex::Result<void> OnInit() override {
     rex::ui::IUISystem* ui = FindUI();
-    return ui ? port_.Init(*ui, &GetGraphics()) : rex::Ok();
+    return ui ? port_.Init(*ui, port_.UseNativeRenderer() ? nullptr : &GetGraphics()) : rex::Ok();
   }
   [[nodiscard]] rex::Result<void> OnTitleLaunch(rex::kernel::TitleRuntime& title) override {
     return port_.TitleLaunch(title);

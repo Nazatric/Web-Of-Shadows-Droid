@@ -22,6 +22,9 @@
 #include "touch/overlay.h"
 #include "touch/settings.h"
 #include "wos/video_settings.h"
+#if defined(WOS_ENABLE_NATIVE_RENDERER)
+#include "gpu/native/native_renderer.h"
+#endif
 
 namespace wos {
 
@@ -235,8 +238,24 @@ void Port::RegisterModules(std::vector<rex::IModule*>& modules) {
   modules.push_back(touch_module_.get());
 }
 
+bool Port::UseNativeRenderer() const noexcept {
+#if defined(WOS_ENABLE_NATIVE_RENDERER)
+  return native_renderer::ShouldEnableAtBoot();
+#else
+  return false;
+#endif
+}
+
 rex::Result<void> Port::Init(rex::ui::IUISystem& ui, rex::gpu::IGraphicsSystem* graphics) {
   SetActiveGraphicsSystem(graphics);
+#if defined(WOS_ENABLE_NATIVE_RENDERER)
+  if (UseNativeRenderer()) {
+    if (!native_renderer::Start(ui)) {
+      return rex::Err<void>(rex::ErrorCategory::kRuntime,
+                            "Native Plume Vulkan renderer failed to initialize");
+    }
+  }
+#endif
   LoadCrispOverlayFont(ui);
   boot::Mark("UI font ready");
   const rex::ui::OverlayConfig overlays[] = {
@@ -272,6 +291,9 @@ rex::Result<void> Port::TitleLaunch(rex::kernel::TitleRuntime& title) {
 
 void Port::Shutdown() {
   SetActiveGraphicsSystem(nullptr);
+#if defined(WOS_ENABLE_NATIVE_RENDERER)
+  native_renderer::Shutdown();
+#endif
   if (title_loaded_) {
     hooks::Remove();
     title_loaded_ = false;

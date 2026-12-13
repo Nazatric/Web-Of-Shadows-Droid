@@ -138,6 +138,19 @@ jobs:
           # not ours to validate; this project has no wrapper of its own.
           validate-wrappers: false
 
+      - name: Set up DirectXShaderCompiler (DXC)
+        shell: bash
+        run: |
+          DXC_DIR="$RUNNER_TEMP/dxc"
+          mkdir -p "$DXC_DIR"
+          curl -fsSL -o /tmp/linux_dxc.tar.gz \
+            https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.8.2407/linux_dxc_2024_07_31.x86_64.tar.gz
+          tar -xzf /tmp/linux_dxc.tar.gz -C "$DXC_DIR"
+          rm -f /tmp/linux_dxc.tar.gz
+          echo "WOS_DXC=$DXC_DIR/bin/dxc" >> "$GITHUB_ENV"
+          echo "WOS_DXC_DIR=$DXC_DIR/bin" >> "$GITHUB_ENV"
+          echo "$DXC_DIR/bin" >> "$GITHUB_PATH"
+
       - name: Set up the Android SDK and NDK
         uses: android-actions/setup-android@v3
         with:

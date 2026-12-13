@@ -1,0 +1,302 @@
+#include "gpu/native/native_renderer.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <memory>
+#include <mutex>
+#include <string>
+
+#include <rex/cvar.h>
+#include <rex/logging/log_category.h>
+#include <rex/path_settings.h>
+#include <rex/settings_registry.h>
+#include <rex/ui/ui_event.h>
+#include <rex/ui/ui_system.h>
+#include "gpu/native/compat/rex/ui/window.h"
+
+#include "gpu/device.h"
+#include "gpu/imgui_overlay.h"
+#include "gpu/native/native_overlay_renderer.h"
+#include "gpu/pipeline/pso_precache.h"
+#include "gpu/shaders/guest_shaders.h"
+#include "wos/boot_clock.h"
+#include "wos/video_settings.h"
+
+namespace wos::native_renderer {
+
+namespace {
+
+std::atomic<bool> g_enabled{false};
+std::atomic<bool> g_surface_suspended{false};
+
+std::mutex g_stats_mutex;
+std::chrono::steady_clock::time_point g_last_swap{};
+double g_fps_ema = 0.0;
+double g_ms_ema = 0.0;
+uint64_t g_total_swaps = 0;
+
+std::unique_ptr<rex::ui::Window> g_compat_window;
+std::unique_ptr<NativeOverlayRenderer> g_overlay_renderer;
+std::unique_ptr<rex::ScopeGuard> g_event_guard;
+std::string g_state_root;
+
+class SurfaceLifecycleListener final : public rex::ui::IUIEventListener {
+ public:
+  explicit SurfaceLifecycleListener(rex::ui::IUISystem& ui) : ui_(ui) {}
+
+  void OnUIEvent(const rex::ui::UIEvent& event) override {
+    switch (event.GetType()) {
+      case rex::ui::UIEvent::Type::kMinimized:
+        g_surface_suspended.store(true, std::memory_order_release);
+        if (g_overlay_renderer) {
+          g_overlay_renderer->ReleaseTextures();
+        }
+        eot::gpu::Video::SuspendSurface();
+        break;
+      case rex::ui::UIEvent::Type::kRestored: {
+        auto win = ui_.GetNativeWindow();
+        const rex::ui::WindowSize sz = ui_.GetWindowSize();
+        if (win && win->window && g_compat_window) {
+          g_compat_window->Update(win->window, sz.width_px, sz.height_px);
+          eot::gpu::Video::ResumeSurface(g_compat_window.get());
+        }
+        g_surface_suspended.store(false, std::memory_order_release);
+        break;
+      }
+      case rex::ui::UIEvent::Type::kResize: {
+        const rex::ui::WindowSize sz = ui_.GetWindowSize();
+        if (g_compat_window) {
+          g_compat_window->Update(g_compat_window->GetNativeWindowHandle(), sz.width_px,
+                                  sz.height_px);
+        }
+        eot::gpu::Video::RequestResize();
+        break;
+      }
+      case rex::ui::UIEvent::Type::kClosing:
+        g_surface_suspended.store(true, std::memory_order_release);
+        break;
+      default:
+        break;
+    }
+  }
+
+  void OnInputEvent(rex::ui::InputEvent& /*event*/) override {}
+
+ private:
+  rex::ui::IUISystem& ui_;
+};
+
+std::unique_ptr<SurfaceLifecycleListener> g_surface_listener;
+
+void PushSettingToEot(std::string_view sdk_key, std::string_view cvar_name) {
+  if (auto found = REX_SETTINGS().Find(sdk_key); found && *found) {
+    rex::cvar::SetFlagByName(cvar_name, (*found)->GetText());
+  }
+}
+
+void SyncInitialEotSettings(rex::ui::WindowSize win_size) {
+  const std::string aspect = wos::Video().aspect_mode.Get();
+  if (aspect == "16:9") {
+    rex::cvar::SetFlagByName("eot_aspect_ratio", "16:9");
+  } else {
+    // Ultrawide / stretch adapts to panel ratio.
+    rex::cvar::SetFlagByName("eot_aspect_ratio", "auto");
+  }
+
+  PushSettingToEot("gpu.vsync", "eot_vsync");
+  PushSettingToEot("gpu.frame_limit", "eot_fps_limit");
+
+  // Map perf_preset / internal resolution scale into eot_resolution / eot_render_scale cleanly.
+  const std::string preset = wos::Video().perf_preset.Get();
+  if (preset == "quality" && win_size.height_px >= 720) {
+    rex::cvar::SetFlagByName("eot_resolution", "display");
+    rex::cvar::SetFlagByName("wos_msaa", "0");
+    rex::cvar::SetFlagByName("wos_anisotropy", "8");
+  } else if (preset == "balanced") {
+    rex::cvar::SetFlagByName("eot_resolution", "1080p");
+    rex::cvar::SetFlagByName("wos_msaa", "0");
+    rex::cvar::SetFlagByName("wos_anisotropy", "4");
+  } else {
+    rex::cvar::SetFlagByName("eot_resolution", "native");
+    rex::cvar::SetFlagByName("wos_msaa", "0");
+    rex::cvar::SetFlagByName("wos_anisotropy", "2");
+  }
+
+  if (auto found = REX_SETTINGS().Find("gpu.draw_resolution_scale_y"); found && *found) {
+    const double sy = std::strtod((*found)->GetText().c_str(), nullptr);
+    if (sy >= 0.5 && sy <= 3.0) {
+      rex::cvar::SetFlagByName("eot_render_scale", std::to_string(sy));
+      if (sy > 1.01) {
+        rex::cvar::SetFlagByName("eot_resolution", "native");
+      }
+    }
+  }
+}
+
+}  // namespace
+
+bool ShouldEnableAtBoot() noexcept {
+  return wos::Video().renderer.Get() == "native_vulkan";
+}
+
+bool Enabled() noexcept {
+  return g_enabled.load(std::memory_order_acquire);
+}
+
+bool Start(rex::ui::IUISystem& ui) {
+  if (g_enabled.load(std::memory_order_acquire)) {
+    return true;
+  }
+  if (!ShouldEnableAtBoot()) {
+    REXLOG_INFO("wos: renderer setting is '{}', using emulated Xenos Vulkan",
+                wos::Video().renderer.Get());
+    return false;
+  }
+  auto native_win = ui.GetNativeWindow();
+  if (!native_win || !native_win->window) {
+    REXLOG_ERROR("wos: native_renderer::Start failed — no native ANativeWindow");
+    return false;
+  }
+
+  const rex::ui::WindowSize sz = ui.GetWindowSize();
+  g_state_root = REX_PATHS().user_root.Get().string();
+  if (g_state_root.empty()) {
+    g_state_root = ".";
+  }
+
+  SyncInitialEotSettings(sz);
+  g_compat_window = std::make_unique<rex::ui::Window>(native_win->window, sz.width_px, sz.height_px);
+
+  wos::boot::Mark("native Plume device init start");
+  if (!eot::gpu::Video::CreateHostDevice(g_compat_window.get())) {
+    REXLOG_ERROR("wos: native_renderer::Start failed in Video::CreateHostDevice");
+    g_compat_window.reset();
+    return false;
+  }
+  wos::boot::Mark("native Plume device ready");
+
+  if (!eot::gpu::GuestShadersInit()) {
+    REXLOG_ERROR("wos: native_renderer: GuestShadersInit failed");
+  } else {
+    REXLOG_INFO("wos: native_renderer loaded {} pre-translated guest shaders",
+                eot::gpu::GuestShaderCacheCount());
+  }
+  eot::gpu::PsoCachePrecache();
+  wos::boot::Mark("native Plume shaders & PSO cache ready");
+
+  g_overlay_renderer = std::make_unique<NativeOverlayRenderer>(eot::gpu::CreateOverlayDrawer());
+  eot::gpu::SetOverlayDrawHook(
+      [&ui](plume::RenderCommandList* cmd, plume::RenderFramebuffer* fb, u32 width, u32 height) {
+        if (!g_overlay_renderer || g_surface_suspended.load(std::memory_order_acquire)) {
+          return;
+        }
+        g_overlay_renderer->SetFrameContext(cmd, fb, width, height);
+        ui.DrawOverlays(*g_overlay_renderer);
+      });
+
+  g_surface_listener = std::make_unique<SurfaceLifecycleListener>(ui);
+  g_event_guard = std::make_unique<rex::ScopeGuard>(ui.AddEventListener(*g_surface_listener));
+  g_enabled.store(true, std::memory_order_release);
+  REXLOG_INFO("wos: native Plume Vulkan renderer started ({}x{} panel)",
+              eot::gpu::Video::OutputWidth(), eot::gpu::Video::OutputHeight());
+  return true;
+}
+
+void Shutdown() {
+  const bool was_enabled = g_enabled.exchange(false, std::memory_order_acq_rel);
+  eot::gpu::SetOverlayDrawHook({});
+  g_event_guard.reset();
+  g_surface_listener.reset();
+  if (was_enabled) {
+    eot::gpu::Video::BeginShutdown();
+    if (g_overlay_renderer) {
+      g_overlay_renderer->ReleaseTextures();
+      g_overlay_renderer.reset();
+    }
+    eot::gpu::Video::Shutdown();
+  }
+  g_compat_window.reset();
+}
+
+void SyncSettings() {
+  if (!Enabled()) {
+    return;
+  }
+  const std::string aspect = wos::Video().aspect_mode.Get();
+  rex::cvar::SetFlagByName("eot_aspect_ratio", aspect == "16:9" ? "16:9" : "auto");
+  PushSettingToEot("gpu.vsync", "eot_vsync");
+  PushSettingToEot("gpu.frame_limit", "eot_fps_limit");
+}
+
+void RecordSwapTiming() noexcept {
+  const auto now = std::chrono::steady_clock::now();
+  std::lock_guard<std::mutex> lock(g_stats_mutex);
+  ++g_total_swaps;
+  if (g_last_swap != std::chrono::steady_clock::time_point{}) {
+    const double dt_ms = std::chrono::duration<double, std::milli>(now - g_last_swap).count();
+    if (dt_ms > 0.05 && dt_ms < 5000.0) {
+      const double inst_fps = 1000.0 / dt_ms;
+      g_ms_ema = g_ms_ema <= 0.0 ? dt_ms : (g_ms_ema * 0.85 + dt_ms * 0.15);
+      g_fps_ema = g_fps_ema <= 0.0 ? inst_fps : (g_fps_ema * 0.85 + inst_fps * 0.15);
+    }
+  }
+  g_last_swap = now;
+}
+
+rex::gpu::FrameStats GetFrameStats() noexcept {
+  rex::gpu::FrameStats stats{};
+  std::lock_guard<std::mutex> lock(g_stats_mutex);
+  stats.fps = g_fps_ema;
+  stats.frame_time_ms = g_ms_ema;
+  stats.frame_count = g_total_swaps;
+  return stats;
+}
+
+}  // namespace wos::native_renderer
+
+extern "C" const char* prospero_state_root() {
+  static std::string fallback = ".";
+  const std::string& p = wos::native_renderer::g_state_root;
+  return p.empty() ? fallback.c_str() : p.c_str();
+}
+
+extern "C" int wos_debug_null_slots() { return 0; }
+extern "C" int wos_debug_cube_lod_bias() { return 0; }
+extern "C" bool wos_cube_tail_clamp() { return false; }
+extern "C" bool wos_facade_reflections() { return true; }
+extern "C" bool wos_diag_extra() { return false; }
+extern "C" int wos_facade_max_distance() { return 0; }
+extern "C" int wos_facade_occlusion() { return 0; }
+extern "C" int wos_strip_fast_path() { return 2; }
+extern "C" int wos_strip_merge() { return 1; }
+extern "C" bool wos_debug_cube_faces() { return false; }
+extern "C" bool wos_debug_no_shadow_maps() { return false; }
+extern "C" bool wos_depth_float24() { return true; }
+extern "C" bool wos_fix_reused_resolve_memory() { return true; }
+extern "C" bool wos_texture_slice_check() { return true; }
+extern "C" bool wos_debug_skip_shadow_casters() { return false; }
+extern "C" int wos_dump_every() { return 0; }
+extern "C" int wos_dump_max() { return 0; }
+extern "C" bool wos_vertex_frame_memo() { return true; }
+extern "C" bool wos_stack_garbage_zero() { return true; }
+extern "C" bool wos_stale_alias_white() { return true; }
+extern "C" bool wos_debug_no_cull() { return false; }
+extern "C" bool wos_debug_depth_always() { return false; }
+extern "C" bool wos_debug_no_stencil() { return false; }
+extern "C" bool wos_debug_no_zshift() { return false; }
+extern "C" bool wos_debug_depth_clamp() { return false; }
+extern "C" bool wos_dump_small() { return false; }
+extern "C" int wos_dump_small_from() { return 0; }
+extern "C" int wos_dump_small_to() { return 0; }
+extern "C" const char* wos_skip_shaders() { return ""; }
+extern "C" bool wos_window_wide() { return true; }
+extern "C" bool wos_layout_signature() { return true; }
+extern "C" bool wos_instancing() { return true; }
+extern "C" bool wos_defer_vertices() { return true; }
+extern "C" bool wos_defer_constants() { return true; }
+extern "C" bool wos_defer_verify() { return false; }
+extern "C" bool wos_capture_prefetch() { return true; }
+extern "C" bool wos_fast_capture_on() { return true; }
+extern "C" bool wos_lean_stream_on() { return true; }
+extern "C" bool wos_depth_shells() { return true; }

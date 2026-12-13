@@ -2,6 +2,10 @@
 
 #include <atomic>
 
+#if defined(WOS_ENABLE_NATIVE_RENDERER)
+#include "gpu/native/native_renderer.h"
+#endif
+
 namespace wos {
 
 namespace {
@@ -20,6 +24,11 @@ void SetActiveGraphicsSystem(rex::gpu::IGraphicsSystem* graphics) noexcept {
 }
 
 rex::gpu::FrameStats QueryActiveFrameStats() noexcept {
+#if defined(WOS_ENABLE_NATIVE_RENDERER)
+  if (native_renderer::Enabled()) {
+    return native_renderer::GetFrameStats();
+  }
+#endif
   rex::gpu::IGraphicsSystem* gpu = g_graphics.load(std::memory_order_acquire);
   return gpu ? gpu->GetFrameStats() : rex::gpu::FrameStats{};
 }
