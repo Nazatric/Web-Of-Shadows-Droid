@@ -199,26 +199,26 @@ void ClosePauseOptions() noexcept {
 
 }  // namespace wos::hooks
 
-REX_MIDASM_HOOK(WoSMainMenuAppendOptions, (PPCContext& ctx)) {
+REX_MIDASM_HOOK(WoSMainMenuAppendOptions, (PPCContext& ctx, PPCRegister& r31)) {
   rex::kernel::ThreadState* thread = rex::kernel::ThreadState::Get();
   if (!thread || !thread->GetAddressSpace()) {
     return;
   }
   const rex::kernel::MemoryView view(*thread->GetAddressSpace());
-  const auto list_ptr = view.TryLoad<rex::u32>(ctx.r31.u32 + 376u);
+  const auto list_ptr = view.TryLoad<rex::u32>(r31.u32 + 376u);
   if (!list_ptr) {
     return;
   }
   if (wos::hooks::AppendMenuListString(ctx, *list_ptr, wos::hooks::kGuestOptionsStrAddr)) {
-    wos::hooks::g_active_main_menu_ptr.store(ctx.r31.u32, std::memory_order_release);
+    wos::hooks::g_active_main_menu_ptr.store(r31.u32, std::memory_order_release);
     wos::hooks::g_options_injected.store(true, std::memory_order_release);
     REXLOG_INFO("wos: injected built-in OPTIONS item below CREDITS on UIMainMenu (0x{:08X})",
-                ctx.r31.u32);
+                r31.u32);
   }
 }
-REX_MIDASM_AT(WoSMainMenuAppendOptions, 0x82637DC0, before, ctx);
+REX_MIDASM_AT(WoSMainMenuAppendOptions, 0x82637DC0, before, ctx, r31);
 
-REX_MIDASM_HOOK(WoSMainMenuAppendSubRow, (PPCContext& ctx)) {
+REX_MIDASM_HOOK(WoSMainMenuAppendSubRow, (PPCContext& ctx, PPCRegister& r31)) {
   if (!wos::hooks::MainMenuHasOptionsItem()) {
     return;
   }
@@ -227,14 +227,14 @@ REX_MIDASM_HOOK(WoSMainMenuAppendSubRow, (PPCContext& ctx)) {
     return;
   }
   const rex::kernel::MemoryView view(*thread->GetAddressSpace());
-  const auto sub_list_ptr = view.TryLoad<rex::u32>(ctx.r31.u32 + 380u);
+  const auto sub_list_ptr = view.TryLoad<rex::u32>(r31.u32 + 380u);
   if (sub_list_ptr) {
     (void)wos::hooks::AppendMenuListString(ctx, *sub_list_ptr, wos::hooks::kGuestEmptyStrAddr);
   }
 }
-REX_MIDASM_AT(WoSMainMenuAppendSubRow, 0x82637EC0, before, ctx);
+REX_MIDASM_AT(WoSMainMenuAppendSubRow, 0x82637EC0, before, ctx, r31);
 
-REX_MIDASM_BRANCH(WoSMainMenuConfirmOptions, (PPCContext& ctx)) {
+REX_MIDASM_BRANCH(WoSMainMenuConfirmOptions, (PPCContext& ctx, PPCRegister& r31)) {
   if (!wos::hooks::MainMenuHasOptionsItem()) {
     return false;
   }
@@ -243,15 +243,15 @@ REX_MIDASM_BRANCH(WoSMainMenuConfirmOptions, (PPCContext& ctx)) {
   if (thread && thread->GetAddressSpace()) {
     const rex::kernel::MemoryView view(*thread->GetAddressSpace());
     if (!is_options) {
-      if (const auto sel = view.TryLoad<rex::i32>(ctx.r31.u32 + 52u); sel && *sel == 5) {
+      if (const auto sel = view.TryLoad<rex::i32>(r31.u32 + 52u); sel && *sel == 5) {
         is_options = true;
       }
     }
     if (!is_options) {
       return false;
     }
-    (void)view.TryStore<rex::i32>(ctx.r31.u32 + 72u, wos::hooks::kMainMenuOptionsSubpage);
-    wos::hooks::g_active_main_menu_ptr.store(ctx.r31.u32 - 0x160u, std::memory_order_release);
+    (void)view.TryStore<rex::i32>(r31.u32 + 72u, wos::hooks::kMainMenuOptionsSubpage);
+    wos::hooks::g_active_main_menu_ptr.store(r31.u32 - 0x160u, std::memory_order_release);
   } else if (!is_options) {
     return false;
   }
@@ -260,7 +260,7 @@ REX_MIDASM_BRANCH(WoSMainMenuConfirmOptions, (PPCContext& ctx)) {
               wos::hooks::kMainMenuOptionsSubpage);
   return true;
 }
-REX_MIDASM_AT(WoSMainMenuConfirmOptions, 0x8263C40C, before, 0x8263C554, ctx);
+REX_MIDASM_AT(WoSMainMenuConfirmOptions, 0x8263C40C, before, 0x8263C554, ctx, r31);
 
 REX_MIDASM_HOOK(WoSMainMenuOnBack, (PPCContext& ctx)) {
   wos::hooks::g_main_menu_options_open.store(false, std::memory_order_release);
@@ -275,16 +275,16 @@ REX_MIDASM_HOOK(WoSMainMenuOnBack, (PPCContext& ctx)) {
 }
 REX_MIDASM_AT(WoSMainMenuOnBack, 0x8263C600, before, ctx);
 
-REX_MIDASM_HOOK(WoSMainMenuOnShow, (PPCContext& ctx)) {
+REX_MIDASM_HOOK(WoSMainMenuOnShow, (PPCRegister& r31)) {
   wos::hooks::g_main_menu_options_open.store(false, std::memory_order_release);
-  wos::hooks::g_active_main_menu_ptr.store(ctx.r31.u32, std::memory_order_release);
+  wos::hooks::g_active_main_menu_ptr.store(r31.u32, std::memory_order_release);
 }
-REX_MIDASM_AT(WoSMainMenuOnShow, 0x8263C1D8, before, ctx);
+REX_MIDASM_AT(WoSMainMenuOnShow, 0x8263C1D8, before, r31);
 
 // UIMainMenu::MoveDown (0x825E4B0C) hardcodes `cmpwi r11, 4` -> `li r11, 4` (`CREDITS`). When
 // `OPTIONS` (index 5) is injected, raise the inclusive clamp to 5 so D-Pad Down and direct row
 // taps can highlight and confirm `OPTIONS`.
-REX_MIDASM_BRANCH(WoSMainMenuMoveDownClamp, (PPCContext& ctx)) {
+REX_MIDASM_BRANCH(WoSMainMenuMoveDownClamp, (PPCRegister& r3, PPCRegister& r11)) {
   if (!wos::hooks::MainMenuHasOptionsItem()) {
     return false;
   }
@@ -293,12 +293,12 @@ REX_MIDASM_BRANCH(WoSMainMenuMoveDownClamp, (PPCContext& ctx)) {
     return false;
   }
   const rex::kernel::MemoryView view(*thread->GetAddressSpace());
-  const int32_t clamped = std::clamp<int32_t>(ctx.r11.s32, 0, 5);
-  (void)view.TryStore<rex::i32>(ctx.r3.u32 + 52u, clamped);
-  ctx.r11.s64 = clamped;
+  const int32_t clamped = std::clamp<int32_t>(r11.s32, 0, 5);
+  (void)view.TryStore<rex::i32>(r3.u32 + 52u, clamped);
+  r11.s64 = clamped;
   return true;
 }
-REX_MIDASM_AT(WoSMainMenuMoveDownClamp, 0x825E4B0C, before, 0x825E4B78, ctx);
+REX_MIDASM_AT(WoSMainMenuMoveDownClamp, 0x825E4B0C, before, 0x825E4B78, r3, r11);
 
 // JQ worker threads (< 4) skip WaitForSingleObject when *(0x82F718C0) != 0 and loop calling
 // Sleep(0) at 0x82962FCC. Even with Delay(0)=250us on Android, 4000 wakeups/sec pegs JQ worker 1
@@ -363,13 +363,13 @@ REX_MIDASM_AT(WoSPauseOptionsReserveCapacity, 0x8263A988, before, ctx);
 
 // IGO3DScrapbook_Options::Init (0x825F99E0) populates 9 localized rows (indices 0..8) ending at 0x825F9AB4.
 // Append row 9 ("PORT OPTIONS") directly to *(this+352) so it renders with the native font, highlight, and SFX.
-REX_MIDASM_HOOK(WoSPauseOptionsAppendRow, (PPCContext& ctx)) {
+REX_MIDASM_HOOK(WoSPauseOptionsAppendRow, (PPCContext& ctx, PPCRegister& r31)) {
   rex::kernel::ThreadState* thread = rex::kernel::ThreadState::Get();
   if (!thread || !thread->GetAddressSpace()) {
     return;
   }
   const rex::kernel::MemoryView view(*thread->GetAddressSpace());
-  const auto list_ptr = view.TryLoad<rex::u32>(ctx.r31.u32 + 352u);
+  const auto list_ptr = view.TryLoad<rex::u32>(r31.u32 + 352u);
   if (!list_ptr) {
     return;
   }
@@ -377,10 +377,10 @@ REX_MIDASM_HOOK(WoSPauseOptionsAppendRow, (PPCContext& ctx)) {
                                        "PORT OPTIONS")) {
     wos::hooks::g_pause_options_injected.store(true, std::memory_order_release);
     REXLOG_INFO("wos: injected native PORT OPTIONS row into Pause Menu OPTIONS (0x{:08X})",
-                ctx.r31.u32);
+                r31.u32);
   }
 }
-REX_MIDASM_AT(WoSPauseOptionsAppendRow, 0x825F9AB8, before, ctx);
+REX_MIDASM_AT(WoSPauseOptionsAppendRow, 0x825F9AB8, before, ctx, r31);
 
 // IGO3DScrapbook_Options::ShouldHighlightSlot (0x825CB7B8) compares the unadjusted selected row
 // `*(this+384)` directly against scene highlight slot `0..8` (`cmpw cr6, r10, r5` at 0x825CB81C).
@@ -424,8 +424,8 @@ REX_MIDASM_AT(WoSPauseOptionsSwitchSubPanel, 0x825F9D60, before, 0x825FA014, ctx
 // 0x82AC4A10 (`lwz r11, 13596(r31)`). Web of Shadows defaults to PresentationInterval = 2 (30 FPS
 // cap even when host VBlank / frame limit is 60/120 Hz). Override the loaded r11 after the load
 // without mutating guest memory so switching FPS LIMIT back to 30 live in Options still works.
-REX_MIDASM_HOOK(WoSUnlockPresentationInterval, (PPCContext& ctx)) {
-  if (ctx.r11.u32 != 2u) {
+REX_MIDASM_HOOK(WoSUnlockPresentationInterval, (PPCRegister& r11)) {
+  if (r11.u32 != 2u) {
     return;
   }
   long frame_limit = 60;
@@ -458,11 +458,11 @@ REX_MIDASM_HOOK(WoSUnlockPresentationInterval, (PPCContext& ctx)) {
       (!vsync && (frame_limit <= 0 || static_cast<double>(frame_limit) > vblank_rate + 0.5))
           ? 0x80000000u
           : 1u;
-  ctx.r11.u64 = target_interval;
+  r11.u64 = target_interval;
   static std::atomic<bool> logged{false};
   if (!logged.exchange(true, std::memory_order_relaxed)) {
     REXLOG_INFO("wos: unlocked PresentationInterval 2 -> 0x{:X} (limit={}, vsync={}, vblank={})",
                 target_interval, frame_limit, vsync, vblank_rate);
   }
 }
-REX_MIDASM_AT(WoSUnlockPresentationInterval, 0x82AC4A10, after, ctx);
+REX_MIDASM_AT(WoSUnlockPresentationInterval, 0x82AC4A10, after, r11);
