@@ -63,7 +63,7 @@ int RunApp(WoSApp& app, const rex::CLIArgList& args) {
 #endif
   int exit_code = 1;
   wos::boot::Mark("platform hooks installed");
-  const bool initialised = app.Init(args);
+  const bool initialised = app.Init(args).has_value();
   wos::boot::Mark(initialised ? "app initialised (settings, window, device)"
                              : "app initialisation failed");
   if (initialised && app.LaunchTitle()) {
