@@ -35,11 +35,8 @@ class TouchOverlay final : public rex::ui::DialogBase {
  private:
   /** Sidebar sections of the native Web of Shadows options menu, in on-screen order. */
   enum class MenuSection : uint8_t {
-    kPlay = 0,
-    kGame,
+    kGame = 0,
     kSaves,
-    kAchievements,
-    kCheats,
     kDisplay,
     kGraphics,
     kAudio,
@@ -73,11 +70,8 @@ class TouchOverlay final : public rex::ui::DialogBase {
   void ReleaseGuestNav();
   void DrawSectionBody(MenuSection section, int& row_cursor, int nav_delta_x, bool nav_confirm,
                        bool is_focused);
-  void DrawPlaySection(int& row_cursor, int nav_delta_x, bool nav_confirm, bool is_focused);
   void DrawGameSection(int& row_cursor, int nav_delta_x, bool nav_confirm, bool is_focused);
   void DrawSavesSection(int& row_cursor, int nav_delta_x, bool nav_confirm, bool is_focused);
-  void DrawAchievementsSection(int& row_cursor, int nav_delta_x, bool nav_confirm, bool is_focused);
-  void DrawCheatsSection(int& row_cursor, int nav_delta_x, bool nav_confirm, bool is_focused);
   void DrawDisplaySection(int& row_cursor, int nav_delta_x, bool nav_confirm, bool is_focused);
   void DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool nav_confirm, bool is_focused);
   void DrawAudioSection(int& row_cursor, int nav_delta_x, bool nav_confirm, bool is_focused);
@@ -116,6 +110,8 @@ class TouchOverlay final : public rex::ui::DialogBase {
   // clears it. Nothing about the guest's pause tab opens the menu on its own.
   bool options_open_ = false;
   bool pause_visible_prev_ = false;
+  // Last frame the guest still wanted the menu up, so one-frame flag drops never flash the artwork.
+  int64_t options_last_seen_ms_ = 0;
   int32_t last_pause_tab_ = -1;
   bool prev_entry_down_ = false;      // Y, the pause menu entry, for its rising edge
   bool swallow_until_release_ = false;  // the press that closed the menu must not reach the guest

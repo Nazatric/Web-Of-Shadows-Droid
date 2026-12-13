@@ -21,9 +21,9 @@
 #include <rex/logging/log_category.h>
 #include <rex/title.h>
 #include <rex/types.h>
-#include <rex/xam/achievement_manager.h>
 
 #include "hooks/menu_options_hooks.h"
+#include "wos/boot_clock.h"
 
 namespace wos::hooks {
 
@@ -36,10 +36,6 @@ std::atomic<bool> g_in_options{false};
 std::mutex g_aspect_mutex;
 bool g_aspect_protected = false;
 float g_last_aspect = 16.0f / 9.0f;
-std::mutex g_achievement_mutex;
-rex::kernel::TitleRuntime* g_title_runtime = nullptr;
-std::vector<AchievementEntry> g_achievements;
-int64_t g_achievements_refresh_ms = 0;
 
 std::optional<uint32_t> TryLoadU32(const rex::kernel::GuestMemory& mem, uint32_t addr) noexcept {
   if (!IsPlausibleGuestPtr(addr)) {
@@ -562,6 +558,13 @@ void RefreshProcessGameState() noexcept {
   }
 
   if (next_mode != prev_mode || next.in_options_menu != prev_opt) {
+    // Boot telemetry: the black screen lasts until the guest reports its first real UI phase.
+    if (prev_mode == GameUiMode::kUnknown && next_mode != GameUiMode::kUnknown) {
+      boot::Mark("guest front end first frame");
+    }
+    if (prev_mode != GameUiMode::kGameplay && next_mode == GameUiMode::kGameplay) {
+      boot::Mark("first gameplay frame");
+    }
     REXLOG_INFO(
         "wos: ui mode {} -> {} (fe=0x{:08X} state={} start={} legal={} menu={} pause={} "
         "tab={} opt={} map={} dialog={} movie={}/0x{:X} cs={}/{})",
@@ -665,49 +668,8 @@ void ResetProcessGameState() noexcept {
     g_aspect_protected = false;
     g_last_aspect = 16.0f / 9.0f;
   }
-  SetActiveTitleRuntime(nullptr);
 }
 
-void SetActiveTitleRuntime(rex::kernel::TitleRuntime* title) noexcept {
-  std::lock_guard lock(g_achievement_mutex);
-  g_title_runtime = title;
-  g_achievements.clear();
-  g_achievements_refresh_ms = 0;
-}
-
-const std::vector<AchievementEntry>& ListAchievements() {
-  rex::kernel::TitleRuntime* title = nullptr;
-  {
-    std::lock_guard lock(g_achievement_mutex);
-    title = g_title_runtime;
-  }
-  const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                             std::chrono::steady_clock::now().time_since_epoch())
-                             .count();
-  std::lock_guard lock(g_achievement_mutex);
-  if (g_achievements_refresh_ms != 0 && now_ms < g_achievements_refresh_ms) {
-    return g_achievements;
-  }
-  g_achievements_refresh_ms = now_ms + 3000;
-  g_achievements.clear();
-  if (title == nullptr || !title->IsLoaded()) {
-    return g_achievements;
-  }
-  for (const rex::Achievement& a : title->GetAchievementManager().ListAchievements()) {
-    AchievementEntry entry;
-    entry.label = a.label.empty() ? a.description : a.label;
-    entry.description = a.description;
-    entry.gamerscore = a.gamerscore;
-    entry.unlocked = a.unlocked;
-    g_achievements.push_back(std::move(entry));
-  }
-  return g_achievements;
-}
-
-void InvalidateAchievements() {
-  std::lock_guard lock(g_achievement_mutex);
-  g_achievements_refresh_ms = 0;
-}
 
 GameUiMode CurrentGameUiMode() noexcept {
   return g_mode.load(std::memory_order_acquire);

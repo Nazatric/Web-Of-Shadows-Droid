@@ -20,6 +20,7 @@
 #include <rex/result.h>
 #include "generated/wos/wos_init.h"
 #include "startup_selftest.h"
+#include "wos/boot_clock.h"
 #include "wos/port.h"
 #if defined(__ANDROID__)
 #include <SDL3/SDL_main.h>
@@ -61,7 +62,12 @@ int RunApp(WoSApp& app, const rex::CLIArgList& args) {
   rex::platform::AndroidInitialize();
 #endif
   int exit_code = 1;
-  if (app.Init(args) && app.LaunchTitle()) {
+  wos::boot::Mark("platform hooks installed");
+  const bool initialised = app.Init(args);
+  wos::boot::Mark(initialised ? "app initialised (settings, window, device)"
+                             : "app initialisation failed");
+  if (initialised && app.LaunchTitle()) {
+    wos::boot::Mark("title launched (guest modules ready)");
     app.Run();
   }
   exit_code = app.Shutdown();
@@ -76,9 +82,12 @@ int RunApp(WoSApp& app, const rex::CLIArgList& args) {
 
 #if defined(__ANDROID__)
 extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** argv) {
+  wos::boot::Mark("SDL_main entered");
   wos::LogStartupSelfTest(argc, argv);
+  wos::boot::Mark("startup self-test done");
   return ::rex::app::detail::RunGuarded([&] {
     const rex::CLIArgList args = rex::CLIArgList::Parse(argc, argv);
+    wos::boot::Mark("command line parsed");
     WoSApp app;
     return RunApp(app, args);
   });

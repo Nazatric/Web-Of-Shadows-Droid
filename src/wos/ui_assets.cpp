@@ -1,6 +1,8 @@
 #include "wos/ui_assets.h"
 
 #include <algorithm>
+#include <cfloat>
+#include <cmath>
 #include <cstring>
 #include <filesystem>
 
@@ -128,6 +130,24 @@ const SkinTexture& Skin::Texture(std::string_view name) const {
   return empty_;
 }
 
+void Skin::SetPixelRatio(float ratio) {
+  if (!(ratio > 0.0f) || !std::isfinite(ratio)) {
+    return;
+  }
+  pixel_ratio_ = std::clamp(ratio, 1.0f, 8.0f);
+}
+
+float Skin::CrispSize() const {
+  if (!has_font()) {
+    return FLT_MAX;
+  }
+  const float units = atlas_->font.baseline - atlas_->font.top;
+  if (!(units > 0.0f)) {
+    return FLT_MAX;
+  }
+  return units / pixel_ratio_;
+}
+
 float Skin::LineHeight(float size) const {
   if (!has_font() || size <= 0.0f) {
     return size * 1.2f;
@@ -176,7 +196,13 @@ void Skin::Text(ImDrawList& dl, ImVec2 pos, std::string_view text, float size, I
   const float scale = size / units;
   const float u = 1.0f / static_cast<float>(page.width);
   const float v = 1.0f / static_cast<float>(page.height);
-  float pen = pos.x;
+  // Glyphs are authored on whole pixels: land them on whole device pixels so the sampler copies the
+  // atlas instead of interpolating between texels.
+  const float ratio = pixel_ratio_;
+  auto snap = [ratio](float value) { return std::round(value * ratio) / ratio; };
+  const float origin_x = snap(pos.x);
+  const float origin_y = snap(pos.y);
+  float pen = 0.0f;
   for (const char ch : text) {
     if (ch == '\n') {
       break;
@@ -187,7 +213,7 @@ void Skin::Text(ImDrawList& dl, ImVec2 pos, std::string_view text, float size, I
       continue;
     }
     if (glyph->w > 1.0f && glyph->h > 1.0f) {
-      const ImVec2 q0(pen, pos.y + glyph->y_offset * scale);
+      const ImVec2 q0(snap(origin_x + pen), origin_y + glyph->y_offset * scale);
       const ImVec2 q1(q0.x + glyph->w * scale, q0.y + glyph->h * scale);
       dl.AddImage(page.ref, q0, q1, ImVec2(glyph->x * u, glyph->y * v),
                   ImVec2((glyph->x + glyph->w) * u, (glyph->y + glyph->h) * v), color);

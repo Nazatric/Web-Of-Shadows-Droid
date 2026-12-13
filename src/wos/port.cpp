@@ -14,6 +14,7 @@
 #include <rex/string/text.h>
 
 #include "hooks/hooks.h"
+#include "wos/boot_clock.h"
 #include "touch/controls.h"
 #include "touch/listener.h"
 #include "touch/module.h"
@@ -216,6 +217,7 @@ rex::Result<void> Port::Action(const rex::CLIActionHit& hit) {
 }
 
 void Port::RegisterModules(std::vector<rex::IModule*>& modules) {
+  boot::Mark("registering title modules");
   touch_module_ = touch::MakeTouchInputModule();
   modules.push_back(touch_module_.get());
 }
@@ -223,6 +225,7 @@ void Port::RegisterModules(std::vector<rex::IModule*>& modules) {
 rex::Result<void> Port::Init(rex::ui::IUISystem& ui, rex::gpu::IGraphicsSystem* graphics) {
   SetActiveGraphicsSystem(graphics);
   LoadCrispOverlayFont(ui);
+  boot::Mark("UI font ready");
   const rex::ui::OverlayConfig overlays[] = {
       {touch::kOverlayName, rex::KeyChord{}, &touch::TouchOverlay::Create},
   };
@@ -234,6 +237,7 @@ rex::Result<void> Port::Init(rex::ui::IUISystem& ui, rex::gpu::IGraphicsSystem* 
   // Keep the overlay registered & active even if touch controls are toggled off so Options-menu
   // integration and dynamic aspect/video sync keep working for physical-controller players too.
   ui.ShowOverlay(touch::kOverlayName, true);
+  boot::Mark("touch overlay registered");
 
   // The video mode is the size the title renders at (1280x720 on Android); the window is the
   // phone's panel in its current orientation and is known only once the window is up. The overlay
@@ -242,11 +246,13 @@ rex::Result<void> Port::Init(rex::ui::IUISystem& ui, rex::gpu::IGraphicsSystem* 
   const rex::ui::WindowSize window = ui.GetWindowSize();
   REXLOG_INFO("wos: video mode {}x{}, window {}x{}, touch controls {}", mode.width, mode.height,
               window.width_px, window.height_px, touch::Settings().enabled.Get() ? "on" : "off");
+  boot::Mark("window and video mode known");
   return rex::Ok();
 }
 
 rex::Result<void> Port::TitleLaunch(rex::kernel::TitleRuntime& title) {
   hooks::Install(title);
+  boot::Mark("guest hooks installed");
   title_loaded_ = true;
   return rex::Ok();
 }

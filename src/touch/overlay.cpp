@@ -81,23 +81,49 @@ ImU32 Rgb(uint32_t rgb, float alpha) {
 
 const wos::ui::Skin& MenuSkin() { return wos::ui::Global(); }
 
-/** The scale the layout is derived from: the overlay's font size, which follows the display. */
-float MenuBase() { return std::max(12.0f, ImGui::GetFontSize()); }
+// The overlay draws in ImGui's logical space, which the host divides by the panel's display density
+// (a 2712-pixel-wide phone gives 904 ImGui units). Every glyph is then multiplied back up by that
+// density when the draw list is projected, so a run drawn at 15.5 units lands 46.5 device pixels
+// tall: the 42-pixel atlas is magnified and every edge is interpolated.
+//
+// The menu therefore caps its type at one atlas em (14 units, i.e. exactly 42 device pixels on this
+// panel) and snaps glyphs to whole device pixels. Hierarchy comes from colour, weight by case and the
+// red rules the shipped pages use, not from magnification, which is how the game's own 720p UI read.
+float g_menu_pixel_ratio = 1.0f;
+
+float MenuPixelRatio() { return g_menu_pixel_ratio; }
+
+/** The largest run that still draws 1:1 from the atlas; FLT_MAX when the pack's font is missing. */
+float MenuCrisp() { return MenuSkin().CrispSize(); }
+
+/** The scale the layout is derived from, held at or below one atlas em. */
+float MenuBase() {
+  const float wanted = std::max(12.0f, ImGui::GetFontSize());
+  return std::max(8.0f, std::min(wanted, MenuCrisp()));
+}
+
+/** Clamps a requested size to what the atlas can draw without upscaling it. */
+float MenuFit(float size) { return std::min(size, MenuBase()); }
+
+/** A thickness given in device pixels, expressed in the overlay's logical units. */
+float MenuPx(float device_px) { return device_px / std::max(1.0f, MenuPixelRatio()); }
 
 float MenuLineHeight(float size) {
   const wos::ui::Skin& skin = MenuSkin();
-  return skin.has_font() ? skin.LineHeight(size) : size * 1.2f;
+  const float fitted = MenuFit(size);
+  return skin.has_font() ? skin.LineHeight(fitted) : fitted * 1.2f;
 }
 
 float MenuTextWidth(const char* text, float size) {
   if (text == nullptr || *text == '\0' || size <= 0.0f) {
     return 0.0f;
   }
+  const float fitted = MenuFit(size);
   const wos::ui::Skin& skin = MenuSkin();
   if (skin.has_font()) {
-    return skin.TextWidth(text, size);
+    return skin.TextWidth(text, fitted);
   }
-  return ImGui::GetFont()->CalcTextSizeA(size, FLT_MAX, 0.0f, text).x;
+  return ImGui::GetFont()->CalcTextSizeA(fitted, FLT_MAX, 0.0f, text).x;
 }
 
 /** `pos.y` is the top of the text row, `pos.x` the left/centre/right edge. */
@@ -106,20 +132,21 @@ void MenuText(ImDrawList& dl, ImVec2 pos, const char* text, float size, ImU32 co
   if (text == nullptr || *text == '\0' || size <= 0.0f) {
     return;
   }
+  const float fitted = MenuFit(size);
   const wos::ui::Skin& skin = MenuSkin();
   if (skin.has_font()) {
-    skin.TextAligned(dl, pos, text, size, color, align);
+    skin.TextAligned(dl, pos, text, fitted, color, align);
     return;
   }
   ImFont* font = ImGui::GetFont();
-  const ImVec2 extent = font->CalcTextSizeA(size, FLT_MAX, 0.0f, text);
+  const ImVec2 extent = font->CalcTextSizeA(fitted, FLT_MAX, 0.0f, text);
   float x = pos.x;
   if (align == wos::ui::TextAlign::kCenter) {
     x -= extent.x * 0.5f;
   } else if (align == wos::ui::TextAlign::kRight) {
     x -= extent.x;
   }
-  dl.AddText(font, size, ImVec2(x, pos.y), color, text);
+  dl.AddText(font, fitted, ImVec2(x, pos.y), color, text);
 }
 
 /** A one-line informational note inside the row pane, in the game's font. */
@@ -198,6 +225,9 @@ void MenuParagraphF(const char* format, ...) {
   va_end(args);
   MenuParagraph(buffer, kMenuTextDim);
 }
+
+/** A one-line caution in the shipped palette's warm accent. */
+void MenuWarn(const char* text) { MenuNote(text, IM_COL32(226, 148, 74, 240)); }
 
 void DrawLabel(ImDrawList& dl, const char* text, ImVec2 center, float size, ImU32 color) {
   if (text == nullptr || *text == '\0') {
@@ -411,6 +441,18 @@ void PopNativeCardStyle() {
   ImGui::PopStyleVar(11);
 }
 
+// The rows pane is the one scrolled surface in our menu, so it gets the shipped scrollbar instead of
+// the SDK style's neon green: a charcoal track and a muted crimson thumb that goes to Spider-Man red
+// while it is dragged.
+void PushMenuScrollbarStyle() {
+  ImGui::PushStyleColor(ImGuiCol_ScrollbarBg, ImVec4(0.043f, 0.051f, 0.067f, 0.92f));
+  ImGui::PushStyleColor(ImGuiCol_ScrollbarGrab, ImVec4(0.42f, 0.16f, 0.13f, 0.88f));
+  ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabHovered, ImVec4(0.58f, 0.21f, 0.16f, 0.95f));
+  ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabActive, ImVec4(0.749f, 0.125f, 0.0f, 1.0f));
+}
+
+void PopMenuScrollbarStyle() { ImGui::PopStyleColor(4); }
+
 }  // namespace
 
 std::unique_ptr<rex::ui::IDialog> TouchOverlay::Create(rex::ui::IUISystem& ui) {
@@ -502,7 +544,7 @@ bool TouchOverlay::Draw(ImGuiIO& io) {
       snapshot.pause_active_tab == wos::hooks::guest_addrs::kPauseOptionsTabIndex;
   // Start belongs to the game: opening the pause menu never hands the screen to us, even when the
   // game restores it on its own OPTIONS tab. Our menu opens when the player moves onto that tab,
-  // presses Y while paused, or uses the main menu's OPTIONS row or the gameplay gear button.
+  // presses Y while paused, or picks the main menu's OPTIONS row.
   const bool entry_pressed = PadOptionsEntryPressed();
   if (main_menu_options || quick_options_open_) {
     options_open_ = true;
@@ -512,7 +554,12 @@ bool TouchOverlay::Draw(ImGuiIO& io) {
   } else if (pause_visible && pause_visible_prev_ && entry_pressed) {
     options_open_ = true;
   }
-  if (!pause_visible && !main_menu_options && !quick_options_open_) {
+  // The guest drops its own flags for a frame while the front end rebuilds a page. Holding the menu
+  // open across that gap is what stops the artwork behind it from flashing between the two.
+  const int64_t now_ms_entry = ControlState::NowMs();
+  if (pause_visible || main_menu_options || quick_options_open_) {
+    options_last_seen_ms_ = now_ms_entry;
+  } else if (options_open_ && now_ms_entry - options_last_seen_ms_ > 400) {
     options_open_ = false;
   }
   last_pause_tab_ = pause_visible ? snapshot.pause_active_tab : -1;
@@ -533,8 +580,20 @@ bool TouchOverlay::Draw(ImGuiIO& io) {
   controls_.SetEditingLayout(edit_mode);
 
   const wos::hooks::GameUiMode observed_mode = wos::hooks::CurrentGameUiMode();
+  // The HUD belongs to gameplay. `auto_hide` off keeps it through pauses and dialogs, but never over
+  // the boot sequence, a loading curtain, a Bink movie or a real menu: those are exactly the moments
+  // a stray control circle used to flash on screen.
+  const bool hard_hidden =
+      observed_mode == wos::hooks::GameUiMode::kUnknown ||
+      observed_mode == wos::hooks::GameUiMode::kStartScreen ||
+      observed_mode == wos::hooks::GameUiMode::kLoading ||
+      observed_mode == wos::hooks::GameUiMode::kMenu ||
+      (observed_mode == wos::hooks::GameUiMode::kCutscene && wos::hooks::IsMoviePlaying(snapshot));
   const wos::hooks::GameUiMode effective_mode =
-      (edit_mode || !Settings().auto_hide.Get()) ? wos::hooks::GameUiMode::kGameplay : observed_mode;
+      hard_hidden ? observed_mode
+                  : ((edit_mode || !Settings().auto_hide.Get())
+                         ? wos::hooks::GameUiMode::kGameplay
+                         : observed_mode);
   controls_.SetUiContext(effective_mode, snapshot);
 
   const rex::ui::WindowSize window = ui_->GetWindowSize();
@@ -572,8 +631,10 @@ bool TouchOverlay::Draw(ImGuiIO& io) {
       if (!in_options && !quick_options_open_) {
         DrawControls(io, logical);
       }
-    } else if (logical.ui_mode != wos::hooks::GameUiMode::kUnknown &&
-               !wos::hooks::IsMainMenuOptionsOpen()) {
+    } else if (logical.ui_mode == wos::hooks::GameUiMode::kCutscene &&
+               logical.cutscene_hud_visible && !wos::hooks::IsMoviePlaying(snapshot)) {
+      // Only the title's own in-engine prompts get company: no pills over the boot screens, the
+      // black curtain, a Bink movie or a menu.
       DrawContextUi(io, logical);
     }
   }
@@ -590,39 +651,6 @@ bool TouchOverlay::Draw(ImGuiIO& io) {
     return true;
   } else if (logical.ui_mode == wos::hooks::GameUiMode::kGameplay && Settings().enabled.Get()) {
     ReleaseGuestNav();
-    // Sleek compact Quick-Options trigger in the top utility row during gameplay.
-    const float w = io.DisplaySize.x;
-    const float h = io.DisplaySize.y;
-    const float sz = std::clamp(h * 0.072f, 28.0f, 44.0f);
-    const float gx = w * 0.715f - sz * 0.5f;
-    const float gy = h * 0.082f - sz * 0.5f;
-    ImGui::SetNextWindowPos(ImVec2(gx, gy), ImGuiCond_Always);
-    ImGui::SetNextWindowSize(ImVec2(sz, sz), ImGuiCond_Always);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, sz * 0.5f);
-    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.08f, 0.11f, 0.17f, 0.72f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.22f, 0.30f, 0.44f, 0.90f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.84f, 0.18f, 0.24f, 0.96f));
-    if (ImGui::Begin("##wos-quick-opt-btn", nullptr, kTransparentWindow | ImGuiWindowFlags_NoBackground)) {
-      if (ImGui::Button("##open_quick_opt", ImVec2(sz, sz))) {
-        quick_options_open_ = true;
-        focus_ = MenuFocus::kSidebar;
-        selected_row_ = 0;
-      }
-      ImDrawList& dl = *ImGui::GetWindowDrawList();
-      const float cx = gx + sz * 0.5f;
-      const float cy = gy + sz * 0.5f;
-      dl.AddCircle(ImVec2(cx, cy), sz * 0.48f, IM_COL32(228, 238, 255, 165), 0, 1.5f);
-      if (atlas_.Ensure()) {
-        if (const sprites::Sprite* gear = atlas_.Find("icon_free_settings")) {
-          DrawSprite(dl, atlas_, *gear, cx, cy, sz * 0.56f, IM_COL32(255, 255, 255, 235));
-        }
-      }
-      controls_.SetUiBlockerRect(gx / w, gy / h, (gx + sz) / w, (gy + sz) / h);
-    }
-    ImGui::End();
-    ImGui::PopStyleColor(3);
-    ImGui::PopStyleVar(2);
     DrawFpsHud(io);
     return true;
   }
@@ -865,12 +893,13 @@ int DrawNativeRow(const char* id, const char* label, const char* value_text, int
     // The shipped selection is the white fill (ui_shell_white_opa) with the red accent bar.
     skin.Image(dl, ui::kFillWhite, p0, p1, IM_COL32(255, 255, 255, 255));
     dl.AddRectFilled(p0, p1, IM_COL32(255, 255, 255, 74));
-    dl.AddRectFilled(p0, ImVec2(p0.x + 4.0f, p1.y), kMenuRed);
+    dl.AddRectFilled(p0, ImVec2(p0.x + MenuPx(4.0f), p1.y), kMenuRed);
   } else {
     if (hovered) {
       dl.AddRectFilled(p0, p1, IM_COL32(255, 255, 255, 14));
     }
-    dl.AddLine(ImVec2(p0.x, p1.y - 1.0f), ImVec2(p1.x, p1.y - 1.0f), kMenuHairline, 1.0f);
+    dl.AddLine(ImVec2(p0.x, p1.y - MenuPx(1.0f)), ImVec2(p1.x, p1.y - MenuPx(1.0f)), kMenuHairline,
+               MenuPx(1.0f));
   }
 
   const ImU32 fg_label = selected ? kMenuInk : (is_action ? IM_COL32(226, 96, 78, 255) : kMenuText);
@@ -891,11 +920,11 @@ int DrawNativeRow(const char* id, const char* label, const char* value_text, int
     const ImVec2 b1(box_x1, b0.y + box_h);
     if (selected) {
       dl.AddRectFilled(b0, b1, IM_COL32(0, 0, 0, 34));
-      dl.AddRect(b0, b1, IM_COL32(0, 0, 0, 92), 0.0f, 0, 1.0f);
+      dl.AddRect(b0, b1, IM_COL32(0, 0, 0, 92), 0.0f, 0, MenuPx(1.0f));
     } else {
       skin.Image(dl, ui::kPanelBlack, b0, b1, IM_COL32(255, 255, 255, 255));
       dl.AddRectFilled(b0, b1, IM_COL32(6, 8, 11, 96));
-      dl.AddRect(b0, b1, IM_COL32(214, 220, 228, 74), 0.0f, 0, 1.0f);
+      dl.AddRect(b0, b1, IM_COL32(214, 220, 228, 74), 0.0f, 0, MenuPx(1.0f));
     }
     const float text_y = b0.y + (box_h - line) * 0.5f;
     const float text_x0 = b0.x + (is_action ? 8.0f : arrow_w + 4.0f);
@@ -1026,14 +1055,13 @@ TouchOverlay::NavInput TouchOverlay::PollOptionsNav(const ImGuiIO& io) {
 namespace {
 
 constexpr const char* kMenuSectionNames[] = {
-    "PLAY",     "GAME",     "SAVES", "ACHIEVEMENTS", "CHEATS",  "DISPLAY",
-    "GRAPHICS", "AUDIO",    "CONTROLS", "TWEAKS",    "MODS",    "EXIT",
+    "GAME",     "SAVES", "DISPLAY", "GRAPHICS", "AUDIO",
+    "CONTROLS", "TWEAKS", "MODS",   "EXIT",
 };
 
 constexpr const char* kMenuSectionIds[] = {
-    "##sec_play", "##sec_game", "##sec_saves", "##sec_achievements", "##sec_cheats",
-    "##sec_display", "##sec_graphics", "##sec_audio", "##sec_controls",
-    "##sec_tweaks", "##sec_mods", "##sec_exit",
+    "##sec_game", "##sec_saves", "##sec_display", "##sec_graphics", "##sec_audio",
+    "##sec_controls", "##sec_tweaks", "##sec_mods", "##sec_exit",
 };
 
 bool ReadSettingBool(const char* name, bool fallback) {
@@ -1125,6 +1153,37 @@ struct SaveEntry {
   std::string detail;
 };
 
+std::string FormatTimestamp(std::filesystem::file_time_type written) {
+  // The file clock's epoch is implementation-defined: go through the standard conversion instead of
+  // guessing an offset, which is how the list used to print a date six years off the one the game
+  // shows for the same save.
+  std::chrono::system_clock::time_point sys;
+#if defined(__cpp_lib_chrono) && __cpp_lib_chrono >= 201907L
+  sys = std::chrono::clock_cast<std::chrono::system_clock>(written);
+#else
+  const auto delta = std::chrono::duration_cast<std::chrono::system_clock::duration>(
+      written - std::filesystem::file_time_type::clock::now());
+  sys = std::chrono::system_clock::now() + delta;
+#endif
+  const std::time_t tt = std::chrono::system_clock::to_time_t(sys);
+  std::tm tm_buf{};
+#if defined(_WIN32)
+  if (const std::tm* local = std::localtime(&tt)) {
+    tm_buf = *local;
+  }
+#else
+  localtime_r(&tt, &tm_buf);
+#endif
+  if (tm_buf.tm_year <= 0) {
+    return {};
+  }
+  // The title writes its dates the US way (12/7/2026); match it so the two lists read the same.
+  char buf[40];
+  std::snprintf(buf, sizeof(buf), "%d/%d/%d   %02d:%02d", tm_buf.tm_mon + 1, tm_buf.tm_mday,
+                tm_buf.tm_year + 1900, tm_buf.tm_hour, tm_buf.tm_min);
+  return buf;
+}
+
 /** Lists the title's own save files under the user root. Real files only, never synthesized. */
 const std::vector<SaveEntry>& CachedSaveFiles(bool refresh) {
   static std::vector<SaveEntry> entries;
@@ -1156,23 +1215,7 @@ const std::vector<SaveEntry>& CachedSaveFiles(bool refresh) {
     ec.clear();
     const auto written = std::filesystem::last_write_time(it->path(), ec);
     if (!ec) {
-      // C++17 has no clock_cast: convert the file clock delta into the system clock's duration
-      // before adding it, or the two durations (ns vs us) will not convert on libc++.
-      const auto delta = std::chrono::duration_cast<std::chrono::system_clock::duration>(
-          written - std::filesystem::file_time_type::clock::now());
-      const auto sys = std::chrono::system_clock::now() + delta;
-      const std::time_t tt = std::chrono::system_clock::to_time_t(sys);
-      std::tm tm_buf{};
-#if defined(_WIN32)
-      if (const std::tm* local = std::localtime(&tt)) {
-        tm_buf = *local;
-      }
-#else
-      localtime_r(&tt, &tm_buf);
-#endif
-      char buf[32];
-      std::strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M", &tm_buf);
-      when = buf;
+      when = FormatTimestamp(written);
     }
     entry.detail = FormatBytes(size);
     if (!when.empty()) {
@@ -1183,82 +1226,6 @@ const std::vector<SaveEntry>& CachedSaveFiles(bool refresh) {
   std::sort(entries.begin(), entries.end(),
             [](const SaveEntry& a, const SaveEntry& b) { return a.name < b.name; });
   return entries;
-}
-
-/** Achievement row: framed artwork slot, title, description, right-aligned score. */
-void DrawAchievementRow(const char* id, const wos::hooks::AchievementEntry& entry, int& row_cursor,
-                        int& selected_row, bool is_focused) {
-  const int idx = row_cursor++;
-  const float avail_w = ImGui::GetContentRegionAvail().x;
-  const float title_size = MenuBase() * 0.88f;
-  const float desc_size = MenuBase() * 0.74f;
-  const float title_line = MenuLineHeight(title_size);
-  const float desc_line = MenuLineHeight(desc_size);
-  const float row_h = std::max(48.0f, title_line + desc_line + 12.0f);
-  const ImVec2 p0 = ImGui::GetCursorScreenPos();
-  const ImVec2 p1(p0.x + avail_w, p0.y + row_h);
-  const bool clicked = ImGui::InvisibleButton(id, ImVec2(avail_w, row_h));
-  const bool hovered = ImGui::IsItemHovered();
-  if (clicked) {
-    selected_row = idx;
-    g_row_clicked = true;
-  }
-  const bool selected = is_focused && selected_row == idx;
-  if (selected && g_pending_row_scroll) {
-    ImGui::SetScrollHereY(0.5f);
-  }
-
-  const ui::Skin& skin = MenuSkin();
-  ImDrawList& dl = *ImGui::GetWindowDrawList();
-  if (selected) {
-    skin.Image(dl, ui::kFillWhite, p0, p1, IM_COL32(255, 255, 255, 255));
-    dl.AddRectFilled(p0, p1, IM_COL32(255, 255, 255, 74));
-    dl.AddRectFilled(p0, ImVec2(p0.x + 4.0f, p1.y), kMenuRed);
-  } else {
-    if (hovered) {
-      dl.AddRectFilled(p0, p1, IM_COL32(255, 255, 255, 14));
-    }
-    dl.AddLine(ImVec2(p0.x, p1.y - 1.0f), ImVec2(p1.x, p1.y - 1.0f), kMenuHairline, 1.0f);
-  }
-
-  // The artwork slot. The shipped tile art is not in GAME.XEPACK, so the G badge the title itself
-  // draws for an unfetched achievement stands in its frame.
-  const float thumb = row_h - 12.0f;
-  const ImVec2 t0(p0.x + 8.0f, p0.y + (row_h - thumb) * 0.5f);
-  const ImVec2 t1(t0.x + thumb, t0.y + thumb);
-  skin.Image(dl, ui::kPanelBlack, t0, t1, IM_COL32(255, 255, 255, 255));
-  dl.AddRectFilled(t0, t1, IM_COL32(4, 5, 7, 110));
-  dl.AddRect(t0, t1, selected ? IM_COL32(0, 0, 0, 120) : IM_COL32(198, 206, 216, 80), 0.0f, 0,
-             1.0f);
-  const ImU32 badge = entry.unlocked ? kMenuRed : IM_COL32(150, 160, 174, 255);
-  dl.AddRectFilled(ImVec2(t0.x + 3.0f, t0.y + 3.0f), ImVec2(t1.x - 3.0f, t1.y - 3.0f), badge);
-  const float badge_font = thumb * 0.52f;
-  MenuText(dl, ImVec2((t0.x + t1.x) * 0.5f, (t0.y + t1.y) * 0.5f - badge_font * 0.58f), "G",
-           badge_font, IM_COL32(255, 255, 255, 240), ui::TextAlign::kCenter);
-
-  const float label_x = t1.x + 12.0f;
-  char score[32];
-  std::snprintf(score, sizeof(score), "%u G", entry.gamerscore);
-  const float score_x = p1.x - 12.0f;
-  const float clip_x1 = score_x - MenuTextWidth(score, title_size) - 12.0f;
-
-  const ImU32 fg_title =
-      selected ? kMenuInk
-               : (entry.unlocked ? kMenuText : IM_COL32(158, 168, 182, 240));
-  const ImU32 fg_desc = selected ? IM_COL32(28, 30, 34, 235) : IM_COL32(146, 156, 170, 220);
-  const ImU32 fg_score = selected ? kMenuInk : (entry.unlocked ? IM_COL32(214, 74, 56, 255)
-                                                              : IM_COL32(128, 140, 156, 220));
-
-  dl.PushClipRect(ImVec2(label_x, p0.y), ImVec2(clip_x1, p1.y), true);
-  MenuText(dl, ImVec2(label_x, p0.y + 5.0f), entry.label.c_str(), title_size, fg_title);
-  if (!entry.description.empty()) {
-    MenuText(dl, ImVec2(label_x, p0.y + 6.0f + title_line), entry.description.c_str(), desc_size,
-             fg_desc);
-  }
-  dl.PopClipRect();
-
-  MenuText(dl, ImVec2(score_x, p0.y + (row_h - title_line) * 0.5f), score, title_size, fg_score,
-           ui::TextAlign::kRight);
 }
 
 }  // namespace
@@ -1309,20 +1276,11 @@ void TouchOverlay::ReleaseGuestNav() {
 void TouchOverlay::DrawSectionBody(MenuSection section, int& row_cursor, int nav_delta_x,
                                    bool nav_confirm, bool is_focused) {
   switch (section) {
-    case MenuSection::kPlay:
-      DrawPlaySection(row_cursor, nav_delta_x, nav_confirm, is_focused);
-      break;
     case MenuSection::kGame:
       DrawGameSection(row_cursor, nav_delta_x, nav_confirm, is_focused);
       break;
     case MenuSection::kSaves:
       DrawSavesSection(row_cursor, nav_delta_x, nav_confirm, is_focused);
-      break;
-    case MenuSection::kAchievements:
-      DrawAchievementsSection(row_cursor, nav_delta_x, nav_confirm, is_focused);
-      break;
-    case MenuSection::kCheats:
-      DrawCheatsSection(row_cursor, nav_delta_x, nav_confirm, is_focused);
       break;
     case MenuSection::kDisplay:
       DrawDisplaySection(row_cursor, nav_delta_x, nav_confirm, is_focused);
@@ -1351,7 +1309,6 @@ void TouchOverlay::DrawSectionBody(MenuSection section, int& row_cursor, int nav
 
   switch (section) {
     case MenuSection::kGame:
-    case MenuSection::kCheats:
     case MenuSection::kDisplay:
     case MenuSection::kGraphics:
     case MenuSection::kAudio:
@@ -1368,34 +1325,14 @@ void TouchOverlay::DrawSectionBody(MenuSection section, int& row_cursor, int nav
   }
 }
 
-void TouchOverlay::DrawPlaySection(int& row_cursor, int nav_delta_x, bool nav_confirm,
+void TouchOverlay::DrawGameSection(int& row_cursor, int nav_delta_x, bool nav_confirm,
                                    bool is_focused) {
-  const wos::hooks::GuestSnapshot snap = wos::hooks::CurrentGuestSnapshot();
   DrawNativeSection("SESSION");
-  if (DrawNativeRow("##p_resume", "CLOSE OPTIONS MENU", "CLOSE", row_cursor, selected_row_,
+  if (DrawNativeRow("##g_resume", "CLOSE OPTIONS MENU", "CLOSE", row_cursor, selected_row_,
                     nav_delta_x, nav_confirm, is_focused, false, true) != 0) {
     close_requested_ = true;
   }
-  if (DrawNativeRow("##p_resume_save", "SAVE SETTINGS AND CLOSE", "SAVE & CLOSE", row_cursor,
-                    selected_row_, nav_delta_x, nav_confirm, is_focused, false, true) != 0) {
-    SaveAllSettingsToConfig();
-    close_requested_ = true;
-  }
 
-  DrawNativeSection("LIVE STATE");
-  MenuNoteF("MODE: %s", wos::hooks::GameUiModeName(wos::hooks::CurrentGameUiMode()));
-  if (snap.memory_ready) {
-    MenuNoteF("MISSION %u   LOAD %u   SUB %u", snap.game_mission_state,
-                        snap.game_load_state, snap.game_sub_state);
-    MenuNoteF("FRONT END %u   WORLD READY %s", snap.frontend_state,
-                        snap.world_ready_byte != 0 ? "YES" : "NO");
-  } else {
-    MenuNoteF("GUEST MEMORY: NOT MAPPED YET");
-  }
-}
-
-void TouchOverlay::DrawGameSection(int& row_cursor, int nav_delta_x, bool nav_confirm,
-                                   bool is_focused) {
   DrawNativeSection("GAMEPLAY");
   if (const auto vibration = wos::hooks::ReadGuestVibration()) {
     if (DrawNativeRow("##g_vib", "CONTROLLER VIBRATION", *vibration ? "ON" : "OFF", row_cursor,
@@ -1418,11 +1355,20 @@ void TouchOverlay::DrawGameSection(int& row_cursor, int nav_delta_x, bool nav_co
     MenuNoteF("IN-GAME BRIGHTNESS: WAITING FOR PROFILE DATA");
   }
 
-  DrawNativeSection("PROFILE");
-  const wos::hooks::GuestSnapshot snap = wos::hooks::CurrentGuestSnapshot();
-  MenuNoteF("OPTIONS STRUCT: %s", snap.memory_ready ? "READABLE" : "NOT MAPPED");
-  MenuNoteF("VIBRATION BYTE: %s",
-                      wos::hooks::ReadGuestVibration() ? "READABLE" : "NOT READABLE");
+  DrawNativeSection("ASSISTS");
+  if (const auto easy = wos::hooks::ReadGuestEasySwinging()) {
+    if (DrawNativeRow("##g_swing", "EASY WEB SWINGING", *easy ? "ON" : "OFF", row_cursor,
+                      selected_row_, nav_delta_x, nav_confirm, is_focused, false) != 0) {
+      (void)wos::hooks::WriteGuestEasySwinging(!*easy);
+    }
+  } else {
+    MenuNoteF("EASY WEB SWINGING: AVAILABLE ONCE PROFILE DATA LOADS.");
+  }
+  bool auto_sprint = Settings().auto_sprint.Get();
+  if (DrawNativeRow("##g_sprint", "AUTO-SPRINT ON STICK RIM", auto_sprint ? "ON" : "OFF", row_cursor,
+                    selected_row_, nav_delta_x, nav_confirm, is_focused, false) != 0) {
+    (void)Settings().auto_sprint.Set(!auto_sprint);
+  }
 }
 
 void TouchOverlay::DrawSavesSection(int& row_cursor, int nav_delta_x, bool nav_confirm,
@@ -1447,9 +1393,6 @@ void TouchOverlay::DrawSavesSection(int& row_cursor, int nav_delta_x, bool nav_c
   }
 
   DrawNativeSection("STORAGE");
-  const std::filesystem::path root = REX_PATHS().user_root.Get();
-  MenuNoteF("PLAYER DATA ROOT:");
-  MenuParagraphF("%s", root.empty() ? "(not configured)" : root.string().c_str());
   if (DrawNativeRow("##s_refresh", "RESCAN SAVE DEVICE", "RESCAN", row_cursor, selected_row_,
                     nav_delta_x, nav_confirm, is_focused, false, true) != 0) {
     (void)CachedSaveFiles(true);
@@ -1457,72 +1400,8 @@ void TouchOverlay::DrawSavesSection(int& row_cursor, int nav_delta_x, bool nav_c
   MenuNoteF("Save files are written and validated by the game itself.");
 }
 
-void TouchOverlay::DrawAchievementsSection(int& row_cursor, int nav_delta_x, bool nav_confirm,
-                                           bool is_focused) {
-  const std::vector<wos::hooks::AchievementEntry>& list = wos::hooks::ListAchievements();
-  DrawNativeSection("ACHIEVEMENTS");
-  if (list.empty()) {
-    MenuNoteF("THE TITLE REPORTS NO ACHIEVEMENT CATALOG YET.");
-    MenuNoteF("It is read from the executable's XDBF after the title loads.");
-    if (DrawNativeRow("##a_refresh", "RELOAD ACHIEVEMENT CATALOG", "RELOAD", row_cursor,
-                      selected_row_, nav_delta_x, nav_confirm, is_focused, false, true) != 0) {
-      wos::hooks::InvalidateAchievements();
-    }
-    return;
-  }
-
-  uint32_t unlocked_score = 0;
-  uint32_t total_score = 0;
-  int unlocked_count = 0;
-  for (const wos::hooks::AchievementEntry& entry : list) {
-    total_score += entry.gamerscore;
-    if (entry.unlocked) {
-      unlocked_score += entry.gamerscore;
-      ++unlocked_count;
-    }
-  }
-  MenuNoteF("%d OF %zu EARNED      %u OF %u G", unlocked_count, list.size(), unlocked_score,
-            total_score);
-  for (size_t i = 0; i < list.size(); ++i) {
-    const std::string id = "##a_row" + std::to_string(i);
-    DrawAchievementRow(id.c_str(), list[i], row_cursor, selected_row_, is_focused);
-  }
-  if (DrawNativeRow("##a_refresh", "RELOAD ACHIEVEMENT CATALOG", "RELOAD", row_cursor,
-                    selected_row_, nav_delta_x, nav_confirm, is_focused, false, true) != 0) {
-    wos::hooks::InvalidateAchievements();
-  }
-}
-
-void TouchOverlay::DrawCheatsSection(int& row_cursor, int nav_delta_x, bool nav_confirm,
-                                     bool is_focused) {
-  TouchSettings& settings = Settings();
-  DrawNativeSection("ASSISTS");
-  if (const auto easy = wos::hooks::ReadGuestEasySwinging()) {
-    if (DrawNativeRow("##c_swing", "EASY WEB SWINGING", *easy ? "ON" : "OFF", row_cursor,
-                      selected_row_, nav_delta_x, nav_confirm, is_focused, false) != 0) {
-      (void)wos::hooks::WriteGuestEasySwinging(!*easy);
-    }
-  } else {
-    MenuNoteF("EASY WEB SWINGING: AVAILABLE ONCE PROFILE DATA LOADS.");
-  }
-
-  bool auto_sprint = settings.auto_sprint.Get();
-  if (DrawNativeRow("##c_sprint", "AUTO-SPRINT ON STICK RIM", auto_sprint ? "ON" : "OFF", row_cursor,
-                    selected_row_, nav_delta_x, nav_confirm, is_focused, false) != 0) {
-    (void)settings.auto_sprint.Set(!auto_sprint);
-  }
-
-  DrawNativeSection("NOTES");
-  MenuParagraph(
-      "Cheat codes are typed through the game's own pause menu; this build does not inject them.",
-      IM_COL32(214, 74, 56, 240));
-}
-
 void TouchOverlay::DrawDisplaySection(int& row_cursor, int nav_delta_x, bool nav_confirm,
                                       bool is_focused) {
-  const rex::ui::WindowSize win = ui_->GetWindowSize();
-  MenuNoteF("PANEL %ux%u", win.width_px, win.height_px);
-
   DrawNativeSection("SCREEN");
   static constexpr const char* kAspectValues[] = {"ultrawide", "16:9", "stretch"};
   static constexpr const char* kAspectLabels[] = {"ULTRAWIDE HOR+", "16:9 CLASSIC", "STRETCH FILL"};
@@ -1571,8 +1450,7 @@ void TouchOverlay::DrawDisplaySection(int& row_cursor, int nav_delta_x, bool nav
                         nav_confirm, is_focused);
 
   if (restart_needed_) {
-    ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.28f, 1.0f),
-                       "* SAVE CONFIG AND RELAUNCH TO APPLY THE RESOLUTION CHANGE.");
+    MenuWarn("* Save the configuration and relaunch to apply the resolution change.");
   }
 }
 
@@ -1677,8 +1555,7 @@ void TouchOverlay::DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool na
                        row_cursor, selected_row_, nav_delta_x, nav_confirm, is_focused);
 
   if (restart_needed_) {
-    ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.28f, 1.0f),
-                       "* SAVE CONFIG AND RELAUNCH TO APPLY THE MARKED CHANGES.");
+    MenuWarn("* Save the configuration and relaunch to apply the marked changes.");
   }
 }
 
@@ -1838,34 +1715,47 @@ void TouchOverlay::DrawControlsSection(int& row_cursor, int nav_delta_x, bool na
 
 void TouchOverlay::DrawTweaksSection(int& row_cursor, int nav_delta_x, bool nav_confirm,
                                      bool is_focused) {
-  DrawNativeSection("GUEST DIAGNOSTICS");
-  const wos::hooks::GuestSnapshot snap = wos::hooks::CurrentGuestSnapshot();
-  if (snap.memory_ready) {
-    MenuNoteF("FRONT END STATE %u   ACTIVE %s   DIALOG %s", snap.frontend_state,
-                        snap.frontend_active != 0 ? "YES" : "NO",
-                        snap.dialog_visible ? "YES" : "NO");
-    MenuNoteF("GAME LOAD %u   MISSION %u   SUB %u   WORLD READY %s",
-                        snap.game_load_state, snap.game_mission_state, snap.game_sub_state,
-                        snap.world_ready_byte != 0 ? "YES" : "NO");
-    MenuNoteF("CURTAIN FLAG A %u   FLAG B %u   LOAD MASK 0x%X",
-                        static_cast<unsigned>(snap.fe_load_flag_a),
-                        static_cast<unsigned>(snap.fe_load_flag_b), snap.fe_load_mask);
-    MenuNoteF("BUSY WORLD NODES %u   MOVIE %s", snap.world_busy_nodes,
-                        wos::hooks::IsMoviePlaying(snap) ? "PLAYING" : "IDLE");
-  } else {
-    MenuNoteF("GUEST MEMORY: NOT MAPPED YET");
-  }
-
   DrawNativeSection("TIMING");
   (void)DrawNumericSettingRow("##tw_vblank", "XENOS VBLANK RATE", "gpu.xenos.vblank_rate",
                               "%.0f HZ", 30.0, 0.0, 240.0, row_cursor, selected_row_, nav_delta_x,
                               nav_confirm, is_focused);
 
+  bool diagnostics = Video().developer_diagnostics.Get();
+  if (DrawNativeRow("##tw_diag", "DEVELOPER DIAGNOSTICS", diagnostics ? "ON" : "OFF", row_cursor,
+                    selected_row_, nav_delta_x, nav_confirm, is_focused, false) != 0) {
+    diagnostics = !diagnostics;
+    (void)Video().developer_diagnostics.Set(diagnostics);
+  }
+
+  // Everything below is engineering state: it is meaningless to a player, so it only exists while
+  // the switch above is on.
+  if (!diagnostics) {
+    return;
+  }
+
+  const wos::hooks::GuestSnapshot snap = wos::hooks::CurrentGuestSnapshot();
+  DrawNativeSection("GUEST STATE");
+  if (snap.memory_ready) {
+    MenuNoteF("MODE %s   FRONT END %u   ACTIVE %s   DIALOG %s",
+              wos::hooks::GameUiModeName(wos::hooks::CurrentGameUiMode()), snap.frontend_state,
+              snap.frontend_active != 0 ? "YES" : "NO", snap.dialog_visible ? "YES" : "NO");
+    MenuNoteF("GAME LOAD %u   MISSION %u   SUB %u   WORLD READY %s", snap.game_load_state,
+              snap.game_mission_state, snap.game_sub_state,
+              snap.world_ready_byte != 0 ? "YES" : "NO");
+    MenuNoteF("CURTAIN FLAG A %u   FLAG B %u   LOAD MASK 0x%X",
+              static_cast<unsigned>(snap.fe_load_flag_a),
+              static_cast<unsigned>(snap.fe_load_flag_b), snap.fe_load_mask);
+    MenuNoteF("BUSY WORLD NODES %u   MOVIE %s", snap.world_busy_nodes,
+              wos::hooks::IsMoviePlaying(snap) ? "PLAYING" : "IDLE");
+  } else {
+    MenuNoteF("GUEST MEMORY: NOT MAPPED YET");
+  }
+
   DrawNativeSection("CACHE");
   const std::filesystem::path cache = REX_PATHS().cache_root.Get();
   MenuNoteF("SHADER CACHE ROOT:");
   MenuParagraphF("%s", cache.empty() ? "(disabled: pipelines recompile every launch)"
-                                         : cache.string().c_str());
+                                     : cache.string().c_str());
 }
 
 void TouchOverlay::DrawModsSection(int& row_cursor, int nav_delta_x, bool nav_confirm,
@@ -1895,8 +1785,7 @@ void TouchOverlay::DrawModsSection(int& row_cursor, int nav_delta_x, bool nav_co
                           nav_delta_x, nav_confirm, is_focused, false, true);
     }
   }
-  MenuNoteF("MODS DIRECTORY:");
-  MenuParagraphF("%s", mods_root.string().c_str());
+  MenuNoteF("Mods live in the mods folder next to the configuration file.");
   if (DrawNativeRow("##m_rescan", "RESCAN MODS DIRECTORY", "RESCAN", row_cursor, selected_row_,
                     nav_delta_x, nav_confirm, is_focused, false, true) != 0) {
   }
@@ -1967,6 +1856,18 @@ void TouchOverlay::DrawOptionsHub(ImGuiIO& io, bool in_options_menu) {
     }
   }
   const ui::Skin& skin = MenuSkin();
+
+  // The host projects ImGui's logical space onto the panel: measure that ratio once per frame so
+  // glyphs land on whole device pixels and the type scale stays inside the atlas.
+  {
+    const rex::ui::WindowSize win = ui_->GetWindowSize();
+    if (win.width_px > 0 && io.DisplaySize.x > 1.0f) {
+      g_menu_pixel_ratio =
+          std::clamp(static_cast<float>(win.width_px) / io.DisplaySize.x, 1.0f, 8.0f);
+      ui::Global().SetPixelRatio(g_menu_pixel_ratio);
+    }
+  }
+  const float accent_w = MenuPx(4.0f);
 
   const float w = io.DisplaySize.x;
   const float h = io.DisplaySize.y;
@@ -2058,13 +1959,17 @@ void TouchOverlay::DrawOptionsHub(ImGuiIO& io, bool in_options_menu) {
                                IM_COL32(2, 3, 5, 150), IM_COL32(2, 3, 5, 40),
                                IM_COL32(2, 3, 5, 40));
 
-    const float logo_h = std::min(header_h * 0.66f, w * 0.11f);
+    const float logo_h = std::min({header_h * 0.66f, w * 0.11f});
     const ui::SkinTexture& wordmark = skin.Texture(ui::kTitleWordmark);
     if (wordmark.valid()) {
-      const float logo_w = logo_h * static_cast<float>(wordmark.width) /
+      // Never magnify the 512x128 wordmark: at one device pixel per texel it is as sharp as the
+      // shipped art gets, and blowing it up only adds interpolation.
+      const float natural_h = static_cast<float>(wordmark.height) / MenuPixelRatio();
+      const float draw_h = std::min(logo_h, natural_h);
+      const float logo_w = draw_h * static_cast<float>(wordmark.width) /
                            static_cast<float>(wordmark.height);
-      skin.Image(dl, ui::kTitleWordmark, ImVec2(margin + 4.0f, (header_h - logo_h) * 0.5f),
-                 ImVec2(margin + 4.0f + logo_w, (header_h + logo_h) * 0.5f),
+      skin.Image(dl, ui::kTitleWordmark, ImVec2(margin + 4.0f, (header_h - draw_h) * 0.5f),
+                 ImVec2(margin + 4.0f + logo_w, (header_h + draw_h) * 0.5f),
                  IM_COL32(255, 255, 255, 255));
     } else {
       MenuText(dl, ImVec2(margin + 6.0f, (header_h - MenuLineHeight(header_h * 0.34f)) * 0.5f),
@@ -2080,8 +1985,8 @@ void TouchOverlay::DrawOptionsHub(ImGuiIO& io, bool in_options_menu) {
     }
 
     // The red rule the game closes its banners with.
-    dl.AddRectFilled(ImVec2(0.0f, header_h - 3.0f), ImVec2(w, header_h), kMenuRed);
-    dl.AddRectFilled(ImVec2(0.0f, header_h), ImVec2(w, header_h + 1.0f),
+    dl.AddRectFilled(ImVec2(0.0f, header_h - MenuPx(3.0f)), ImVec2(w, header_h), kMenuRed);
+    dl.AddRectFilled(ImVec2(0.0f, header_h), ImVec2(w, header_h + MenuPx(1.0f)),
                      IM_COL32(255, 255, 255, 40));
 
     // --- Sidebar ----------------------------------------------------------------------
@@ -2090,12 +1995,13 @@ void TouchOverlay::DrawOptionsHub(ImGuiIO& io, bool in_options_menu) {
     skin.Image(dl, ui::kPanelBlack, s0, s1, IM_COL32(255, 255, 255, 255));
     dl.AddRectFilledMultiColor(s0, s1, IM_COL32(22, 25, 30, 140), IM_COL32(22, 25, 30, 140),
                                IM_COL32(3, 4, 6, 225), IM_COL32(3, 4, 6, 225));
-    dl.AddRect(s0, s1, IM_COL32(255, 255, 255, 24), 0.0f, 0, 1.0f);
+    dl.AddRect(s0, s1, IM_COL32(255, 255, 255, 24), 0.0f, 0, MenuPx(1.0f));
 
     const float item_h = std::clamp(h * 0.047f, 25.0f, 38.0f);
     const float item_size = std::clamp(item_h * 0.42f, MenuBase() * 0.72f, MenuBase() * 1.02f);
     const float item_line = MenuLineHeight(item_size);
     ImGui::SetCursorScreenPos(ImVec2(margin + 8.0f, body_top + 7.0f));
+    PushMenuScrollbarStyle();
     ImGui::BeginChild("##wos-menu-sections",
                       ImVec2(side_w - 16.0f, body_bottom - body_top - 14.0f), false,
                       ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoNav);
@@ -2118,25 +2024,30 @@ void TouchOverlay::DrawOptionsHub(ImGuiIO& io, bool in_options_menu) {
         }
         const ImVec2 p1(p0.x + row_w, p0.y + item_h - 2.0f);
         if (active) {
-          skin.Image(sdl, ui::kFillWhite, p0, p1, IM_COL32(255, 255, 255, 255));
-          sdl.AddRectFilled(p0, p1, IM_COL32(255, 255, 255, 74));
-          sdl.AddRectFilled(p0, ImVec2(p0.x + 4.0f, p1.y), kMenuRed);
+          // The shipped pages pick a sidebar entry with the red edge rule over the smoked panel, not
+          // with a white block: a wash that falls off to the right keeps the label legible.
+          sdl.AddRectFilledMultiColor(p0, p1, IM_COL32(62, 17, 11, 232), IM_COL32(38, 13, 11, 200),
+                                      IM_COL32(11, 10, 13, 168), IM_COL32(11, 10, 13, 168));
+          sdl.AddRectFilled(p0, ImVec2(p0.x + accent_w, p1.y), kMenuRed);
         } else if (hovered) {
           sdl.AddRectFilled(p0, p1, IM_COL32(255, 255, 255, 12));
         }
         if (active && focus_ == MenuFocus::kSidebar) {
-          sdl.AddRect(p0, p1, IM_COL32(255, 255, 255, 145), 0.0f, 0, 1.0f);
+          sdl.AddRect(p0, p1, IM_COL32(214, 222, 232, 120), 0.0f, 0, MenuPx(1.0f));
         }
-        const ImU32 label_col = active ? kMenuInk : IM_COL32(178, 188, 202, 240);
+        const ImU32 label_col = active ? kMenuText : IM_COL32(178, 188, 202, 240);
         MenuText(sdl, ImVec2(p0.x + 15.0f, p0.y + (item_h - 2.0f - item_line) * 0.5f),
                  kMenuSectionNames[i], item_size, label_col);
       }
     }
     ImGui::EndChild();
+    PopMenuScrollbarStyle();
 
     // --- Section title and the row pane ------------------------------------------------
     const char* title = kMenuSectionNames[static_cast<int>(active_section_)];
-    const float title_size = std::clamp(h * 0.036f, 19.0f, 32.0f);
+    // One atlas em at most: the heading carries through the red rule and its letterspaced case, not
+    // through magnification that would blur every stem.
+    const float title_size = MenuBase();
     const float title_line = MenuLineHeight(title_size);
     MenuText(dl, ImVec2(content_x, body_top), title, title_size, kMenuText);
     const float rule_y = body_top + title_line + 6.0f;
@@ -2149,6 +2060,7 @@ void TouchOverlay::DrawOptionsHub(ImGuiIO& io, bool in_options_menu) {
     const float rows_top = rule_y + 12.0f;
     ImGui::SetCursorScreenPos(ImVec2(content_x, rows_top));
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0.0f, 0.0f));
+    PushMenuScrollbarStyle();
     ImGui::BeginChild("##wos-menu-rows", ImVec2(content_w, body_bottom - rows_top), false,
                       ImGuiWindowFlags_NoNav);
     if (section_changed_) {
@@ -2167,15 +2079,8 @@ void TouchOverlay::DrawOptionsHub(ImGuiIO& io, bool in_options_menu) {
     }
     g_pending_row_scroll = false;
     ImGui::EndChild();
+    PopMenuScrollbarStyle();
     ImGui::PopStyleVar();
-
-    if (close_requested_) {
-      close_requested_ = false;
-      CloseOptionsMenu();
-      ImGui::PopStyleVar(4);
-      ImGui::End();
-      return;
-    }
 
     // --- Legend bar -------------------------------------------------------------------
     const float hint_y = h - hint_h;
@@ -2225,16 +2130,42 @@ void TouchOverlay::DrawOptionsHub(ImGuiIO& io, bool in_options_menu) {
       legend_badge(ui::kButtonBumper, ImVec2(0.0f, 0.0f), ImVec2(1.0f, 0.5f), "SECTION");
     }
 
-    const char* scope = focus_ == MenuFocus::kSidebar ? "SECTION LIST" : "OPTIONS";
     char counter[32];
     std::snprintf(counter, sizeof(counter), "%d/%d", static_cast<int>(active_section_) + 1,
                   section_count);
     const float counter_size = hint_h * 0.32f;
-    MenuText(dl, ImVec2(w - margin - 2.0f, hint_y + (hint_h - MenuLineHeight(label_size)) * 0.5f),
-             scope, label_size, IM_COL32(138, 150, 168, 225), ui::TextAlign::kRight);
-    MenuText(dl, ImVec2(w - margin - 2.0f,
-                        hint_y + (hint_h - MenuLineHeight(counter_size)) * 0.5f - hint_h * 0.17f),
+    const float scope_right = w - margin - 2.0f;
+    MenuText(dl, ImVec2(scope_right, hint_y + (hint_h - MenuLineHeight(counter_size)) * 0.5f),
              counter, counter_size, IM_COL32(96, 106, 122, 200), ui::TextAlign::kRight);
+
+    // The player has no B button on a phone: the legend's BACK is a real hit target, one finger wide
+    // enough to hit, pinned to the right of the bar where the eye already looks for it.
+    {
+      const float chip_h = std::max(24.0f, hint_h * 0.74f);
+      const float chip_w = std::max(chip_h * 3.2f,
+                                    MenuTextWidth("BACK", label_size) + chip_h * 1.35f);
+      const float chip_right = scope_right - MenuTextWidth(counter, counter_size) - 14.0f;
+      const ImVec2 b0(chip_right - chip_w, hint_y + (hint_h - chip_h) * 0.5f);
+      const ImVec2 b1(chip_right, b0.y + chip_h);
+      ImGui::SetCursorScreenPos(b0);
+      const bool pressed = ImGui::InvisibleButton("##wos-menu-back", ImVec2(chip_w, chip_h));
+      const bool hot = ImGui::IsItemHovered() || ImGui::IsItemActive();
+      dl.AddRectFilled(b0, b1, hot ? IM_COL32(72, 18, 12, 240) : IM_COL32(20, 23, 29, 235));
+      dl.AddRect(b0, b1, hot ? kMenuRed : IM_COL32(198, 208, 222, 110), 0.0f, 0, MenuPx(1.0f));
+      MenuText(dl, ImVec2((b0.x + b1.x) * 0.5f, b0.y + (chip_h - MenuLineHeight(label_size)) * 0.5f),
+               "BACK", label_size, kMenuText, ui::TextAlign::kCenter);
+      if (pressed) {
+        close_requested_ = true;
+      }
+    }
+
+    if (close_requested_) {
+      close_requested_ = false;
+      CloseOptionsMenu();
+      ImGui::PopStyleVar(4);
+      ImGui::End();
+      return;
+    }
 
     controls_.SetUiBlockerRect(0.0f, 0.0f, 1.0f, 1.0f);
   }

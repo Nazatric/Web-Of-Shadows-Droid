@@ -516,14 +516,19 @@ the menu is wired so the next unit does not re-derive it.
 | In game: move onto the pause menu's OPTIONS tab | `snapshot.pause_visible_byte` + `pause_active_tab == kPauseOptionsTabIndex`, **edge only** | `PauseRoot+0x10..0x14` tabs, `+0x30` shown, `+0x34` tab index (see §5) |
 | In game: Y while the pause menu is up | one-frame rising edge on `kY` | the pause menu has no Y action, so it is a free button there |
 | Main menu: the OPTIONS row | `wos::hooks::IsMainMenuOptionsOpen()` | `UIMainMenu::confirm 0x8263C208` was hooked; sub-page stored at `UIMainMenu+0x1A8` |
-| Gameplay: the gear button | `quick_options_open_` | the overlay's own touch button, top utility row |
+
+There is **no floating gear button** in gameplay any more: every touch control is hidden outside
+gameplay, so a settings shortcut pinned over the HUD only competed with the title's own prompts. The
+pause menu and the main menu are the two entries, exactly as on the console.
 
 The port menu has an **explicit open flag** (`TouchOverlay::options_open_`). Before UI-3 the menu
 opened whenever `PauseRoot+0x34 == 2`, which meant pressing Start never showed the game's own pause
 menu — the port menu replaced it. Now Start always reaches the guest: the flag is only raised when
 the player *moves onto* the OPTIONS tab (the tab changes to 2 while the pause menu was already up),
-when they press Y there, or from the main menu row / gear button. The flag drops as soon as the pause
-menu and main menu are both closed, so closing the game's pause menu closes ours too.
+when they press Y there, or from the main menu row. The flag drops as soon as the pause menu and main
+menu are both closed, so closing the game's pause menu closes ours too, and it survives a one-frame
+drop of the guest's own flags (`options_last_seen_ms_`, 400 ms) so rebuilding the pause page cannot
+flash the artwork behind the menu.
 
 **The look is the shipped UI.** `src/wos/ui_assets.{h,cpp}` decodes the game's own textures and bitmap
 font out of `game/packs/GAME.XEPACK` (`wos/asset_pack`, see `docs/RE_PACK_FORMAT.md` §13) and
@@ -537,20 +542,42 @@ the `i_positec` atlas, with `ImGui`'s text path kept only as a fallback for an u
 | Wordmark (left) / character art (right) | `ui_shell_legal_title_en` / `ui_shell_loading_murals` |
 | Banner rule | solid `ui_shell_red` (191,32,0) plus a 1 px white hairline |
 | Sidebar | `ui_shell_panel_black_opa` with a dark vertical gradient, 1 px frame |
-| Selected row / sidebar item | `ui_shell_white_opa` lifted to white, red accent bar, black ink |
+| Selected row | `ui_shell_white_opa` lifted to white, `MenuPx(4)` red accent bar, black ink |
+| Selected sidebar item | crimson wash that falls off to the right + the same red edge rule, white label |
 | Selector boxes | `ui_shell_panel_black_opa` + hairline border, `<` `>` arrows in the font |
-| Achievement rows | framed slot with the `G` badge, title + description, right-aligned `NN G` |
+| Scrollbar | charcoal track, muted crimson thumb, full `ui_shell_red` while dragged |
 | Legend bar | real 360 glyphs cropped from `ui_buttons_flat_1..4` (d-pad, A, B, LB), switching to words when the last input was a tap/drag |
+| `BACK` chip | bottom-bar hit target, one finger wide, right of the section counter |
 
-Text sizes are derived from the overlay font size (`MenuBase()`), so the menu keeps its proportions at
-any resolution. The FPS/resolution readout is gone from the menu: `DrawFpsHud` is not called while it
-is up.
+**Sharp text at panel resolution.** The overlay draws in the host's logical space, which the presenter
+projects onto the swapchain: on a 2712-pixel-wide phone one ImGui unit is three device pixels, so a run
+drawn at the default 15.5 units lands 46.5 pixels tall. The `i_positec` atlas is 42 pixels (its em is
+`baseline - top`), so drawing it at that size magnified every stem and interpolated every edge.
+
+`TouchOverlay::DrawOptionsHub` therefore measures `window.width_px / io.DisplaySize.x` once per frame
+and hands it to `ui::Skin::SetPixelRatio`. `MenuBase()` = `min(ImGui font size, Skin::CrispSize())`,
+where `CrispSize()` is one em in logical units (14 on this panel), and every helper clamps through
+`MenuFit()`. Glyphs are snapped to whole device pixels before the quad is emitted, so nothing is ever
+magnified; text below one em is minified, which the linear sampler handles cleanly. Rules and accents
+go through `MenuPx(device_pixels)` (`1/ratio` units) instead of counting logical units, which is why a
+hairline is a hairline rather than nine pixels. Art is capped the same way: the 512x128 wordmark is
+never drawn taller than 128 device pixels, and the backdrop/mural keep their aspect.
+
+Because one em is the ceiling, hierarchy comes from colour and case rather than from size: headings
+are uppercase white, rows are 0.94 em, notes and paragraphs 0.84 em, all derived from `MenuBase()`.
+The FPS/resolution readout is gone from the menu: `DrawFpsHud` is not called while it is up.
 
 
-The menu is a full-screen modal: the sidebar lists PLAY, GAME, SAVES, ACHIEVEMENTS, CHEATS, DISPLAY,
-GRAPHICS, AUDIO, CONTROLS, TWEAKS, MODS, EXIT (`MenuSection`, `kCount = 12`), the right pane carries
-the section title, the crimson underline, the scrollable rows and the CLOSE button, and the bottom
-bar repeats `ARROWS NAVIGATE / ENTER SELECT / (B) BACK / (LB/RB) SECTION`.
+The menu is a full-screen modal: the sidebar lists GAME, SAVES, DISPLAY, GRAPHICS, AUDIO, CONTROLS,
+TWEAKS, MODS, EXIT (`MenuSection`, `kCount = 9`), the right pane carries the section title, the
+crimson underline, the scrollable rows and the CLOSE row, and the bottom bar repeats
+`ARROWS NAVIGATE / ENTER SELECT / (B) BACK / (LB/RB) SECTION` plus the tappable `BACK` chip.
+
+Three sections were removed rather than filled with placeholders: `PLAY` duplicated `GAME`'s close
+and save-and-close pair, `ACHIEVEMENTS` had no artwork to show (no per-achievement icons exist in
+`GAME.XEPACK`, and the runtime catalog was never bound, so it always rendered empty), and `CHEATS`
+never had a guest write to call its own. The working assists moved into `GAME` under `ASSISTS`:
+`EASY WEB SWINGING` (`OptionsStruct+0x6B`) and `AUTO-SPRINT ON STICK RIM` (`touch.auto_sprint`).
 
 **Navigation model.** `PollOptionsNav` builds one mask from the loose gamepad, the touch nav pad and
 the keyboard, with a 340 ms first repeat and a 115 ms tail, then reports `delta_x/delta_y`,
@@ -565,16 +592,13 @@ with no separate code path.
 
 | Section | Source |
 | --- | --- |
-| PLAY | `CurrentGuestSnapshot()` (mission/load/sub state, front-end state, world-ready byte), `CurrentGameUiMode()` |
-| GAME | `ReadGuestVibration` (`input_mgr+0x7FE`), `ReadGuestGamma` (`OptionsStruct+0x6C`) |
+| GAME | `CLOSE OPTIONS MENU`, `ReadGuestVibration` (`input_mgr+0x7FE`), `ReadGuestGamma` (`OptionsStruct+0x6C`), `ReadGuestEasySwinging` (`OptionsStruct+0x6B`), `touch.auto_sprint` |
 | SAVES | filesystem scan of `REX_PATHS().user_root` for `save*` files (size + mtime), rescan button |
-| ACHIEVEMENTS | `TitleRuntime::GetAchievementManager().ListAchievements()` (XDBF), 3 s cache, G badge row |
-| CHEATS | `ReadGuestEasySwinging` (`OptionsStruct+0x6B`), touch `auto_sprint` |
 | DISPLAY | `wos.aspect_mode` + `SyncAspectSettings`, `wos.fmv_fill`, `wos.fps_overlay`, `gpu.resolution_scale_x/y`, `ui.video_mode_refresh_rate` |
 | GRAPHICS | `wos.perf_preset` (writes the group below), `gpu.xenos.native_2x_msaa`, `gpu.xenos.swap_post_effect`, `gpu.anisotropic_override`, `gpu.xenos.gamma_render_target_as_unorm16`, `gpu.vsync`, `gpu.vulkan.allow_present_mode_mailbox`, `gpu.frame_limit`, `gpu.xenos.async_shader_compilation`, `gpu.xenos.occlusion_query_enable`, `gpu.xenos.clear_memory_page_state`, `gpu.xenos.present_dither` |
 | AUDIO | `apu.mute`, `apu.gain`, `apu.mute_unfocused`, `apu.peak_limit`, `apu.center`, `apu.surround`, `apu.lfe`, `apu.force_stereo` |
 | CONTROLS | `touch.*` (overlay, opacity, scale, deadzone, camera sensitivity, layout/editor), `hid.left_stick_deadzone`, `hid.right_stick_deadzone` |
-| TWEAKS | `gpu.xenos.vblank_rate`, the guest snapshot diagnostics (front-end, load/mission, curtain flags A/B, load mask, busy world nodes), `REX_PATHS().cache_root` |
+| TWEAKS | `gpu.xenos.vblank_rate`, `wos.developer_diagnostics`, and — only while that switch is on — the guest snapshot (UI mode, front-end/load state, curtain flags, load mask, busy nodes, movie) and `REX_PATHS().cache_root` |
 | MODS | directory listing of `<config_file dir>/mods` |
 | EXIT | `rex::app::RequestRestart()`, `rex::app::RequestShutdown(0)`, each armed by a second press within 4 s |
 
@@ -607,7 +631,19 @@ all observation:
    `kPauseOptionsTabIndex`). LB/RB and LT/RT cycle sections.
 3. Main menu → `OPTIONS` row: the same menu opens, and `CLOSE` writes `UIMainMenu+0x1A8` back to 0
    without pulsing Back, so the main menu reappears on the same row.
-4. The gameplay gear button opens the same menu; `PLAY → CLOSE OPTIONS MENU` is the touch path out.
-5. `SAVES` must list the real `save_data_*` files (size + mtime) under `REX_PATHS().user_root`.
-   `ACHIEVEMENTS` is legitimately empty until the title has loaded its XDBF; `RELOAD` re-reads it.
-6. `EXIT → QUIT TO ANDROID` needs a second press within 4 s; a single press only arms it.
+4. `GAME → CLOSE OPTIONS MENU` and the bottom-bar `BACK` chip are the touch paths out; the guest
+   pause menu must still be on its OPTIONS tab afterwards, with no artwork flash and no reopen loop.
+5. `SAVES` must list the real `save_data_*` files under `REX_PATHS().user_root`, with an mtime that
+   matches the date the game shows for the same file (`M/D/YYYY HH:MM`, converted through
+   `std::chrono::clock_cast` rather than a guessed file-clock epoch).
+6. `TWEAKS` must show only `XENOS VBLANK RATE` and `DEVELOPER DIAGNOSTICS` until the switch is turned
+   on; no raw paths, guest state or byte flags may appear on a fresh install.
+7. `EXIT → QUIT TO ANDROID` needs a second press within 4 s; a single press only arms it.
+
+**Known gap: the pause entry is the OPTIONS tab, not an extra row in the guest list.** The pause
+page's rows are not built in `default.xex`: the labels (`VIDEO OPTIONS`, `AUDIO OPTIONS`,
+`STORAGE DEVICE`, string ids 393/449/3282 in `docs/re_lang_english.tsv`) live in the pack's scrapbook
+layout, and no immediate table in the executable references them, so the row list cannot be appended
+to the way `UIMainMenu`'s is (`menu_options_hooks.cpp`, proven). Adding a `SYSTEM OPTIONS` row at the
+pack level would mean rewriting an `IGO3DScrapbook` page blob; until that is decoded, moving onto the
+pause `OPTIONS` tab or pressing `Y` there is the entry, and it lands on the same menu.

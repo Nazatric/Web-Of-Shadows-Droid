@@ -67,6 +67,24 @@ class Skin {
   /** True when the bitmap font decoded, so text can be drawn from it. */
   bool has_font() const;
 
+  /**
+   * Device pixels per ImGui coordinate, i.e. the ratio ImGui scales its vertex positions by.
+   *
+   * The overlay draws in a logical coordinate space (`DisplaySize = window / display density`), so
+   * one ImGui unit is three device pixels on a phone. Glyph quads are snapped to whole device
+   * pixels with this, which is what keeps a 42-pixel atlas glyph a 42-pixel atlas glyph instead of
+   * a resampled 46.5-pixel blur.
+   */
+  void SetPixelRatio(float ratio);
+  float PixelRatio() const { return pixel_ratio_; }
+  /**
+   * The largest text size that is still drawn 1:1 from the atlas, in ImGui units.
+   *
+   * Anything bigger upscales the glyph bitmaps, so the menu caps its type scale here instead of
+   * magnifying a 720p-era font over a 1440p panel.
+   */
+  float CrispSize() const;
+
   /** The texture, or an invalid one when the pack lacks it. */
   const SkinTexture& Texture(std::string_view name) const;
 
@@ -100,6 +118,7 @@ class Skin {
   std::unordered_map<std::string, SkinTexture> registered_;
   SkinTexture empty_;
   bool failed_ = false;
+  float pixel_ratio_ = 1.0f;
 };
 
 /** The process-wide skin. */
