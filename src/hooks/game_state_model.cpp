@@ -57,7 +57,9 @@ GameUiMode ClassifyGuestState(const GuestSnapshot& s) noexcept {
     return GameUiMode::kMenu;
   }
 
-  return GameUiMode::kGameplay;
+  // UIFrontEnd state 0 with no active menu/start/legal/movie/cutscene is a front-end curtain or
+  // transition between screens (e.g. legal -> Bink intro -> PRESS START), never 3D gameplay.
+  return GameUiMode::kLoading;
 }
 
 const char* GameUiModeName(GameUiMode mode) noexcept {

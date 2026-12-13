@@ -547,10 +547,10 @@ void RefreshProcessGameState() noexcept {
 
   const GuestSnapshot next = SampleGuestSnapshot(*mem);
   GameUiMode next_mode = ClassifyGuestState(next);
-  if (next_mode == GameUiMode::kGameplay && next.game_ptr == 0) {
-    // A front end state of 0 with nothing on screen (the boot curtain before the legal splash) used
-    // to classify as gameplay, which put the touch pad and the FPS meter over a black frame. Without
-    // a world object there is no gameplay to draw over.
+  if (next_mode == GameUiMode::kGameplay &&
+      (next.game_ptr == 0 || next.world_ready_byte == 0)) {
+    // Without an instantiated game singleton and ready world, there is no active 3D gameplay to
+    // draw over; treat transitional blank frames as kLoading so the combat HUD never flashes.
     next_mode = GameUiMode::kLoading;
   }
   const GameUiMode prev_mode = g_mode.exchange(next_mode, std::memory_order_acq_rel);

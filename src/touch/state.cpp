@@ -213,6 +213,26 @@ void ControlState::SetEditingLayout(bool editing) {
   }
 }
 
+void ControlState::SetOverlayHidden(bool hidden) {
+  std::lock_guard lock(mutex_);
+  if (overlay_hidden_ == hidden) {
+    return;
+  }
+  overlay_hidden_ = hidden;
+  if (hidden) {
+    ClearActiveTouchesLocked();
+    pulses_.clear();
+    pulse_end_ms_ = 0;
+    pulse_reads_ = 0;
+    ui_latches_.clear();
+  }
+}
+
+void ControlState::SetAutoHideInMenus(bool auto_hide) {
+  std::lock_guard lock(mutex_);
+  auto_hide_in_menus_ = auto_hide;
+}
+
 void ControlState::SetUiPillsVisible(bool visible) {
   std::lock_guard lock(mutex_);
   if (ui_pills_visible_ == visible) {
@@ -356,8 +376,33 @@ void ControlState::QueueMenuAction(const wos::hooks::MenuTapAction& action, int6
   }
 }
 
+bool ControlState::PillsActiveLocked() const {
+  if (!enabled_ || overlay_hidden_ || !ui_pills_visible_ || editing_layout_ ||
+      modality_ == InputModality::kController) {
+    return false;
+  }
+  return ui_mode_ == wos::hooks::GameUiMode::kStartScreen ||
+         ui_mode_ == wos::hooks::GameUiMode::kMenu ||
+         ui_mode_ == wos::hooks::GameUiMode::kCutscene;
+}
+
+bool ControlState::GameplayItemsActiveLocked() const {
+  if (editing_layout_) {
+    return true;
+  }
+  if (!enabled_ || overlay_hidden_ || modality_ == InputModality::kController) {
+    return false;
+  }
+  if (ui_mode_ == wos::hooks::GameUiMode::kGameplay) {
+    return true;
+  }
+  if (ui_mode_ == wos::hooks::GameUiMode::kMenu && !auto_hide_in_menus_) {
+    return true;
+  }
+  return false;
+}
+
 std::vector<UiPill> ControlState::BuildUiPillsLocked(int64_t now_ms) const {
-  (void)now_ms;
   std::vector<UiPill> pills;
   auto add = [&](const char* id, const char* label, const char* icon, uint16_t button, float nx,
                  float ny, float nw, float nh, bool is_dpad = false) {
@@ -391,17 +436,11 @@ std::vector<UiPill> ControlState::BuildUiPillsLocked(int64_t now_ms) const {
 
   switch (ui_mode_) {
     case wos::hooks::GameUiMode::kStartScreen:
-      if (modality_ == InputModality::kController) {
-        add("ui_start_prompt", "Start", "icon_menu", kStart, 0.50f, 0.86f, 0.36f, 0.095f);
-      } else {
-        add("ui_start_prompt", "Tap anywhere to Start", "touch_tap", kStart, 0.50f, 0.86f, 0.36f,
-            0.095f);
-      }
+      add("ui_start_prompt", "TAP ANYWHERE TO START", "touch_tap",
+          static_cast<uint16_t>(kStart | kA), 0.50f, 0.86f, 0.42f, 0.095f);
       break;
     case wos::hooks::GameUiMode::kMenu: {
-      const bool pad = modality_ == InputModality::kController;
-      // Directional hub: the same touch D-pad works with a tap or the physical D-pad, so its
-      // arrows stay in both modes.
+      // Directional hub: the same touch D-pad works with a tap or the physical D-pad.
       add("ui_menu_dp_up", "", "dpad_element_north", kDPadUp, 0.115f, 0.684f, 0.056f, 0.104f, true);
       add("ui_menu_dp_down", "", "dpad_element_south", kDPadDown, 0.115f, 0.876f, 0.056f, 0.104f,
           true);
@@ -414,42 +453,31 @@ std::vector<UiPill> ControlState::BuildUiPillsLocked(int64_t now_ms) const {
           guest_snapshot_.pause_widget_visible || guest_snapshot_.map_or_upgrade_visible ||
           (!guest_snapshot_.main_menu_visible && !guest_snapshot_.dialog_visible);
       if (show_tabs) {
-        add_trigger("ui_menu_tab_prev", "< Tab", pad ? "icon_button_l" : "icon_prev", 255, 0,
+        add_trigger("ui_menu_tab_prev", "< Tab", "icon_prev", 255, 0,
                     0.105f, 0.085f, 0.135f, 0.078f);
-        add_trigger("ui_menu_tab_next", "Tab >", pad ? "icon_button_r" : "icon_next", 0, 255,
+        add_trigger("ui_menu_tab_next", "Tab >", "icon_next", 0, 255,
                     0.255f, 0.085f, 0.135f, 0.078f);
       }
 
-      add("ui_menu_back", "Back", pad ? "icon_button_b" : "icon_free_back", kB, 0.89f, 0.085f, 0.135f,
-          0.082f);
+      add("ui_menu_back", "Back", "icon_free_back", kB, 0.89f, 0.085f, 0.135f, 0.082f);
       if (guest_snapshot_.main_menu_visible && guest_snapshot_.main_menu_subpage == 0) {
-        add("ui_menu_storage", "Storage", pad ? "icon_button_y" : "icon_free_save", kY, 0.725f, 0.870f,
-            0.145f, 0.095f);
+        add("ui_menu_storage", "Storage", "icon_free_save", kY, 0.725f, 0.870f, 0.145f, 0.095f);
       }
-      add("ui_menu_confirm", "Select", pad ? "icon_button_a" : "touch_tap", kA, 0.89f, 0.870f,
-          0.145f, 0.095f);
+      add("ui_menu_confirm", "Select", "touch_tap", kA, 0.89f, 0.870f, 0.145f, 0.095f);
       break;
     }
     case wos::hooks::GameUiMode::kCutscene: {
-      const bool pad = modality_ == InputModality::kController;
-      // Always hit-testable in top-right so Skip/Pause works on tap 1 even if HUD was hidden.
-      add("ui_cutscene_skip", "Skip", pad ? "icon_button_a" : "icon_free_skip", kA, 0.760f,
-          0.085f, 0.125f, 0.082f);
-      add("ui_cutscene_pause", "Pause", pad ? "icon_menu" : "icon_free_pause", kStart, 0.900f, 0.085f,
-          0.130f, 0.082f);
+      // Visual == Hitbox invariant: only expose Skip / Pause pills while the cutscene HUD is
+      // revealed (~3 seconds after a tap); a stray tap while hidden reveals them first.
+      if (now_ms < cutscene_controls_until_ms_) {
+        add("ui_cutscene_skip", "Skip", "icon_free_skip", static_cast<uint16_t>(kStart | kA),
+            0.760f, 0.085f, 0.125f, 0.082f);
+        add("ui_cutscene_pause", "Pause", "icon_free_pause", kStart, 0.900f, 0.085f, 0.130f,
+            0.082f);
+      }
       break;
     }
-    case wos::hooks::GameUiMode::kLoading: {
-      // The title's loading screen can sit on a "press a button" page (its own button-glyph
-      // textures do not always load). Keep confirm/back tappable here instead of swallowing every
-      // touch, which made the screen look frozen.
-      const bool pad = modality_ == InputModality::kController;
-      add("ui_load_continue", "Continue", pad ? "icon_button_a" : "touch_tap", kA, 0.885f, 0.862f,
-          0.155f, 0.100f);
-      add("ui_load_back", "Back", pad ? "icon_button_b" : "icon_free_back", kB, 0.885f, 0.090f, 0.140f,
-          0.086f);
-      break;
-    }
+    case wos::hooks::GameUiMode::kLoading:
     case wos::hooks::GameUiMode::kUnknown:
     case wos::hooks::GameUiMode::kGameplay:
       break;
@@ -511,7 +539,8 @@ void ControlState::PointerDown(uint32_t pointer_id, float x, float y, int64_t no
   }
 
   last_touch_ms_ = now_ms;
-  if (modality_ != InputModality::kTouch) {
+  const bool was_controller = (modality_ == InputModality::kController);
+  if (was_controller) {
     modality_ = InputModality::kTouch;
     ReportDiag("touch: input switched to touch prompts");
   }
@@ -529,15 +558,26 @@ void ControlState::PointerDown(uint32_t pointer_id, float x, float y, int64_t no
     return;
   }
 
+  if (overlay_hidden_) {
+    LogPointer("down", ui_mode_, "(ignored: overlay hidden)", now_ms);
+    return;
+  }
+
+  if (was_controller) {
+    // Touch controls were auto-hidden while the physical controller was active; this touch brings
+    // them back visibly without firing a blind click on a button that was not drawn yet.
+    LogPointer("down", ui_mode_, "(woke touch controls from controller)", now_ms);
+    return;
+  }
+
   if (ui_mode_ != wos::hooks::GameUiMode::kGameplay) {
-    if (ui_mode_ == wos::hooks::GameUiMode::kUnknown) {
+    if (ui_mode_ == wos::hooks::GameUiMode::kUnknown ||
+        ui_mode_ == wos::hooks::GameUiMode::kLoading) {
       LogPointer("down", ui_mode_, "(ignored: no UI in this mode)", now_ms);
       return;
     }
     if (!ui_pills_visible_) {
-      // The overlay hid the row for this mode (boot curtain, Bink movie, a loading screen, or a
-      // controller-only player). Nothing is drawn, so nothing may be hit: a tap on the black
-      // screen used to queue a D-pad press into the title.
+      // Nothing is drawn, so nothing may be hit.
       LogPointer("down", ui_mode_, "(ignored: pad hidden)", now_ms);
       return;
     }
@@ -595,9 +635,10 @@ void ControlState::PointerDown(uint32_t pointer_id, float x, float y, int64_t no
       }
     } else if (ui_mode_ == wos::hooks::GameUiMode::kStartScreen) {
       ptr.pill_id = "ui_start_prompt";
-      ptr.pill_button = kStart;
+      ptr.pill_button = static_cast<uint16_t>(kStart | kA);
       ++presses_[ptr.pill_id];
-      TriggerPillLatchLocked("ui_start_prompt", kStart, 0, 0, kStartPulseMs, now_ms, 1);
+      TriggerPillLatchLocked("ui_start_prompt", static_cast<uint16_t>(kStart | kA), 0, 0,
+                             kStartPulseMs, now_ms, 1);
     } else if (ui_mode_ == wos::hooks::GameUiMode::kCutscene) {
       // Tapping outside Skip/Pause reveals cutscene controls cleanly without skipping.
       cutscene_controls_until_ms_ = now_ms + kCutsceneRevealMs;
@@ -1010,7 +1051,8 @@ DrawList ControlState::SnapshotAt(int64_t now_ms) const {
   list.labels = layout_.labels;
   list.scale = layout_.scale;
   PruneUiLatchesLocked(now_ms);
-  list.ui_pills = ui_pills_visible_ ? BuildUiPillsLocked(now_ms) : std::vector<UiPill>{};
+  const bool pills_active = PillsActiveLocked();
+  list.ui_pills = pills_active ? BuildUiPillsLocked(now_ms) : std::vector<UiPill>{};
   for (UiPill& p : list.ui_pills) {
     bool is_pressed = presses_.count(p.id) != 0;
     if (!is_pressed) {
@@ -1025,45 +1067,49 @@ DrawList ControlState::SnapshotAt(int64_t now_ms) const {
     p.pressed = is_pressed;
     p.press_flash = ComputeFlashLocked(p.id, is_pressed, now_ms);
   }
-  if (ui_mode_ == wos::hooks::GameUiMode::kCutscene && now_ms < cutscene_controls_until_ms_) {
+  if (pills_active && ui_mode_ == wos::hooks::GameUiMode::kCutscene &&
+      now_ms < cutscene_controls_until_ms_) {
     list.cutscene_hud_visible = true;
     const int64_t remaining = cutscene_controls_until_ms_ - now_ms;
-    list.cutscene_hud_alpha = remaining < 600 ? std::clamp(static_cast<float>(remaining) / 600.0f, 0.0f, 1.0f) : 1.0f;
+    list.cutscene_hud_alpha =
+        remaining < 600 ? std::clamp(static_cast<float>(remaining) / 600.0f, 0.0f, 1.0f) : 1.0f;
   }
-  for (const Control& c : layout_.controls) {
-    if (!c.visible) {
-      continue;
-    }
-    DrawItem item;
-    item.control = &c;
-    item.x = c.x * width_;
-    item.y = c.y * height_;
-    item.radius = HitRadius(c);
-    item.pressed = presses_.count(c.id) != 0;
-    if (!item.pressed) {
-      for (const GameplayLatch& l : gameplay_latches_) {
-        if (l.id == c.id && l.remaining_reads > 0) {
-          item.pressed = true;
-          break;
+  if (GameplayItemsActiveLocked()) {
+    for (const Control& c : layout_.controls) {
+      if (!c.visible) {
+        continue;
+      }
+      DrawItem item;
+      item.control = &c;
+      item.x = c.x * width_;
+      item.y = c.y * height_;
+      item.radius = HitRadius(c);
+      item.pressed = presses_.count(c.id) != 0;
+      if (!item.pressed) {
+        for (const GameplayLatch& l : gameplay_latches_) {
+          if (l.id == c.id && l.remaining_reads > 0) {
+            item.pressed = true;
+            break;
+          }
         }
       }
-    }
-    if (c.IsStick()) {
-      const StickValue v = sticks_[static_cast<size_t>(StickIndex(c))];
-      item.knob_dx = v.dx * item.radius;
-      item.knob_dy = v.dy * item.radius;
-      item.pressed = stick_by_control_.count(c.id) != 0;
-      item.floating = c.floating;
-      if (const auto active = stick_by_control_.find(c.id); active != stick_by_control_.end()) {
-        if (const auto finger = active_.find(static_cast<uint32_t>(active->second));
-            finger != active_.end()) {
-          item.x = finger->second.center_x;
-          item.y = finger->second.center_y;
+      if (c.IsStick()) {
+        const StickValue v = sticks_[static_cast<size_t>(StickIndex(c))];
+        item.knob_dx = v.dx * item.radius;
+        item.knob_dy = v.dy * item.radius;
+        item.pressed = stick_by_control_.count(c.id) != 0;
+        item.floating = c.floating;
+        if (const auto active = stick_by_control_.find(c.id); active != stick_by_control_.end()) {
+          if (const auto finger = active_.find(static_cast<uint32_t>(active->second));
+              finger != active_.end()) {
+            item.x = finger->second.center_x;
+            item.y = finger->second.center_y;
+          }
         }
       }
+      item.press_flash = ComputeFlashLocked(c.id, item.pressed, now_ms);
+      list.items.push_back(item);
     }
-    item.press_flash = ComputeFlashLocked(c.id, item.pressed, now_ms);
-    list.items.push_back(item);
   }
   return list;
 }

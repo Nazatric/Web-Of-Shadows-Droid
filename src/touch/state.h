@@ -83,7 +83,7 @@ class ControlState {
  public:
   // Stick travel below this fraction of the radius reads as zero.
   static constexpr float kStickDeadzone = 0.18f;
-  static constexpr int64_t kCutsceneRevealMs = 4000;
+  static constexpr int64_t kCutsceneRevealMs = 3000;
   static constexpr int64_t kPressFlashMs = 190;
 
   static int64_t NowMs();
@@ -98,11 +98,18 @@ class ControlState {
   void SetEditingLayout(bool editing);
 
   /**
-   * Whether the guest-UI pill row (D-pad, Select, Back, Skip/Pause...) is actually on screen this
-   * frame. The overlay decides visibility from the UI mode, AUTO-HIDE and the input modality; while
-   * the row is hidden the state machine must not hit-test it, or the player taps empty black screen
-   * and the title reacts — the "invisible but clickable" controls the device audit rejected.
+   * Hides all virtual touch controls and pills (visuals + hitboxes) when our native Port Options
+   * menu is open, touch is disabled, or a boot/loading curtain is active.
    */
+  void SetOverlayHidden(bool hidden);
+
+  /**
+   * Mirrors Settings().auto_hide: when true, hides combat-only controls on kMenu while keeping
+   * menu navigation touch controls visible and clickable.
+   */
+  void SetAutoHideInMenus(bool auto_hide);
+
+  /** Legacy pill-row visibility gate (prefer SetOverlayHidden). */
   void SetUiPillsVisible(bool visible);
 
   /**
@@ -235,6 +242,8 @@ class ControlState {
                         uint8_t lt = 0, uint8_t rt = 0);
   PadState ComputeUiNavPadLocked(int64_t now_ms) const;
   std::vector<UiPill> BuildUiPillsLocked(int64_t now_ms) const;
+  bool PillsActiveLocked() const;
+  bool GameplayItemsActiveLocked() const;
   float HitRadius(const Control& c) const;
   const Control* HitTest(float x, float y) const;
 
@@ -244,6 +253,8 @@ class ControlState {
   float height_ = 0.0f;
   bool enabled_ = true;
   bool editing_layout_ = false;
+  bool overlay_hidden_ = false;
+  bool auto_hide_in_menus_ = true;
   /** The guest-UI pill row is on screen this frame; hidden rows are not hit-tested. */
   bool ui_pills_visible_ = true;
   bool options_nav_active_ = false;

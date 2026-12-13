@@ -239,7 +239,8 @@ void TestGameStateClassificationAndMenuResolution() {
   s.memory_ready = true;
   s.frontend_ptr = 0x40100000u;
   s.frontend_state = 0;
-  Check(ClassifyGuestState(s) == GameUiMode::kGameplay, "initialized UIFrontEnd state 0 is gameplay");
+  Check(ClassifyGuestState(s) == GameUiMode::kLoading,
+        "initialized UIFrontEnd state 0 curtain without world is kLoading");
 
   s.cutscene_mgr_ptr = 0x40200000u;
   s.cutscene_mgr_playing = 1;

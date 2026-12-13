@@ -313,10 +313,11 @@ void TestContextUiModes() {
   Check(state.ReadAt(1035).buttons == 0, "overlay blocker shields touches inside Options panel");
   state.SetUiBlockerRect(0.0f, 0.0f, 0.0f, 0.0f);
 
-  // Tapping anywhere (including top-left) on "PRESS START" fires Start pulse.
+  // Tapping anywhere (including top-left) on "PRESS START" fires Start | A pulse.
   state.PointerDown(2, 0.02f * w, 0.02f * h, 1100);
   state.PointerUp(2, 1120);
-  Check(state.ReadAt(1130).buttons == kStart, "start screen tap pulses kStart anywhere on screen");
+  Check((state.ReadAt(1130).buttons & (kStart | kA)) == (kStart | kA),
+        "start screen tap pulses kStart | kA anywhere on screen");
   Check(state.ReadAt(1300).buttons == 0, "kStart pulse auto-releases");
 
   // 2. Menu mode: Main Menu exposes D-Pad + Back + Storage (Y) + Select (A) without Tab clutter.
@@ -453,65 +454,63 @@ void TestContextUiModes() {
   Check(state.ReadAt(3485).buttons == kDPadUp, "menu swipe emits directional step");
   Check(state.ReadAt(3700).buttons == 0, "menu swipe does not confirm on lift");
 
-  // 3. Cutscene mode: hidden visually initially; center tap reveals Skip (A) & Pause (Start);
-  // direct tap in Skip/Pause corner triggers immediately on tap #1 without swallowing it!
+  // 3. Cutscene mode (both Bink movie and in-engine): starts hidden (Visual == Hitbox: zero pills);
+  // tapping anywhere reveals corner Skip (Start | A) & Pause (Start) for ~3 seconds; tapping Skip triggers cleanly.
   GuestSnapshot cs_snap{};
   cs_snap.memory_ready = true;
   cs_snap.cutscene_active_byte = 1;
   state.SetUiContext(GameUiMode::kCutscene, cs_snap, 4000);
   Check(!state.SnapshotAt(4000).cutscene_hud_visible, "cutscene HUD starts hidden");
+  Check(state.SnapshotAt(4000).ui_pills.empty(),
+        "hidden cutscene publishes zero hit targets (Visual == Hitbox)");
 
-  // Direct tap on hidden Skip (A) corner acts immediately on tap 1.
-  const auto hidden_pills = state.SnapshotAt(4000).ui_pills;
-  Check(hidden_pills.size() == 2, "cutscene exposes Skip and Pause hit targets");
-  const UiPill* skip_pill = find_pill(hidden_pills, "ui_cutscene_skip");
-  const UiPill* pause_pill = find_pill(hidden_pills, "ui_cutscene_pause");
-  Check(skip_pill != nullptr && pause_pill != nullptr, "Skip (A) and Pause (Start) present");
+  // First tap reveals Skip/Pause pills without accidentally skipping on a stray brush.
+  state.PointerDown(40, 0.50f * w, 0.50f * h, 4010);
+  state.PointerUp(40, 4020);
+  Check(state.ReadAt(4022).buttons == 0, "first cutscene tap reveals HUD instead of skipping");
+  Check(state.SnapshotAt(4025).cutscene_hud_visible, "cutscene HUD visible after first tap");
+
+  const auto revealed_pills = state.SnapshotAt(4025).ui_pills;
+  Check(revealed_pills.size() == 2, "revealed cutscene exposes Skip and Pause pills");
+  const UiPill* skip_pill = find_pill(revealed_pills, "ui_cutscene_skip");
+  const UiPill* pause_pill = find_pill(revealed_pills, "ui_cutscene_pause");
+  Check(skip_pill != nullptr && pause_pill != nullptr, "Skip and Pause pills present");
   if (skip_pill) {
-    state.PointerDown(40, skip_pill->nx * w, skip_pill->ny * h, 4010);
-    Check((state.ReadAt(4015).buttons & kA) != 0,
-          "direct tap on Skip triggers kA immediately even when HUD was hidden");
-    Check(state.SnapshotAt(4020).cutscene_hud_visible, "tapping Skip also reveals HUD");
-    state.PointerUp(40, 4030);
-    Check(state.ReadAt(4200).buttons == 0, "Skip pulse clears cleanly");
+    state.PointerDown(41, skip_pill->nx * w, skip_pill->ny * h, 4030);
+    Check((state.ReadAt(4035).buttons & (kStart | kA)) == (kStart | kA),
+          "tapping revealed Skip pulses kStart | kA");
+    state.PointerUp(41, 4045);
+    Check(state.ReadAt(4250).buttons == 0, "Skip pulse clears cleanly");
   }
 
-  // Wait past auto-hide (4000ms), then center tap reveals without triggering Skip or Pause.
-  Check(!state.SnapshotAt(8500).cutscene_hud_visible, "cutscene HUD auto-hides after timeout");
-  state.PointerDown(6, 0.50f * w, 0.50f * h, 8600);
-  state.PointerUp(6, 8620);
-  Check(state.ReadAt(8630).buttons == 0, "center cutscene tap reveals controls instead of skipping");
-  Check(state.SnapshotAt(8650).cutscene_hud_visible, "cutscene HUD visible after center tap");
+  // Wait past auto-hide (3000ms), confirm both visuals and hitboxes hide cleanly.
+  Check(!state.SnapshotAt(7500).cutscene_hud_visible, "cutscene HUD auto-hides after 3s timeout");
+  Check(state.SnapshotAt(7500).ui_pills.empty(), "auto-hidden cutscene clears pills");
+  state.PointerDown(6, 0.50f * w, 0.50f * h, 7600);
+  state.PointerUp(6, 7620);
+  Check(state.ReadAt(7630).buttons == 0, "post-timeout cutscene tap re-reveals without skipping");
+  Check(state.SnapshotAt(7650).cutscene_hud_visible, "cutscene HUD visible after re-reveal tap");
   if (pause_pill) {
-    state.PointerDown(7, pause_pill->nx * w, pause_pill->ny * h, 8700);
-    state.PointerUp(7, 8720);
-    Check(state.ReadAt(8740).buttons == kStart, "tapping Pause pill pulses kStart");
+    state.PointerDown(7, pause_pill->nx * w, pause_pill->ny * h, 7700);
+    state.PointerUp(7, 7720);
+    Check(state.ReadAt(7740).buttons == kStart, "tapping revealed Pause pill pulses kStart");
   }
 
-  // 4. Loading mode: the title's loading screen can wait on a button, so confirm/back stay
-  //    tappable instead of swallowing every touch.
+  // 4. Loading mode / boot curtain: ALL visuals AND hitboxes are 100% disabled.
   GuestSnapshot load_snap{};
   load_snap.memory_ready = true;
   load_snap.frontend_ptr = 0x40100000u;
   load_snap.frontend_state = 5;
   state.SetUiContext(GameUiMode::kLoading, load_snap, 9000);
-  const auto load_pills = state.SnapshotAt(9000).ui_pills;
-  Check(load_pills.size() == 2, "kLoading offers Continue and Back");
-  const UiPill* continue_pill = nullptr;
-  for (const UiPill& p : load_pills) {
-    if (p.id == "ui_load_continue") {
-      continue_pill = &p;
-    }
-  }
-  Check(continue_pill != nullptr && continue_pill->button == kA, "Continue pill maps to A");
+  const auto load_snap_draw = state.SnapshotAt(9000);
+  Check(load_snap_draw.ui_pills.empty() && load_snap_draw.items.empty(),
+        "kLoading hides all visuals and hit targets");
   state.PointerDown(8, 0.50f * w, 0.50f * h, 9010);
   state.PointerUp(8, 9030);
-  Check(state.ReadAt(9035).buttons == 0, "kLoading ignores taps away from the pills");
-  if (continue_pill) {
-    state.PointerDown(9, continue_pill->nx * w, continue_pill->ny * h, 9050);
-    state.PointerUp(9, 9060);
-    Check(state.ReadAt(9070).buttons == kA, "tapping Continue on the loading screen presses A");
-  }
+  Check(state.ReadAt(9035).buttons == 0, "kLoading swallows center taps");
+  state.PointerDown(9, 0.885f * w, 0.862f * h, 9050);
+  state.PointerUp(9, 9060);
+  Check(state.ReadAt(9070).buttons == 0, "kLoading swallows corner taps too");
 }
 
 void TestResponsiveTapsAndMenuHub() {
@@ -535,8 +534,11 @@ void TestResponsiveTapsAndMenuHub() {
   cs_snap.memory_ready = true;
   cs_snap.cutscene_active_byte = 1;
   state.SetUiContext(GameUiMode::kCutscene, cs_snap, 10000);
-  const UiPill* skip_pill = find_pill(state.SnapshotAt(10000).ui_pills, "ui_cutscene_skip");
-  Check(skip_pill != nullptr, "cutscene skip pill available for slow-poll test");
+  // Tap once to reveal the Skip / Pause buttons first.
+  state.PointerDown(9, 0.50f * w, 0.50f * h, 10000);
+  state.PointerUp(9, 10002);
+  const UiPill* skip_pill = find_pill(state.SnapshotAt(10005).ui_pills, "ui_cutscene_skip");
+  Check(skip_pill != nullptr, "cutscene skip pill available after reveal for slow-poll test");
   if (skip_pill) {
     state.PointerDown(10, skip_pill->nx * w, skip_pill->ny * h, 10010);
     state.PointerUp(10, 10025);
@@ -687,6 +689,143 @@ void TestResponsiveTapsAndMenuHub() {
   }
 }
 
+void TestStateMatrixInvariants() {
+  using namespace wos::touch;
+  using namespace wos::hooks;
+  ControlState state;
+  constexpr float w = 1280.0f;
+  constexpr float h = 720.0f;
+  state.SetWindowSize(w, h);
+  state.SetLayout(DefaultLayout());
+
+  auto find_pill = [](const std::vector<UiPill>& pills, std::string_view id) -> const UiPill* {
+    for (const UiPill& p : pills) {
+      if (p.id == id) return &p;
+    }
+    return nullptr;
+  };
+
+  // A. kStartScreen (touch mode): prompt is visible and tapping anywhere sends Start | A pulse.
+  GuestSnapshot start_snap{};
+  start_snap.memory_ready = true;
+  start_snap.frontend_ptr = 0x40100000u;
+  start_snap.start_screen_visible = true;
+  state.SetUiContext(GameUiMode::kStartScreen, start_snap, 1000);
+  Check(state.SnapshotAt(1000).ui_pills.size() == 1,
+        "kStartScreen shows visible start prompt pill in touch mode");
+  state.PointerDown(1, 0.25f * w, 0.30f * h, 1010);
+  state.PointerUp(1, 1025);
+  Check((state.ReadAt(1030).buttons & (kStart | kA)) == (kStart | kA),
+        "kStartScreen tap anywhere sends Start | A pulse without dropping input");
+  Check(state.ReadAt(1250).buttons == 0, "kStartScreen pulse clears cleanly");
+
+  // B. kMenu (Main Menu & Pause Menu, touch mode, auto_hide = true AND auto_hide = false):
+  //    menu navigation pills (D-Pad, A, B, < Tab / Tab >) are BOTH visible AND clickable;
+  //    combat-only items are hidden when auto_hide = true.
+  GuestSnapshot main_snap{};
+  main_snap.memory_ready = true;
+  main_snap.frontend_ptr = 0x40100000u;
+  main_snap.main_menu_visible = true;
+  state.SetAutoHideInMenus(true);
+  state.SetUiContext(GameUiMode::kMenu, main_snap, 2000);
+  {
+    const auto dl = state.SnapshotAt(2000);
+    Check(dl.items.empty(), "kMenu with auto_hide=true hides combat-only buttons");
+    Check(find_pill(dl.ui_pills, "ui_menu_dp_down") != nullptr &&
+              find_pill(dl.ui_pills, "ui_menu_confirm") != nullptr &&
+              find_pill(dl.ui_pills, "ui_menu_back") != nullptr,
+          "Main Menu auto_hide=true keeps D-Pad, A, B visible");
+  }
+  GuestSnapshot pause_snap{};
+  pause_snap.memory_ready = true;
+  pause_snap.frontend_ptr = 0x40100000u;
+  pause_snap.pause_visible_byte = 1;
+  pause_snap.pause_widget_visible = true;
+  state.SetUiContext(GameUiMode::kMenu, pause_snap, 2100);
+  {
+    const auto dl = state.SnapshotAt(2100);
+    const UiPill* a_pill = find_pill(dl.ui_pills, "ui_menu_confirm");
+    const UiPill* lt_pill = find_pill(dl.ui_pills, "ui_menu_tab_prev");
+    const UiPill* rt_pill = find_pill(dl.ui_pills, "ui_menu_tab_next");
+    Check(dl.items.empty(), "Pause Menu with auto_hide=true hides combat-only buttons");
+    Check(a_pill && lt_pill && rt_pill && find_pill(dl.ui_pills, "ui_menu_dp_up") &&
+              find_pill(dl.ui_pills, "ui_menu_back"),
+          "Pause Menu keeps D-Pad, A, B, < Tab (LT), Tab > (RT) visible");
+    state.PointerDown(2, a_pill->nx * w, a_pill->ny * h, 2110);
+    state.PointerUp(2, 2120);
+    Check((state.ReadAt(2125).buttons & kA) != 0, "Pause Menu A pill is clickable");
+    Check(state.ReadAt(2300).buttons == 0, "Pause Menu A clears cleanly");
+    state.PointerDown(3, lt_pill->nx * w, lt_pill->ny * h, 2310);
+    Check(state.ReadAt(2315).left_trigger == 255, "Pause Menu < Tab (LT) is clickable");
+    state.PointerUp(3, 2320);
+    Check(state.ReadAt(2500).left_trigger == 0, "< Tab clears");
+  }
+
+  state.SetAutoHideInMenus(false);
+  {
+    const auto dl = state.SnapshotAt(2550);
+    const UiPill* b_pill = find_pill(dl.ui_pills, "ui_menu_back");
+    Check(!dl.items.empty(), "kMenu with auto_hide=false keeps layout controls visible");
+    Check(b_pill != nullptr && find_pill(dl.ui_pills, "ui_menu_dp_right") != nullptr &&
+              find_pill(dl.ui_pills, "ui_menu_tab_next") != nullptr,
+          "kMenu with auto_hide=false ALSO keeps D-Pad, A, B, Tabs visible");
+    state.PointerDown(4, b_pill->nx * w, b_pill->ny * h, 2560);
+    state.PointerUp(4, 2570);
+    Check((state.ReadAt(2575).buttons & kB) != 0, "kMenu Back pill clickable when auto_hide=false");
+    Check(state.ReadAt(2750).buttons == 0, "kMenu Back clears cleanly");
+  }
+  state.SetAutoHideInMenus(true);
+
+  // C. kMenu with physical gamepad active: touch controls auto-hide (visuals + hitboxes off)
+  //    and immediately return on screen touch.
+  state.NotifyControllerInput(4000);
+  Check(state.Modality() == InputModality::kController, "controller input switches modality");
+  {
+    const auto hidden_dl = state.SnapshotAt(4010);
+    Check(hidden_dl.ui_pills.empty() && hidden_dl.items.empty(),
+          "physical controller auto-hides all touch controls in kMenu");
+    state.PointerDown(5, 0.115f * w, 0.876f * h, 4020);
+    state.PointerUp(5, 4030);
+    Check(state.Modality() == InputModality::kTouch, "screen touch restores touch modality");
+    Check(state.ReadAt(4035).buttons == 0,
+          "wake-up touch does not blindly trigger an auto-hidden button");
+    Check(!state.SnapshotAt(4040).ui_pills.empty(),
+          "menu touch controls immediately return after screen touch");
+  }
+
+  // D. Port Options Open (overlay_hidden_): virtual pad visuals AND hitboxes are both off.
+  state.SetOverlayHidden(true);
+  {
+    const auto opt_dl = state.SnapshotAt(5000);
+    Check(opt_dl.ui_pills.empty() && opt_dl.items.empty(),
+          "Port Options Open hides all virtual pad visuals and pills");
+    state.PointerDown(6, 0.89f * w, 0.87f * h, 5010);
+    state.PointerUp(6, 5020);
+    Check(state.ReadAt(5025).buttons == 0,
+          "Port Options Open disables all virtual pad hitboxes");
+  }
+  state.SetOverlayHidden(false);
+
+  // E. Black Transition / Loading / Boot Curtain (frontend_state == 0 and kLoading / kUnknown):
+  //    ClassifyGuestState returns kLoading, and both visuals and hitboxes are off.
+  GuestSnapshot curtain_snap{};
+  curtain_snap.memory_ready = true;
+  curtain_snap.frontend_ptr = 0x00BD4FA0u;
+  curtain_snap.frontend_state = 0;  // Between Bink intro end and PRESS START (00:34-00:35)
+  Check(ClassifyGuestState(curtain_snap) == GameUiMode::kLoading,
+        "frontend_state=0 curtain between intro and PRESS START classifies as kLoading (never kGameplay)");
+  state.SetUiContext(GameUiMode::kLoading, curtain_snap, 6000);
+  {
+    const auto cur_dl = state.SnapshotAt(6000);
+    Check(cur_dl.ui_pills.empty() && cur_dl.items.empty(),
+          "curtain/loading hides all visuals and pills");
+    state.PointerDown(7, 0.145f * w, 0.665f * h, 6010);
+    state.PointerUp(7, 6020);
+    Check(state.ReadAt(6025).buttons == 0 && state.ReadAt(6025).thumb_lx == 0,
+          "curtain/loading disables all touch hitboxes");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -695,6 +834,7 @@ int main() {
   TestState();
   TestContextUiModes();
   TestResponsiveTapsAndMenuHub();
+  TestStateMatrixInvariants();
   if (g_failures != 0) {
     std::fprintf(stderr, "%d failure(s)\n", g_failures);
     return EXIT_FAILURE;

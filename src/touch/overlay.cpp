@@ -585,31 +585,26 @@ bool TouchOverlay::Draw(ImGuiIO& io) {
   const wos::hooks::GameUiMode observed_mode = wos::hooks::CurrentGameUiMode();
   const bool bink_movie =
       observed_mode == wos::hooks::GameUiMode::kCutscene && wos::hooks::IsMoviePlaying(snapshot);
-  // Moments where no touch control of any kind may be on screen: the boot curtain before the guest
-  // reports a world, a loading screen, and a Bink movie. These are the frames the device audit
-  // caught with a pad floating over pure black.
-  const bool boot_curtain = observed_mode == wos::hooks::GameUiMode::kUnknown || snapshot.game_ptr == 0;
-  const bool curtain = boot_curtain || bink_movie ||
-                       observed_mode == wos::hooks::GameUiMode::kLoading ||
-                       observed_mode == wos::hooks::GameUiMode::kStartScreen;
-  // A real guest menu (main menu, load game, pause, credits) gets the visible menu-navigation
-  // layout instead of the gameplay pad, so the player can always see what they are tapping.
-  const bool menu_mode = observed_mode == wos::hooks::GameUiMode::kMenu;
-  const bool prompts_only =
-      observed_mode == wos::hooks::GameUiMode::kCutscene && !bink_movie;
-  const bool pad_player = controls_.Modality() == InputModality::kController;
+  const bool boot_curtain = observed_mode == wos::hooks::GameUiMode::kUnknown ||
+                            observed_mode == wos::hooks::GameUiMode::kLoading ||
+                            snapshot.game_ptr == 0;
+  const bool hide_fps = boot_curtain || bink_movie;
   const bool auto_hide = Settings().auto_hide.Get();
-  // With AUTO-HIDE off the menu row is never hidden on a menu; with it on, a player whose last
-  // input came from a physical pad keeps the screen clean until they touch it again. Our own
-  // Options menu draws its own controls and hides the guest row entirely.
-  const bool show_pills = Settings().enabled.Get() && !in_options && !curtain && !edit_mode &&
-                          (menu_mode || prompts_only) && !(auto_hide && pad_player);
+  const bool hide_pad = !Settings().enabled.Get() || in_options || edit_mode || boot_curtain;
+  controls_.SetOverlayHidden(hide_pad);
+  controls_.SetAutoHideInMenus(auto_hide);
+  // kStartScreen, kMenu, and kCutscene always allow contextual touch pills when on touch (with
+  // kCutscene revealing Skip/Pause on tap); ControlState::PillsActiveLocked hides them automatically
+  // whenever a physical controller is driving input, while kLoading/boot_curtain stay 100% hidden.
+  const bool show_pills =
+      !hide_pad &&
+      (observed_mode == wos::hooks::GameUiMode::kStartScreen ||
+       observed_mode == wos::hooks::GameUiMode::kMenu ||
+       observed_mode == wos::hooks::GameUiMode::kCutscene);
   controls_.SetUiPillsVisible(show_pills);
 
   const wos::hooks::GameUiMode effective_mode =
-      (edit_mode || observed_mode == wos::hooks::GameUiMode::kGameplay)
-          ? wos::hooks::GameUiMode::kGameplay
-          : observed_mode;
+      edit_mode ? wos::hooks::GameUiMode::kGameplay : observed_mode;
   controls_.SetUiContext(effective_mode, snapshot);
 
 
@@ -637,20 +632,17 @@ bool TouchOverlay::Draw(ImGuiIO& io) {
     item.knob_dy *= sy;
   }
 
-  if (Settings().enabled.Get()) {
+  if (Settings().enabled.Get() && !in_options && !edit_mode) {
     if (!size_logged_) {
       size_logged_ = true;
       REXLOG_INFO("touch: controls laid out for a {}x{} window, drawn at {}x{} ({:.2f}x scale)",
                   static_cast<int>(list.width), static_cast<int>(list.height),
                   static_cast<int>(io.DisplaySize.x), static_cast<int>(io.DisplaySize.y), sx);
     }
-    if (logical.ui_mode == wos::hooks::GameUiMode::kGameplay) {
-      if (!in_options) {
-        DrawControls(io, logical);
-      }
-    } else if (!logical.ui_pills.empty() && !in_options && !edit_mode) {
-      // Menu-navigation row, cutscene prompts, loading-screen prompts: whatever the state machine
-      // published this frame is exactly what is hit-testable, so the two can never disagree.
+    if (!logical.items.empty()) {
+      DrawControls(io, logical);
+    }
+    if (!logical.ui_pills.empty()) {
       DrawContextUi(io, logical);
     }
   }
@@ -666,7 +658,7 @@ bool TouchOverlay::Draw(ImGuiIO& io) {
     return true;
   } else if (logical.ui_mode == wos::hooks::GameUiMode::kGameplay && Settings().enabled.Get()) {
     ReleaseGuestNav();
-    if (!curtain) {
+    if (!hide_fps) {
       DrawFpsHud(io);
     }
     return true;
@@ -675,7 +667,7 @@ bool TouchOverlay::Draw(ImGuiIO& io) {
   controls_.SetUiBlockerRect(0.0f, 0.0f, 0.0f, 0.0f);
   // Never over the boot curtain, a loading screen or a Bink movie: the meter is gameplay telemetry,
   // not part of the game, and it was the only thing visible on the black frame at 01:06.
-  if (!curtain) {
+  if (!hide_fps) {
     DrawFpsHud(io);
   }
   return true;
