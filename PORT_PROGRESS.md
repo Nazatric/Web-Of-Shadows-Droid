@@ -3,9 +3,10 @@
 Status vocabulary: **NOT STARTED** → **IN PROGRESS** → **IMPLEMENTED** (code written) →
 **BUILD VERIFIED** (compiled and linked by CI) → **TEST VERIFIED** (ran, and its checks passed);
 **BLOCKED** (with the blocker in BLOCKERS.md). Nothing is marked beyond what was actually
-observed. Last updated: 2026-12-01, after CI run 46672785094 (commit `30f22bd`): every job green,
-and the first run in which the title was linked - codegen ran on the owner's `default.xex` and
-both the APK and the EXE built with the recompiled game inside.
+observed. Last updated: 2026-12-13, after CI run 49075498265 (commit `f0a441d`): every job green,
+with the native options menu rebuild, the boot-stage instrumentation and patch 0018 (Vulkan pipeline
+cache persistence) linked into both the APK and the EXE. Nothing here has been seen on a device
+since the fifth run's findings below.
 
 ## Summary
 
@@ -60,9 +61,9 @@ both the APK and the EXE built with the recompiled game inside.
 | WOS-CI-05 | The game fetch script's logic, tested without the game | TEST VERIFIED | `scripts/ci/test-fetch-game.sh` (11 checks) in the tests job |
 | WOS-CI-06 | SHA-256 checksums of the packages and of a release | Logic TEST VERIFIED; a release has not been published | `scripts/ci/sha256sums.sh` writes both shapes (a package's own `SHA256SUMS.txt`, and one listing over every artifact folder); `scripts/ci/test-sha256sums.sh` (10 checks) verifies both with `sha256sum -c` and pins the two traps: a listing that includes itself, and a `-` line for standard input when a folder has nothing to list. The `Release` job waits for a `v*` tag |
 | WOS-TOUCH-07 | Gamepad alongside touch | IMPLEMENTED (by configuration) | `hid.drivers=touch,sdl3`, `hid.shared_pads=true`; needs the title to observe |
-| WOS-UI-04 | Native options menu: sharp text, shipped palette, no placeholder tabs | IMPLEMENTED (BUILD VERIFIED once CI runs) | `src/wos/ui_assets.{h,cpp}` gained `Skin::SetPixelRatio`/`CrispSize` and device-pixel glyph snapping; `MenuBase`/`MenuFit`/`MenuPx` in `src/touch/overlay.cpp` cap type at one 42 px atlas em and measure rules in device pixels; scrollbar and sidebar selection restyled; `PLAY`/`ACHIEVEMENTS`/`CHEATS` removed (the runtime catalog was never bound and no achievement art exists in `GAME.XEPACK`), assists folded into `GAME`; `TWEAKS` keeps only the vblank row plus `DEVELOPER DIAGNOSTICS` (default off); `SAVES` timestamps go through `clock_cast`; gear button deleted |
-| WOS-BOOT-01 | Cold-start stall: Vulkan pipeline cache | IMPLEMENTED (`0018`, verified to apply and compile locally) | Old log `LOGS/Spiderman Web Of Shadows_009.log` shows "Created 299 graphics pipelines from Vulkan storage" taking 29.5 s because the SDK passed `VK_NULL_HANDLE` as the pipeline cache. Patch 0018 persists `cache/shaders/shareable/vulkan_pipeline_cache.bin`, discards foreign headers, saves after the startup burst and at most every 5 s |
-| WOS-BOOT-02 | Boot stage timings | IMPLEMENTED | `src/wos/boot_clock.h`; `wos: boot <ms> <stage>` marks in `SDL_main`, `Port::Init`/`TitleLaunch` and the first guest UI/gameplay mode change, all on one steady clock |
+| WOS-UI-04 | Native options menu: sharp text, shipped palette, no placeholder tabs | **BUILD VERIFIED** (run 49075498265) | `src/wos/ui_assets.{h,cpp}` gained `Skin::SetPixelRatio`/`CrispSize` and device-pixel glyph snapping; `MenuBase`/`MenuFit`/`MenuPx` in `src/touch/overlay.cpp` cap type at one 42 px atlas em and measure rules in device pixels; scrollbar and sidebar selection restyled; `PLAY`/`ACHIEVEMENTS`/`CHEATS` removed (the runtime catalog was never bound and no achievement art exists in `GAME.XEPACK`), assists folded into `GAME`; `TWEAKS` keeps only the vblank row plus `DEVELOPER DIAGNOSTICS` (default off); `SAVES` timestamps go through `clock_cast`; gear button deleted |
+| WOS-BOOT-01 | Cold-start stall: Vulkan pipeline cache | **BUILD VERIFIED** (run 49075498265 applied and compiled `0018`); the timing itself needs a device run | Old log `LOGS/Spiderman Web Of Shadows_009.log` shows "Created 299 graphics pipelines from Vulkan storage" taking 29.5 s because the SDK passed `VK_NULL_HANDLE` as the pipeline cache. Patch 0018 persists `cache/shaders/shareable/vulkan_pipeline_cache.bin`, discards foreign headers, saves after the startup burst and at most every 5 s |
+| WOS-BOOT-02 | Boot stage timings | **BUILD VERIFIED** (run 49075498265) | `src/wos/boot_clock.h`; `wos: boot <ms> <stage>` marks in `SDL_main`, `Port::Init`/`TitleLaunch` and the first guest UI/gameplay mode change, all on one steady clock |
 | WOS-AND-01 | Gradle project | BUILD VERIFIED | `android/`; `gradle :app:assembleRelease` ran in CI |
 | WOS-AND-02 | Manifest, resources, icon | BUILD VERIFIED | `android/app/src/main/`; packaged by the shell APK build |
 | WOS-AND-03 | `MainActivity` | BUILD VERIFIED; first device run failed at SDL's library load (`libSDL3.so` vs the SDK's `libSDL3rd.so`) — fixed; the second failed inside `CLIArgList::Parse` (`SEGV_ACCERR` in scudo's `deallocate`) — fix written, not yet run on a device | `getLibraries()` names SDL as extracted; the activity runs in process `:game` and passes the WOB folders. See WOS-VER-04 and B-05 |
@@ -119,6 +120,10 @@ both the APK and the EXE built with the recompiled game inside.
 | 46741479650 | 458246d | **all six jobs ✓, title linked**, with the widened patch 0009 (`fillModeNonSolid` and `geometryShader` not required on Android either) | the APK to install: `Spiderman-Web-Of-Shadows-Android-ARM64` (58.0 MB); `…-Windows-x64` (91.7 MB) |
 | (device) | 458246d's APK | **the owner's fifth run: the game runs and renders** — every device gate passed on the Mali-G720 MC7 (`vertexPipelineStoresAndAtomics false` with the fallback warning, `fillModeNonSolid` likewise, `geometryShader true`), the swapchain came up, and the screenshots show rooftop gameplay and the title screen ("PRESS START"). Two defects: the panel turned portrait (2712x1220 → 1220x2712 when SDL requested the user's orientation, B-09) and no on-screen control was drawn or hit, although the driver was live (B-08) | the logs to read: `WOB/LOGS/Spiderman Web Of Shadows_005.log` |
 | 46748144530 | 0725a7f | **all six jobs ✓, title linked**, with patch 0010 (`IUISystem::GetWindowSize()`), the overlay reading it every frame, and `setOrientationBis` overridden to landscape — the first NDK build of both fixes | the APK to install: `Spiderman-Web-Of-Shadows-Android-ARM64` (58.0 MB); `…-Windows-x64` (91.7 MB) |
+
+| 49073146074 | 6a50205 | Android ✗ (tests, fiber and host tool ✓) | `src/hooks/unresolved.cpp:271` still called `SetActiveTitleRuntime`, which the same commit had deleted: the `hooks::Install` path is only compiled in the title build, so a local `-fsyntax-only` sweep missed it |
+| 49074074880 | 6d28f94 | Android ✗ (the other three ✓) | `src/main.cpp:66` copied `rex::Result<void>` into a `const bool`; the type only converts contextually, so the boot-stage instrumentation now asks `has_value()` |
+| 49075498265 | f0a441d | **all jobs ✓, title linked** | the APK and the EXE carry the device-resolution options menu, the removed placeholder tabs, the developer-diagnostics gate and patch 0018 (pipeline cache persistence); the SDK patch series applied cleanly in CI |
 
 Cancelled runs (`46617355436`, `46620096578`) were superseded by the next push; the workflow
 cancels what a newer commit replaces.
