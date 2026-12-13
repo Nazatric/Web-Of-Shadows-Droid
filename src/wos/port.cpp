@@ -15,6 +15,7 @@
 
 #include "hooks/hooks.h"
 #include "wos/boot_clock.h"
+#include "wos/menu_font.h"
 #include "touch/controls.h"
 #include "touch/listener.h"
 #include "touch/module.h"
@@ -41,10 +42,19 @@ void LoadCrispOverlayFont(rex::ui::IUISystem& ui) {
   if (win.width_px > 0 && io.DisplaySize.x > 0.0f) {
     density = static_cast<float>(win.width_px) / io.DisplaySize.x;
   }
-  // imgui_host leaves DisplayFramebufferScale at 1.0 while scaling DisplaySize onto the physical
-  // swapchain, so oversampling by the window-to-logical ratio keeps glyphs crisp on QHD+ panels.
-  const int oversample = std::clamp(static_cast<int>(std::lround(density)), 2, 4);
+  // The bundled face is the menu's typeface: a vector source that ImGui rasters at
+  // `kMenuBodySize * density` device pixels, with DisplayFramebufferScale set to that density so
+  // the projection lands every glyph on whole pixels of the swap chain.
+  if (wos::ui::LoadMenuFont(io, density)) {
+    REXLOG_INFO("wos: menu typography ready ({}x{} window, {}x{} logical draw space)",
+                win.width_px, win.height_px, static_cast<int>(io.DisplaySize.x),
+                static_cast<int>(io.DisplaySize.y));
+    return;
+  }
 
+  // Fallback for a build whose blob is broken: the panel still needs readable text, so take the
+  // first system face that loads. It is not the shipped typeface, but it is a vector face.
+  const int oversample = std::clamp(static_cast<int>(std::lround(density)), 2, 4);
   static constexpr std::array<const char*, 7> kFontCandidates = {
 #if defined(__ANDROID__)
       "/system/fonts/RobotoStatic-Regular.ttf",
@@ -73,6 +83,7 @@ void LoadCrispOverlayFont(rex::ui::IUISystem& ui) {
 #endif
   };
 
+  io.DisplayFramebufferScale = ImVec2(density, density);
   ImFontAtlas& fonts = ui.GetFonts();
   for (const char* path : kFontCandidates) {
     if (!path) {
@@ -87,14 +98,16 @@ void LoadCrispOverlayFont(rex::ui::IUISystem& ui) {
     cfg.OversampleV = oversample;
     cfg.PixelSnapH = false;
     static const ImWchar kLatinRanges[] = {0x0020, 0x00FF, 0};
-    if (ImFont* loaded = fonts.AddFontFromFileTTF(path, 15.5f, &cfg, kLatinRanges)) {
+    if (ImFont* loaded =
+            fonts.AddFontFromFileTTF(path, wos::ui::kMenuBodySize, &cfg, kLatinRanges)) {
       io.FontDefault = loaded;
-      REXLOG_INFO("wos: loaded vector UI font '{}' (oversample {}x, density {:.2f}x)", path,
-                  oversample, density);
+      REXLOG_INFO("wos: loaded fallback vector UI font '{}' (oversample {}x, density {:.2f}x)",
+                  path, oversample, density);
       return;
     }
   }
 }
+
 
 }  // namespace
 
@@ -164,7 +177,7 @@ rex::Result<void> Port::Configure(rex::SettingsRegistry& settings) {
   SetTitleDefault(settings, "gpu.vulkan.allow_present_mode_mailbox", "true", false);
   SetTitleDefault(settings, "gpu.vsync", "false", false);
   SetTitleDefault(settings, "gpu.frame_limit", "60", false);
-  SetTitleDefault(settings, "gpu.xenos.vblank_rate", "60.0", false);
+  SetTitleDefault(settings, "gpu.vblank_rate", "60.0", false);
   SetTitleDefault(settings, "gpu.xenos.occlusion_query_enable", "false", false);
   SetTitleDefault(settings, "gpu.xenos.readback_memexport", "false", false);
   SetTitleDefault(settings, "gpu.xenos.native_2x_msaa", "false", false);

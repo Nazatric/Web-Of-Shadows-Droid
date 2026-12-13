@@ -19,4 +19,13 @@ bool IsMainMenuOptionsOpen() noexcept;
 /** Clears the built-in OPTIONS subpage (if active) and returns Main Menu to row list (subpage 0). */
 void CloseMainMenuOptions() noexcept;
 
+/** True once IGO3DScrapbook_Options has appended the built-in PORT OPTIONS row. */
+bool PauseMenuHasOptionsItem() noexcept;
+
+/** True while Pause Menu's built-in PORT OPTIONS row has opened the port Options overlay. */
+bool IsPauseOptionsOpen() noexcept;
+
+/** Clears the Pause Menu PORT OPTIONS open flag when returning to the In-Game Pause Menu. */
+void ClosePauseOptions() noexcept;
+
 }  // namespace wos::hooks

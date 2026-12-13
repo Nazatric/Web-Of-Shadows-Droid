@@ -29,6 +29,7 @@
 #include "touch/controls.h"
 #include "touch/layout.h"
 #include "touch/settings.h"
+#include "wos/menu_font.h"
 #include "touch/sprites.h"
 #include "wos/loose_gamepad.h"
 #include "wos/paths.h"
@@ -75,43 +76,43 @@ ImU32 Rgb(uint32_t rgb, float alpha) {
 
 // --- The authentic menu type and palette -------------------------------------------------------
 //
-// Every string in the options menu is drawn from the game's own bitmap font (GAME.XEPACK's
-// `i_positec` FONT + TEX), laid out by wos/ui_assets. ImGui's text path stays only as a fallback
-// for the case where the pack cannot be read at all.
+// The menu is drawn with the port's bundled vector face (wos/menu_font.cpp, Chakra Petch Regular
+// from assets/fonts), rasterised by ImGui at `size * pixel_ratio` and projected back down by the
+// same ratio: every run lands on whole device pixels of the 2712x1220 swap chain instead of being
+// magnified from a bitmap. The pack's `i_positec` atlas stays in wos/ui_assets for the artwork and
+// as a last-resort fallback if the vector face cannot be parsed.
 
 const wos::ui::Skin& MenuSkin() { return wos::ui::Global(); }
 
 // The overlay draws in ImGui's logical space, which the host divides by the panel's display density
-// (a 2712-pixel-wide phone gives 904 ImGui units). Every glyph is then multiplied back up by that
-// density when the draw list is projected, so a run drawn at 15.5 units lands 46.5 device pixels
-// tall: the 42-pixel atlas is magnified and every edge is interpolated.
-//
-// The menu therefore caps its type at one atlas em (14 units, i.e. exactly 42 device pixels on this
-// panel) and snaps glyphs to whole device pixels. Hierarchy comes from colour, weight by case and the
-// red rules the shipped pages use, not from magnification, which is how the game's own 720p UI read.
+// (a 2712-pixel-wide phone gives ~834-904 ImGui units). `io.DisplayFramebufferScale` carries that
+// density, so ImGui bakes each glyph at the physical size while the layout stays in logical units.
 float g_menu_pixel_ratio = 1.0f;
 
 float MenuPixelRatio() { return g_menu_pixel_ratio; }
 
-/** The largest run that still draws 1:1 from the atlas; FLT_MAX when the pack's font is missing. */
-float MenuCrisp() { return MenuSkin().CrispSize(); }
+/** The size the body run is authored at; the panel ratio turns it into device pixels. */
+float MenuCrisp() { return wos::ui::kMenuBodySize; }
 
-/** The scale the layout is derived from, held at or below one atlas em. */
+/** The scale the layout is derived from. */
 float MenuBase() {
   const float wanted = std::max(12.0f, ImGui::GetFontSize());
   return std::max(8.0f, std::min(wanted, MenuCrisp()));
 }
 
-/** Clamps a requested size to what the atlas can draw without upscaling it. */
+/** Clamps a requested size to the menu's type scale. */
 float MenuFit(float size) { return std::min(size, MenuBase()); }
 
 /** A thickness given in device pixels, expressed in the overlay's logical units. */
 float MenuPx(float device_px) { return device_px / std::max(1.0f, MenuPixelRatio()); }
 
 float MenuLineHeight(float size) {
-  const wos::ui::Skin& skin = MenuSkin();
   const float fitted = MenuFit(size);
-  return skin.has_font() ? skin.LineHeight(fitted) : fitted * 1.2f;
+  const wos::ui::Skin& skin = MenuSkin();
+  if (wos::ui::MenuFont() == nullptr && skin.has_font()) {
+    return skin.LineHeight(fitted);
+  }
+  return ImGui::GetFont()->CalcTextSizeA(fitted, FLT_MAX, 0.0f, "Ag").y;
 }
 
 float MenuTextWidth(const char* text, float size) {
@@ -120,7 +121,7 @@ float MenuTextWidth(const char* text, float size) {
   }
   const float fitted = MenuFit(size);
   const wos::ui::Skin& skin = MenuSkin();
-  if (skin.has_font()) {
+  if (wos::ui::MenuFont() == nullptr && skin.has_font()) {
     return skin.TextWidth(text, fitted);
   }
   return ImGui::GetFont()->CalcTextSizeA(fitted, FLT_MAX, 0.0f, text).x;
@@ -134,7 +135,7 @@ void MenuText(ImDrawList& dl, ImVec2 pos, const char* text, float size, ImU32 co
   }
   const float fitted = MenuFit(size);
   const wos::ui::Skin& skin = MenuSkin();
-  if (skin.has_font()) {
+  if (wos::ui::MenuFont() == nullptr && skin.has_font()) {
     skin.TextAligned(dl, pos, text, fitted, color, align);
     return;
   }
@@ -146,8 +147,14 @@ void MenuText(ImDrawList& dl, ImVec2 pos, const char* text, float size, ImU32 co
   } else if (align == wos::ui::TextAlign::kRight) {
     x -= extent.x;
   }
-  dl.AddText(font, fitted, ImVec2(x, pos.y), color, text);
+  // Whole-device-pixel text origin: the projection multiplies by the panel ratio, so snapping in
+  // logical units keeps the glyph phase stable while the menu moves.
+  const float ratio = std::max(1.0f, MenuPixelRatio());
+  x = std::round(x * ratio) / ratio;
+  const float y = std::round(pos.y * ratio) / ratio;
+  dl.AddText(font, fitted, ImVec2(x, y), color, text);
 }
+
 
 /** A one-line informational note inside the row pane, in the game's font. */
 void MenuNote(const char* text, ImU32 color) {
@@ -538,18 +545,13 @@ bool TouchOverlay::Draw(ImGuiIO& io) {
   wos::hooks::RefreshProcessGameState();
   const wos::hooks::GuestSnapshot snapshot = wos::hooks::CurrentGuestSnapshot();
   const bool main_menu_options = wos::hooks::IsMainMenuOptionsOpen();
+  const bool pause_options = wos::hooks::IsPauseOptionsOpen();
   const bool pause_visible = snapshot.pause_visible_byte != 0;
-  const bool pause_on_options =
-      pause_visible &&
-      snapshot.pause_active_tab == wos::hooks::guest_addrs::kPauseOptionsTabIndex;
-  // Start belongs to the game: opening the pause menu never hands the screen to us, even when the
-  // game restores it on its own OPTIONS tab. Our menu opens when the player moves onto that tab,
-  // presses Y while paused, or picks the main menu's OPTIONS row.
+  // Start belongs to the game: opening the pause menu never hands the screen to us. Our menu opens
+  // when the player picks our native PORT OPTIONS row in the Pause OPTIONS list, presses Y while
+  // paused, or picks the main menu's OPTIONS row.
   const bool entry_pressed = PadOptionsEntryPressed();
-  if (main_menu_options) {
-    options_open_ = true;
-  } else if (pause_on_options && pause_visible_prev_ &&
-             last_pause_tab_ != wos::hooks::guest_addrs::kPauseOptionsTabIndex) {
+  if (main_menu_options || (pause_visible && pause_options)) {
     options_open_ = true;
   } else if (pause_visible && pause_visible_prev_ && entry_pressed) {
     options_open_ = true;
@@ -561,6 +563,7 @@ bool TouchOverlay::Draw(ImGuiIO& io) {
     options_last_seen_ms_ = now_ms_entry;
   } else if (options_open_ && now_ms_entry - options_last_seen_ms_ > 400) {
     options_open_ = false;
+    wos::hooks::ClosePauseOptions();
   }
   last_pause_tab_ = pause_visible ? snapshot.pause_active_tab : -1;
   pause_visible_prev_ = pause_visible;
@@ -580,21 +583,35 @@ bool TouchOverlay::Draw(ImGuiIO& io) {
   controls_.SetEditingLayout(edit_mode);
 
   const wos::hooks::GameUiMode observed_mode = wos::hooks::CurrentGameUiMode();
-  // The HUD belongs to gameplay. `auto_hide` off keeps it through pauses and dialogs, but never over
-  // the boot sequence, a loading curtain, a Bink movie or a real menu: those are exactly the moments
-  // a stray control circle used to flash on screen.
-  const bool hard_hidden =
-      observed_mode == wos::hooks::GameUiMode::kUnknown ||
-      observed_mode == wos::hooks::GameUiMode::kStartScreen ||
-      observed_mode == wos::hooks::GameUiMode::kLoading ||
-      observed_mode == wos::hooks::GameUiMode::kMenu ||
-      (observed_mode == wos::hooks::GameUiMode::kCutscene && wos::hooks::IsMoviePlaying(snapshot));
+  const bool bink_movie =
+      observed_mode == wos::hooks::GameUiMode::kCutscene && wos::hooks::IsMoviePlaying(snapshot);
+  // Moments where no touch control of any kind may be on screen: the boot curtain before the guest
+  // reports a world, a loading screen, and a Bink movie. These are the frames the device audit
+  // caught with a pad floating over pure black.
+  const bool boot_curtain = observed_mode == wos::hooks::GameUiMode::kUnknown || snapshot.game_ptr == 0;
+  const bool curtain = boot_curtain || bink_movie ||
+                       observed_mode == wos::hooks::GameUiMode::kLoading ||
+                       observed_mode == wos::hooks::GameUiMode::kStartScreen;
+  // A real guest menu (main menu, load game, pause, credits) gets the visible menu-navigation
+  // layout instead of the gameplay pad, so the player can always see what they are tapping.
+  const bool menu_mode = observed_mode == wos::hooks::GameUiMode::kMenu;
+  const bool prompts_only =
+      observed_mode == wos::hooks::GameUiMode::kCutscene && !bink_movie;
+  const bool pad_player = controls_.Modality() == InputModality::kController;
+  const bool auto_hide = Settings().auto_hide.Get();
+  // With AUTO-HIDE off the menu row is never hidden on a menu; with it on, a player whose last
+  // input came from a physical pad keeps the screen clean until they touch it again. Our own
+  // Options menu draws its own controls and hides the guest row entirely.
+  const bool show_pills = Settings().enabled.Get() && !in_options && !curtain && !edit_mode &&
+                          (menu_mode || prompts_only) && !(auto_hide && pad_player);
+  controls_.SetUiPillsVisible(show_pills);
+
   const wos::hooks::GameUiMode effective_mode =
-      hard_hidden ? observed_mode
-                  : ((edit_mode || !Settings().auto_hide.Get())
-                         ? wos::hooks::GameUiMode::kGameplay
-                         : observed_mode);
+      (edit_mode || observed_mode == wos::hooks::GameUiMode::kGameplay)
+          ? wos::hooks::GameUiMode::kGameplay
+          : observed_mode;
   controls_.SetUiContext(effective_mode, snapshot);
+
 
   const rex::ui::WindowSize window = ui_->GetWindowSize();
   if (window.width_px > 0 && window.height_px > 0) {
@@ -631,10 +648,9 @@ bool TouchOverlay::Draw(ImGuiIO& io) {
       if (!in_options) {
         DrawControls(io, logical);
       }
-    } else if (logical.ui_mode == wos::hooks::GameUiMode::kCutscene &&
-               logical.cutscene_hud_visible && !wos::hooks::IsMoviePlaying(snapshot)) {
-      // Only the title's own in-engine prompts get company: no pills over the boot screens, the
-      // black curtain, a Bink movie or a menu.
+    } else if (!logical.ui_pills.empty() && !in_options && !edit_mode) {
+      // Menu-navigation row, cutscene prompts, loading-screen prompts: whatever the state machine
+      // published this frame is exactly what is hit-testable, so the two can never disagree.
       DrawContextUi(io, logical);
     }
   }
@@ -650,12 +666,18 @@ bool TouchOverlay::Draw(ImGuiIO& io) {
     return true;
   } else if (logical.ui_mode == wos::hooks::GameUiMode::kGameplay && Settings().enabled.Get()) {
     ReleaseGuestNav();
-    DrawFpsHud(io);
+    if (!curtain) {
+      DrawFpsHud(io);
+    }
     return true;
   }
   ReleaseGuestNav();
   controls_.SetUiBlockerRect(0.0f, 0.0f, 0.0f, 0.0f);
-  DrawFpsHud(io);
+  // Never over the boot curtain, a loading screen or a Bink movie: the meter is gameplay telemetry,
+  // not part of the game, and it was the only thing visible on the black frame at 01:06.
+  if (!curtain) {
+    DrawFpsHud(io);
+  }
   return true;
 }
 
@@ -890,10 +912,14 @@ int DrawNativeRow(const char* id, const char* label, const char* value_text, int
   const ui::Skin& skin = MenuSkin();
   ImDrawList& dl = *ImGui::GetWindowDrawList();
   if (selected) {
-    // The shipped selection is the white fill (ui_shell_white_opa) with the red accent bar.
-    skin.Image(dl, ui::kFillWhite, p0, p1, IM_COL32(255, 255, 255, 255));
-    dl.AddRectFilled(p0, p1, IM_COL32(255, 255, 255, 74));
+    // The shipped pages fill the highlighted row with white and draw dark type on it. On a phone
+    // panel with the menu's own dark art behind it that reads as a washed-out grey block, and it
+    // swallows the value box. The port keeps the game's red rule and inverts the fill: a dark
+    // crimson wash, the red accent bar on the left edge, white type.
+    dl.AddRectFilled(p0, p1, IM_COL32(104, 22, 18, 205));
     dl.AddRectFilled(p0, ImVec2(p0.x + MenuPx(4.0f), p1.y), kMenuRed);
+    dl.AddRectFilled(ImVec2(p0.x + MenuPx(4.0f), p1.y - MenuPx(1.0f)), p1,
+                     IM_COL32(198, 40, 30, 120));
   } else {
     if (hovered) {
       dl.AddRectFilled(p0, p1, IM_COL32(255, 255, 255, 14));
@@ -902,7 +928,8 @@ int DrawNativeRow(const char* id, const char* label, const char* value_text, int
                MenuPx(1.0f));
   }
 
-  const ImU32 fg_label = selected ? kMenuInk : (is_action ? IM_COL32(226, 96, 78, 255) : kMenuText);
+  const ImU32 fg_label = selected ? IM_COL32(255, 255, 255, 255)
+                                  : (is_action ? IM_COL32(226, 96, 78, 255) : kMenuText);
 
   // The value sits in one of the game's bordered selector boxes, right-aligned in the row.
   char value[96];
@@ -919,8 +946,8 @@ int DrawNativeRow(const char* id, const char* label, const char* value_text, int
     const ImVec2 b0(box_x0, p0.y + (row_h - box_h) * 0.5f);
     const ImVec2 b1(box_x1, b0.y + box_h);
     if (selected) {
-      dl.AddRectFilled(b0, b1, IM_COL32(0, 0, 0, 34));
-      dl.AddRect(b0, b1, IM_COL32(0, 0, 0, 92), 0.0f, 0, MenuPx(1.0f));
+      dl.AddRectFilled(b0, b1, IM_COL32(12, 4, 4, 168));
+      dl.AddRect(b0, b1, IM_COL32(226, 96, 78, 150), 0.0f, 0, MenuPx(1.0f));
     } else {
       skin.Image(dl, ui::kPanelBlack, b0, b1, IM_COL32(255, 255, 255, 255));
       dl.AddRectFilled(b0, b1, IM_COL32(6, 8, 11, 96));
@@ -931,10 +958,10 @@ int DrawNativeRow(const char* id, const char* label, const char* value_text, int
     dl.PushClipRect(ImVec2(text_x0, b0.y), ImVec2(b1.x - (is_action ? 8.0f : arrow_w + 4.0f), b1.y),
                     true);
     MenuText(dl, ImVec2((text_x0 + b1.x - (is_action ? 8.0f : arrow_w + 4.0f)) * 0.5f, text_y),
-             value, size, selected ? kMenuInk : kMenuText, ui::TextAlign::kCenter);
+             value, size, selected ? IM_COL32(255, 255, 255, 255) : kMenuText, ui::TextAlign::kCenter);
     dl.PopClipRect();
     if (!is_action) {
-      const ImU32 arrow = selected ? IM_COL32(48, 48, 48, 255) : IM_COL32(198, 206, 216, 220);
+      const ImU32 arrow = selected ? IM_COL32(255, 236, 232, 235) : IM_COL32(198, 206, 216, 220);
       MenuText(dl, ImVec2(b0.x + 8.0f, text_y), "<", size, arrow);
       MenuText(dl, ImVec2(b1.x - 8.0f, text_y), ">", size, arrow, ui::TextAlign::kRight);
     }
@@ -1235,6 +1262,7 @@ void TouchOverlay::CloseOptionsMenu() {
   if (wos::hooks::IsMainMenuOptionsOpen()) {
     wos::hooks::CloseMainMenuOptions();
   }
+  wos::hooks::ClosePauseOptions();
   // No Back pulse: the game's pause menu was never left, so closing our menu simply hands the
   // screen back to it, on the same tab the player opened us from.
   options_open_ = false;
@@ -1392,10 +1420,8 @@ void TouchOverlay::DrawSavesSection(int& row_cursor, int nav_delta_x, bool nav_c
   }
 
   DrawNativeSection("STORAGE");
-  if (DrawNativeRow("##s_refresh", "RESCAN SAVE DEVICE", "RESCAN", row_cursor, selected_row_,
-                    nav_delta_x, nav_confirm, is_focused, false, true) != 0) {
-    (void)CachedSaveFiles(true);
-  }
+  // The save list is re-read every time this tab opens (CachedSaveFiles(false) refreshes on open),
+  // so the old explicit RESCAN button is gone: it asked the player to do work the tab already did.
   MenuNoteF("Save files are written and validated by the game itself.");
 }
 
@@ -1476,7 +1502,7 @@ void TouchOverlay::DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool na
       (void)WriteSettingText("gpu.anisotropic_override", "0");
       (void)WriteSettingText("gpu.vulkan.allow_present_mode_mailbox", "true");
       (void)WriteSettingText("gpu.vsync", "false");
-      (void)WriteSettingText("gpu.xenos.vblank_rate", "60.0");
+      (void)WriteSettingText("gpu.vblank_rate", "60.0");
       (void)WriteSettingText("gpu.xenos.occlusion_query_enable", "false");
       (void)WriteSettingText("gpu.xenos.async_shader_compilation", "true");
     } else if (preset == "balanced") {
@@ -1487,7 +1513,7 @@ void TouchOverlay::DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool na
       (void)WriteSettingText("gpu.anisotropic_override", "2");
       (void)WriteSettingText("gpu.vulkan.allow_present_mode_mailbox", "true");
       (void)WriteSettingText("gpu.vsync", "false");
-      (void)WriteSettingText("gpu.xenos.vblank_rate", "60.0");
+      (void)WriteSettingText("gpu.vblank_rate", "60.0");
       (void)WriteSettingText("gpu.xenos.occlusion_query_enable", "false");
       (void)WriteSettingText("gpu.xenos.async_shader_compilation", "true");
     } else {
@@ -1498,7 +1524,7 @@ void TouchOverlay::DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool na
       (void)WriteSettingText("gpu.anisotropic_override", "3");
       (void)WriteSettingText("gpu.vulkan.allow_present_mode_mailbox", "true");
       (void)WriteSettingText("gpu.vsync", "true");
-      (void)WriteSettingText("gpu.xenos.vblank_rate", "60.0");
+      (void)WriteSettingText("gpu.vblank_rate", "60.0");
       (void)WriteSettingText("gpu.xenos.occlusion_query_enable", "true");
       (void)WriteSettingText("gpu.xenos.async_shader_compilation", "true");
     }
@@ -1715,7 +1741,7 @@ void TouchOverlay::DrawControlsSection(int& row_cursor, int nav_delta_x, bool na
 void TouchOverlay::DrawTweaksSection(int& row_cursor, int nav_delta_x, bool nav_confirm,
                                      bool is_focused) {
   DrawNativeSection("TIMING");
-  (void)DrawNumericSettingRow("##tw_vblank", "XENOS VBLANK RATE", "gpu.xenos.vblank_rate",
+  (void)DrawNumericSettingRow("##tw_vblank", "XENOS VBLANK RATE", "gpu.vblank_rate",
                               "%.0f HZ", 30.0, 0.0, 240.0, row_cursor, selected_row_, nav_delta_x,
                               nav_confirm, is_focused);
 
@@ -1785,9 +1811,6 @@ void TouchOverlay::DrawModsSection(int& row_cursor, int nav_delta_x, bool nav_co
     }
   }
   MenuNoteF("Mods live in the mods folder next to the configuration file.");
-  if (DrawNativeRow("##m_rescan", "RESCAN MODS DIRECTORY", "RESCAN", row_cursor, selected_row_,
-                    nav_delta_x, nav_confirm, is_focused, false, true) != 0) {
-  }
 }
 
 void TouchOverlay::DrawExitSection(int& row_cursor, int nav_delta_x, bool nav_confirm,

@@ -546,7 +546,13 @@ void RefreshProcessGameState() noexcept {
   }
 
   const GuestSnapshot next = SampleGuestSnapshot(*mem);
-  const GameUiMode next_mode = ClassifyGuestState(next);
+  GameUiMode next_mode = ClassifyGuestState(next);
+  if (next_mode == GameUiMode::kGameplay && next.game_ptr == 0) {
+    // A front end state of 0 with nothing on screen (the boot curtain before the legal splash) used
+    // to classify as gameplay, which put the touch pad and the FPS meter over a black frame. Without
+    // a world object there is no gameplay to draw over.
+    next_mode = GameUiMode::kLoading;
+  }
   const GameUiMode prev_mode = g_mode.exchange(next_mode, std::memory_order_acq_rel);
   const bool prev_opt = g_in_options.exchange(next.in_options_menu, std::memory_order_acq_rel);
 

@@ -390,6 +390,18 @@ void TestContextUiModes() {
   const UiPill* tab_next = find_pill(pause_pills, "ui_menu_tab_next");
   Check(pause_pills.size() == 8 && tab_prev != nullptr && tab_next != nullptr,
         "pause menu exposes < Tab and Tab > pills");
+  {
+    // Regression for the device audit: a hidden row must not be clickable. While the row is hidden
+    // a tap on the D-pad position has to leave the title untouched.
+    state.PointerDown(43, 0.115f * w, 0.684f * h, 2860);
+    state.PointerUp(43, 2862);
+    state.SetUiPillsVisible(false);
+    state.PointerDown(44, 0.115f * w, 0.684f * h, 2864);
+    Check(state.ReadAt(2866).buttons == 0, "hidden pill row swallows taps instead of pulsing");
+    state.PointerUp(44, 2868);
+    Check(state.SnapshotAt(2870).ui_pills.empty(), "hidden pill row publishes no hit targets");
+    state.SetUiPillsVisible(true);
+  }
   if (tab_prev && tab_next) {
     state.PointerDown(40, tab_prev->nx * w, tab_prev->ny * h, 2825);
     Check(state.ReadAt(2830).left_trigger == 255, "< Tab emits LT trigger");

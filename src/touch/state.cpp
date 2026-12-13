@@ -213,6 +213,27 @@ void ControlState::SetEditingLayout(bool editing) {
   }
 }
 
+void ControlState::SetUiPillsVisible(bool visible) {
+  std::lock_guard lock(mutex_);
+  if (ui_pills_visible_ == visible) {
+    return;
+  }
+  ui_pills_visible_ = visible;
+  // A row that disappeared under a finger must not fire: drop the latches and pulses the hidden
+  // pills had queued, so a tap on black screen leaves the title alone.
+  if (!visible) {
+    pulses_.clear();
+    pulse_end_ms_ = 0;
+    pulse_reads_ = 0;
+    // Latches are released rather than popped mid-hold: clearing the pointers they hold is enough
+    // for the next read to drop them.
+    ui_latches_.clear();
+    ui_active_.clear();
+    presses_.clear();
+    press_reads_.clear();
+  }
+}
+
 void ControlState::SetOptionsNavActive(bool active, bool consume_guest_nav) {
   std::lock_guard lock(mutex_);
   options_nav_active_ = active;
@@ -511,6 +532,13 @@ void ControlState::PointerDown(uint32_t pointer_id, float x, float y, int64_t no
   if (ui_mode_ != wos::hooks::GameUiMode::kGameplay) {
     if (ui_mode_ == wos::hooks::GameUiMode::kUnknown) {
       LogPointer("down", ui_mode_, "(ignored: no UI in this mode)", now_ms);
+      return;
+    }
+    if (!ui_pills_visible_) {
+      // The overlay hid the row for this mode (boot curtain, Bink movie, a loading screen, or a
+      // controller-only player). Nothing is drawn, so nothing may be hit: a tap on the black
+      // screen used to queue a D-pad press into the title.
+      LogPointer("down", ui_mode_, "(ignored: pad hidden)", now_ms);
       return;
     }
     ui_active_.erase(pointer_id);
@@ -982,7 +1010,7 @@ DrawList ControlState::SnapshotAt(int64_t now_ms) const {
   list.labels = layout_.labels;
   list.scale = layout_.scale;
   PruneUiLatchesLocked(now_ms);
-  list.ui_pills = BuildUiPillsLocked(now_ms);
+  list.ui_pills = ui_pills_visible_ ? BuildUiPillsLocked(now_ms) : std::vector<UiPill>{};
   for (UiPill& p : list.ui_pills) {
     bool is_pressed = presses_.count(p.id) != 0;
     if (!is_pressed) {

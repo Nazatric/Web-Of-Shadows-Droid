@@ -98,6 +98,14 @@ class ControlState {
   void SetEditingLayout(bool editing);
 
   /**
+   * Whether the guest-UI pill row (D-pad, Select, Back, Skip/Pause...) is actually on screen this
+   * frame. The overlay decides visibility from the UI mode, AUTO-HIDE and the input modality; while
+   * the row is hidden the state machine must not hit-test it, or the player taps empty black screen
+   * and the title reacts — the "invisible but clickable" controls the device audit rejected.
+   */
+  void SetUiPillsVisible(bool visible);
+
+  /**
    * When an interactive Options UI owns navigation (e.g. Main Menu OPTIONS or Quick Options),
    * ReadAt() suppresses navigation inputs to the guest while ReadUiNavPad() exposes them to UI.
    */
@@ -122,8 +130,7 @@ class ControlState {
   wos::hooks::GameUiMode UiMode() const;
 
   /** Records that the player just touched the screen (switch glyphs to touch prompts). */
-  void NotifyTouchInput(int64_t now_ms = NowMs());
-  /** Records that a physical controller reported input (switch glyphs to controller prompts). */
+  void NotifyTouchInput(int64_t now_ms = NowMs());  /** Records that a physical controller reported input (switch glyphs to controller prompts). */
   void NotifyControllerInput(int64_t now_ms = NowMs());
   InputModality Modality() const;
 
@@ -237,6 +244,8 @@ class ControlState {
   float height_ = 0.0f;
   bool enabled_ = true;
   bool editing_layout_ = false;
+  /** The guest-UI pill row is on screen this frame; hidden rows are not hit-tested. */
+  bool ui_pills_visible_ = true;
   bool options_nav_active_ = false;
   bool options_consume_guest_nav_ = false;
   bool auto_sprint_ = false;

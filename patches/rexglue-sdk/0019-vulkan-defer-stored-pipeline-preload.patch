@@ -1,0 +1,37 @@
+diff --git a/src/gpu/xenos/vulkan/pipeline_cache.cpp b/src/gpu/xenos/vulkan/pipeline_cache.cpp
+--- a/src/gpu/xenos/vulkan/pipeline_cache.cpp
++++ b/src/gpu/xenos/vulkan/pipeline_cache.cpp
+@@ -486,8 +486,20 @@
+ 
+   std::vector<PipelineCreationArguments> pipeline_creations;
+   pipeline_creations.reserve(pipeline_stored_descriptions.size());
++  // Replaying every stored pipeline up front is the longest single stall of a cold boot on mobile
++  // drivers: 299 vkCreateGraphicsPipelines calls cost about a minute of black screen on a
++  // Mali-G720, and the driver pipeline cache does not remove it (a run that restored 10.7 MB of
++  // cached driver code still spent 62 s here). With asynchronous shader compilation the title
++  // already draws through placeholder pipelines while the driver compiles in the background, so
++  // the stored list is left to the draw that first needs each entry: the boot reaches its first
++  // frame in seconds and the same work happens behind the menu instead of in front of it.
++  const bool defer_stored_pipelines =
++      !blocking && command_processor_.GetXenosSettings().async_shader_compilation.Get();
+   for (const PipelineStoredDescription& pipeline_stored_description :
+        pipeline_stored_descriptions) {
++    if (defer_stored_pipelines) {
++      break;
++    }
+     const PipelineDescription& pipeline_description = pipeline_stored_description.description;
+ 
+     auto find_it = pipelines_.find(pipeline_description);
+@@ -519,6 +531,12 @@
+     pipeline_creations.push_back(creation_arguments);
+   }
+ 
++  if (defer_stored_pipelines && !pipeline_stored_descriptions.empty()) {
++    REXGPU_INFO(
++        "Deferred {} stored graphics pipelines to their first draw (async shader compilation)",
++        pipeline_stored_descriptions.size());
++  }
++
+   if (!pipeline_creations.empty()) {
+     {
+       std::lock_guard<std::mutex> lock(creation_request_lock_);

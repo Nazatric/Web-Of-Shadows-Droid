@@ -42,6 +42,8 @@ inline constexpr uint32_t kUIMenuListAddStringVtableOffset = 432u;
 std::atomic<bool> g_options_injected{false};
 std::atomic<bool> g_main_menu_options_open{false};
 std::atomic<uint32_t> g_active_main_menu_ptr{0};
+std::atomic<bool> g_pause_options_injected{false};
+std::atomic<bool> g_pause_options_open{false};
 
 struct SavedVolatileRegs {
   uint64_t r0, r1, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12;
@@ -88,7 +90,8 @@ void RestoreVolatile(PPCContext& ctx, const SavedVolatileRegs& s) noexcept {
   ctx.cr7 = s.cr[7];
 }
 
-bool AppendMenuListString(PPCContext& ctx, uint32_t list_ptr, uint32_t cstr_guest_addr) noexcept {
+bool AppendMenuListString(PPCContext& ctx, uint32_t list_ptr, uint32_t cstr_guest_addr,
+                          const char* stack_cstr = nullptr) noexcept {
   if (!IsPlausibleGuestPtr(list_ptr)) {
     return false;
   }
@@ -118,13 +121,25 @@ bool AppendMenuListString(PPCContext& ctx, uint32_t list_ptr, uint32_t cstr_gues
   }
 
   const SavedVolatileRegs saved = SaveVolatile(ctx);
-  // Allocate a 16-byte aligned guest frame; top bytes hold the temporary BasicStringA struct.
+  // Allocate a 16-byte aligned guest frame; top bytes hold the temporary BasicStringA struct,
+  // and +80..+111 can hold a short NUL-terminated C string when stack_cstr is provided.
   const uint32_t child_sp = (ctx.r1.u32 - 144u) & ~15u;
   const uint32_t str_obj = child_sp + 112u;
+  uint32_t effective_cstr = cstr_guest_addr;
+  if (stack_cstr != nullptr) {
+    const uint32_t stack_buf = child_sp + 80u;
+    size_t len = 0;
+    while (stack_cstr[len] != '\0' && len < 31) {
+      base[stack_buf + len] = static_cast<uint8_t>(stack_cstr[len]);
+      ++len;
+    }
+    base[stack_buf + len] = 0;
+    effective_cstr = stack_buf;
+  }
   ctx.r1.u64 = child_sp;
 
   ctx.r3.u64 = str_obj;
-  ctx.r4.u64 = cstr_guest_addr;
+  ctx.r4.u64 = effective_cstr;
   ctor_fn(ctx, base);
 
   const uint32_t built_str = ctx.r3.u32;
@@ -165,6 +180,18 @@ void CloseMainMenuOptions() noexcept {
   if (cur && static_cast<int32_t>(*cur) == kMainMenuOptionsSubpage) {
     (void)mem->Store<rex::be_i32>(mm_ptr + guest_addrs::kMainMenuSubpageOffset, rex::be_i32(0));
   }
+}
+
+bool PauseMenuHasOptionsItem() noexcept {
+  return g_pause_options_injected.load(std::memory_order_acquire);
+}
+
+bool IsPauseOptionsOpen() noexcept {
+  return g_pause_options_open.load(std::memory_order_acquire);
+}
+
+void ClosePauseOptions() noexcept {
+  g_pause_options_open.store(false, std::memory_order_release);
 }
 
 }  // namespace wos::hooks
@@ -323,3 +350,44 @@ REX_MIDASM_HOOK(WoSJQWorkerStaleSignalYield, (PPCContext& ctx)) {
   }
 }
 REX_MIDASM_AT(WoSJQWorkerStaleSignalYield, 0x82962F7C, before, ctx);
+
+// IGO3DScrapbook_Options::ctor (0x8263A8F0) reserves 9 rows on *(this+352) at 0x8263A984 (`li r4, 9`).
+// Raise capacity to 10 so our native PORT OPTIONS row fits cleanly after STORAGE DEVICE.
+REX_MIDASM_HOOK(WoSPauseOptionsReserveCapacity, (PPCContext& ctx)) {
+  ctx.r4.u64 = 10u;
+}
+REX_MIDASM_AT(WoSPauseOptionsReserveCapacity, 0x8263A988, before, ctx);
+
+// IGO3DScrapbook_Options::Init (0x825F99E0) populates 9 localized rows (indices 0..8) ending at 0x825F9AB4.
+// Append row 9 ("PORT OPTIONS") directly to *(this+352) so it renders with the native font, highlight, and SFX.
+REX_MIDASM_HOOK(WoSPauseOptionsAppendRow, (PPCContext& ctx)) {
+  rex::kernel::ThreadState* thread = rex::kernel::ThreadState::Get();
+  if (!thread || !thread->GetAddressSpace()) {
+    return;
+  }
+  const rex::kernel::MemoryView view(*thread->GetAddressSpace());
+  const auto list_ptr = view.TryLoad<rex::u32>(ctx.r31.u32 + 352u);
+  if (!list_ptr) {
+    return;
+  }
+  if (wos::hooks::AppendMenuListString(ctx, *list_ptr, wos::hooks::kGuestOptionsStrAddr,
+                                       "PORT OPTIONS")) {
+    wos::hooks::g_pause_options_injected.store(true, std::memory_order_release);
+    REXLOG_INFO("wos: injected native PORT OPTIONS row into Pause Menu OPTIONS (0x{:08X})",
+                ctx.r31.u32);
+  }
+}
+REX_MIDASM_AT(WoSPauseOptionsAppendRow, 0x825F9AB8, before, ctx);
+
+// IGO3DScrapbook_Options::SwitchSubPanel (0x825F9D50) dispatches rows 0..7 via jump table and 8 via Storage Device.
+// When row 9 (PORT OPTIONS) is confirmed, open our native port Options overlay and return cleanly without
+// launching a guest subpanel, keeping the Pause Menu intact underneath.
+REX_MIDASM_BRANCH(WoSPauseOptionsSwitchSubPanel, (PPCContext& ctx)) {
+  if (!wos::hooks::PauseMenuHasOptionsItem() || ctx.r4.u32 != 9u) {
+    return false;
+  }
+  wos::hooks::g_pause_options_open.store(true, std::memory_order_release);
+  REXLOG_INFO("wos: opened native Pause Menu PORT OPTIONS (row=9)");
+  return true;
+}
+REX_MIDASM_AT(WoSPauseOptionsSwitchSubPanel, 0x825F9D60, before, 0x825FA014, ctx);
