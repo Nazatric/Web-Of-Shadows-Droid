@@ -12,7 +12,7 @@
 
 namespace eot {
 
-template <typename T> using be = rex::be<T>;
+template <typename T> using be = rex::BE<T>;
 
 namespace mem {
 
@@ -111,10 +111,10 @@ inline bool readable(u32 va, u32 bytes) {
     return false;
   auto view = rt->GetGuestMemory().GetView();
   for (u32 off = 0; off < bytes; off += 0x10000u) {
-    if (!view.TryTranslateVirtual<const u8 *>(va + off, rex::memory::kMemoryProtectRead))
+    if (!view.TryTranslateVirtual<const u8 *>(va + off, rex::kernel::kMemoryProtectRead))
       return false;
   }
-  if (!view.TryTranslateVirtual<const u8 *>(va + bytes - 1, rex::memory::kMemoryProtectRead))
+  if (!view.TryTranslateVirtual<const u8 *>(va + bytes - 1, rex::kernel::kMemoryProtectRead))
     return false;
   const u32 region_end = (va & ~0xFFFFu) + 0x10000u;
   if (region_end > va) {
