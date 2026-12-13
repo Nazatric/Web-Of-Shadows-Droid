@@ -320,6 +320,9 @@ REX_MIDASM_HOOK(WoSJQWorkerIdleYield, (PPCContext& ctx)) {
   ctx.r3.u64 = (pending && *pending == 0) ? 2u : 1u;
 }
 REX_MIDASM_AT(WoSJQWorkerIdleYield, 0x82962FCC, before, ctx);
+// Second Sleep(0) inside the main JQ dequeue/step function (0x829633A0 -> 0x829635EC) hit by
+// workers when called directly without entering 0x82962EE8 (e.g. from 0x82963854).
+REX_MIDASM_AT(WoSJQWorkerIdleYield, 0x829635EC, before, ctx);
 
 // JQ worker idle loop (0x82962F2C..0x82962FA4) calls WaitForSingleObject(*(0x82F71918), 1) while
 // pending == 0, waking 1,000+ times/sec (or spinning if the manual-reset event stayed signaled).

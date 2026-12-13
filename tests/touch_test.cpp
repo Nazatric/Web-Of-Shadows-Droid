@@ -824,6 +824,44 @@ void TestStateMatrixInvariants() {
     Check(state.ReadAt(6025).buttons == 0 && state.ReadAt(6025).thumb_lx == 0,
           "curtain/loading disables all touch hitboxes");
   }
+
+  // F. Spider-Sense (LT) sets fe_load_flag_b = 1 while fe_state=4, state=0, world_ready=1, mask=0.
+  //    Must remain GameUiMode::kGameplay and keep touch hitboxes active (never soft-lock on LT).
+  GuestSnapshot sense_snap{};
+  sense_snap.memory_ready = true;
+  sense_snap.frontend_ptr = 0x00BD4FA0u;
+  sense_snap.frontend_state = 4;
+  sense_snap.game_ptr = 0x40000000u;
+  sense_snap.game_load_state = 0;
+  sense_snap.game_sub_state = 0;
+  sense_snap.game_mission_state = 4;
+  sense_snap.world_ready_byte = true;
+  sense_snap.world_busy_nodes = 0;
+  sense_snap.fe_load_flag_a = 0;
+  sense_snap.fe_load_flag_b = 1;
+  sense_snap.fe_load_mask = 0;
+  Check(ClassifyGuestState(sense_snap) == GameUiMode::kGameplay,
+        "Spider-Sense (fe_flags=0/1 during active street gameplay) remains kGameplay");
+  state.SetUiContext(GameUiMode::kGameplay, sense_snap, 7000);
+  {
+    const auto sense_dl = state.SnapshotAt(7000);
+    float btn_x = 0.0f;
+    float btn_y = 0.0f;
+    bool found_btn = false;
+    for (const auto& it : sense_dl.items) {
+      if (it.control && it.control->kind == ControlKind::kButton && it.control->button != 0) {
+        btn_x = it.x;
+        btn_y = it.y;
+        found_btn = true;
+        break;
+      }
+    }
+    Check(found_btn, "Spider-Sense keeps touch controls visible during gameplay");
+    state.PointerDown(8, btn_x, btn_y, 7010);
+    const auto st = state.ReadAt(7015);
+    state.PointerUp(8, 7020);
+    Check(st.buttons != 0, "Spider-Sense does not lock out touch button presses");
+  }
 }
 
 }  // namespace

@@ -1,0 +1,405 @@
+diff --git a/src/gpu/xenos/command_processor.cpp b/src/gpu/xenos/command_processor.cpp
+index 86d8ddb..f183d3a 100644
+--- a/src/gpu/xenos/command_processor.cpp
++++ b/src/gpu/xenos/command_processor.cpp
+@@ -953,6 +953,17 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
+                                                        [[maybe_unused]] u32 packet,
+                                                        [[maybe_unused]] u32 count) {
+   REX_PROFILE_SCOPE("gpu");
++  const auto wait_reg_t0 = std::chrono::steady_clock::now();
++  struct WaitRegPerfGuard {
++    u64& accum_ns;
++    std::chrono::steady_clock::time_point t0;
++    ~WaitRegPerfGuard() {
++      accum_ns += static_cast<u64>(
++          std::chrono::duration_cast<std::chrono::nanoseconds>(
++              std::chrono::steady_clock::now() - t0)
++              .count());
++    }
++  } wait_reg_perf_guard{perf_wait_reg_ns_, wait_reg_t0};
+ 
+   u32 wait_info = reader->ReadAndSwap<u32>();
+   u32 poll_reg_addr = reader->ReadAndSwap<u32>();
+diff --git a/src/gpu/xenos/command_processor.h b/src/gpu/xenos/command_processor.h
+index 450d352..2e8f78e 100644
+--- a/src/gpu/xenos/command_processor.h
++++ b/src/gpu/xenos/command_processor.h
+@@ -411,6 +411,7 @@ class REX_GPU_XENOS_API CommandProcessor : public rex::NonCopyable {
+ 
+   u64 perf_cp_active_ns_ = 0;
+   u64 perf_cp_wait_ns_ = 0;
++  u64 perf_wait_reg_ns_ = 0;
+ 
+  private:
+   xenos::reg::DC_LUT_30_COLOR gamma_ramp_256_entry_table_[256] = {};
+diff --git a/src/gpu/xenos/vulkan/command_processor.cpp b/src/gpu/xenos/vulkan/command_processor.cpp
+index 3956b37..6c7f436 100644
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -13,6 +13,7 @@
+ #include <array>
+ #include <bit>
+ #include <chrono>
++#include <cmath>
+ #include <cstdint>
+ #include <cstring>
+ #include <iterator>
+@@ -3006,18 +3007,38 @@ void VulkanCommandProcessor::SubmitBarriersAndEnterRenderTargetCacheRenderPass(
+   bool use_dynamic_rendering = GetVulkanSettings().dynamic_rendering.Get() &&
+                                vulkan_device->GetProperties().dynamicRendering;
+ 
+-  // Compute tight 16px-tile-aligned renderArea from dynamic_scissor_ so tile-based mobile GPUs
+-  // (Mali/Adreno) do not load/store the unused rows of the full 1280x2048 EDRAM framebuffer.
++  // Compute tight 16px-tile-aligned renderArea from the union of dynamic_scissor_ and
++  // dynamic_viewport_ so tile-based mobile GPUs (Mali/Adreno) skip unused EDRAM rows below the
++  // active viewport without splitting the render pass when later draws widen dynamic_scissor_.
+   VkRect2D desired_area = {{0, 0}, framebuffer->host_extent};
+   const u32 fb_w = framebuffer->host_extent.width;
+   const u32 fb_h = framebuffer->host_extent.height;
+   if (fb_w && fb_h) {
+-    const i64 s_x0 = std::max<i64>(0, dynamic_scissor_.offset.x);
+-    const i64 s_y0 = std::max<i64>(0, dynamic_scissor_.offset.y);
+-    const i64 s_x1 = std::min<i64>(fb_w, static_cast<i64>(dynamic_scissor_.offset.x) +
+-                                             static_cast<i64>(dynamic_scissor_.extent.width));
+-    const i64 s_y1 = std::min<i64>(fb_h, static_cast<i64>(dynamic_scissor_.offset.y) +
+-                                             static_cast<i64>(dynamic_scissor_.extent.height));
++    i64 s_x0 = std::max<i64>(0, dynamic_scissor_.offset.x);
++    i64 s_y0 = std::max<i64>(0, dynamic_scissor_.offset.y);
++    i64 s_x1 = std::min<i64>(fb_w, static_cast<i64>(dynamic_scissor_.offset.x) +
++                                       static_cast<i64>(dynamic_scissor_.extent.width));
++    i64 s_y1 = std::min<i64>(fb_h, static_cast<i64>(dynamic_scissor_.offset.y) +
++                                       static_cast<i64>(dynamic_scissor_.extent.height));
++    if (dynamic_viewport_.width > 0.0f && dynamic_viewport_.height > 0.0f) {
++      const i64 vp_x0 = std::max<i64>(0, static_cast<i64>(std::floor(dynamic_viewport_.x)));
++      const i64 vp_y0 = std::max<i64>(0, static_cast<i64>(std::floor(dynamic_viewport_.y)));
++      const i64 vp_x1 = std::min<i64>(
++          fb_w, static_cast<i64>(std::ceil(dynamic_viewport_.x + dynamic_viewport_.width)));
++      const i64 vp_y1 = std::min<i64>(
++          fb_h, static_cast<i64>(std::ceil(dynamic_viewport_.y + dynamic_viewport_.height)));
++      if (s_x1 <= s_x0 || s_y1 <= s_y0) {
++        s_x0 = vp_x0;
++        s_y0 = vp_y0;
++        s_x1 = vp_x1;
++        s_y1 = vp_y1;
++      } else {
++        s_x0 = std::min(s_x0, vp_x0);
++        s_y0 = std::min(s_y0, vp_y0);
++        s_x1 = std::max(s_x1, vp_x1);
++        s_y1 = std::max(s_y1, vp_y1);
++      }
++    }
+     if (s_x1 <= s_x0 || s_y1 <= s_y0) {
+       desired_area = {{0, 0}, {std::min(16u, fb_w), std::min(16u, fb_h)}};
+     } else {
+@@ -3658,8 +3679,16 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
+       return draw_fail("begin_submission");
+     }
+ 
+-    if (!primitive_processor_->Process(primitive_processing_result)) {
+-      return draw_fail("primitive_processing");
++    {
++      const auto prim_t0 = std::chrono::steady_clock::now();
++      const bool prim_ok = primitive_processor_->Process(primitive_processing_result);
++      perf_prim_ns_ += static_cast<u64>(
++          std::chrono::duration_cast<std::chrono::nanoseconds>(
++              std::chrono::steady_clock::now() - prim_t0)
++              .count());
++      if (!prim_ok) {
++        return draw_fail("primitive_processing");
++      }
+     }
+     if (!primitive_processing_result.host_draw_vertex_count) {
+       return true;
+@@ -3771,23 +3800,46 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
+   u32 used_texture_mask =
+       vertex_shader->GetUsedTextureMaskAfterTranslation() |
+       (pixel_shader != nullptr ? pixel_shader->GetUsedTextureMaskAfterTranslation() : 0);
+-  texture_cache_->RequestTextures(used_texture_mask);
++  {
++    const auto tex_t0 = std::chrono::steady_clock::now();
++    texture_cache_->RequestTextures(used_texture_mask);
++    perf_tex_ns_ += static_cast<u64>(
++        std::chrono::duration_cast<std::chrono::nanoseconds>(
++            std::chrono::steady_clock::now() - tex_t0)
++            .count());
++  }
+ 
+   const VulkanPipelineCache::IPipelineLayoutProvider* pipeline_layout_provider;
+-  if (!render_target_cache_->Update(is_rasterization_done, normalized_depth_control,
+-                                    normalized_color_mask, *vertex_shader)) {
+-    return draw_fail("render_target_update");
++  {
++    const auto rt_t0 = std::chrono::steady_clock::now();
++    const bool rt_ok = render_target_cache_->Update(is_rasterization_done, normalized_depth_control,
++                                                    normalized_color_mask, *vertex_shader);
++    perf_rt_ns_ += static_cast<u64>(
++        std::chrono::duration_cast<std::chrono::nanoseconds>(
++            std::chrono::steady_clock::now() - rt_t0)
++            .count());
++    if (!rt_ok) {
++      return draw_fail("render_target_update");
++    }
+   }
+ 
+   // The pipeline needs the render target cache render pass and translates the shaders.
+   VkPipeline pipeline;
+   void* pipeline_handle = nullptr;
+-  if (!pipeline_cache_->ConfigurePipeline(vertex_shader_translation, pixel_shader_translation,
+-                                          primitive_processing_result, normalized_depth_control,
+-                                          normalized_color_mask,
+-                                          render_target_cache_->GetLastUpdateRenderPassKey(),
+-                                          pipeline, pipeline_layout_provider, &pipeline_handle)) {
+-    return draw_fail("configure_pipeline");
++  {
++    const auto pipe_t0 = std::chrono::steady_clock::now();
++    const bool pipe_ok = pipeline_cache_->ConfigurePipeline(
++        vertex_shader_translation, pixel_shader_translation, primitive_processing_result,
++        normalized_depth_control, normalized_color_mask,
++        render_target_cache_->GetLastUpdateRenderPassKey(), pipeline, pipeline_layout_provider,
++        &pipeline_handle);
++    perf_pipe_ns_ += static_cast<u64>(
++        std::chrono::duration_cast<std::chrono::nanoseconds>(
++            std::chrono::steady_clock::now() - pipe_t0)
++            .count());
++    if (!pipe_ok) {
++      return draw_fail("configure_pipeline");
++    }
+   }
+   bool pipeline_is_placeholder = false;
+   // Reload the handle state to see async hot swaps completed since configuration.
+@@ -3881,8 +3933,16 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
+                              normalized_depth_control, normalized_color_mask);
+ 
+   // Uniform buffers and descriptor sets update after binding the pipeline with the new layout.
+-  if (!UpdateBindings(vertex_shader, pixel_shader)) {
+-    return draw_fail("update_bindings");
++  {
++    const auto bind_t0 = std::chrono::steady_clock::now();
++    const bool bind_ok = UpdateBindings(vertex_shader, pixel_shader);
++    perf_bind_ns_ += static_cast<u64>(
++        std::chrono::duration_cast<std::chrono::nanoseconds>(
++            std::chrono::steady_clock::now() - bind_t0)
++            .count());
++    if (!bind_ok) {
++      return draw_fail("update_bindings");
++    }
+   }
+ 
+   const Shader::ConstantRegisterMap& constant_map_vertex = vertex_shader->GetConstantRegisterMap();
+@@ -5348,14 +5408,21 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
+       const f64 resolve_ms = (static_cast<f64>(perf_resolve_ns_) * 1e-6) * inv_swaps;
+       const f64 readback_ms = (static_cast<f64>(perf_readback_ns_) * 1e-6) * inv_swaps;
+       const f64 post_ms = (static_cast<f64>(perf_post_ns_) * 1e-6) * inv_swaps;
++      const f64 wait_reg_ms = (static_cast<f64>(perf_wait_reg_ns_) * 1e-6) * inv_swaps;
++      const f64 prim_ms = (static_cast<f64>(perf_prim_ns_) * 1e-6) * inv_swaps;
++      const f64 tex_ms = (static_cast<f64>(perf_tex_ns_) * 1e-6) * inv_swaps;
++      const f64 rt_ms = (static_cast<f64>(perf_rt_ns_) * 1e-6) * inv_swaps;
++      const f64 pipe_ms = (static_cast<f64>(perf_pipe_ns_) * 1e-6) * inv_swaps;
++      const f64 bind_ms = (static_cast<f64>(perf_bind_ns_) * 1e-6) * inv_swaps;
+       const u64 faults = rex::platform::ExceptionHandler::ConsumeHandledExceptionCount();
+       REXGPU_INFO(
+           "wos: perf fps={:.1f} total_ms={:.2f} cp_active_ms={:.2f} cp_wait_ms={:.2f} "
+           "vk_submit_ms={:.2f} vk_wait_ms={:.2f} resolve_ms={:.2f} readback_ms={:.2f} "
+-          "post_ms={:.2f} | submits={:.1f} draws={:.0f} passes={:.1f} resolves={:.1f} "
+-          "readbacks={:.1f} faults={}",
++          "post_ms={:.2f} wait_reg_ms={:.2f} prim_ms={:.2f} tex_ms={:.2f} rt_ms={:.2f} "
++          "pipe_ms={:.2f} bind_ms={:.2f} | submits={:.1f} draws={:.0f} passes={:.1f} "
++          "resolves={:.1f} readbacks={:.1f} faults={}",
+           fps, total_ms, cp_active_ms, cp_wait_ms, vk_submit_ms, vk_wait_ms, resolve_ms,
+-          readback_ms, post_ms,
++          readback_ms, post_ms, wait_reg_ms, prim_ms, tex_ms, rt_ms, pipe_ms, bind_ms,
+           static_cast<f64>(perf_submits_) * inv_swaps,
+           static_cast<f64>(perf_draws_) * inv_swaps,
+           static_cast<f64>(perf_passes_) * inv_swaps,
+@@ -5371,11 +5438,17 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
+       perf_readbacks_ = 0;
+       perf_cp_active_ns_ = 0;
+       perf_cp_wait_ns_ = 0;
++      perf_wait_reg_ns_ = 0;
+       perf_vk_submit_ns_ = 0;
+       perf_vk_wait_ns_ = 0;
+       perf_resolve_ns_ = 0;
+       perf_readback_ns_ = 0;
+       perf_post_ns_ = 0;
++      perf_prim_ns_ = 0;
++      perf_tex_ns_ = 0;
++      perf_rt_ns_ = 0;
++      perf_pipe_ns_ = 0;
++      perf_bind_ns_ = 0;
+     }
+ 
+     if (cache_clear_requested_ && AwaitAllQueueOperationsCompletion()) {
+diff --git a/src/gpu/xenos/vulkan/command_processor.h b/src/gpu/xenos/vulkan/command_processor.h
+index 824dd2c..feccabc 100644
+--- a/src/gpu/xenos/vulkan/command_processor.h
++++ b/src/gpu/xenos/vulkan/command_processor.h
+@@ -833,6 +833,11 @@ class VulkanCommandProcessor : public CommandProcessor {
+   u64 perf_resolve_ns_ = 0;
+   u64 perf_readback_ns_ = 0;
+   u64 perf_post_ns_ = 0;
++  u64 perf_prim_ns_ = 0;
++  u64 perf_tex_ns_ = 0;
++  u64 perf_rt_ns_ = 0;
++  u64 perf_pipe_ns_ = 0;
++  u64 perf_bind_ns_ = 0;
+ };
+ 
+ }  // namespace rex::gpu::vulkan
+diff --git a/src/gpu/xenos/vulkan/pipeline_cache.cpp b/src/gpu/xenos/vulkan/pipeline_cache.cpp
+index f61cc06..554a53e 100644
+--- a/src/gpu/xenos/vulkan/pipeline_cache.cpp
++++ b/src/gpu/xenos/vulkan/pipeline_cache.cpp
+@@ -249,6 +249,16 @@ void VulkanPipelineCache::LoadPipelineCache(
+         static_cast<i32>(create_result));
+     return;
+   }
++  pipeline_cache_last_saved_size_ = initial_data.size();
++  {
++    u64 h = UINT64_C(14695981039346656037);
++    for (u8 b : initial_data) {
++      h ^= b;
++      h *= UINT64_C(1099511628211);
++    }
++    pipeline_cache_last_saved_hash_ = initial_data.empty() ? 0 : h;
++  }
++  pipeline_cache_saved_at_ = std::chrono::steady_clock::now();
+   REXGPU_INFO(
+       "VulkanPipelineCache: driver pipeline cache ready ({} bytes restored{}) at {}, pipelines "
+       "reuse the driver's compiled code between launches",
+@@ -283,11 +293,23 @@ void VulkanPipelineCache::SavePipelineCache() {
+     }
+     data.resize(size);
+   }
++  u64 hash = UINT64_C(14695981039346656037);
++  for (u8 b : data) {
++    hash ^= b;
++    hash *= UINT64_C(1099511628211);
++  }
++  if (data.size() == pipeline_cache_last_saved_size_ && hash == pipeline_cache_last_saved_hash_) {
++    pipeline_cache_dirty_ = false;
++    pipeline_cache_saved_at_ = std::chrono::steady_clock::now();
++    return;
++  }
+   if (auto written = rex::platform::WriteHostFile(pipeline_cache_file_, data); !written) {
+     REXGPU_WARN("VulkanPipelineCache: could not store the driver pipeline cache to {}: {}",
+                 rex::string::PathToUTF8(pipeline_cache_file_), written.error().message);
+     return;
+   }
++  pipeline_cache_last_saved_size_ = data.size();
++  pipeline_cache_last_saved_hash_ = hash;
+   pipeline_cache_dirty_ = false;
+   pipeline_cache_saved_at_ = std::chrono::steady_clock::now();
+   REXGPU_INFO("VulkanPipelineCache: stored {} bytes of compiled pipelines at {}",
+@@ -3452,7 +3474,7 @@ void VulkanPipelineCache::StorageWriteThread() {
+       // force-stop on Android never drops everything the driver compiled this session.
+       if (pipeline_cache_dirty_ &&
+           std::chrono::steady_clock::now() - pipeline_cache_saved_at_ >=
+-              std::chrono::seconds(5)) {
++              std::chrono::seconds(30)) {
+         SavePipelineCache();
+       }
+     }
+diff --git a/src/gpu/xenos/vulkan/pipeline_cache.h b/src/gpu/xenos/vulkan/pipeline_cache.h
+index 03c2f63..f6fbfd4 100644
+--- a/src/gpu/xenos/vulkan/pipeline_cache.h
++++ b/src/gpu/xenos/vulkan/pipeline_cache.h
+@@ -434,6 +434,8 @@ class VulkanPipelineCache {
+   std::mutex pipeline_cache_lock_;
+   std::filesystem::path pipeline_cache_file_;
+   bool pipeline_cache_dirty_ = false;
++  size_t pipeline_cache_last_saved_size_ = 0;
++  u64 pipeline_cache_last_saved_hash_ = 0;
+   std::chrono::steady_clock::time_point pipeline_cache_saved_at_{};
+ 
+   mutable std::mutex creation_request_lock_;
+diff --git a/src/kernel/kernel_thread.cpp b/src/kernel/kernel_thread.cpp
+index 7321e22..89878f2 100644
+--- a/src/kernel/kernel_thread.cpp
++++ b/src/kernel/kernel_thread.cpp
+@@ -1102,7 +1102,7 @@ X_STATUS KernelThread::Delay([[maybe_unused]] u32 processor_mode, u32 alertable,
+     }
+   } else {
+     if (duration == std::chrono::microseconds::zero()) {
+-      if (priority_ < rex::platform::ThreadPriority::kBelowNormal) {
++      if (priority_ <= rex::platform::ThreadPriority::kBelowNormal) {
+         rex::platform::SleepFor(std::chrono::microseconds(100));
+       } else {
+         rex::platform::MaybeYield();
+diff --git a/src/ui/sdl3/sdl3_ui_driver.cpp b/src/ui/sdl3/sdl3_ui_driver.cpp
+index dc1cbb7..cc73531 100644
+--- a/src/ui/sdl3/sdl3_ui_driver.cpp
++++ b/src/ui/sdl3/sdl3_ui_driver.cpp
+@@ -1,7 +1,9 @@
+ #include "ui/sdl3/sdl3_ui_driver.h"
+ 
+ #include <array>
++#include <chrono>
+ #include <cmath>
++#include <condition_variable>
+ #include <cstring>
+ #include <format>
+ #include <mutex>
+@@ -152,12 +154,20 @@ struct SDL3UIDriver::State {
+   IUIEventListener* listener = nullptr;
+   std::mutex lifecycle_watch_mutex;
+   MoveOnlyFunction<void(UIEvent::Type)> lifecycle_watch;
++  std::mutex wakeup_mutex;
++  std::condition_variable wakeup_cv;
++  bool wakeup_pending = false;
+ 
+   static bool SDLCALL EventWatch(void* userdata, SDL_Event* event) {
+     if (!userdata || !event) {
+       return true;
+     }
+     auto* s = static_cast<State*>(userdata);
++    {
++      std::lock_guard wake_lock(s->wakeup_mutex);
++      s->wakeup_pending = true;
++    }
++    s->wakeup_cv.notify_all();
+     const auto type = event->type;
+     if (type == SDL_EVENT_WILL_ENTER_BACKGROUND ||
+         type == SDL_EVENT_DID_ENTER_BACKGROUND ||
+@@ -844,8 +854,28 @@ bool SDL3UIDriver::WaitEvents(IUIEventListener& listener, u32 timeout_ms) {
+   State& s = *state_;
+   s.listener = &listener;
+   SDL_Event event;
++#if REX_PLATFORM_ANDROID
++  // On Android SDL3's SDL_WaitEventTimeout polls SDL_PumpEvents() at 1ms intervals when the video
++  // backend has no WaitEventTimeout hook, invoking JNI InputDevice/ControllerManager ~1000x/s and
++  // saturating SDLThread at 100% CPU. Park on wakeup_cv (signaled by WakeUp() and EventWatch())
++  // instead so idle waits sleep cleanly while UI wakeups and touch/input events stay instant.
++  bool got = SDL_PollEvent(&event);
++  if (!got && timeout_ms > 0) {
++    {
++      std::unique_lock lock(s.wakeup_mutex);
++      s.wakeup_cv.wait_for(lock, std::chrono::milliseconds(timeout_ms),
++                           [&s] { return s.wakeup_pending; });
++      s.wakeup_pending = false;
++    }
++    got = SDL_PollEvent(&event);
++  } else {
++    std::lock_guard lock(s.wakeup_mutex);
++    s.wakeup_pending = false;
++  }
++#else
+   const bool got = timeout_ms > 0 ? SDL_WaitEventTimeout(&event, static_cast<Sint32>(timeout_ms))
+                                   : SDL_PollEvent(&event);
++#endif
+   if (got) {
+     s.Process(event);
+     while (SDL_PollEvent(&event)) {
+@@ -857,7 +887,12 @@ bool SDL3UIDriver::WaitEvents(IUIEventListener& listener, u32 timeout_ms) {
+ }
+ 
+ void SDL3UIDriver::WakeUp() {
+-  const State& s = *state_;
++  State& s = *state_;
++  {
++    std::lock_guard lock(s.wakeup_mutex);
++    s.wakeup_pending = true;
++  }
++  s.wakeup_cv.notify_all();
+   if (s.wakeup_event == 0) {
+     return;
+   }

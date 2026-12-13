@@ -48,10 +48,13 @@ GameUiMode ClassifyGuestState(const GuestSnapshot& s) noexcept {
     // In UIFrontEnd::Update (0x825e6a90), frontend_state 4 is normal active in-game monitoring
     // (returns idle whenever IsLoading() is false), whereas states 5/6 are fades or loading screens
     // while a real load barrier or world-ready gate is active.
+    // Note: fe_load_flag_b (0x82DBBD56) is Curtain_Show driven by BeginSense (LT Spider-Sense)
+    // during live gameplay (`fe_state=4 state=0 sub=0 world_ready=1 fe_flags=0/1 mask=0x0`), NOT
+    // a loading curtain — treating it as a loading barrier soft-locks touch controls on LT.
     if (s.frontend_state >= 4) {
       const bool load_barrier_active =
           s.game_load_state != 0 || s.world_busy_nodes != 0 || s.fe_load_flag_a != 0 ||
-          s.fe_load_flag_b != 0 || s.fe_load_mask != 0 || !s.world_ready_byte;
+          s.fe_load_mask != 0 || !s.world_ready_byte;
       return load_barrier_active ? GameUiMode::kLoading : GameUiMode::kGameplay;
     }
     return GameUiMode::kMenu;
