@@ -282,9 +282,10 @@ work, which is why the freeze *looks* like a broken Continue prompt.
 `src/touch/overlay.cpp:415`:
 
 ```cpp
-} else if (in_options || quick_options_open_) {
-    const bool full_modal = wos::hooks::IsMainMenuOptionsOpen() || quick_options_open_;
-    controls_.SetOptionsNavActive(true, full_modal);
+} else if (in_options) {
+    // Our menu owns the pad and the whole screen while it is up: no guest nav, no touch drops.
+    controls_.SetOptionsNavActive(true, true);
+    DrawOptionsHub(io, true);
 ```
 
 and `src/touch/state.cpp:872`:

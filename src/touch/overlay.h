@@ -96,7 +96,6 @@ class TouchOverlay final : public rex::ui::DialogBase {
   wos::touch::Atlas atlas_;  // the Kenney sprite texture, made on the first frame that draws
   std::string applied_layout_;
   bool layout_initialized_ = false;
-  bool quick_options_open_ = false;
   bool size_logged_ = false;  // the window size is logged once, the first frame it is known
 
   // Cached last synced aspect policy so CVars & guest .rdata aren't rewritten every frame.

@@ -465,7 +465,7 @@ TouchOverlay::~TouchOverlay() {
 }
 
 bool TouchOverlay::NeedsContinuousPaint() const {
-  if (options_open_ || quick_options_open_ || Settings().edit_mode.Get() ||
+  if (options_open_ || Settings().edit_mode.Get() ||
       wos::hooks::IsMainMenuOptionsOpen() || wos::hooks::IsInOptionsMenu()) {
     return true;
   }
@@ -546,7 +546,7 @@ bool TouchOverlay::Draw(ImGuiIO& io) {
   // game restores it on its own OPTIONS tab. Our menu opens when the player moves onto that tab,
   // presses Y while paused, or picks the main menu's OPTIONS row.
   const bool entry_pressed = PadOptionsEntryPressed();
-  if (main_menu_options || quick_options_open_) {
+  if (main_menu_options) {
     options_open_ = true;
   } else if (pause_on_options && pause_visible_prev_ &&
              last_pause_tab_ != wos::hooks::guest_addrs::kPauseOptionsTabIndex) {
@@ -557,7 +557,7 @@ bool TouchOverlay::Draw(ImGuiIO& io) {
   // The guest drops its own flags for a frame while the front end rebuilds a page. Holding the menu
   // open across that gap is what stops the artwork behind it from flashing between the two.
   const int64_t now_ms_entry = ControlState::NowMs();
-  if (pause_visible || main_menu_options || quick_options_open_) {
+  if (pause_visible || main_menu_options) {
     options_last_seen_ms_ = now_ms_entry;
   } else if (options_open_ && now_ms_entry - options_last_seen_ms_ > 400) {
     options_open_ = false;
@@ -628,7 +628,7 @@ bool TouchOverlay::Draw(ImGuiIO& io) {
                   static_cast<int>(io.DisplaySize.x), static_cast<int>(io.DisplaySize.y), sx);
     }
     if (logical.ui_mode == wos::hooks::GameUiMode::kGameplay) {
-      if (!in_options && !quick_options_open_) {
+      if (!in_options) {
         DrawControls(io, logical);
       }
     } else if (logical.ui_mode == wos::hooks::GameUiMode::kCutscene &&
@@ -640,11 +640,10 @@ bool TouchOverlay::Draw(ImGuiIO& io) {
   }
 
   if (edit_mode) {
-    quick_options_open_ = false;
     ReleaseGuestNav();
     DrawEditor(io, logical);
     DrawEditorBar(io);
-  } else if (in_options || quick_options_open_) {
+  } else if (in_options) {
     // Our menu owns the pad and the whole screen while it is up: no guest nav, no touch drops.
     controls_.SetOptionsNavActive(true, true);
     DrawOptionsHub(io, true);
@@ -832,9 +831,10 @@ bool DrawNativeSection(const char* title) {
   const float row_h = std::max(20.0f, MenuLineHeight(size) + 8.0f);
   ImDrawList& dl = *ImGui::GetWindowDrawList();
   // The red tab and hairline the game puts over its list headers (ui_shell_red / divider).
-  dl.AddRectFilled(ImVec2(p0.x, p0.y + 1.0f), ImVec2(p0.x + 3.0f, p0.y + row_h - 4.0f), kMenuRed);
-  dl.AddLine(ImVec2(p0.x, p0.y + row_h - 1.0f), ImVec2(p0.x + avail, p0.y + row_h - 1.0f),
-             kMenuHairline, 1.0f);
+  dl.AddRectFilled(ImVec2(p0.x, p0.y + MenuPx(1.0f)),
+                   ImVec2(p0.x + MenuPx(4.0f), p0.y + row_h - MenuPx(3.0f)), kMenuRed);
+  dl.AddLine(ImVec2(p0.x, p0.y + row_h - MenuPx(1.0f)),
+             ImVec2(p0.x + avail, p0.y + row_h - MenuPx(1.0f)), kMenuHairline, MenuPx(1.0f));
   MenuText(dl, ImVec2(p0.x + 9.0f, p0.y), title, size, kMenuTextDim);
   ImGui::Dummy(ImVec2(avail, row_h));
   return true;
@@ -1238,7 +1238,6 @@ void TouchOverlay::CloseOptionsMenu() {
   // No Back pulse: the game's pause menu was never left, so closing our menu simply hands the
   // screen back to it, on the same tab the player opened us from.
   options_open_ = false;
-  quick_options_open_ = false;
   swallow_until_release_ = true;
   focus_ = MenuFocus::kSidebar;
   selected_row_ = 0;
@@ -1376,7 +1375,7 @@ void TouchOverlay::DrawSavesSection(int& row_cursor, int nav_delta_x, bool nav_c
   const std::vector<SaveEntry>& saves = CachedSaveFiles(false);
   DrawNativeSection("AUTOSAVE DATA");
   if (saves.empty()) {
-    MenuNoteF("NO SAVE FILES FOUND UNDER THE PLAYER DATA ROOT.");
+    MenuNoteF("NO SAVE FILES FOUND YET. THE GAME WRITES ONE WHEN IT AUTOSAVES.");
   } else {
     (void)DrawNativeRow("##s_auto", "AUTOSAVE DATA", saves.front().detail.c_str(), row_cursor,
                         selected_row_, nav_delta_x, nav_confirm, is_focused, false, true);
@@ -1868,6 +1867,20 @@ void TouchOverlay::DrawOptionsHub(ImGuiIO& io, bool in_options_menu) {
     }
   }
   const float accent_w = MenuPx(4.0f);
+  // The pack's art is authored at 720p-ish sizes (512x128 wordmark, 64x64 hive tile). Drawing any of
+  // it larger than its own pixel count would only interpolate it, so every placement is clamped to
+  // one device pixel per texel while keeping its aspect ratio.
+  auto native_fit = [](const ui::SkinTexture& texture, float want_w,
+                       float want_h) -> ImVec2 {
+    if (!texture.valid() || want_w <= 0.0f || want_h <= 0.0f) {
+      return ImVec2(want_w, want_h);
+    }
+    const float ratio = std::max(1.0f, MenuPixelRatio());
+    const float nat_w = static_cast<float>(texture.width) / ratio;
+    const float nat_h = static_cast<float>(texture.height) / ratio;
+    const float scale = std::min({1.0f, nat_w / want_w, nat_h / want_h});
+    return ImVec2(want_w * scale, want_h * scale);
+  };
 
   const float w = io.DisplaySize.x;
   const float h = io.DisplaySize.y;
@@ -1929,6 +1942,8 @@ void TouchOverlay::DrawOptionsHub(ImGuiIO& io, bool in_options_menu) {
   ImDrawList& backdrop = *ImGui::GetBackgroundDrawList();
   backdrop.AddRectFilled(ImVec2(0.0f, 0.0f), ImVec2(w, h), IM_COL32(3, 4, 6, 252));
   if (skin.ready()) {
+    // The backdrop and the hive pattern are a wash, not content: drawn soft and large on purpose,
+    // which is also how the shipped pages use them.
     skin.Image(backdrop, ui::kWebBackdrop, ImVec2(w * 0.40f, 0.0f), ImVec2(w, h * 0.92f),
                IM_COL32(255, 255, 255, 52));
     skin.ImageTiled(backdrop, ui::kHivePattern, ImVec2(0.0f, 0.0f), ImVec2(w, h),
@@ -1964,12 +1979,11 @@ void TouchOverlay::DrawOptionsHub(ImGuiIO& io, bool in_options_menu) {
     if (wordmark.valid()) {
       // Never magnify the 512x128 wordmark: at one device pixel per texel it is as sharp as the
       // shipped art gets, and blowing it up only adds interpolation.
-      const float natural_h = static_cast<float>(wordmark.height) / MenuPixelRatio();
-      const float draw_h = std::min(logo_h, natural_h);
-      const float logo_w = draw_h * static_cast<float>(wordmark.width) /
+      const float logo_w = logo_h * static_cast<float>(wordmark.width) /
                            static_cast<float>(wordmark.height);
-      skin.Image(dl, ui::kTitleWordmark, ImVec2(margin + 4.0f, (header_h - draw_h) * 0.5f),
-                 ImVec2(margin + 4.0f + logo_w, (header_h + draw_h) * 0.5f),
+      const ImVec2 logo = native_fit(wordmark, logo_w, logo_h);
+      skin.Image(dl, ui::kTitleWordmark, ImVec2(margin + 4.0f, (header_h - logo.y) * 0.5f),
+                 ImVec2(margin + 4.0f + logo.x, (header_h + logo.y) * 0.5f),
                  IM_COL32(255, 255, 255, 255));
     } else {
       MenuText(dl, ImVec2(margin + 6.0f, (header_h - MenuLineHeight(header_h * 0.34f)) * 0.5f),
@@ -1980,7 +1994,8 @@ void TouchOverlay::DrawOptionsHub(ImGuiIO& io, bool in_options_menu) {
     if (art.valid()) {
       const float art_h = header_h * 1.02f;
       const float art_w = art_h * static_cast<float>(art.width) / static_cast<float>(art.height);
-      skin.Image(dl, ui::kTitleArt, ImVec2(w - margin - art_w, header_h - art_h),
+      const ImVec2 mural = native_fit(art, art_w, art_h);
+      skin.Image(dl, ui::kTitleArt, ImVec2(w - margin - mural.x, header_h - mural.y),
                  ImVec2(w - margin, header_h), IM_COL32(255, 255, 255, 240));
     }
 
@@ -2110,7 +2125,7 @@ void TouchOverlay::DrawOptionsHub(ImGuiIO& io, bool in_options_menu) {
         const float by = hint_y + (hint_h - bh) * 0.5f;
         dl.AddRectFilled(ImVec2(bx, by), ImVec2(bx + bw, by + bh), IM_COL32(52, 58, 68, 255), 0.0f);
         dl.AddRect(ImVec2(bx, by), ImVec2(bx + bw, by + bh), IM_COL32(190, 200, 214, 140), 0.0f, 0,
-                   1.0f);
+                   MenuPx(1.0f));
       }
       bx += bw + 7.0f;
       MenuText(dl, ImVec2(bx, hint_y + (hint_h - MenuLineHeight(label_size)) * 0.5f), label,
