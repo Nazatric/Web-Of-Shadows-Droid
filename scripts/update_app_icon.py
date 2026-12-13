@@ -94,18 +94,18 @@ def decode_with_stb(src: Path, repo_root: Path) -> tuple[int, int, bytes]:
 
 
 def resample_rgba_box(
-    src: bytes, sw: int, sh: int, dw: int, dh: int, cx: int, cy: int, cw: int, ch: int, bg: tuple[int, int, int, int], round_mask: bool
+    src: bytes, sw: int, sh: int, dw: int, dh: int, cx: int, cy: int, cw: int, ch: int, bg: tuple[int, int, int, int], round_mask: bool, feather: bool
 ) -> bytes:
     """High-quality area-averaged supersampled resample onto a cw x ch RGBA canvas."""
     out = bytearray(cw * ch * 4)
     for idx in range(0, len(out), 4):
         out[idx : idx + 4] = bytes(bg)
 
-    # 3x3 supersampled bilinear fetch per destination pixel inside target rect, with subtle
-    # edge feathering so portrait cover edges melt seamlessly into the dark icon background.
-    feather_x = max(2.0, dw * 0.08)
-    feather_y = max(2.0, dh * 0.06)
+    feather_x = max(2.0, dw * 0.08) if feather else 0.0
+    feather_y = max(2.0, dh * 0.06) if feather else 0.0
     def smoothstep(edge0: float, edge1: float, x: float) -> float:
+        if edge1 <= edge0:
+            return 1.0
         t = max(0.0, min(1.0, (x - edge0) / (edge1 - edge0)))
         return t * t * (3.0 - 2.0 * t)
 
@@ -113,12 +113,12 @@ def resample_rgba_box(
         oy = cy + dy
         if oy < 0 or oy >= ch:
             continue
-        vy = smoothstep(0.0, feather_y, float(dy)) * smoothstep(0.0, feather_y, float(dh - 1 - dy))
+        vy = (smoothstep(0.0, feather_y, float(dy)) * smoothstep(0.0, feather_y, float(dh - 1 - dy))) if feather else 1.0
         for dx in range(dw):
             ox = cx + dx
             if ox < 0 or ox >= cw:
                 continue
-            vx = smoothstep(0.0, feather_x, float(dx)) * smoothstep(0.0, feather_x, float(dw - 1 - dx))
+            vx = (smoothstep(0.0, feather_x, float(dx)) * smoothstep(0.0, feather_x, float(dw - 1 - dx))) if feather else 1.0
             blend = vx * vy
             ar = ag = ab = aa = 0.0
             for sy_i in range(3):
@@ -173,31 +173,33 @@ def resample_rgba_box(
 def generate_with_stb(src: Path, res_dir: Path, repo_root: Path) -> None:
     sw, sh, src_rgba = decode_with_stb(src, repo_root)
 
-    # Adaptive icon foreground: 432x432 transparent canvas, 276px safe area (~64%).
-    scale_fg = min(276.0 / sw, 276.0 / sh)
+    # Adaptive icon foreground: 432x432 transparent canvas, 296px safe area (~68.5%)
+    # with subtle edge feathering so logo + eyes stay clear inside any adaptive mask.
+    scale_fg = min(296.0 / sw, 296.0 / sh)
     fw = max(1, int(round(sw * scale_fg)))
     fh = max(1, int(round(sh * scale_fg)))
     fg_rgba = resample_rgba_box(
-        src_rgba, sw, sh, fw, fh, (432 - fw) // 2, (432 - fh) // 2, 432, 432, (0, 0, 0, 0), False
+        src_rgba, sw, sh, fw, fh, (432 - fw) // 2, (432 - fh) // 2, 432, 432, (0, 0, 0, 0), False, True
     )
     write_png_rgba(res_dir / "drawable-nodpi" / "ic_launcher_foreground.png", 432, 432, fg_rgba)
 
+    is_square = abs(sw - sh) <= 2
     for density, px in DENSITIES.items():
         mip_dir = res_dir / f"mipmap-{density}"
         scale_sq = min(float(px) / sw, float(px) / sh)
         iw = max(1, int(round(sw * scale_sq)))
         ih = max(1, int(round(sh * scale_sq)))
         sq_rgba = resample_rgba_box(
-            src_rgba, sw, sh, iw, ih, (px - iw) // 2, (px - ih) // 2, px, px, BG_RGBA, False
+            src_rgba, sw, sh, iw, ih, (px - iw) // 2, (px - ih) // 2, px, px, BG_RGBA, False, not is_square
         )
         write_png_rgba(mip_dir / "ic_launcher.png", px, px, sq_rgba)
 
-        inner = px * 0.88
+        inner = float(px) if is_square else px * 0.88
         scale_rd = min(inner / sw, inner / sh)
         rw = max(1, int(round(sw * scale_rd)))
         rh = max(1, int(round(sh * scale_rd)))
         rd_rgba = resample_rgba_box(
-            src_rgba, sw, sh, rw, rh, (px - rw) // 2, (px - rh) // 2, px, px, BG_RGBA, True
+            src_rgba, sw, sh, rw, rh, (px - rw) // 2, (px - rh) // 2, px, px, BG_RGBA, True, not is_square
         )
         write_png_rgba(mip_dir / "ic_launcher_round.png", px, px, rd_rgba)
 

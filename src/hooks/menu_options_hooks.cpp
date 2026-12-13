@@ -15,6 +15,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <thread>
 
 #include <rex/kernel/guest_memory.h>
@@ -25,6 +26,8 @@
 #include <rex/ppc/context.h>
 #include <rex/ppc/midasm.h>
 #include <rex/ppc/recompiled_code.h>
+#include <rex/setting.h>
+#include <rex/settings_registry.h>
 #include <rex/types.h>
 
 #include "hooks/game_state_model.h"
@@ -416,3 +419,50 @@ REX_MIDASM_BRANCH(WoSPauseOptionsSwitchSubPanel, (PPCContext& ctx)) {
   return true;
 }
 REX_MIDASM_AT(WoSPauseOptionsSwitchSubPanel, 0x825F9D60, before, 0x825FA014, ctx);
+
+// D3DDevice_SynchronizeToPresentationInterval (0x82AC4960) loads *(device+13596) into r11 at
+// 0x82AC4A10 (`lwz r11, 13596(r31)`). Web of Shadows defaults to PresentationInterval = 2 (30 FPS
+// cap even when host VBlank / frame limit is 60/120 Hz). Override the loaded r11 after the load
+// without mutating guest memory so switching FPS LIMIT back to 30 live in Options still works.
+REX_MIDASM_HOOK(WoSUnlockPresentationInterval, (PPCContext& ctx)) {
+  if (ctx.r11.u32 != 2u) {
+    return;
+  }
+  long frame_limit = 60;
+  if (auto found = REX_SETTINGS().Find("gpu.frame_limit"); found && *found) {
+    const std::string text = (*found)->GetText();
+    char* end = nullptr;
+    const long parsed = std::strtol(text.c_str(), &end, 10);
+    if (end != text.c_str()) {
+      frame_limit = parsed;
+    }
+  }
+  if (frame_limit == 30) {
+    return;
+  }
+  bool vsync = false;
+  if (auto found = REX_SETTINGS().Find("gpu.vsync"); found && *found) {
+    const std::string text = (*found)->GetText();
+    vsync = (text == "true" || text == "1");
+  }
+  double vblank_rate = 60.0;
+  if (auto found = REX_SETTINGS().Find("gpu.vblank_rate"); found && *found) {
+    const std::string text = (*found)->GetText();
+    char* end = nullptr;
+    const double parsed = std::strtod(text.c_str(), &end);
+    if (end != text.c_str() && parsed > 0.0) {
+      vblank_rate = parsed;
+    }
+  }
+  const uint32_t target_interval =
+      (!vsync && (frame_limit <= 0 || static_cast<double>(frame_limit) > vblank_rate + 0.5))
+          ? 0x80000000u
+          : 1u;
+  ctx.r11.u64 = target_interval;
+  static std::atomic<bool> logged{false};
+  if (!logged.exchange(true, std::memory_order_relaxed)) {
+    REXLOG_INFO("wos: unlocked PresentationInterval 2 -> 0x{:X} (limit={}, vsync={}, vblank={})",
+                target_interval, frame_limit, vsync, vblank_rate);
+  }
+}
+REX_MIDASM_AT(WoSUnlockPresentationInterval, 0x82AC4A10, after, ctx);
