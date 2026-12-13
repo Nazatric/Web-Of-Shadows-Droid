@@ -89,6 +89,27 @@ const wos::ui::Skin& MenuSkin() { return wos::ui::Global(); }
 // density, so ImGui bakes each glyph at the physical size while the layout stays in logical units.
 float g_menu_pixel_ratio = 1.0f;
 
+struct SwipeScrollState {
+  bool active = false;
+  bool dragging_v = false;
+  bool dragging_h = false;
+  bool just_released_drag = false;
+  float start_x = 0.0f;
+  float start_y = 0.0f;
+  float last_x = 0.0f;
+  float last_y = 0.0f;
+  float horiz_accum = 0.0f;
+  float velocity_y = 0.0f;
+  int64_t last_ms = 0;
+};
+
+SwipeScrollState g_rows_swipe;
+SwipeScrollState g_sidebar_swipe;
+SwipeScrollState* g_active_swipe = nullptr;
+int g_active_horiz_steps = 0;
+bool g_setting_changed_this_frame = false;
+int64_t g_pending_save_deadline_ms = 0;
+
 float MenuPixelRatio() { return g_menu_pixel_ratio; }
 
 /** The size the body run is authored at; the panel ratio turns it into device pixels. */
@@ -863,28 +884,7 @@ bool g_pending_row_scroll = false;
 // Set when a row was clicked, so the pane takes the focus off the section list on a touch tap.
 bool g_row_clicked = false;
 
-// Natural finger-drag + inertia scrolling state with ~14 dp vertical-vs-horizontal touch-slop
-// gating so vertical swipes scroll cleanly without nudging sliders or triggering row taps.
-struct SwipeScrollState {
-  bool active = false;
-  bool dragging_v = false;
-  bool dragging_h = false;
-  bool just_released_drag = false;
-  float start_x = 0.0f;
-  float start_y = 0.0f;
-  float last_x = 0.0f;
-  float last_y = 0.0f;
-  float horiz_accum = 0.0f;
-  float velocity_y = 0.0f;
-  int64_t last_ms = 0;
-};
-
-SwipeScrollState g_rows_swipe;
-SwipeScrollState g_sidebar_swipe;
-SwipeScrollState* g_active_swipe = nullptr;
-int g_active_horiz_steps = 0;
-bool g_setting_changed_this_frame = false;
-int64_t g_pending_save_deadline_ms = 0;
+// Natural finger-drag + inertia scrolling helpers (state globals live near top of file).
 
 void BeginChildSwipe(SwipeScrollState& state, const ImGuiIO& io, int64_t now_ms,
                      float scrollbar_margin) {
