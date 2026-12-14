@@ -183,7 +183,7 @@ class Var final : public IVar {
 }  // namespace rex::cvar
 
 #define REXCVAR_DEFINE_INT32(name, default_val, category, desc) \
-  ::rex::cvar::Var<i32> rexcvar_##name(#name, (default_val), (category), (desc))
+  ::rex::cvar::Var<::rex::i32> rexcvar_##name(#name, (default_val), (category), (desc))
 
 #define REXCVAR_DEFINE_BOOL(name, default_val, category, desc) \
   ::rex::cvar::Var<bool> rexcvar_##name(#name, (default_val), (category), (desc))
