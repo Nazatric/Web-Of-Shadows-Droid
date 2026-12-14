@@ -1059,7 +1059,11 @@ void Video::Present(u32 front_buffer_texture_va) {
   static thread_local bool pinned = false;
   if (!pinned) {
     pinned = true;
+#if defined(__ANDROID__)
+    PinThreadToPhysicalCore(0, "the guest's rendering thread");
+#else
     PinThreadToPhysicalCore(1, "the guest's rendering thread");
+#endif
   }
   trace::EndFrame(s.guest_frames + 1);
   s.captured_presents++;

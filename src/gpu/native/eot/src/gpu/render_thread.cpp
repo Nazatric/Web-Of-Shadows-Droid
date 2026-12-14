@@ -180,7 +180,11 @@ void WorkerMain() {
 #else
   pthread_setname_np(pthread_self(), "reeot render");
 #endif
+#if defined(__ANDROID__)
+  PinThreadToPhysicalCore(1, "the render thread");
+#else
   PinThreadToPhysicalCore(2, "the render thread");
+#endif
 #if defined(EOT_PROFILING) && defined(REXGLUE_ENABLE_PROFILING)
   if (TracyIsStarted)
     tracy::SetThreadName("render");

@@ -671,13 +671,14 @@ ViewportInfo ComputeViewport(DeviceView dev, const Targets &t, float jitter_x, f
 
 struct ConstFileCache {
   alignas(16) u8 bytes[256 * 16] = {};
+  alignas(16) u8 swapped[256 * 16] = {};
   UploadAlloc alloc;
   u64 epoch = ~0ull;
+  u64 hash = 0;
+  u64 lastUseSeq = 0;
   u32 regs = 0;
-  bool allocRaw = false;  // fix111: alloc holds raw guest bytes (+ a swapped marker before it)
 };
-// fix111: a raw (render-thread swapped) constant upload has this many bytes in front of it;
-// the first word is 0 until the render thread has byte-swapped the file, then 1
+constexpr u32 kConstFileWays = 4;
 constexpr u64 kRawConstHeader = 256;
 
 extern "C" bool wos_stack_garbage_zero();
@@ -687,95 +688,71 @@ bool UploadFloatFile(VideoState &s, DeviceView dev, u32 offset, u32 stage, u32 r
                      u64 dirty, UploadAlloc *out, bool *raw_out = nullptr) {
   if (raw_out)
     *raw_out = false;
-  static ConstFileCache caches[2];
-  static const bool verify = Settings::FastSettersVerify();
+  (void)dirty;
+  static ConstFileCache caches[2][kConstFileWays];
+  static u32 mru[2] = {0, 0};
+  static u64 seq_counter = 0;
   regs = std::clamp(regs, 16u, 256u);
   const u32 bytes = regs * 16;
   const u8 *src = dev.Bytes(offset, bytes);
   if (!src)
     return false;
-  ConstFileCache &c = caches[stage & 1];
-  const u32 blocks = (bytes + 63) / 64;
-  const u64 in_file = blocks >= 64 ? ~0ull : ((1ull << blocks) - 1);
-  auto compare_blocks = [&](u64 mask) {
-    u64 changed = 0;
-    for (u64 m = mask & in_file; m; m &= m - 1) {
-      const u32 b = static_cast<u32>(std::countr_zero(m));
-      const u32 n = std::min(64u, bytes - 64 * b);
-      if (std::memcmp(c.bytes + 64 * b, src + 64 * b, n) != 0)
-        changed |= 1ull << b;
+  ConstFileCache *way_arr = caches[stage & 1];
+  const u64 epoch = UploadRingEpoch();
+  const u32 hot = mru[stage & 1];
+
+  // Fast-path check of the most-recently-used way without hashing.
+  ConstFileCache &hot_c = way_arr[hot];
+  if (hot_c.epoch == epoch && hot_c.regs >= regs &&
+      std::memcmp(hot_c.bytes, src, bytes) == 0) {
+    *out = hot_c.alloc;
+    hot_c.lastUseSeq = ++seq_counter;
+    s.perf.const_file_hits++;
+    return true;
+  }
+
+  // Secondary check across all 4 ways using XXH3 fingerprint + exact memcmp to avoid
+  // re-uploading alternating shaders/materials (eliminates A->B->A constant thrash).
+  const u64 h = XXH3_64bits(src, bytes);
+  u32 victim = 0;
+  u64 oldest_seq = UINT64_MAX;
+  for (u32 w = 0; w < kConstFileWays; ++w) {
+    ConstFileCache &c = way_arr[w];
+    if (c.epoch != epoch || c.regs == 0) {
+      victim = w;
+      oldest_seq = 0;
+    } else if (c.lastUseSeq < oldest_seq) {
+      oldest_seq = c.lastUseSeq;
+      victim = w;
     }
-    return changed;
-  };
-  u64 refresh = ~0ull;
-  if (c.epoch == UploadRingEpoch() && c.regs >= regs) {
-    // WoS port: the pending mask is read before the game's own draw runs, and that draw's
-    // state flush (sub_82AC1D40) writes the new shader's and material's constants into
-    // the shadow without a pending bit - trusting the mask kept the previous material's
-    // constants for the first draw of every new one (fog, sky, light parameters from
-    // another shader: the white, red and green washes). Every block is compared instead.
-    (void)dirty;
-    // WoS port (fix51): one whole-range compare. compare_blocks made a memcmp call per 64-byte
-    // block (up to 64 per file, two files a draw): ~8 ms of the game thread's ~13 ms capture
-    // per city frame (fix50 [perf]: const float 7.98 ms, 2600 draws). A changed file is
-    // uploaded whole anyway, so the per-block mask only steered the cache refresh below -
-    // a changed file now refreshes the whole cached copy (one memcpy).
-    u64 changed = std::memcmp(c.bytes, src, bytes) != 0 ? ~0ull : 0;
-    if (verify) {
-      const u64 actual = compare_blocks(~0ull);
-      if (actual & ~dirty) {
-        static u32 logged = 0;
-        if (logged++ < 24)
-          EOT_WARN("[draw] float file {} changed outside its pending mask: mask {:#018x} changed {:#018x} "
-                   "(regs {})",
-                   stage, dirty, actual, regs);
-        s.perf.const_file_mask_misses++;
-        changed |= actual;
-      }
-    }
-    if (!changed && c.allocRaw && !raw_out) {
-      changed = ~0ull;  // fix111: a raw upload is no use to a caller that cannot defer the swap
-    }
-    if (!changed) {
+    if (w == hot)
+      continue;
+    if (c.epoch == epoch && c.regs >= regs && c.hash == h &&
+        std::memcmp(c.bytes, src, bytes) == 0) {
       *out = c.alloc;
-      if (raw_out)
-        *raw_out = c.allocRaw;
-      c.regs = regs;
+      c.lastUseSeq = ++seq_counter;
+      mru[stage & 1] = w;
       s.perf.const_file_hits++;
+      s.perf.const_file_clean_hits++;
       return true;
     }
-    refresh = ~0ull;
   }
-  // WoS port (fix111): wos_defer_constants - a plain copy here; the render thread byte-swaps it
-  // (and applies the fix100 0xBE fix-up) once, before the first draw that uses it replays
-  if (raw_out) {
-    if (!UploadAllocate(bytes + kRawConstHeader, kConstantBufferAlignment, out))
-      return false;
-    std::memset(out->cpu, 0, 4);
-    out->offset += kRawConstHeader;
-    out->cpu += kRawConstHeader;
-    out->size = bytes;
-    if (out->gpuVa)
-      out->gpuVa += kRawConstHeader;
-    std::memcpy(out->cpu, src, bytes);
-    *raw_out = true;
-  } else {
-  if (!UploadAllocate(bytes, kConstantBufferAlignment, out))
-    return false;
-  rex::memory::copy_and_swap_32_unaligned(out->cpu, reinterpret_cast<const u32 *>(src), regs * 4);
-  // WoS port (fix100): the terrain's SetVertexShaderConstantF(0, 50) passes a stack array
-  // whose c27/c28 (horizon_map_matrix_u/v) it never fills, and its pixel constants c23/c38
-  // likewise. rexglue fills every guest thread stack with 0xBE, so those registers held
-  // 0xBEBEBEBE (-0.3725) - the dark/black cement square. The console's (and the emulated
-  // path's) stack held leftovers there, never this fill pattern: upload it as 0.
+
+  ConstFileCache &dst_c = way_arr[victim];
+  // Always byte-swap & sanitize 0xBE in L1/L2 cached scratch memory, then issue a single
+  // write-only streaming memcpy into write-combined staging (never read-modify-write WC).
+  std::memcpy(dst_c.bytes, src, bytes);
+  rex::memory::copy_and_swap_32_unaligned(dst_c.swapped, reinterpret_cast<const u32 *>(dst_c.bytes),
+                                          regs * 4);
   if (wos_stack_garbage_zero()) {
-    auto *w = reinterpret_cast<u32 *>(out->cpu);
+    auto *w = reinterpret_cast<u32 *>(dst_c.swapped);
     u32 fixed = 0;
-    for (u32 i = 0, n = regs * 4; i < n; ++i)
+    for (u32 i = 0, n = regs * 4; i < n; ++i) {
       if (w[i] == 0xBEBEBEBEu) {
         w[i] = 0;
         ++fixed;
       }
+    }
     if (fixed) {
       static std::atomic<u32> logged{0};
       if (logged.fetch_add(1, std::memory_order_relaxed) < 16)
@@ -783,19 +760,15 @@ bool UploadFloatFile(VideoState &s, DeviceView dev, u32 offset, u32 stage, u32 r
                  fixed, stage ? "pixel" : "vertex");
     }
   }
-  }  // fix111: !raw_out
-  if (refresh == ~0ull) {
-    std::memcpy(c.bytes, src, bytes);
-  } else {
-    for (u64 m = refresh & in_file; m; m &= m - 1) {
-      const u32 b = static_cast<u32>(std::countr_zero(m));
-      std::memcpy(c.bytes + 64 * b, src + 64 * b, std::min(64u, bytes - 64 * b));
-    }
-  }
-  c.alloc = *out;
-  c.allocRaw = raw_out && *raw_out;
-  c.epoch = UploadRingEpoch();
-  c.regs = regs;
+  if (!UploadAllocate(bytes, kConstantBufferAlignment, out))
+    return false;
+  std::memcpy(out->cpu, dst_c.swapped, bytes);
+  dst_c.alloc = *out;
+  dst_c.epoch = epoch;
+  dst_c.hash = h;
+  dst_c.regs = regs;
+  dst_c.lastUseSeq = ++seq_counter;
+  mru[stage & 1] = victim;
   s.perf.constant_bytes += bytes;
   return true;
 }
@@ -1000,8 +973,10 @@ struct IndexCacheChunk {
   u64 accounted = 0;
   u64 lastUseFrame = 0;
 };
+constexpr size_t kIndexCacheSeenCap = 16384;
 struct IndexCache {
   std::unordered_map<IndexCacheKey, CachedIndexRange, IndexCacheKeyHash> map;
+  std::unordered_map<IndexCacheKey, u64, IndexCacheKeyHash> seen;
 };
 IndexCache &index_cache() {
   static IndexCache c;
@@ -1629,12 +1604,13 @@ const CachedIndexRange *GetCachedIndexRange(VideoState &s, u32 ib_va, u32 prim, 
   if (!range_bytes)
     return nullptr;
   IndexCacheKey key;
-  key.ib_va = ib_va;
+  const bool dynamic_ib_obj = ib_va >= 0xE0000000u;
+  key.ib_va = dynamic_ib_obj ? 0u : ib_va;
   key.data_va = data_va;
   key.start = start_index;
   key.count = count;
   key.prim = prim;
-  key.seq = ResourceUnlockSeq(ib_va);
+  key.seq = dynamic_ib_obj ? 0ull : ResourceUnlockSeq(ib_va);
   key.sample = SampleGuestBytes(data_va + static_cast<u32>(range_start), static_cast<u32>(range_bytes));
 
   auto &c = index_cache();
@@ -1667,6 +1643,18 @@ const CachedIndexRange *GetCachedIndexRange(VideoState &s, u32 ib_va, u32 prim, 
       return &it->second;
     }
   }
+  // Two-frame admission gate matching VertexMirror: transient ring-buffer index ranges
+  // seen in a single frame stay on UploadRing instead of polluting the permanent VRAM pool.
+  auto seen_it = c.seen.find(key);
+  if (seen_it == c.seen.end()) {
+    if (c.seen.size() >= kIndexCacheSeenCap)
+      c.seen.clear();
+    c.seen.emplace(key, s.guest_frames);
+    return nullptr;
+  }
+  if (seen_it->second >= s.guest_frames)
+    return nullptr;
+  c.seen.erase(seen_it);
   s.perf.index_cache_misses++;
 
   std::vector<u32> idx;
@@ -2117,9 +2105,8 @@ void BindTexturesAndSamplers(VideoState &s, DeviceView dev, u32 texture_mask,
   for (u32 slot = 0; slot < 16; ++slot)
     s.draw_bound_textures[slot] = nullptr;
   bool copied_while_binding = false;
-  for (u32 slot = 0; slot < 16; ++slot) {
-    if (!(texture_mask & (1u << slot)))
-      continue;
+  for (u32 tm = texture_mask & 0xFFFFu; tm; tm &= tm - 1) {
+    const u32 slot = static_cast<u32>(std::countr_zero(tm));
     u32 tex_va = dev.U32(dev::kTextureObject0 + 4 * slot);
     const u8 *fc_raw = dev.Bytes(dev::kFetchConstants + 24 * slot, 24);
     if (!fc_raw || (fc_raw[3] & 3) != 2)
@@ -2191,7 +2178,8 @@ void BindTexturesAndSamplers(VideoState &s, DeviceView dev, u32 texture_mask,
       gt->lastSampledFrame = s.guest_frames;
       if (refresh_copies && gt->lastResolve)
         copied_while_binding |= RefreshResolvedMirror(s, *gt, *refresh_targets);
-      TransitionLocked(s, gt->host, plume::RenderTextureLayout::SHADER_READ);
+      if (gt->host.layout != plume::RenderTextureLayout::SHADER_READ)
+        TransitionLocked(s, gt->host, plume::RenderTextureLayout::SHADER_READ);
       index = hit->index;
       sampler = hit->sampler;
       dimension = hit->dimension;

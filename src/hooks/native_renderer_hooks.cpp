@@ -455,6 +455,9 @@ bool SyncStream(StreamState& st, uint32_t device, bool apply_device, uint64_t ma
   if (limit && st.last && limit > st.last + 4 && limit - 4 <= cur) {
     cur = limit - 4;
   }
+  if (st.last && cur == st.last) {
+    return true;
+  }
   const bool span_readable = st.last && cur >= st.last && cur - st.last <= (256u << 10) &&
                              eot::mem::readable(st.last + 4, cur - st.last);
   if (!span_readable) {
@@ -617,37 +620,49 @@ extern "C" void wos_regs_overlay(uint32_t device, uint8_t* image, uint32_t image
     uint64_t gap = 0;
     uint8_t in_fetch[0x180];
     uint8_t out_fetch[0x180];
-    uint32_t in_state[std::size(kStateRegs)];
-    uint32_t out_state[std::size(kStateRegs)];
+    uint16_t fetch_dirty_mask = 0;
+    uint32_t in_state_raw[std::size(kStateRegs)];
+    uint32_t out_state_raw[std::size(kStateRegs)];
+    uint16_t dirty_state_idx[std::size(kStateRegs)];
+    uint32_t dirty_state_count = 0;
     uint32_t texobj_cleared = 0;
   };
   static OverlayMemo memo;
 
   const uint64_t epoch_now = g_overlay_inputs_epoch.load(std::memory_order_relaxed);
-  auto state_in = [&](size_t i) {
+  auto state_raw_at = [&](size_t i) -> uint32_t {
     const StateReg& sr = kStateRegs[i];
-    return sr.offset + 4 <= image_bytes ? Be32(image + sr.offset) : 0u;
+    if (sr.offset + 4 > image_bytes) {
+      return 0u;
+    }
+    uint32_t v;
+    std::memcpy(&v, image + sr.offset, 4);
+    return v;
   };
 
   bool memo_hit = false;
   if (memo.valid && memo.device == device && memo.epoch == epoch_now && memo.gap == rm.gap_serial &&
       std::memcmp(memo.in_fetch, image + 0x480, 0x180) == 0) {
     memo_hit = true;
-    for (size_t i = 0; i < std::size(kStateRegs) && memo_hit; ++i) {
-      memo_hit = memo.in_state[i] == state_in(i);
+    for (size_t i = 0; i < std::size(kStateRegs); ++i) {
+      if (memo.in_state_raw[i] != state_raw_at(i)) {
+        memo_hit = false;
+        break;
+      }
     }
   }
   if (memo_hit) {
-    std::memcpy(image + 0x480, memo.out_fetch, 0x180);
-    for (size_t i = 0; i < std::size(kStateRegs); ++i) {
-      if (kStateRegs[i].offset + 4 <= image_bytes) {
-        PutBe32(image + kStateRegs[i].offset, memo.out_state[i]);
-      }
+    for (uint32_t fm = memo.fetch_dirty_mask; fm; fm &= fm - 1) {
+      const uint32_t slot = static_cast<uint32_t>(__builtin_ctz(fm));
+      std::memcpy(image + 0x480 + 24 * slot, memo.out_fetch + 24 * slot, 24);
     }
-    for (uint32_t slot = 0; slot < 16; ++slot) {
-      if (memo.texobj_cleared & (1u << slot)) {
-        PutBe32(image + eot::gpu::dev::kTextureObject0 + 4 * slot, 0);
-      }
+    for (uint32_t k = 0; k < memo.dirty_state_count; ++k) {
+      const uint16_t i = memo.dirty_state_idx[k];
+      std::memcpy(image + kStateRegs[i].offset, &memo.out_state_raw[i], 4);
+    }
+    for (uint32_t cm = memo.texobj_cleared; cm; cm &= cm - 1) {
+      const uint32_t slot = static_cast<uint32_t>(__builtin_ctz(cm));
+      PutBe32(image + eot::gpu::dev::kTextureObject0 + 4 * slot, 0);
     }
     return;
   }
@@ -655,9 +670,11 @@ extern "C" void wos_regs_overlay(uint32_t device, uint8_t* image, uint32_t image
   memo.valid = false;
   std::memcpy(memo.in_fetch, image + 0x480, 0x180);
   for (size_t i = 0; i < std::size(kStateRegs); ++i) {
-    memo.in_state[i] = state_in(i);
+    memo.in_state_raw[i] = state_raw_at(i);
   }
   memo.texobj_cleared = 0;
+  memo.fetch_dirty_mask = 0;
+  memo.dirty_state_count = 0;
 
   auto stream_newer = [&](uint32_t r, uint32_t n, const uint8_t* shadow) {
     bool changed = false;
@@ -703,6 +720,7 @@ extern "C" void wos_regs_overlay(uint32_t device, uint8_t* image, uint32_t image
     }
     PutBe32(image + eot::gpu::dev::kTextureObject0 + 4 * slot, 0);
     memo.texobj_cleared |= 1u << slot;
+    memo.fetch_dirty_mask |= static_cast<uint16_t>(1u << slot);
   }
 
   for (size_t i = 0; i < std::size(kStateRegs); ++i) {
@@ -718,7 +736,11 @@ extern "C" void wos_regs_overlay(uint32_t device, uint8_t* image, uint32_t image
 
   std::memcpy(memo.out_fetch, image + 0x480, 0x180);
   for (size_t i = 0; i < std::size(kStateRegs); ++i) {
-    memo.out_state[i] = state_in(i);
+    const uint32_t raw_out = state_raw_at(i);
+    memo.out_state_raw[i] = raw_out;
+    if (raw_out != memo.in_state_raw[i] && kStateRegs[i].offset + 4 <= image_bytes) {
+      memo.dirty_state_idx[memo.dirty_state_count++] = static_cast<uint16_t>(i);
+    }
   }
   memo.device = device;
   memo.epoch = epoch_now;

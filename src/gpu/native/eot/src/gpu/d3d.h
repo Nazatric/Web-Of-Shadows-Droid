@@ -205,6 +205,8 @@ struct DeviceView {
     return snapshot + off;
   }
   u32 U32(u32 off) const {
+    if (off >= dev::kVsFloatConstants && off + 4 <= dev::kVsBoolConstants)
+      return va ? mem::load<u32>(va + off) : 0u;
     if (const u8 *p = Resolve(off, 4))
       return static_cast<u32>(*reinterpret_cast<const be_u32 *>(p));
     return mem::load<u32>(va + off);
@@ -216,6 +218,8 @@ struct DeviceView {
     return mem::load<u8>(va + off);
   }
   const u8 *Bytes(u32 off, u32 bytes) const {
+    if (off >= dev::kVsFloatConstants && off + bytes <= dev::kVsBoolConstants)
+      return va ? mem::at<u8>(va + off) : nullptr;
     if (const u8 *p = Resolve(off, bytes))
       return p;
     return mem::at<u8>(va + off);
