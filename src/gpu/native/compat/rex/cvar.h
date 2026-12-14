@@ -3,6 +3,7 @@
 #include <atomic>
 #include <functional>
 #include <initializer_list>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -53,111 +54,126 @@ inline T Query(std::string_view name) {
 }
 
 template <typename T>
-class Var final : public IVar {
+class Var final {
  public:
   Var(const char* name, T default_val, const char* /*cat*/, const char* /*desc*/)
-      : name_(name), value_(default_val) {
-    RegisterVar(name_, ToString(default_val), this);
+      : state_(std::make_shared<State>(name, std::move(default_val))) {
+    RegisterVar(state_->name, ToString(state_->Get()), state_.get());
   }
 
   Var& range(T min_val, T max_val) {
-    has_range_ = true;
-    min_ = min_val;
-    max_ = max_val;
+    state_->has_range = true;
+    state_->min = min_val;
+    state_->max = max_val;
     return *this;
   }
 
   Var& allowed(std::initializer_list<const char*> values) {
     for (const char* v : values) {
-      allowed_.emplace_back(v);
+      state_->allowed.emplace_back(v);
     }
     return *this;
   }
 
   template <typename Fn>
   Var& validator(Fn&& fn) {
-    validator_ = std::forward<Fn>(fn);
+    state_->validator = std::forward<Fn>(fn);
     return *this;
   }
 
   Var& lifecycle(Lifecycle lc) {
-    lifecycle_ = lc;
+    state_->lifecycle = lc;
     return *this;
   }
 
-  T Get() const {
-    if constexpr (std::is_same_v<T, std::string>) {
-      std::lock_guard<std::mutex> lock(mutex_);
-      return value_;
-    } else {
-      return value_.load(std::memory_order_relaxed);
-    }
-  }
-
-  std::string GetString() const override { return ToString(Get()); }
-
-  bool SetFromString(std::string_view text) override {
-    if (validator_ && !validator_(text)) {
-      return false;
-    }
-    if constexpr (std::is_same_v<T, bool>) {
-      bool b = false;
-      if (text == "true" || text == "1") {
-        b = true;
-      } else if (text == "false" || text == "0") {
-        b = false;
-      } else {
-        return false;
-      }
-      value_.store(b, std::memory_order_relaxed);
-      return true;
-    } else if constexpr (std::is_same_v<T, i32>) {
-      const std::string copy(text);
-      char* end = nullptr;
-      const long v = std::strtol(copy.c_str(), &end, 10);
-      if (end == copy.c_str() || *end != '\0') {
-        return false;
-      }
-      i32 clamped = static_cast<i32>(v);
-      if (has_range_) {
-        if (clamped < min_ || clamped > max_) {
-          return false;
-        }
-      }
-      value_.store(clamped, std::memory_order_relaxed);
-      return true;
-    } else if constexpr (std::is_same_v<T, double>) {
-      const std::string copy(text);
-      char* end = nullptr;
-      const double v = std::strtod(copy.c_str(), &end);
-      if (end == copy.c_str() || *end != '\0') {
-        return false;
-      }
-      if (has_range_ && (v < min_ || v > max_)) {
-        return false;
-      }
-      value_.store(v, std::memory_order_relaxed);
-      return true;
-    } else {
-      if (!allowed_.empty()) {
-        bool ok = false;
-        for (const auto& a : allowed_) {
-          if (a == text) {
-            ok = true;
-            break;
-          }
-        }
-        if (!ok) {
-          return false;
-        }
-      }
-      std::lock_guard<std::mutex> lock(mutex_);
-      value_ = std::string(text);
-      return true;
-    }
-  }
+  T Get() const { return state_->Get(); }
 
  private:
+  struct State final : public IVar {
+    State(const char* n, T default_val) : name(n), value(std::move(default_val)) {}
+
+    T Get() const {
+      if constexpr (std::is_same_v<T, std::string>) {
+        std::lock_guard<std::mutex> lock(mutex);
+        return value;
+      } else {
+        return value.load(std::memory_order_relaxed);
+      }
+    }
+
+    std::string GetString() const override { return ToString(Get()); }
+
+    bool SetFromString(std::string_view text) override {
+      if (validator && !validator(text)) {
+        return false;
+      }
+      if constexpr (std::is_same_v<T, bool>) {
+        bool b = false;
+        if (text == "true" || text == "1") {
+          b = true;
+        } else if (text == "false" || text == "0") {
+          b = false;
+        } else {
+          return false;
+        }
+        value.store(b, std::memory_order_relaxed);
+        return true;
+      } else if constexpr (std::is_same_v<T, i32>) {
+        const std::string copy(text);
+        char* end = nullptr;
+        const long v = std::strtol(copy.c_str(), &end, 10);
+        if (end == copy.c_str() || *end != '\0') {
+          return false;
+        }
+        i32 clamped = static_cast<i32>(v);
+        if (has_range && (clamped < min || clamped > max)) {
+          return false;
+        }
+        value.store(clamped, std::memory_order_relaxed);
+        return true;
+      } else if constexpr (std::is_same_v<T, double>) {
+        const std::string copy(text);
+        char* end = nullptr;
+        const double v = std::strtod(copy.c_str(), &end);
+        if (end == copy.c_str() || *end != '\0') {
+          return false;
+        }
+        if (has_range && (v < min || v > max)) {
+          return false;
+        }
+        value.store(v, std::memory_order_relaxed);
+        return true;
+      } else {
+        if (!allowed.empty()) {
+          bool ok = false;
+          for (const auto& a : allowed) {
+            if (a == text) {
+              ok = true;
+              break;
+            }
+          }
+          if (!ok) {
+            return false;
+          }
+        }
+        std::lock_guard<std::mutex> lock(mutex);
+        value = std::string(text);
+        return true;
+      }
+    }
+
+    std::string name;
+    using StorageT = std::conditional_t<std::is_same_v<T, std::string>, std::string, std::atomic<T>>;
+    StorageT value;
+    mutable std::mutex mutex;
+    bool has_range = false;
+    T min{};
+    T max{};
+    std::vector<std::string> allowed;
+    std::function<bool(std::string_view)> validator;
+    Lifecycle lifecycle = Lifecycle::kLive;
+  };
+
   static std::string ToString(const T& v) {
     if constexpr (std::is_same_v<T, bool>) {
       return v ? "true" : "false";
@@ -168,30 +184,21 @@ class Var final : public IVar {
     }
   }
 
-  std::string name_;
-  using StorageT = std::conditional_t<std::is_same_v<T, std::string>, std::string, std::atomic<T>>;
-  StorageT value_;
-  mutable std::mutex mutex_;
-  bool has_range_ = false;
-  T min_{};
-  T max_{};
-  std::vector<std::string> allowed_;
-  std::function<bool(std::string_view)> validator_;
-  Lifecycle lifecycle_ = Lifecycle::kLive;
+  std::shared_ptr<State> state_;
 };
 
 }  // namespace rex::cvar
 
 #define REXCVAR_DEFINE_INT32(name, default_val, category, desc) \
-  ::rex::cvar::Var<::rex::i32> rexcvar_##name(#name, (default_val), (category), (desc))
+  auto rexcvar_##name = ::rex::cvar::Var<::rex::i32>(#name, (default_val), (category), (desc))
 
 #define REXCVAR_DEFINE_BOOL(name, default_val, category, desc) \
-  ::rex::cvar::Var<bool> rexcvar_##name(#name, (default_val), (category), (desc))
+  auto rexcvar_##name = ::rex::cvar::Var<bool>(#name, (default_val), (category), (desc))
 
 #define REXCVAR_DEFINE_DOUBLE(name, default_val, category, desc) \
-  ::rex::cvar::Var<double> rexcvar_##name(#name, (default_val), (category), (desc))
+  auto rexcvar_##name = ::rex::cvar::Var<double>(#name, (default_val), (category), (desc))
 
 #define REXCVAR_DEFINE_STRING(name, default_val, category, desc) \
-  ::rex::cvar::Var<std::string> rexcvar_##name(#name, std::string(default_val), (category), (desc))
+  auto rexcvar_##name = ::rex::cvar::Var<std::string>(#name, std::string(default_val), (category), (desc))
 
 #define REXCVAR_GET(name) (rexcvar_##name.Get())
