@@ -501,7 +501,7 @@ void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
                  static_cast<u32>(src_host->desc.dimension), target.host.desc.committed,
                  src_host->desc.committed);
       if (!clamp7e3 && !clampFixed && !regretted && &target == dest && dest_ref && !depth_source &&
-          !ms_src && !alias_src && own_image && same_format && scale == 1.0f && level == 0 &&
+          !ms_src && !alias_src && own_image && same_format && level == 0 &&
           at_k && whole_host && covers_image && target.host.arraySize == 1 && target.host.depth == 1 &&
           target.host.sampleCount == 1 &&
           target.host.desc.flags == src_host->desc.flags &&
@@ -519,7 +519,7 @@ void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
         mark(target, level);
         return true;
       }
-      if (!clamp7e3 && !clampFixed && !ms_src && !alias_src && same_format && scale == 1.0f && copy_fits &&
+      if (!clamp7e3 && !clampFixed && !ms_src && !alias_src && same_format && copy_fits &&
           (!depth_source || whole_host) && (covers_image || !target.host.needsClear) &&
           (!reorder || covers_image)) {
         if (covers_image)

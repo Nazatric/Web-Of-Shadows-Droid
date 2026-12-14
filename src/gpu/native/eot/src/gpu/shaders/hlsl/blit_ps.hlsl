@@ -165,19 +165,19 @@ float4 main(in float4 position : SV_Position, in float2 texCoord : TEXCOORD) : S
         s = float4(SelectChannel(src, p & 7u), SelectChannel(src, (p >> 3) & 7u),
                    SelectChannel(src, (p >> 6) & 7u), SelectChannel(src, (p >> 9) & 7u));
     }
-    float3 rgb = ApplyBlitColorAdjust(s.rgb);
+    float3 rgb = s.rgb;
     if (g_PushConstants.Extra.w > 0.5 && g_PushConstants.Param1 > 0.5)
     {
         float2 rcp = 1.0 / float2(max(w, 1u), max(h, 1u));
         float lumaM  = FxaaLuma(rgb);
-        float lumaNW = FxaaLuma(EvalPresentSample(tex, uv + float2(-0.5, -0.5) * rcp));
-        float lumaNE = FxaaLuma(EvalPresentSample(tex, uv + float2( 0.5, -0.5) * rcp));
-        float lumaSW = FxaaLuma(EvalPresentSample(tex, uv + float2(-0.5,  0.5) * rcp));
-        float lumaSE = FxaaLuma(EvalPresentSample(tex, uv + float2( 0.5,  0.5) * rcp));
+        float lumaNW = FxaaLuma(tex.SampleLevel(g_SamplerDescriptorHeap[0u], uv + float2(-0.5, -0.5) * rcp, 0).rgb);
+        float lumaNE = FxaaLuma(tex.SampleLevel(g_SamplerDescriptorHeap[0u], uv + float2( 0.5, -0.5) * rcp, 0).rgb);
+        float lumaSW = FxaaLuma(tex.SampleLevel(g_SamplerDescriptorHeap[0u], uv + float2(-0.5,  0.5) * rcp, 0).rgb);
+        float lumaSE = FxaaLuma(tex.SampleLevel(g_SamplerDescriptorHeap[0u], uv + float2( 0.5,  0.5) * rcp, 0).rgb);
         float lumaMin = min(lumaM, min(min(lumaNW, lumaNE), min(lumaSW, lumaSE)));
         float lumaMax = max(lumaM, max(max(lumaNW, lumaNE), max(lumaSW, lumaSE)));
         float lumaRange = lumaMax - lumaMin;
-        if (lumaRange >= max(0.05, lumaMax * 0.125))
+        if (lumaRange >= max(0.0625, lumaMax * 0.125))
         {
             float2 dir;
             dir.x = -((lumaNW + lumaNE) - (lumaSW + lumaSE));
@@ -186,15 +186,16 @@ float4 main(in float4 position : SV_Position, in float2 texCoord : TEXCOORD) : S
             float rcpDirMin = 1.0 / (min(abs(dir.x), abs(dir.y)) + dirReduce);
             dir = clamp(dir * rcpDirMin, float2(-4.0, -4.0), float2(4.0, 4.0)) * rcp;
             float3 rgbA = 0.5 * (
-                EvalPresentSample(tex, uv + dir * (1.0 / 3.0 - 0.5)) +
-                EvalPresentSample(tex, uv + dir * (2.0 / 3.0 - 0.5)));
+                tex.SampleLevel(g_SamplerDescriptorHeap[0u], uv + dir * (1.0 / 3.0 - 0.5), 0).rgb +
+                tex.SampleLevel(g_SamplerDescriptorHeap[0u], uv + dir * (2.0 / 3.0 - 0.5), 0).rgb);
             float3 rgbB = rgbA * 0.5 + 0.25 * (
-                EvalPresentSample(tex, uv + dir * -0.5) +
-                EvalPresentSample(tex, uv + dir *  0.5));
+                tex.SampleLevel(g_SamplerDescriptorHeap[0u], uv + dir * -0.5, 0).rgb +
+                tex.SampleLevel(g_SamplerDescriptorHeap[0u], uv + dir *  0.5, 0).rgb);
             float lumaB = FxaaLuma(rgbB);
             rgb = (lumaB < lumaMin || lumaB > lumaMax) ? rgbA : rgbB;
         }
     }
+    rgb = ApplyBlitColorAdjust(rgb);
     float a = g_PushConstants.Param1 > 0.5 ? 1.0 : s.a;
     // WoS port: Extra.z = a resolve out of a 7e3 (2_10_10_10_FLOAT) render target. The
     // Xenos format holds 0..31.875 and no NaN or infinity, so whatever a shader wrote was

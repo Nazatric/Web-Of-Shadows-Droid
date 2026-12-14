@@ -1712,7 +1712,8 @@ void Video::ResumeSurface(rex::ui::Window *window) {
   s.swap_chain = s.queue->createSwapChain(desc);
   if (s.swap_chain) {
     s.swap_chain->setVsyncEnabled(Settings::Vsync());
-    s.swap_chain->resize();
+    if (s.swap_chain->needsResize() || s.swap_chain->getWidth() == 0)
+      s.swap_chain->resize();
   }
   if (!s.swap_chain || s.swap_chain->isEmpty() || !BuildSwapFramebuffers(s)) {
     EOT_ERROR("[gpu] ResumeSurface failed to rebuild swapchain");
