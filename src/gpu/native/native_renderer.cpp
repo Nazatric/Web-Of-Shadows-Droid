@@ -7,6 +7,11 @@
 #include <mutex>
 #include <string>
 
+#if defined(__ANDROID__)
+#include <dlfcn.h>
+#include <SDL3/SDL_events.h>
+#endif
+
 #include <rex/cvar.h>
 #include <rex/logging/log_category.h>
 #include <rex/path_settings.h>
@@ -89,7 +94,13 @@ class SurfaceLifecycleListener final : public rex::ui::IUIEventListener {
 };
 
 std::unique_ptr<SurfaceLifecycleListener> g_surface_listener;
+#if defined(__ANDROID__)
+using SdlEventFilterFn = bool (*)(void* userdata, SDL_Event* event);
+using SdlAddEventWatchFn = bool (*)(SdlEventFilterFn filter, void* userdata);
+using SdlRemoveEventWatchFn = void (*)(SdlEventFilterFn filter, void* userdata);
+
 rex::ui::IUISystem* g_registered_ui = nullptr;
+bool g_event_watch_installed = false;
 
 void SuspendNativeSurface() {
   g_surface_suspended.store(true, std::memory_order_release);
@@ -110,6 +121,30 @@ void ResumeNativeSurface(rex::ui::IUISystem& ui, uint32_t width_px, uint32_t hei
     g_surface_suspended.store(false, std::memory_order_release);
   }
 }
+
+bool SdlLifecycleWatch(void* /*userdata*/, SDL_Event* event) {
+  if (!event || !g_enabled.load(std::memory_order_acquire)) {
+    return true;
+  }
+  switch (event->type) {
+    case SDL_EVENT_WILL_ENTER_BACKGROUND:
+    case SDL_EVENT_DID_ENTER_BACKGROUND:
+    case SDL_EVENT_WINDOW_DESTROYED:
+    case SDL_EVENT_TERMINATING:
+      SuspendNativeSurface();
+      break;
+    case SDL_EVENT_DID_ENTER_FOREGROUND:
+    case SDL_EVENT_WINDOW_RESTORED:
+      if (g_registered_ui && g_surface_suspended.load(std::memory_order_acquire)) {
+        ResumeNativeSurface(*g_registered_ui, 0, 0);
+      }
+      break;
+    default:
+      break;
+  }
+  return true;
+}
+#endif
 
 void PushSettingToEot(std::string_view sdk_key, std::string_view cvar_name) {
   if (auto found = REX_SETTINGS().Find(sdk_key); found && *found) {
@@ -229,18 +264,15 @@ bool Start(rex::ui::IUISystem& ui) {
         ui.DrawOverlays(*g_overlay_renderer);
       });
 
+#if defined(__ANDROID__)
   g_registered_ui = &ui;
-  ui.SetSuspendHandler([]() { SuspendNativeSurface(); });
-  ui.SetRestoreHandler([&ui](u32 width_px, u32 height_px) {
-    if (eot::gpu::Video::OutputWidth() == 0 || g_surface_suspended.load(std::memory_order_acquire)) {
-      ResumeNativeSurface(ui, width_px, height_px);
-    } else {
-      if (g_compat_window) {
-        g_compat_window->Update(g_compat_window->GetNativeWindowHandle(), width_px, height_px);
-      }
-      eot::gpu::Video::RequestResize();
+  if (!g_event_watch_installed) {
+    if (auto* add_watch =
+            reinterpret_cast<SdlAddEventWatchFn>(dlsym(RTLD_DEFAULT, "SDL_AddEventWatch"))) {
+      g_event_watch_installed = add_watch(&SdlLifecycleWatch, nullptr);
     }
-  });
+  }
+#endif
   g_surface_listener = std::make_unique<SurfaceLifecycleListener>(ui);
   g_event_guard = std::make_unique<rex::ScopeGuard>(ui.AddEventListener(*g_surface_listener));
   g_enabled.store(true, std::memory_order_release);
@@ -252,11 +284,16 @@ bool Start(rex::ui::IUISystem& ui) {
 void Shutdown() {
   const bool was_enabled = g_enabled.exchange(false, std::memory_order_acq_rel);
   eot::gpu::SetOverlayDrawHook({});
-  if (g_registered_ui) {
-    g_registered_ui->SetSuspendHandler({});
-    g_registered_ui->SetRestoreHandler({});
-    g_registered_ui = nullptr;
+#if defined(__ANDROID__)
+  if (g_event_watch_installed) {
+    if (auto* rem_watch =
+            reinterpret_cast<SdlRemoveEventWatchFn>(dlsym(RTLD_DEFAULT, "SDL_RemoveEventWatch"))) {
+      rem_watch(&SdlLifecycleWatch, nullptr);
+    }
+    g_event_watch_installed = false;
   }
+  g_registered_ui = nullptr;
+#endif
   g_event_guard.reset();
   g_surface_listener.reset();
   if (was_enabled) {

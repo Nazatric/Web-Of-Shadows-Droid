@@ -334,6 +334,17 @@ if (WOS_ENABLE_NATIVE_RENDERER)
     INCLUDE_DIRECTORIES "${wos_eot_includes}"
     COMPILE_OPTIONS "-w")
   target_compile_definitions(wos_common PRIVATE WOS_ENABLE_NATIVE_RENDERER=1 PLUME_NO_VOLK_IMPLEMENTATION)
+  if (ANDROID)
+    if (TARGET SDL3::Headers)
+      target_include_directories(wos_common SYSTEM PRIVATE
+                                 $<TARGET_PROPERTY:SDL3::Headers,INTERFACE_INCLUDE_DIRECTORIES>)
+    elseif (TARGET SDL3::SDL3-shared)
+      target_include_directories(wos_common SYSTEM PRIVATE
+                                 $<TARGET_PROPERTY:SDL3::SDL3-shared,INTERFACE_INCLUDE_DIRECTORIES>)
+    elseif (REXSDK_DIR)
+      target_include_directories(wos_common SYSTEM PRIVATE "${REXSDK_DIR}/thirdparty/sdl3/include")
+    endif ()
+  endif ()
 endif ()
 
 # ---------------------------------------------------------------------------
