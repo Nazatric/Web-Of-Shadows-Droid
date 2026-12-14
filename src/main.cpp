@@ -33,8 +33,8 @@ class WoSApp final : public rex::app::TitleApp {
   WoSApp() : TitleApp(WOS_GAME_TITLE, kPPCImageConfig) {}
 
  protected:
-  [[nodiscard]] rex::app::AppSysRequirements GetRequirements() const override {
-    rex::app::AppSysRequirements req = TitleApp::GetRequirements();
+  [[nodiscard]] rex::AppSysRequirements GetRequirements() const override {
+    rex::AppSysRequirements req = TitleApp::GetRequirements();
     if (port_.UseNativeRenderer()) {
       req.graphics_family = rex::GraphicsFamily::kNone;
     }
