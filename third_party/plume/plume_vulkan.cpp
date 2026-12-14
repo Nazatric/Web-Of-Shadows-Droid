@@ -272,15 +272,11 @@ namespace plume {
         case VK_FORMAT_R16G16B16A16_SFLOAT:
             return RenderFormat::R16G16B16A16_FLOAT;
         case VK_FORMAT_R8G8B8A8_UNORM:
-            return RenderFormat::R8G8B8A8_UNORM;
         case VK_FORMAT_R8G8B8A8_SRGB:
-            return RenderFormat::R8G8B8A8_UNORM_SRGB;
+            return RenderFormat::R8G8B8A8_UNORM;
         case VK_FORMAT_B8G8R8A8_UNORM:
-            return RenderFormat::B8G8R8A8_UNORM;
         case VK_FORMAT_B8G8R8A8_SRGB:
-            return RenderFormat::B8G8R8A8_UNORM_SRGB;
-        case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
-            return RenderFormat::R10G10B10A2_UNORM;
+            return RenderFormat::B8G8R8A8_UNORM;
         default:
             return RenderFormat::UNKNOWN;
         }

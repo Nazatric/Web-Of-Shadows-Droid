@@ -81,7 +81,7 @@ class SurfaceLifecycleListener final : public rex::ui::IUIEventListener {
     }
   }
 
-  void OnInputEvent(rex::ui::InputEvent& /*event*/) override {}
+  void OnInputEvent(rex::InputEvent& /*event*/) override {}
 
  private:
   rex::ui::IUISystem& ui_;
