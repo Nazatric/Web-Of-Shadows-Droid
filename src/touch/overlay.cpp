@@ -1603,12 +1603,14 @@ void TouchOverlay::DrawDisplaySection(int& row_cursor, int nav_delta_x, bool nav
   }
 
   DrawNativeSection("RENDERING");
-  static constexpr const char* kScaleValues[] = {"1", "2", "3"};
-  static constexpr const char* kScaleLabels[] = {"1X (720P)", "2X (1440P)", "3X (2160P)"};
+  static constexpr const char* kScaleValues[] = {"0.5", "0.75", "1", "1.5", "1.7", "2"};
+  static constexpr const char* kScaleLabels[] = {
+      "0.5X (360P)", "0.75X (540P)", "1X (720P)", "1.5X (1080P)", "NATIVE (PANEL)", "2X (1440P)"};
+  static constexpr int kScaleCount = 6;
   {
     const std::string current = ReadSettingText("gpu.resolution_scale_x", "1");
-    int idx = 0;
-    for (int i = 0; i < 3; ++i) {
+    int idx = 2;
+    for (int i = 0; i < kScaleCount; ++i) {
       if (current == kScaleValues[i]) {
         idx = i;
         break;
@@ -1617,7 +1619,7 @@ void TouchOverlay::DrawDisplaySection(int& row_cursor, int nav_delta_x, bool nav
     const int step = DrawNativeRow("##d_res", "INTERNAL RESOLUTION *", kScaleLabels[idx], row_cursor,
                                    selected_row_, nav_delta_x, nav_confirm, is_focused, false);
     if (step != 0) {
-      idx = WrapIndex(idx, step, 3);
+      idx = WrapIndex(idx, step, kScaleCount);
       (void)WriteSettingText("gpu.resolution_scale_x", kScaleValues[idx]);
       (void)WriteSettingText("gpu.resolution_scale_y", kScaleValues[idx]);
       restart_needed_ = true;

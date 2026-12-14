@@ -123,7 +123,7 @@ void SyncInitialEotSettings(rex::ui::WindowSize win_size) {
     rex::cvar::SetFlagByName("wos_anisotropy", "2");
   }
 
-  if (auto found = REX_SETTINGS().Find("gpu.draw_resolution_scale_y"); found && *found) {
+  if (auto found = REX_SETTINGS().Find("gpu.resolution_scale_y"); found && *found) {
     const double sy = std::strtod((*found)->GetText().c_str(), nullptr);
     if (sy >= 0.5 && sy <= 3.0) {
       rex::cvar::SetFlagByName("eot_render_scale", std::to_string(sy));

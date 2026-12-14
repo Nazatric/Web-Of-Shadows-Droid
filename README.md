@@ -17,12 +17,12 @@ Native **Android ARM64** static recompilation port of **Spider-Man: Web of Shado
 | Subsystem | Progress | Status & Real Notes |
 | :--- | :--- | :--- |
 | **Core Runtime & Boot** | `█████████░` **90%** | Static PowerPC → ARM64 codegen (`14.5 MB` `default.xex`), local-register & 164-thunk manifest optimizations, bionic `ucontext` fibers (`0007`), and deferred pipeline preload (`0019`) yielding **4.27s verified boot** (`LOGS/Spiderman Web Of Shadows_015.log`). |
-| **Graphics & Vulkan** | `███████░░░` **70%** | Boots FMVs, menus, and Prelude NYC on Mali/Adreno (`0009`, `0014`, `0018`, `0020`). Phase 2 adds `-O3`/ThinLTO, dynamic constant UBOs, Mali 16px tight `renderArea`, sampler caching, and Native-Res OOM clamp (`0021`/`0022`). |
+| **Graphics & Vulkan** | `████████░░` **80%** | **Native Plume Vulkan Renderer** (`eot::gpu` + `plume` + CPU BC1–BC5 decode + `XENOS FALLBACK` toggle) implemented & CI-green (pending device verification). Xenos fallback boots FMVs, menus, and Prelude NYC on Mali/Adreno (`0009`–`0022`). |
 | **Native UI Integration** | `█████████░` **90%** | Native swapchain-res C++/ImGui Options Hub (`Chakra Petch` vector TTF, 2x supersampled `GAME.XEPACK` art, finger swipe scroll, live apply + auto-save), `UIMainMenu` `OPTIONS` injection (`0x82637DC0`), and Pause Menu `PORT OPTIONS` (`0x825F9AB8` + `0x825CB81C` row-9 highlight fix). |
 | **Controls & Touch** | `████████░░` **85%** | Context-aware touch layout (`src/touch/state.cpp`): floating left stick + outer-rim auto-sprint, direct screen-drag camera look, visible `PRESS START` / menu-nav / cutscene-skip controls, strict `Visual == Hitbox` invariant, and SDL3 physical controller auto-hide. |
 | **Saves & Storage** | `████████░░` **80%** | `LauncherActivity` ISO extractor (`XDVDFS`), SHA-256 verification, and persistent guest saves under `/storage/emulated/0/WOB/user/`. |
 | **Audio** | `███████░░░` **70%** | `apu` gain, mute, surround mix, and stereo-force controls wired; Bink & in-game audio active on device. |
-| **Performance & Lifting** | `█████░░░░░` **45%** | Hardware telemetry (`_015.log`), 60/120 Hz presentation unlock (`0x82AC4A10`), ARMv8.2-A + `-O3` + ThinLTO, lock-free `RequestRanges`, `Main XThread` `Delay(0)` yield, dynamic UBOs, and [Native Vulkan Renderer Blueprint](file:///storage/emulated/0/WOB/docs/NATIVE_RENDERER_BLUEPRINT.md). |
+| **Performance & Lifting** | `███████░░░` **65%** | Hardware telemetry (`_015.log`), 60/120 Hz presentation unlock (`0x82AC4A10`), ARMv8.2-A + `-O3` + ThinLTO, lock-free `RequestRanges`, `Main XThread` `Delay(0)` yield, and [Native Vulkan Renderer](docs/NATIVE_RENDERER_BLUEPRINT.md) (CI-green, pending device verification). |
 
 ---
 
@@ -92,4 +92,4 @@ To rebuild the touch sprite atlas after changing icons in `third_party/kenney-mo
 python3 scripts/touch/make_touch_atlas.py
 ```
 
-See [BUILDING.md](file:///storage/emulated/0/WOB/BUILDING.md), [PORT_PROGRESS.md](file:///storage/emulated/0/WOB/PORT_PROGRESS.md), and [NATIVE_RENDERER_BLUEPRINT.md](file:///storage/emulated/0/WOB/docs/NATIVE_RENDERER_BLUEPRINT.md) for cross-compile, SDK patch, Android APK, and Native Vulkan renderer architecture details.
+See [BUILDING.md](BUILDING.md), [PORT_PROGRESS.md](PORT_PROGRESS.md), and [NATIVE_RENDERER_BLUEPRINT.md](docs/NATIVE_RENDERER_BLUEPRINT.md) for cross-compile, SDK patch, Android APK, and Native Vulkan renderer architecture details.
