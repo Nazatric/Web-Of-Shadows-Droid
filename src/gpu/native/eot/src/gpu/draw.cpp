@@ -16,6 +16,7 @@
 #include "gpu/settings.h"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstdio>
@@ -2086,7 +2087,8 @@ bool FlushAliasCopyForDraw(VideoState &s, GuestTexture &t) {
 }
 
 void BindTexturesAndSamplers(VideoState &s, DeviceView dev, u32 texture_mask,
-                             SharedConstants &sc, const Targets *refresh_targets) {
+                             SharedConstants &sc, const Targets *refresh_targets,
+                             u64 vs_hash) {
   const u32 sampler_policy = static_cast<u32>(Settings::Anisotropy());
   const bool refresh_copies = refresh_targets && Settings::SceneCopyRefresh();
   struct DeferGuard {
@@ -2278,9 +2280,44 @@ void BindTexturesAndSamplers(VideoState &s, DeviceView dev, u32 texture_mask,
     case xe::DataDimension::k3D:
       sc.texture3DIndices[slot] = index;
       break;
-    case xe::DataDimension::kCube:
+    case xe::DataDimension::kCube: {
       sc.textureCubeIndices[slot] = index;
+      if (slot == 0) {
+        s.frame_cube0_index = index;
+        s.frame_cube0_sampler = sampler;
+        s.frame_cube0_frame = s.guest_frames;
+      }
+      // WoS port (fix114): one-time descriptor dump for the character/profile shaders that sample
+      // the city-reflection cube at slot 3 (vs c03b94b072238697 / 5fc06db9a2db0d56), so a device
+      // run proves whether that cube is an uploaded archive cube or a resolve-owned render target.
+      if (vs_hash == 0xc03b94b072238697ull || vs_hash == 0x5fc06db9a2db0d56ull) {
+        static u64 logged[24];
+        static std::atomic<u32> logged_count{0};
+        const u64 key = (vs_hash ^ (u64(slot) << 60)) + (u64(gt->va) << 16) + (u64(gt->width) << 4);
+        bool seen = false;
+        const u32 n = std::min(logged_count.load(std::memory_order_relaxed), 24u);
+        for (u32 i = 0; i < n; ++i)
+          seen |= logged[i] == key;
+        if (!seen && logged_count.load(std::memory_order_relaxed) < 24) {
+          logged[logged_count++] = key;
+          const u32 fc0 = rex::memory::load_and_swap<u32>(fc_raw);
+          const u32 sign_x = (fc0 >> 2) & 3;
+          const u32 sign_w = (fc0 >> 8) & 3;
+          const bool srgb_view =
+              gt->host.format == plume::RenderFormat::BC1_UNORM_SRGB ||
+              gt->host.format == plume::RenderFormat::BC2_UNORM_SRGB ||
+              gt->host.format == plume::RenderFormat::BC3_UNORM_SRGB ||
+              gt->host.format == plume::RenderFormat::R8G8B8A8_UNORM_SRGB ||
+              gt->host.format == plume::RenderFormat::ASTC_4X4_UNORM_SRGB;
+          EOT_INFO("[cube] vs {:016x} slot {} va {:#x} {}x{} guest_fmt {} -> host_fmt {} {}x{} mips {} "
+                   "resolve_owned {} depth {} sign_x {} sign_w {} srgb_view {}",
+                   vs_hash, slot, gt->va, gt->width, gt->height, static_cast<u32>(gt->format),
+                   static_cast<u32>(gt->host.format), gt->host.width, gt->host.height,
+                   gt->host.mipLevels, gt->resolveOwned, gt->host.isDepth, sign_x, sign_w, srgb_view);
+        }
+      }
       break;
+    }
     default:
       sc.texture2DIndices[slot] = index;
       sc.texture1DIndices[slot] = index;
@@ -2523,7 +2560,17 @@ static bool BuildVertexViews(VideoState &s, DrawPacket &pk, const InputLayout *l
     }
     const u64 first = u64(lo) * st_info.stride;
     u64 bytes = (u64(hi) - lo + 1) * st_info.stride;
-    if (st_info.sizeBytes && first + bytes > st_info.sizeBytes) {
+    // WoS port (fix113): the size D3D was told about is not the extent of guest memory. A
+    // 4,880-vertex buffer is indexed at 5,120..5,367 for the same 6-index draw (fix58 POSITION256
+    // shaders, [drop] stream 0 va 0x7780020), which is ordinary committed Xbox 360 physical RAM:
+    // vfetch has no bounds check. Read the requested span whenever it is inside that RAM and only
+    // clamp/drop when it truly falls off the mapping.
+    const bool past_record = st_info.sizeBytes && first + bytes > st_info.sizeBytes;
+    const bool tail_readable =
+        past_record && st_info.dataVa < 0x20000000u && first < 0x20000000ull &&
+        first + bytes <= 0x20000000ull &&
+        mem::gpu_readable(static_cast<u32>(st_info.dataVa + first), static_cast<u32>(bytes));
+    if (past_record && !tail_readable) {
       if (first >= st_info.sizeBytes) {
         // WoS port (fix41): these grow during play (fix40: x145 by 40 s into a level) - in the
         // frames with buildings missing. Which stream, and how far outside
@@ -2540,6 +2587,14 @@ static bool BuildVertexViews(VideoState &s, DrawPacket &pk, const InputLayout *l
         return false;
       }
       bytes = st_info.sizeBytes - first;
+    } else if (past_record) {
+      static std::atomic<u32> logged{0};
+      if (logged.fetch_add(1, std::memory_order_relaxed) < 4)
+        EOT_INFO("[vfetch] stream {} va {:#x} {} bytes stride {}: read vertices {}..{} ({} bytes at "
+                 "{:#x}), {} bytes past the D3D record: committed guest RAM, kept",
+                 S, st_info.dataVa, st_info.sizeBytes, st_info.stride, lo, hi, bytes,
+                 st_info.dataVa + static_cast<u32>(first),
+                 first + bytes - static_cast<u64>(st_info.sizeBytes));
     }
     if (bytes > 64ull * 1024 * 1024) {
       Dropped("vertex range implausibly large", 0x600F);
@@ -4002,16 +4057,28 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
     // WoS port (fix74/fix75): the city-reflection cube (slot 3) is broken/white on
     // facades, characters, and reflective props; substitute the valid sky-light cube
     // (slot 0) whenever both are bound unless wos_facade_reflections is enabled.
+    // fix114: characters and props bind only slot 3, so when slot 0 is not bound too, fall back
+    // to the sky-light cube this frame last saw at slot 0 (same descriptor set, same frame).
     static const bool reflections = wos_facade_reflections();
     const u32 dc = dev.U32(dev::kDepthControl);
     const u32 zfunc = (dc >> 4) & 7;
     const bool scene_draw = !pk.rectList && (dc & 2) &&
                             (zfunc == 1 || zfunc == 3 || zfunc == 4 || zfunc == 6);
-    BindTexturesAndSamplers(s, dev, texture_mask, sc, scene_draw ? &targets : nullptr);
-    if (!reflections && sc.textureCubeIndices[3] != kNullTextureCubeDescriptorIndex &&
-        sc.textureCubeIndices[0] != kNullTextureCubeDescriptorIndex) {
-      sc.textureCubeIndices[3] = sc.textureCubeIndices[0];
-      sc.samplerIndices[3] = sc.samplerIndices[0];
+    BindTexturesAndSamplers(s, dev, texture_mask, sc, scene_draw ? &targets : nullptr, vs->hash);
+    if (!reflections && sc.textureCubeIndices[3] != kNullTextureCubeDescriptorIndex) {
+      if (sc.textureCubeIndices[0] != kNullTextureCubeDescriptorIndex) {
+        sc.textureCubeIndices[3] = sc.textureCubeIndices[0];
+        sc.samplerIndices[3] = sc.samplerIndices[0];
+      } else if (s.frame_cube0_index != kInvalidDescriptorIndex &&
+                 s.guest_frames - s.frame_cube0_frame <= 2) {
+        sc.textureCubeIndices[3] = s.frame_cube0_index;
+        sc.samplerIndices[3] = s.frame_cube0_sampler;
+        static u32 substituted = 0;
+        if (substituted++ < 24)
+          EOT_INFO("[cube] vs {:016x}: slot 3 bound without slot 0; using this frame's slot-0 "
+                   "sky cube descriptor {} (fix114)",
+                   vs->hash, s.frame_cube0_index);
+      }
     }
   }
   if (pk.hasCameraVP)

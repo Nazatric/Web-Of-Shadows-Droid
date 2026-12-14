@@ -318,9 +318,15 @@ namespace plume {
         static constexpr uint32_t MaxTrackedDiscardFramebuffers = 8;
         const VulkanFramebuffer *discardedFramebuffers[MaxTrackedDiscardFramebuffers] = {};
         uint32_t discardedFramebufferCount = 0;
+        // WoS port (fix112): Mali (vendor 0x13B5) grows a per-pool dynamic-state record that
+        // vkResetCommandPool does not release; recreate the pool every N resets so the driver's
+        // 24-byte vkCmdSetViewport entry array can never reach the 18,526th entry (0x485e).
+        uint64_t resetsSinceRecreate = 0;
+        uint32_t poolRecreations = 0;
 
         VulkanCommandList(VulkanCommandQueue *queue);
         ~VulkanCommandList() override;
+        bool createPoolAndBuffer();
         void begin() override;
         void end() override;
         void barriers(RenderBarrierStages stages, const RenderBufferBarrier *bufferBarriers, uint32_t bufferBarriersCount, const RenderTextureBarrier *textureBarriers, uint32_t textureBarriersCount) override;

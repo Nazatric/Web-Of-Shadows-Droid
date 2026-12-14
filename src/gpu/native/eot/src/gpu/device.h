@@ -225,6 +225,12 @@ struct VideoState {
   u32 white_texture_index = kInvalidDescriptorIndex;
   std::unordered_map<u32, std::pair<u64, u32>> resolve_writes;  // base -> (seq, xenos format)
   u64 resolve_write_seq = 0;
+  // WoS port (fix114): the last cube bound at slot 0 this frame - the sky-light cube character
+  // shaders fall back to when they bind the broken city-reflection cube at slot 3 and nothing at
+  // slot 0 (fix74/fix75 only substituted when both were bound, and characters bind only slot 3).
+  u32 frame_cube0_index = kInvalidDescriptorIndex;
+  u32 frame_cube0_sampler = 0;
+  u64 frame_cube0_frame = 0;
   std::unique_ptr<plume::RenderDescriptorSet> sampler_descriptor_set;
   std::vector<bool> sampler_descriptor_used;
   std::unique_ptr<plume::RenderSampler> linear_sampler;

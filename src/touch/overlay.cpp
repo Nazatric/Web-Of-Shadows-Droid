@@ -1944,11 +1944,12 @@ void TouchOverlay::DrawAudioSection(int& row_cursor, int nav_delta_x, bool nav_c
                               is_focused);
   (void)DrawNumericSettingRow("##au_lfe", "LFE CHANNEL", "apu.lfe", "%.2f", 0.05, 0.0, 2.0,
                               row_cursor, selected_row_, nav_delta_x, nav_confirm, is_focused);
-  if (DrawToggleSettingRow("##au_stereo", "FORCE STEREO OUTPUT *", "apu.force_stereo", false,
-                           row_cursor, selected_row_, nav_delta_x, nav_confirm, is_focused) != 0) {
+  if (DrawToggleSettingRow("##au_stereo", "FORCE STEREO OUTPUT (APPLIES ON RESTART)",
+                           "apu.force_stereo", false, row_cursor, selected_row_, nav_delta_x,
+                           nav_confirm, is_focused) != 0) {
+    SaveAllSettingsToConfig();
     restart_needed_ = true;
   }
-  MenuNoteF("* Takes effect after a relaunch.");
 }
 
 void TouchOverlay::DrawControlsSection(int& row_cursor, int nav_delta_x, bool nav_confirm,

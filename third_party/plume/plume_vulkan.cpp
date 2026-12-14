@@ -3010,11 +3010,15 @@ namespace plume {
 
     // VulkanCommandList
 
-    VulkanCommandList::VulkanCommandList(VulkanCommandQueue *queue) {
-        assert(queue != nullptr);
+    namespace {
+    // WoS port (fix112): see VulkanCommandList::begin. 18,526 vkCmdSetViewport entries crashed
+    // the Mali driver at 24 bytes each; the app records ~46 viewports a frame, so a 64-frame
+    // pool lifetime caps the driver's record at a few thousand entries, far below the limit.
+    constexpr uint64_t kMaliPoolRecreateEvery = 64;
+    constexpr uint32_t kVendorArmMali = 0x13B5;
+    }  // namespace
 
-        this->queue = queue;
-
+    bool VulkanCommandList::createPoolAndBuffer() {
         VkCommandPoolCreateInfo poolInfo = {};
         poolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
         poolInfo.flags = 0;
@@ -3023,7 +3027,8 @@ namespace plume {
         VkResult res = vkCreateCommandPool(queue->device->vk, &poolInfo, nullptr, &commandPool);
         if (res != VK_SUCCESS) {
             fprintf(stderr, "vkCreateCommandPool failed with error code 0x%X.\n", res);
-            return;
+            commandPool = VK_NULL_HANDLE;
+            return false;
         }
 
         VkCommandBufferAllocateInfo allocateInfo = {};
@@ -3035,8 +3040,19 @@ namespace plume {
         res = vkAllocateCommandBuffers(queue->device->vk, &allocateInfo, &vk);
         if (res != VK_SUCCESS) {
             fprintf(stderr, "vkAllocateCommandBuffers failed with error code 0x%X.\n", res);
-            return;
+            vkDestroyCommandPool(queue->device->vk, commandPool, nullptr);
+            commandPool = VK_NULL_HANDLE;
+            vk = VK_NULL_HANDLE;
+            return false;
         }
+        return true;
+    }
+
+    VulkanCommandList::VulkanCommandList(VulkanCommandQueue *queue) {
+        assert(queue != nullptr);
+
+        this->queue = queue;
+        createPoolAndBuffer();
     }
 
     VulkanCommandList::~VulkanCommandList() {
@@ -3050,7 +3066,38 @@ namespace plume {
     }
 
     void VulkanCommandList::begin() {
-        vkResetCommandPool(queue->device->vk, commandPool, 0);
+        // WoS port (fix112): the Mali-G720 driver (libGLES_mali.so, build 90214b78e0ca250d) keeps
+        // a growable 24-byte-per-entry record for vkCmdSetViewport in the command pool. It is NOT
+        // dropped by vkResetCommandPool(.., 0), so a long session walks off the end of it and
+        // raises SIGSEGV/SEGV_ACCERR inside the driver with x2 = 0x485e (18,526) and
+        // x10 - x0 = 0x6C8D0 (18526 * 24). Release the pool's resources on every reset and
+        // recreate the pool + command buffer every kMaliPoolRecreateEvery resets; the previous
+        // submission of this list has already been fenced by the frame ring at this point.
+        const bool arm_mali = queue && queue->device &&
+                              queue->device->physicalDeviceProperties.vendorID == kVendorArmMali;
+        if (arm_mali && ++resetsSinceRecreate >= kMaliPoolRecreateEvery) {
+            resetsSinceRecreate = 0;
+            if (vk != VK_NULL_HANDLE) {
+                vkFreeCommandBuffers(queue->device->vk, commandPool, 1, &vk);
+                vk = VK_NULL_HANDLE;
+            }
+            if (commandPool != VK_NULL_HANDLE) {
+                vkDestroyCommandPool(queue->device->vk, commandPool, nullptr);
+                commandPool = VK_NULL_HANDLE;
+            }
+            if (createPoolAndBuffer()) {
+                if (poolRecreations++ == 0) {
+                    fprintf(stderr, "[plume] ARM Mali: command pool recreated every %llu resets "
+                                    "(driver viewport-record workaround)\n",
+                            static_cast<unsigned long long>(kMaliPoolRecreateEvery));
+                }
+            } else {
+                return;
+            }
+        }
+        const VkCommandPoolResetFlags resetFlags =
+            arm_mali ? VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT : 0;
+        vkResetCommandPool(queue->device->vk, commandPool, resetFlags);
         hasCachedViewport = false;
         hasCachedScissor = false;
         discardedFramebufferCount = 0;
