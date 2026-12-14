@@ -1546,9 +1546,12 @@ bool Video::CreateHostDevice(rex::ui::Window *window) {
   s.ready = true;
   RenderThreadStart();
   EOT_INFO("[gpu] {} on {} ready: swapchain {}x{}, {} bindless texture slots, msaa {}x on the "
-           "full-frame surfaces",
+           "full-frame surfaces (bc={} astc={} etc2={})",
            s.backend_info, s.device->getDescription().name, s.swap_chain->getWidth(),
-           s.swap_chain->getHeight(), kBindlessTextureCount, s.host_msaa_samples);
+           s.swap_chain->getHeight(), kBindlessTextureCount, s.host_msaa_samples,
+           s.device->getCapabilities().bcCompression ? 1 : 0,
+           s.device->getCapabilities().astcCompression ? 1 : 0,
+           s.device->getCapabilities().etc2Compression ? 1 : 0);
   EOT_INFO("[gpu] internal render {}x{} ({} = {:.3f}x the guest's {}x{}), fitted to the window at "
            "present; vsync {}, fps cap {}",
            InternalRenderWidth(), InternalRenderHeight(), Settings::Resolution(),

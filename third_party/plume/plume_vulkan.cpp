@@ -264,6 +264,14 @@ namespace plume {
             return VK_FORMAT_BC7_UNORM_BLOCK;
         case RenderFormat::BC7_UNORM_SRGB:
             return VK_FORMAT_BC7_SRGB_BLOCK;
+        case RenderFormat::ASTC_4X4_UNORM:
+            return VK_FORMAT_ASTC_4x4_UNORM_BLOCK;
+        case RenderFormat::ASTC_4X4_UNORM_SRGB:
+            return VK_FORMAT_ASTC_4x4_SRGB_BLOCK;
+        case RenderFormat::ETC2_EAC_R11_UNORM:
+            return VK_FORMAT_EAC_R11_UNORM_BLOCK;
+        case RenderFormat::ETC2_EAC_R11G11_UNORM:
+            return VK_FORMAT_EAC_R11G11_UNORM_BLOCK;
         default:
             assert(false && "Unknown format.");
             return VK_FORMAT_UNDEFINED;
@@ -2856,6 +2864,21 @@ namespace plume {
                 discardRenderPass = VK_NULL_HANDLE;
             }
         }
+
+        if ((colorReferences.size() == 1 && depthAttachment == nullptr) ||
+            (colorReferences.empty() && depthAttachment != nullptr)) {
+            std::vector<VkAttachmentDescription> clearAttachments = attachments;
+            clearAttachments[0].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+            if (depthAttachment != nullptr) {
+                clearAttachments[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+            }
+            VkRenderPassCreateInfo clearPassInfo = passInfo;
+            clearPassInfo.pAttachments = clearAttachments.data();
+            clearPassInfo.attachmentCount = uint32_t(clearAttachments.size());
+            if (vkCreateRenderPass(device->vk, &clearPassInfo, nullptr, &clearWholeRenderPass) != VK_SUCCESS) {
+                clearWholeRenderPass = VK_NULL_HANDLE;
+            }
+        }
         
         VkFramebufferCreateInfo fbInfo = {};
         fbInfo.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
@@ -2880,6 +2903,10 @@ namespace plume {
 
         if (discardRenderPass != VK_NULL_HANDLE) {
             vkDestroyRenderPass(device->vk, discardRenderPass, nullptr);
+        }
+
+        if (clearWholeRenderPass != VK_NULL_HANDLE) {
+            vkDestroyRenderPass(device->vk, clearWholeRenderPass, nullptr);
         }
 
         if (renderPass != VK_NULL_HANDLE) {
@@ -3377,15 +3404,14 @@ namespace plume {
     }
 
     void VulkanCommandList::setFramebuffer(const RenderFramebuffer *framebuffer) {
+        const VulkanFramebuffer *interfaceFramebuffer = static_cast<const VulkanFramebuffer *>(framebuffer);
+        if (interfaceFramebuffer != nullptr && interfaceFramebuffer == targetFramebuffer) {
+            return;
+        }
+
         endActiveRenderPass();
 
-        if (framebuffer != nullptr) {
-            const VulkanFramebuffer *interfaceFramebuffer = static_cast<const VulkanFramebuffer *>(framebuffer);
-            targetFramebuffer = interfaceFramebuffer;
-        }
-        else {
-            targetFramebuffer = nullptr;
-        }
+        targetFramebuffer = interfaceFramebuffer;
     }
 
     void VulkanCommandList::setDepthBias(float depthBias, float depthBiasClamp, float slopeScaledDepthBias) {
@@ -3424,7 +3450,20 @@ namespace plume {
         assert(attachmentIndex < targetFramebuffer->colorAttachments.size());
         assert((clearRectsCount == 0) || (clearRects != nullptr));
 
-        checkActiveRenderPass();
+        if (activeRenderPass == VK_NULL_HANDLE && clearRectsCount == 0 &&
+            targetFramebuffer->clearWholeRenderPass != VK_NULL_HANDLE &&
+            targetFramebuffer->depthAttachment == nullptr) {
+            VkRenderPassBeginInfo beginInfo = {};
+            beginInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+            beginInfo.renderPass = targetFramebuffer->clearWholeRenderPass;
+            beginInfo.framebuffer = targetFramebuffer->vk;
+            beginInfo.renderArea.extent.width = targetFramebuffer->width;
+            beginInfo.renderArea.extent.height = targetFramebuffer->height;
+            vkCmdBeginRenderPass(vk, &beginInfo, VkSubpassContents::VK_SUBPASS_CONTENTS_INLINE);
+            activeRenderPass = targetFramebuffer->clearWholeRenderPass;
+        } else {
+            checkActiveRenderPass();
+        }
 
         thread_local std::vector<VkClearRect> rectVector;
         clearCommonRectVector(targetFramebuffer->getWidth(), targetFramebuffer->getHeight(), clearRects, clearRectsCount, rectVector);
@@ -3444,7 +3483,21 @@ namespace plume {
         assert(targetFramebuffer != nullptr);
         assert((clearRectsCount == 0) || (clearRects != nullptr));
 
-        checkActiveRenderPass();
+        if (activeRenderPass == VK_NULL_HANDLE && clearRectsCount == 0 &&
+            targetFramebuffer->clearWholeRenderPass != VK_NULL_HANDLE &&
+            targetFramebuffer->colorAttachments.empty() && clearDepth &&
+            (clearStencil || !RenderFormatIsStencil(targetFramebuffer->depthAttachment->desc.format))) {
+            VkRenderPassBeginInfo beginInfo = {};
+            beginInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+            beginInfo.renderPass = targetFramebuffer->clearWholeRenderPass;
+            beginInfo.framebuffer = targetFramebuffer->vk;
+            beginInfo.renderArea.extent.width = targetFramebuffer->width;
+            beginInfo.renderArea.extent.height = targetFramebuffer->height;
+            vkCmdBeginRenderPass(vk, &beginInfo, VkSubpassContents::VK_SUBPASS_CONTENTS_INLINE);
+            activeRenderPass = targetFramebuffer->clearWholeRenderPass;
+        } else {
+            checkActiveRenderPass();
+        }
 
         thread_local std::vector<VkClearRect> rectVector;
         clearCommonRectVector(targetFramebuffer->getWidth(), targetFramebuffer->getHeight(), clearRects, clearRectsCount, rectVector);
@@ -4338,6 +4391,8 @@ namespace plume {
 
         // Fill capabilities.
         capabilities.bcCompression = (deviceFeatures.features.textureCompressionBC != VK_FALSE);
+        capabilities.astcCompression = (deviceFeatures.features.textureCompressionASTC_LDR != VK_FALSE);
+        capabilities.etc2Compression = (deviceFeatures.features.textureCompressionETC2 != VK_FALSE);
         depthClampSupported = (deviceFeatures.features.depthClamp != VK_FALSE);
 #if defined(__ANDROID__)
         // Disable robustBufferAccess on mobile tilers (Mali/Adreno) to eliminate per-fetch bounds checks.
@@ -4425,6 +4480,8 @@ namespace plume {
         // Fill capabilities.
         capabilities.geometryShader = deviceFeatures.features.geometryShader;
         capabilities.bcCompression = (capabilities.bcCompression || deviceFeatures.features.textureCompressionBC != VK_FALSE);
+        capabilities.astcCompression = (capabilities.astcCompression || deviceFeatures.features.textureCompressionASTC_LDR != VK_FALSE);
+        capabilities.etc2Compression = (capabilities.etc2Compression || deviceFeatures.features.textureCompressionETC2 != VK_FALSE);
         capabilities.raytracing = rayTracingSupported;
         capabilities.raytracingStateUpdate = false;
         capabilities.sampleLocations = (sampleLocationProperties.sampleLocationSampleCounts != 0);

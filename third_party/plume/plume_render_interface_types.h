@@ -173,6 +173,10 @@ namespace plume {
         BC7_TYPELESS,
         BC7_UNORM,
         BC7_UNORM_SRGB,
+        ASTC_4X4_UNORM,
+        ASTC_4X4_UNORM_SRGB,
+        ETC2_EAC_R11_UNORM,
+        ETC2_EAC_R11G11_UNORM,
         MAX
     };
 
@@ -599,6 +603,7 @@ namespace plume {
         case RenderFormat::BC4_UNORM:
         case RenderFormat::BC4_SNORM:
         case RenderFormat::BC4_TYPELESS:
+        case RenderFormat::ETC2_EAC_R11_UNORM:
             return 8;
         case RenderFormat::BC2_UNORM:
         case RenderFormat::BC2_UNORM_SRGB:
@@ -612,6 +617,9 @@ namespace plume {
         case RenderFormat::BC6H_SF16:
         case RenderFormat::BC7_UNORM:
         case RenderFormat::BC7_UNORM_SRGB:
+        case RenderFormat::ASTC_4X4_UNORM:
+        case RenderFormat::ASTC_4X4_UNORM_SRGB:
+        case RenderFormat::ETC2_EAC_R11G11_UNORM:
             return 16;
         default:
             assert(false && "Unknown format.");
@@ -697,6 +705,10 @@ namespace plume {
         case RenderFormat::BC7_TYPELESS:
         case RenderFormat::BC7_UNORM:
         case RenderFormat::BC7_UNORM_SRGB:
+        case RenderFormat::ASTC_4X4_UNORM:
+        case RenderFormat::ASTC_4X4_UNORM_SRGB:
+        case RenderFormat::ETC2_EAC_R11_UNORM:
+        case RenderFormat::ETC2_EAC_R11G11_UNORM:
             return 4;
         default:
             assert(false && "Unknown format.");
@@ -1836,6 +1848,8 @@ namespace plume {
 
         // Texture compression.
         bool bcCompression = false;
+        bool astcCompression = false;
+        bool etc2Compression = false;
     };
 
     struct RenderInterfaceCapabilities {

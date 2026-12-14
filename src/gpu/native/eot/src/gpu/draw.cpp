@@ -2223,7 +2223,8 @@ void BindTexturesAndSamplers(VideoState &s, DeviceView dev, u32 texture_mask,
         const bool srgb_view = gt->host.format == plume::RenderFormat::BC1_UNORM_SRGB ||
                                gt->host.format == plume::RenderFormat::BC2_UNORM_SRGB ||
                                gt->host.format == plume::RenderFormat::BC3_UNORM_SRGB ||
-                               gt->host.format == plume::RenderFormat::R8G8B8A8_UNORM_SRGB;
+                               gt->host.format == plume::RenderFormat::R8G8B8A8_UNORM_SRGB ||
+                               gt->host.format == plume::RenderFormat::ASTC_4X4_UNORM_SRGB;
         if (!srgb_view)
           biased_bits |= 2;
       }

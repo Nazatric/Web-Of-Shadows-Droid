@@ -299,8 +299,12 @@ bool CreateHostImage(VideoState &s, GuestTexture &t, const TextureInfo &info) {
   plume::RenderTextureDesc desc;
   desc.width = InfoWidth(info);
   desc.height = InfoHeight(info);
-  const bool hw_bc = s.device->getCapabilities().bcCompression;
-  if (m.blockCompressed && hw_bc) {
+  const auto &caps = s.device->getCapabilities();
+  const bool hw_bc = caps.bcCompression;
+  const bool host_block_compressed =
+      m.blockCompressed &&
+      (hw_bc || bc::IsHardwareCompressedTarget(bc::TranscodeTargetFormat(m.format, caps)));
+  if (host_block_compressed) {
     desc.width = (desc.width + 3) & ~3u;
     desc.height = (desc.height + 3) & ~3u;
   }
@@ -346,7 +350,7 @@ bool CreateHostImage(VideoState &s, GuestTexture &t, const TextureInfo &info) {
   } else {
     desc.format = t.gammaSigned && m.srgbFormat != plume::RenderFormat::UNKNOWN ? m.srgbFormat : m.format;
     if (m.blockCompressed && !hw_bc && bc::IsBcFormat(desc.format))
-      desc.format = bc::UncompressedTargetFormat(desc.format);
+      desc.format = bc::TranscodeTargetFormat(desc.format, caps);
     if (!m.blockCompressed && desc.dimension != plume::RenderTextureDimension::TEXTURE_3D)
       desc.flags = desc.flags | plume::RenderTextureFlag::RENDER_TARGET;
     host.isDepth = false;
@@ -591,8 +595,11 @@ void UploadFromGuest(VideoState &s, GuestTexture &t, const TextureInfo &info) {
   const bool is_3d = info.dimension == xe::DataDimension::k3D;
   const bool has_base = info.memory.base_address != 0;
   const u32 width = InfoWidth(info), height = InfoHeight(info), depth = InfoDepth(info);
-  const bool decode_bc = m.blockCompressed && !s.device->getCapabilities().bcCompression &&
-                         bc::IsBcFormat(m.format);
+  const bool use_hw_bc = s.device->getCapabilities().bcCompression;
+  const bool decode_bc = m.blockCompressed && !use_hw_bc && bc::IsBcFormat(m.format);
+  const bool transcode_to_hw = decode_bc && bc::IsHardwareCompressedTarget(host.format);
+  const bool decode_to_uncompressed = decode_bc && !transcode_to_hw;
+  const bool host_block_compressed = m.blockCompressed && !decode_to_uncompressed;
   // WoS port (fix35): GetGuestTextureLayout's mip arrays hold 14 levels (see GetGuestTexture)
   if (std::max({width, height, depth}) > 8192 || info.mip_max_level > 13)
     return;
@@ -635,7 +642,7 @@ void UploadFromGuest(VideoState &s, GuestTexture &t, const TextureInfo &info) {
     info.GetMipSize(level, &w, &h);
     if (!address || !w || !h || !lvl->row_pitch_bytes)
       continue;
-    if (m.blockCompressed && !decode_bc) {
+    if (host_block_compressed) {
       w = std::max(4u, (w + 3) & ~3u);
       h = std::max(4u, (h + 3) & ~3u);
     }
@@ -686,17 +693,24 @@ void UploadFromGuest(VideoState &s, GuestTexture &t, const TextureInfo &info) {
     const u64 guest_slice_bytes =
         is_3d ? u64(lvl->z_layer_stride_block_rows) * lvl->row_pitch_bytes
               : lvl->array_layer_stride_bytes;
-    const u32 out_bpp = decode_bc ? bc::UncompressedBytesPerPixel(m.format) : bpb;
+    const u32 out_bpb = transcode_to_hw ? bc::TranscodedBytesPerBlock(host.format) : bpb;
+    const u32 out_bpp = decode_to_uncompressed ? bc::UncompressedBytesPerPixel(m.format) : out_bpb;
     const u64 out_pitch =
-        decode_bc
-            ? (u64(w) * out_bpp + kTextureRowPitchAlignment - 1) / kTextureRowPitchAlignment *
+        transcode_to_hw
+            ? (u64(bw) * out_bpb + kTextureRowPitchAlignment - 1) / kTextureRowPitchAlignment *
                   kTextureRowPitchAlignment
-            : host_pitch;
+            : (decode_to_uncompressed
+                   ? (u64(w) * out_bpp + kTextureRowPitchAlignment - 1) /
+                         kTextureRowPitchAlignment * kTextureRowPitchAlignment
+                   : host_pitch);
     const u64 out_slice_bytes =
-        decode_bc
-            ? (out_pitch * h + kTexturePlacementAlignment - 1) / kTexturePlacementAlignment *
+        transcode_to_hw
+            ? (out_pitch * bh + kTexturePlacementAlignment - 1) / kTexturePlacementAlignment *
                   kTexturePlacementAlignment
-            : host_slice_bytes;
+            : (decode_to_uncompressed
+                   ? (out_pitch * h + kTexturePlacementAlignment - 1) /
+                         kTexturePlacementAlignment * kTexturePlacementAlignment
+                   : host_slice_bytes);
     UploadAlloc staging;
     if (!UploadAllocate(out_slice_bytes * slices, kTexturePlacementAlignment, &staging))
       return;
@@ -770,7 +784,11 @@ void UploadFromGuest(VideoState &s, GuestTexture &t, const TextureInfo &info) {
               std::memcpy(dst + y * host_pitch + x * bpb, block, bpb);
         }
       }
-      if (decode_bc) {
+      if (transcode_to_hw) {
+        u8 *out_dst = scratch.empty() ? staging.cpu + slice * out_slice_bytes : scratch.data();
+        bc::TranscodeLinearSlice(m.format, host.format, bc_linear.data(), host_pitch, bw, bh,
+                                 out_dst, out_pitch);
+      } else if (decode_to_uncompressed) {
         u8 *out_dst = scratch.empty() ? staging.cpu + slice * out_slice_bytes : scratch.data();
         bc::DecodeLinearSlice(m.format, bc_linear.data(), host_pitch, w, h, bw, bh, out_dst,
                               out_pitch);
@@ -778,8 +796,11 @@ void UploadFromGuest(VideoState &s, GuestTexture &t, const TextureInfo &info) {
       if (!scratch.empty())
         std::memcpy(staging.cpu, scratch.data(), out_slice_bytes);
       const u32 row_width_texels =
-          decode_bc ? static_cast<u32>(out_pitch / out_bpp)
-                    : static_cast<u32>(host_pitch / bpb) * fi->block_width;
+          transcode_to_hw
+              ? static_cast<u32>(out_pitch / out_bpb) * 4u
+              : (decode_to_uncompressed
+                     ? static_cast<u32>(out_pitch / out_bpp)
+                     : static_cast<u32>(host_pitch / bpb) * fi->block_width);
       const plume::RenderFormat copy_fmt = decode_bc ? host.format : m.format;
       GpuTimingMark(s, s.command_list, kGpuCatUpload);
       s.command_list->copyTextureRegion(

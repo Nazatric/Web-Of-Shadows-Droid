@@ -71,6 +71,10 @@ const char *FormatName(plume::RenderFormat format) {
   case plume::RenderFormat::BC3_UNORM: return "BC3";
   case plume::RenderFormat::BC4_UNORM: return "BC4";
   case plume::RenderFormat::BC5_UNORM: return "BC5";
+  case plume::RenderFormat::ASTC_4X4_UNORM: return "ASTC4";
+  case plume::RenderFormat::ASTC_4X4_UNORM_SRGB: return "ASTC4_SRGB";
+  case plume::RenderFormat::ETC2_EAC_R11_UNORM: return "EAC_R11";
+  case plume::RenderFormat::ETC2_EAC_R11G11_UNORM: return "EAC_RG11";
   default: return nullptr;
   }
 }
