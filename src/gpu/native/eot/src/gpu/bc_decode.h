@@ -30,7 +30,7 @@ inline plume::RenderFormat UncompressedTargetFormat(plume::RenderFormat f) {
     case plume::RenderFormat::BC1_UNORM_SRGB:
     case plume::RenderFormat::BC2_UNORM_SRGB:
     case plume::RenderFormat::BC3_UNORM_SRGB:
-      return plume::RenderFormat::R8G8B8A8_UNORM_SRGB;
+      return plume::RenderFormat::R8G8B8A8_UNORM;
     case plume::RenderFormat::BC1_UNORM:
     case plume::RenderFormat::BC2_UNORM:
     case plume::RenderFormat::BC3_UNORM:

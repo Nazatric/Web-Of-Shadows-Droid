@@ -104,9 +104,9 @@ bool ReadFetch(u32 header_va, u32 out[6]) {
   return any;
 }
 
-u32 InfoWidth(const TextureInfo &info) { return info.width + 1; }
-u32 InfoHeight(const TextureInfo &info) { return info.height + 1; }
-u32 InfoDepth(const TextureInfo &info) { return info.depth + 1; }
+u32 InfoWidth(const TextureInfo &info) { return info.width_minus_1 + 1; }
+u32 InfoHeight(const TextureInfo &info) { return info.height_minus_1 + 1; }
+u32 InfoDepth(const TextureInfo &info) { return info.depth_or_array_size_minus_1 + 1; }
 
 bool SynthesizesMips(const TextureInfo &info, const TextureFormatMapping &m) {
   if (info.dimension != xe::DataDimension::k2DOrStacked || InfoDepth(info) > 1 ||
@@ -583,7 +583,7 @@ void UploadFromGuest(VideoState &s, GuestTexture &t, const TextureInfo &info) {
     }
     return;
   }
-  xe::xe_gpu_texture_fetch_t fetch;
+  xe::TextureFetch fetch;
   std::memcpy(&fetch, t.fetch, sizeof(fetch));
   const FormatInfo *fi = info.GetFormatInfo();
   const u32 bpb = fi->GetBytesPerBlock();
@@ -970,7 +970,7 @@ u64 ResourceUnlockSeq(u32 resource_va) {
 
 namespace {
 bool LooksLikeTextureFetch(const u32 *fetch) {
-  xe::xe_gpu_texture_fetch_t f;
+  xe::TextureFetch f;
   std::memcpy(&f, fetch, sizeof(f));
   const auto *fi = FormatInfo::Get(static_cast<u32>(f.format));
   return fi && fi->block_width && fi->GetBytesPerBlock() && fi->block_height &&
@@ -1070,7 +1070,7 @@ GuestTexture *GetGuestTexture(VideoState &s, u32 header_va, bool create_host_ima
     return slot.get();
   }
 
-  xe::xe_gpu_texture_fetch_t f;
+  xe::TextureFetch f;
   std::memcpy(&f, fetch, sizeof(f));
   TextureInfo info{};
   // WoS port: TextureInfo::Prepare divides by the format's block size and trusts the
@@ -1094,7 +1094,7 @@ GuestTexture *GetGuestTexture(VideoState &s, u32 header_va, bool create_host_ima
       return nullptr;
     }
   }
-  if (!TextureInfo::Prepare(f, &info)) {
+  if (!TextureInfo::FromFetchConstant(f, &info)) {
     u32 n;
     if (DiagShouldLog(0x5E00 ^ header_va, &n))
       EOT_WARN("[textures] {:#x}: TextureInfo::Prepare rejected the fetch constant", header_va);
@@ -1160,7 +1160,7 @@ GuestTexture *GetGuestTexture(VideoState &s, u32 header_va, bool create_host_ima
   t->width = InfoWidth(info);
   t->height = InfoHeight(info);
   t->depth = InfoDepth(info);
-  t->mipLevels = info.mip_levels();
+  t->mipLevels = (info.mip_max_level - info.mip_min_level + 1);
   t->tiled = info.is_tiled;
   t->baseAddress = info.memory.base_address;
   t->mipAddress = info.memory.mip_address;
@@ -1603,7 +1603,7 @@ plume::RenderTextureAddressMode ConvertClamp(xe::ClampMode mode) {
 
 plume::RenderSamplerDesc DecodeSamplerFromFetch(const u32 fc[6], bool mipmapped_upload,
                                                 bool synthesized_mips) {
-  xe::xe_gpu_texture_fetch_t fetch;
+  xe::TextureFetch fetch;
   std::memcpy(&fetch, fc, sizeof(fetch));
   const bool base_map = fetch.mip_filter == xe::TextureFilter::kBaseMap && !synthesized_mips;
 
@@ -1622,16 +1622,16 @@ plume::RenderSamplerDesc DecodeSamplerFromFetch(const u32 fc[6], bool mipmapped_
   }
   u32 aniso = 0;
   switch (fetch.aniso_filter) {
-  case xe::AnisoFilter::kMax_2_1:
+  case xe::AnisoFilter::kMax21:
     aniso = 2;
     break;
-  case xe::AnisoFilter::kMax_4_1:
+  case xe::AnisoFilter::kMax41:
     aniso = 4;
     break;
-  case xe::AnisoFilter::kMax_8_1:
+  case xe::AnisoFilter::kMax81:
     aniso = 8;
     break;
-  case xe::AnisoFilter::kMax_16_1:
+  case xe::AnisoFilter::kMax161:
     aniso = 16;
     break;
   default:

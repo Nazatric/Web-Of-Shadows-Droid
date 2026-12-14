@@ -4784,7 +4784,7 @@ bool WosFacadeHidden(u32 device_va, u32 prim, u32 start, u32 count) {
   static u32 calls = 0;
   static f64 cost_ms = 0.0;
   {
-    const uintptr_t me = reinterpret_cast<uintptr_t>(pthread_self());
+    const uintptr_t me = static_cast<uintptr_t>(pthread_self());
     uintptr_t current = owner.load(std::memory_order_relaxed);
     const u64 frame = state().captured_presents;
     if (current != me) {
