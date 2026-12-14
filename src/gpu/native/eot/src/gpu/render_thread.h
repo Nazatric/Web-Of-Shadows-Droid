@@ -71,7 +71,7 @@ struct DeviceWindow {
   struct Block {
     u32 base, size;
   };
-  static constexpr Block kBlocks[4] = {
+  static constexpr Block kBlocks[5] = {
       {dev::kFetchConstants, 32u * 24u},  // WoS port (fix34): all 32 slots - vertex fetch too
       {dev::kVsBoolConstants, dev::kPsLoopConstants + 64 - dev::kVsBoolConstants},
       {dev::kSurfaceInfo, dev::kPolyOffsetBackOffset + 4 - dev::kSurfaceInfo},
@@ -81,6 +81,8 @@ struct DeviceWindow {
       // stream objects / strides (0x3094-0x30FF) were ~8 live guest-memory reads a draw
       // ("winmiss @0x3098", ~22k a frame), read later than the draw and so racy as well
       {dev::kIndexBuffer & ~0x1Fu, kTextureObject0EndForWindow},
+      // WoS port: cover kVertexDeclaration (0x2E2C) so ReplayDraw never misses @0x2e2c.
+      {dev::kVertexDeclaration & ~0x1Fu, 32u},
   };
   struct Pages {
     bool in[kDeviceSnapshotBytes >> kDevicePageShift] = {};
@@ -94,7 +96,7 @@ struct DeviceWindow {
   struct PagesNarrow {
     bool in[kDeviceSnapshotBytes >> kDevicePageShift] = {};
     constexpr PagesNarrow() {
-      for (u32 i = 0; i < 3; ++i)
+      for (u32 i : {0u, 1u, 2u, 4u})
         for (u32 p = kBlocks[i].base >> kDevicePageShift;
              p < (kBlocks[i].base + kBlocks[i].size) >> kDevicePageShift; ++p)
           in[p] = true;
@@ -115,13 +117,16 @@ struct DeviceWindow {
     CopyBlock<1>(regs);
     CopyBlock<2>(regs);
     CopyBlock<3>(regs);
+    CopyBlock<4>(regs);
   }
 };
 static_assert((DeviceWindow::kBlocks[0].base | DeviceWindow::kBlocks[0].size |
                DeviceWindow::kBlocks[1].base | DeviceWindow::kBlocks[1].size |
                DeviceWindow::kBlocks[2].base | DeviceWindow::kBlocks[2].size |
-               DeviceWindow::kBlocks[3].base | DeviceWindow::kBlocks[3].size) % 32 == 0);
+               DeviceWindow::kBlocks[3].base | DeviceWindow::kBlocks[3].size |
+               DeviceWindow::kBlocks[4].base | DeviceWindow::kBlocks[4].size) % 32 == 0);
 static_assert(DeviceWindow::kBlocks[3].base + DeviceWindow::kBlocks[3].size <= kDeviceSnapshotBytes);
+static_assert(DeviceWindow::kBlocks[4].base + DeviceWindow::kBlocks[4].size <= kDeviceSnapshotBytes);
 
 struct DrawPacket {
   u32 device_va = 0;

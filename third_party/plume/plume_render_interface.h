@@ -250,6 +250,12 @@ namespace plume {
         virtual RenderSampleCounts getSampleCountsSupported(RenderFormat format) const = 0;
         virtual bool beginCapture() = 0;
         virtual bool endCapture() = 0;
+        virtual bool loadPipelineCache(const std::string &path) { (void)path; return false; }
+        virtual bool savePipelineCache(const std::string &path, bool onlyIfModified = true) {
+            (void)path;
+            (void)onlyIfModified;
+            return false;
+        }
     };
 
     struct RenderInterface {

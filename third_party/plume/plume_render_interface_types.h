@@ -1645,6 +1645,7 @@ namespace plume {
         const RenderTexture *depthAttachment = nullptr;
         const RenderTextureView *depthAttachmentView = nullptr;
         bool depthAttachmentReadOnly = false;
+        bool discardInitialColor = false;
 
         RenderFramebufferDesc() = default;
 

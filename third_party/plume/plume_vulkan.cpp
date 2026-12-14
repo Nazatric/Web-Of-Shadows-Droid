@@ -17,6 +17,9 @@
 #include <algorithm>
 #include <cmath>
 #include <climits>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <unordered_map>
 
 #if PLUME_SDL_VULKAN_ENABLED
@@ -1434,11 +1437,12 @@ namespace plume {
         pipelineInfo.layout = pipelineLayout->vk;
         pipelineInfo.stage = stageInfo;
 
-        VkResult res = vkCreateComputePipelines(device->vk, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &vk);
+        VkResult res = vkCreateComputePipelines(device->vk, device->pipelineCache, 1, &pipelineInfo, nullptr, &vk);
         if (res != VK_SUCCESS) {
             fprintf(stderr, "vkCreateComputePipelines failed with error code 0x%X.\n", res);
             return;
         }
+        device->pipelineCacheCreations.fetch_add(1, std::memory_order_relaxed);
     }
 
     VulkanComputePipeline::~VulkanComputePipeline() {
@@ -1710,11 +1714,12 @@ namespace plume {
         pipelineInfo.layout = pipelineLayout->vk;
         pipelineInfo.renderPass = renderPass;
 
-        VkResult res = vkCreateGraphicsPipelines(device->vk, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &vk);
+        VkResult res = vkCreateGraphicsPipelines(device->vk, device->pipelineCache, 1, &pipelineInfo, nullptr, &vk);
         if (res != VK_SUCCESS) {
             fprintf(stderr, "vkCreateGraphicsPipelines failed with error code 0x%X.\n", res);
             return;
         }
+        device->pipelineCacheCreations.fetch_add(1, std::memory_order_relaxed);
     }
 
     VulkanGraphicsPipeline::~VulkanGraphicsPipeline() {
@@ -2838,6 +2843,19 @@ namespace plume {
             fprintf(stderr, "vkCreateRenderPass failed with error code 0x%X.\n", res);
             return;
         }
+
+        if (desc.discardInitialColor && !colorReferences.empty()) {
+            std::vector<VkAttachmentDescription> discardAttachments = attachments;
+            for (size_t i = 0; i < colorReferences.size() && i < discardAttachments.size(); i++) {
+                discardAttachments[i].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+            }
+            VkRenderPassCreateInfo discardPassInfo = passInfo;
+            discardPassInfo.pAttachments = discardAttachments.data();
+            discardPassInfo.attachmentCount = uint32_t(discardAttachments.size());
+            if (vkCreateRenderPass(device->vk, &discardPassInfo, nullptr, &discardRenderPass) != VK_SUCCESS) {
+                discardRenderPass = VK_NULL_HANDLE;
+            }
+        }
         
         VkFramebufferCreateInfo fbInfo = {};
         fbInfo.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
@@ -2858,6 +2876,10 @@ namespace plume {
     VulkanFramebuffer::~VulkanFramebuffer() {
         if (vk != VK_NULL_HANDLE) {
             vkDestroyFramebuffer(device->vk, vk, nullptr);
+        }
+
+        if (discardRenderPass != VK_NULL_HANDLE) {
+            vkDestroyRenderPass(device->vk, discardRenderPass, nullptr);
         }
 
         if (renderPass != VK_NULL_HANDLE) {
@@ -3004,6 +3026,7 @@ namespace plume {
         vkResetCommandPool(queue->device->vk, commandPool, 0);
         hasCachedViewport = false;
         hasCachedScissor = false;
+        discardedFramebufferCount = 0;
 
         VkCommandBufferBeginInfo beginInfo = {};
         beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
@@ -3727,14 +3750,30 @@ namespace plume {
         assert(targetFramebuffer != nullptr);
         
         if (activeRenderPass == VK_NULL_HANDLE) {
+            VkRenderPass selectedPass = targetFramebuffer->renderPass;
+            if (targetFramebuffer->discardRenderPass != VK_NULL_HANDLE) {
+                bool alreadyDiscarded = false;
+                for (uint32_t i = 0; i < discardedFramebufferCount; i++) {
+                    if (discardedFramebuffers[i] == targetFramebuffer) {
+                        alreadyDiscarded = true;
+                        break;
+                    }
+                }
+                if (!alreadyDiscarded) {
+                    selectedPass = targetFramebuffer->discardRenderPass;
+                    if (discardedFramebufferCount < MaxTrackedDiscardFramebuffers) {
+                        discardedFramebuffers[discardedFramebufferCount++] = targetFramebuffer;
+                    }
+                }
+            }
             VkRenderPassBeginInfo beginInfo = {};
             beginInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-            beginInfo.renderPass = targetFramebuffer->renderPass;
+            beginInfo.renderPass = selectedPass;
             beginInfo.framebuffer = targetFramebuffer->vk;
             beginInfo.renderArea.extent.width = targetFramebuffer->width;
             beginInfo.renderArea.extent.height = targetFramebuffer->height;
             vkCmdBeginRenderPass(vk, &beginInfo, VkSubpassContents::VK_SUBPASS_CONTENTS_INLINE);
-            activeRenderPass = targetFramebuffer->renderPass;
+            activeRenderPass = selectedPass;
         }
     }
 
@@ -4419,6 +4458,12 @@ namespace plume {
         if (!nullDescriptorSupported) {
             nullBuffer = createBuffer(RenderBufferDesc::DefaultBuffer(16, RenderBufferFlag::VERTEX));
         }
+
+        VkPipelineCacheCreateInfo cacheInfo = {};
+        cacheInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+        if (vkCreatePipelineCache(vk, &cacheInfo, nullptr, &pipelineCache) != VK_SUCCESS) {
+            pipelineCache = VK_NULL_HANDLE;
+        }
     }
 
     VulkanDevice::~VulkanDevice() {
@@ -4697,6 +4742,11 @@ namespace plume {
     void VulkanDevice::release() {
         nullBuffer = nullptr; // force destruction before destroying allocator
 
+        if (pipelineCache != VK_NULL_HANDLE && vk != VK_NULL_HANDLE) {
+            vkDestroyPipelineCache(vk, pipelineCache, nullptr);
+            pipelineCache = VK_NULL_HANDLE;
+        }
+
         if (allocator != VK_NULL_HANDLE) {
             vmaDestroyAllocator(allocator);
             allocator = VK_NULL_HANDLE;
@@ -4720,6 +4770,110 @@ namespace plume {
     bool VulkanDevice::endCapture() {
         assert(false && "Captures are not currently implemented in Vulkan.");
         return false;
+    }
+
+    bool VulkanDevice::loadPipelineCache(const std::string &path) {
+        std::lock_guard<std::mutex> lock(pipelineCacheMutex);
+        if (vk == VK_NULL_HANDLE || path.empty()) {
+            return false;
+        }
+
+        std::ifstream in(path, std::ios::binary | std::ios::ate);
+        if (!in) {
+            return false;
+        }
+
+        const std::streamsize rawSize = in.tellg();
+        if (rawSize < static_cast<std::streamsize>(sizeof(VkPipelineCacheHeaderVersionOne)) ||
+            rawSize > 128 * 1024 * 1024) {
+            return false;
+        }
+
+        std::vector<uint8_t> data(static_cast<size_t>(rawSize));
+        in.seekg(0, std::ios::beg);
+        if (!in.read(reinterpret_cast<char *>(data.data()), rawSize)) {
+            return false;
+        }
+
+        VkPipelineCacheHeaderVersionOne hdr = {};
+        std::memcpy(&hdr, data.data(), sizeof(hdr));
+        if (hdr.headerSize < sizeof(VkPipelineCacheHeaderVersionOne) ||
+            hdr.headerVersion != VK_PIPELINE_CACHE_HEADER_VERSION_ONE ||
+            hdr.vendorID != physicalDeviceProperties.vendorID ||
+            hdr.deviceID != physicalDeviceProperties.deviceID ||
+            std::memcmp(hdr.pipelineCacheUUID, physicalDeviceProperties.pipelineCacheUUID, VK_UUID_SIZE) != 0) {
+            return false;
+        }
+
+        VkPipelineCacheCreateInfo cacheInfo = {};
+        cacheInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+        cacheInfo.initialDataSize = data.size();
+        cacheInfo.pInitialData = data.data();
+
+        VkPipelineCache loaded = VK_NULL_HANDLE;
+        if (vkCreatePipelineCache(vk, &cacheInfo, nullptr, &loaded) != VK_SUCCESS || loaded == VK_NULL_HANDLE) {
+            return false;
+        }
+
+        if (pipelineCache != VK_NULL_HANDLE) {
+            vkMergePipelineCaches(vk, loaded, 1, &pipelineCache);
+            vkDestroyPipelineCache(vk, pipelineCache, nullptr);
+        }
+        pipelineCache = loaded;
+        pipelineCacheLastSavedCreations = pipelineCacheCreations.load(std::memory_order_relaxed);
+        return true;
+    }
+
+    bool VulkanDevice::savePipelineCache(const std::string &path, bool onlyIfModified) {
+        std::lock_guard<std::mutex> lock(pipelineCacheMutex);
+        if (vk == VK_NULL_HANDLE || pipelineCache == VK_NULL_HANDLE || path.empty()) {
+            return false;
+        }
+
+        const uint32_t currentCreations = pipelineCacheCreations.load(std::memory_order_relaxed);
+        if (onlyIfModified && currentCreations == pipelineCacheLastSavedCreations) {
+            return false;
+        }
+
+        size_t dataSize = 0;
+        if (vkGetPipelineCacheData(vk, pipelineCache, &dataSize, nullptr) != VK_SUCCESS ||
+            dataSize <= sizeof(VkPipelineCacheHeaderVersionOne)) {
+            return false;
+        }
+
+        std::vector<uint8_t> data(dataSize);
+        if (vkGetPipelineCacheData(vk, pipelineCache, &dataSize, data.data()) != VK_SUCCESS ||
+            dataSize <= sizeof(VkPipelineCacheHeaderVersionOne)) {
+            return false;
+        }
+        data.resize(dataSize);
+
+        std::error_code ec;
+        const std::filesystem::path targetPath(path);
+        if (!targetPath.parent_path().empty()) {
+            std::filesystem::create_directories(targetPath.parent_path(), ec);
+        }
+        const std::filesystem::path tmpPath = targetPath.string() + ".tmp";
+        {
+            std::ofstream out(tmpPath, std::ios::binary | std::ios::trunc);
+            if (!out) {
+                return false;
+            }
+            out.write(reinterpret_cast<const char *>(data.data()), static_cast<std::streamsize>(data.size()));
+            out.flush();
+            if (!out.good()) {
+                std::filesystem::remove(tmpPath, ec);
+                return false;
+            }
+        }
+        std::filesystem::rename(tmpPath, targetPath, ec);
+        if (ec) {
+            std::filesystem::remove(tmpPath, ec);
+            return false;
+        }
+
+        pipelineCacheLastSavedCreations = currentCreations;
+        return true;
     }
 
     // VulkanInterface

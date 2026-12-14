@@ -13,12 +13,17 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <vector>
 #include <format>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
+
+#include <rex/filesystem.h>
+#include <rex/runtime.h>
 
 #if !defined(__PROSPERO__) && !defined(__ANDROID__)
 #include <SDL3/SDL.h>
@@ -610,8 +615,31 @@ std::vector<PhysicalCore> EnumeratePhysicalCores() {
   return cores;
 }
 #elif defined(__linux__)
+u64 ReadCpuFrequencyKhz(int cpu) {
+  auto read_u64 = [](const std::string &path) -> u64 {
+    std::ifstream in(path);
+    u64 v = 0;
+    if (in >> v)
+      return v;
+    return 0;
+  };
+  const std::string prefix = "/sys/devices/system/cpu/cpu" + std::to_string(cpu);
+  if (const u64 f = read_u64(prefix + "/cpufreq/cpuinfo_max_freq"))
+    return f;
+  if (const u64 f = read_u64(prefix + "/cpufreq/scaling_max_freq"))
+    return f;
+  if (const u64 cap = read_u64(prefix + "/cpu_capacity"))
+    return cap;
+  return 0;
+}
+
 std::vector<std::vector<int>> EnumeratePhysicalCores() {
-  std::vector<std::vector<int>> cores;
+  struct RankedCore {
+    u64 score = 0;
+    int cpu = 0;
+    std::vector<int> siblings;
+  };
+  std::vector<RankedCore> ranked;
   for (int cpu = 0; cpu < 1024; ++cpu) {
     const std::string base = "/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/";
     std::ifstream in(base + "core_cpus_list");
@@ -637,8 +665,21 @@ std::vector<std::vector<int>> EnumeratePhysicalCores() {
     }
     if (set.empty() || set.front() != cpu)
       continue;
-    cores.push_back(std::move(set));
+    ranked.push_back({ReadCpuFrequencyKhz(cpu), cpu, std::move(set)});
   }
+#if defined(__ANDROID__)
+  // On big.LITTLE / tri-cluster Android SoCs, cpu0..cpu3 are efficiency cores and cpu4..cpu7
+  // are performance/prime cores. Sort fastest-first so core indices 1 & 2 land on big cores.
+  std::stable_sort(ranked.begin(), ranked.end(), [](const RankedCore &a, const RankedCore &b) {
+    if (a.score != b.score)
+      return a.score > b.score;
+    return a.cpu > b.cpu;
+  });
+#endif
+  std::vector<std::vector<int>> cores;
+  cores.reserve(ranked.size());
+  for (auto &rc : ranked)
+    cores.push_back(std::move(rc.siblings));
   return cores;
 }
 #endif
@@ -650,12 +691,6 @@ u32 PhysicalCoreCount() {
     u32 n = 0;
 #if defined(_WIN32) || defined(__linux__)
     n = static_cast<u32>(EnumeratePhysicalCores().size());
-#elif defined(__ANDROID__)
-  render_window = static_cast<plume::RenderWindow>(window->GetNativeWindowHandle());
-  if (!render_window) {
-    EOT_ERROR("Window has no native ANativeWindow yet");
-    return false;
-  }
 #elif defined(__APPLE__)
     int cores = 0;
     size_t len = sizeof(cores);
@@ -695,15 +730,11 @@ bool PinThreadToPhysicalCore(u32 core, const char *what) {
     CPU_SET(c, &mask);
   if (::sched_setaffinity(0, sizeof(mask), &mask) != 0)
     return false;
-  EOT_INFO("[gpu] {} pinned to physical core {} ({} logical CPUs of {} cores)", what, core, cores[core].size(),
-           cores.size());
+  const int primary_cpu = cores[core].empty() ? -1 : cores[core].front();
+  const u64 freq_khz = primary_cpu >= 0 ? ReadCpuFrequencyKhz(primary_cpu) : 0;
+  EOT_INFO("[gpu] {} pinned to physical core {} (cpu {}, max {} MHz, {} logical CPUs of {} cores)",
+           what, core, primary_cpu, freq_khz / 1000, cores[core].size(), cores.size());
   return true;
-#elif defined(__ANDROID__)
-  render_window = static_cast<plume::RenderWindow>(window->GetNativeWindowHandle());
-  if (!render_window) {
-    EOT_ERROR("Window has no native ANativeWindow yet");
-    return false;
-  }
 #elif defined(__APPLE__)
   (void)core;
   mach_timebase_info_data_t tb{};
@@ -969,6 +1000,7 @@ bool BuildSwapFramebuffers(VideoState &s) {
     plume::RenderTexture *tex = s.swap_chain->getTexture(i);
     const plume::RenderTexture *color_attachments[1] = {tex};
     plume::RenderFramebufferDesc desc(color_attachments, 1);
+    desc.discardInitialColor = true;
     auto fb = s.device->createFramebuffer(desc);
     if (!fb) {
       EOT_ERROR("createFramebuffer failed for back buffer {}", i);
@@ -1399,6 +1431,22 @@ bool Video::CreateHostDevice(rex::ui::Window *window) {
     EOT_ERROR("plume createDevice failed");
     return false;
   }
+  {
+    std::filesystem::path root;
+    if (auto *rt = rex::Runtime::instance())
+      root = rt->cache_root();
+    if (root.empty())
+      root = rex::filesystem::GetUserFolder() / "reeot";
+    const std::string vk_cache_path = (root / "pso" / "plume_vk_pipeline_cache.bin").string();
+    if (s.device->loadPipelineCache(vk_cache_path)) {
+      std::error_code ec;
+      const auto bytes = std::filesystem::file_size(vk_cache_path, ec);
+      EOT_INFO("[pso] loaded Vulkan VkPipelineCache ({} bytes) from {}", ec ? 0ull : bytes,
+               vk_cache_path);
+    } else {
+      EOT_INFO("[pso] starting fresh Vulkan VkPipelineCache ({})", vk_cache_path);
+    }
+  }
   s.backend_info = DescribeBackend(s.device.get());
 
   s.queue = s.device->createCommandQueue(plume::RenderCommandListType::DIRECT);
@@ -1527,6 +1575,7 @@ void Video::BeginShutdown() {
   RenderThreadStop();
   PsoPrecacheStop();
   PsoCacheFlushIfDirty(true);
+  FlushVulkanPipelineCache(true);
   if (s.quiesced)
     return;
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
@@ -1615,7 +1664,30 @@ void Video::SuspendSurface() {
   s.swap_framebuffers.clear();
   s.render_semaphores.clear();
   s.swap_chain.reset();
+  FlushVulkanPipelineCache(true);
   EOT_INFO("[gpu] surface suspended");
+}
+
+void FlushVulkanPipelineCache(bool force) {
+  auto &s = state();
+  if (!s.device)
+    return;
+  static auto last_flush = std::chrono::steady_clock::now();
+  const auto now = std::chrono::steady_clock::now();
+  if (!force && now - last_flush < std::chrono::seconds(30))
+    return;
+  last_flush = now;
+  std::filesystem::path root;
+  if (auto *rt = rex::Runtime::instance())
+    root = rt->cache_root();
+  if (root.empty())
+    root = rex::filesystem::GetUserFolder() / "reeot";
+  const std::string vk_cache_path = (root / "pso" / "plume_vk_pipeline_cache.bin").string();
+  if (s.device->savePipelineCache(vk_cache_path, true)) {
+    std::error_code ec;
+    const auto bytes = std::filesystem::file_size(vk_cache_path, ec);
+    EOT_INFO("[pso] saved Vulkan VkPipelineCache ({} bytes)", ec ? 0ull : bytes);
+  }
 }
 
 void Video::ResumeSurface(rex::ui::Window *window) {

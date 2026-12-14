@@ -9,6 +9,7 @@
 
 #include "plume_render_interface.h"
 
+#include <atomic>
 #include <mutex>
 #include <set>
 #include <unordered_map>
@@ -273,6 +274,7 @@ namespace plume {
         VulkanDevice *device = nullptr;
         VkFramebuffer vk = VK_NULL_HANDLE;
         VkRenderPass renderPass = VK_NULL_HANDLE;
+        VkRenderPass discardRenderPass = VK_NULL_HANDLE;
         std::vector<const VulkanTexture *> colorAttachments;
         const VulkanTexture *depthAttachment = nullptr;
         std::unique_ptr<VulkanTextureView> depthAttachmentView = nullptr;
@@ -312,6 +314,9 @@ namespace plume {
         RenderViewport cachedViewport = {};
         bool hasCachedScissor = false;
         RenderRect cachedScissor = {};
+        static constexpr uint32_t MaxTrackedDiscardFramebuffers = 8;
+        const VulkanFramebuffer *discardedFramebuffers[MaxTrackedDiscardFramebuffers] = {};
+        uint32_t discardedFramebufferCount = 0;
 
         VulkanCommandList(VulkanCommandQueue *queue);
         ~VulkanCommandList() override;
@@ -428,6 +433,10 @@ namespace plume {
         bool loadStoreOpNoneSupported = false;
         bool nullDescriptorSupported = false;
         bool depthClampSupported = false;
+        VkPipelineCache pipelineCache = VK_NULL_HANDLE;
+        std::mutex pipelineCacheMutex;
+        std::atomic<uint32_t> pipelineCacheCreations{0};
+        uint32_t pipelineCacheLastSavedCreations = 0;
 
         VulkanDevice(VulkanInterface *renderInterface, const std::string &preferredDeviceName);
         ~VulkanDevice() override;
@@ -457,6 +466,8 @@ namespace plume {
         bool isValid() const;
         bool beginCapture() override;
         bool endCapture() override;
+        bool loadPipelineCache(const std::string &path) override;
+        bool savePipelineCache(const std::string &path, bool onlyIfModified = true) override;
     };
 
     struct VulkanInterface : RenderInterface {

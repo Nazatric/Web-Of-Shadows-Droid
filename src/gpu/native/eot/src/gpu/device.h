@@ -122,6 +122,7 @@ f64 PerfMsPerTickSlow();
 bool PinThreadToPhysicalCore(u32 core, const char *what);
 bool ThreadSleepsPrecisely();
 u32 PhysicalCoreCount();
+void FlushVulkanPipelineCache(bool force);
 inline f64 PerfMsPerTick() {
   const f64 v = g_perf_ms_per_tick;
   return v > 0.0 ? v : PerfMsPerTickSlow();

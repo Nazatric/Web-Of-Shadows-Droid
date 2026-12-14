@@ -1046,6 +1046,7 @@ void PresentLocked(VideoState &s, u32 front_buffer_texture_va) {
     PerfScope house_scope(s.perf.present_house_ms);
     LogPerfLocked(s);
     PsoCacheFlushIfDirty(false);
+    FlushVulkanPipelineCache(false);
     DrainHostDebugMessages(s, "present");
     RenderDocFrameBoundary(s.guest_frames);
   }
