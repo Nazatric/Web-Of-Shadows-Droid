@@ -128,7 +128,8 @@ static void HostAllocationSize(const GuestSurface &surf, u32 &w, u32 &h) {
 HostTexture DescribeSurfaceImage(const GuestSurface &surf, u32 samples) {
   HostTexture host;
   host.format = SurfaceHostFormat(surf);
-  host.width = ScaleDimBy(surf.allocWidth, surf.scale);
+  const float sx = surf.scaleX > 0.0f ? surf.scaleX : surf.scale;
+  host.width = ScaleDimBy(surf.allocWidth, sx);
   host.height = ScaleDimBy(surf.allocHeight, surf.scale);
   host.depth = 1;
   host.mipLevels = 1;
@@ -189,9 +190,21 @@ float SurfaceRenderScale(const GuestSurface &surf) {
   return TextureCameraScale(TextureCameraWide(surf));
 }
 
+float SurfaceRenderScaleX(const GuestSurface &surf, float sy) {
+  if ((surf.isDepth && surf.width == 1024 && surf.height == 1024) ||
+      surf.width <= 256 || surf.height <= 256)
+    return sy;
+  const float base_y = RenderScaleFactor();
+  const float base_x = RenderScaleFactorX();
+  if (base_y <= 0.0f)
+    return sy;
+  return sy * (base_x / base_y);
+}
+
 bool CreateHostTarget(VideoState &s, GuestSurface &surf) {
   HostAllocationSize(surf, surf.allocWidth, surf.allocHeight);
   surf.scale = SurfaceRenderScale(surf);
+  surf.scaleX = SurfaceRenderScaleX(surf, surf.scale);
   surf.single = HostTexture{};
   surf.contentInSingle = false;
   surf.content = GuestSurface::Content::Undefined;
@@ -475,8 +488,11 @@ GuestSurface *GetGuestSurfaceWords(VideoState &s, u32 surface_va, const u32 word
   };
   if (slot && SurfaceHasImage(*slot)) {
     const float want_scale = SurfaceRenderScale(*slot);
+    const float want_scale_x = SurfaceRenderScaleX(*slot, want_scale);
     const u32 want_samples = HostSampleCountFor(s, *slot);
-    if (std::fabs(slot->scale - want_scale) > 0.01f || slot->host.sampleCount != want_samples) {
+    if (std::fabs(slot->scale - want_scale) > 0.01f ||
+        std::fabs(slot->scaleX - want_scale_x) > 0.01f ||
+        slot->host.sampleCount != want_samples) {
       DestroySurfaceImages(s, *slot);
       s.surface_generation++;
     } else {

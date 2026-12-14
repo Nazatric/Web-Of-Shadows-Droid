@@ -25,7 +25,7 @@ void Shutdown();
 void SyncSettings();
 
 /** Updates the active presenter aspect ratio and stretch flag for Native Vulkan. */
-void SyncAspect(float present_aspect, bool stretch) noexcept;
+void SyncAspect(float present_aspect, bool stretch, float panel_aspect = 0.0f) noexcept;
 
 /** Records a Swap interval for FPS / frame-time telemetry on the native renderer path. */
 void RecordSwapTiming() noexcept;

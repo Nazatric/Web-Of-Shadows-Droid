@@ -572,7 +572,7 @@ void TouchOverlay::SyncAspectSettings(bool movie_playing) {
     const float present_aspect = (plan.present_aspect == "16:9" && !stretch)
                                      ? (16.0f / 9.0f)
                                      : panel_aspect;
-    native_renderer::SyncAspect(present_aspect, stretch);
+    native_renderer::SyncAspect(present_aspect, stretch, panel_aspect);
     native_renderer::SyncSettings();
 #endif
   }
@@ -1597,6 +1597,7 @@ void TouchOverlay::DrawDisplaySection(int& row_cursor, int nav_delta_x, bool nav
                            kAspectLabels, 3, row_cursor, selected_row_, nav_delta_x, nav_confirm,
                            is_focused) != 0) {
     SyncAspectSettings(wos::hooks::IsMoviePlaying(wos::hooks::CurrentGuestSnapshot()));
+    SaveAllSettingsToConfig();
   }
 
   bool fmv_fill = Video().fmv_fill.Get();
@@ -1604,12 +1605,14 @@ void TouchOverlay::DrawDisplaySection(int& row_cursor, int nav_delta_x, bool nav
                     selected_row_, nav_delta_x, nav_confirm, is_focused, false) != 0) {
     (void)Video().fmv_fill.Set(!fmv_fill);
     SyncAspectSettings(wos::hooks::IsMoviePlaying(wos::hooks::CurrentGuestSnapshot()));
+    SaveAllSettingsToConfig();
   }
 
   bool fps_overlay = Video().fps_overlay.Get();
   if (DrawNativeRow("##d_fps", "ON-SCREEN FPS COUNTER", fps_overlay ? "ON" : "OFF", row_cursor,
                     selected_row_, nav_delta_x, nav_confirm, is_focused, false) != 0) {
     (void)Video().fps_overlay.Set(!fps_overlay);
+    SaveAllSettingsToConfig();
   }
 
   DrawNativeSection("RENDERING");
@@ -1619,10 +1622,11 @@ void TouchOverlay::DrawDisplaySection(int& row_cursor, int nav_delta_x, bool nav
   const bool native_active = false;
 #endif
   if (native_active) {
-    static constexpr double kNativeScaleValues[] = {0.5, 0.75, 1.0, 1.5, 0.0, 2.0};
+    static constexpr double kNativeScaleValues[] = {0.5, 0.75, 1.0, 1.25, 1.5, 0.0, 2.0};
     static constexpr const char* kNativeScaleLabels[] = {
-        "0.5X (360P)", "0.75X (540P)", "1X (720P)", "1.5X (1080P)", "NATIVE (PANEL)", "2X (1440P)"};
-    static constexpr int kNativeScaleCount = 6;
+        "0.5X (360P)",  "0.75X (540P)", "1X (720P)", "1.25X (900P)",
+        "1.5X (1080P)", "NATIVE (PANEL)", "2X (1440P)"};
+    static constexpr int kNativeScaleCount = 7;
     const double current_scale = Video().render_scale.Get();
     int idx = 2;
     double best_diff = 1e9;
@@ -1662,13 +1666,16 @@ void TouchOverlay::DrawDisplaySection(int& row_cursor, int nav_delta_x, bool nav
       idx = WrapIndex(idx, step, 3);
       (void)WriteSettingText("gpu.resolution_scale_x", kScaleValues[idx]);
       (void)WriteSettingText("gpu.resolution_scale_y", kScaleValues[idx]);
+      SaveAllSettingsToConfig();
       restart_needed_ = true;
     }
   }
 
-  DrawNumericSettingRow("##d_refresh", "TITLE REFRESH RATE", "ui.video_mode_refresh_rate",
-                        "%.0f HZ", 10.0, 24.0, 240.0, row_cursor, selected_row_, nav_delta_x,
-                        nav_confirm, is_focused);
+  if (DrawNumericSettingRow("##d_refresh", "TITLE REFRESH RATE", "ui.video_mode_refresh_rate",
+                            "%.0f HZ", 10.0, 24.0, 240.0, row_cursor, selected_row_, nav_delta_x,
+                            nav_confirm, is_focused) != 0) {
+    SaveAllSettingsToConfig();
+  }
 
   if (native_active) {
     MenuNoteF("RESOLUTION, ASPECT RATIO, FPS COUNTER & REFRESH RATE APPLY IMMEDIATELY.");
@@ -1690,22 +1697,31 @@ void TouchOverlay::DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool na
 
   DrawNativeSection("RENDERER & PRESET");
 #if defined(WOS_ENABLE_NATIVE_RENDERER)
-  static constexpr const char* kRendererValues[] = {"native_vulkan", "xenos_fallback"};
-  static constexpr const char* kRendererLabels[] = {"NATIVE VULKAN (FAST)", "XENOS (COMPAT)"};
-  if (DrawChoiceSettingRow("##v_renderer", "RENDERER *", "wos.renderer", kRendererValues,
-                           kRendererLabels, 2, row_cursor, selected_row_, nav_delta_x,
-                           nav_confirm, is_focused) != 0) {
-    SaveAllSettingsToConfig();
-    restart_needed_ = true;
-  }
-#endif
-#if defined(WOS_ENABLE_NATIVE_RENDERER)
   const bool native_active = native_renderer::Enabled();
 #else
   const bool native_active = false;
 #endif
+#if defined(WOS_ENABLE_NATIVE_RENDERER)
+  {
+    const std::string cur_renderer = Video().renderer.Get();
+    int r_idx = cur_renderer == "xenos_fallback" ? 1 : 0;
+    const bool pending_restart = (r_idx == 0) != native_active;
+    const char* r_label = (r_idx == 0)
+                              ? (pending_restart ? "NATIVE VULKAN (RESTART)" : "NATIVE VULKAN (FAST)")
+                              : (pending_restart ? "XENOS (RESTART)" : "XENOS (COMPAT)");
+    if (const int step = DrawNativeRow("##v_renderer", "RENDERER *", r_label, row_cursor,
+                                       selected_row_, nav_delta_x, nav_confirm, is_focused, false);
+        step != 0) {
+      r_idx = WrapIndex(r_idx, step, 2);
+      const char* next_val = r_idx == 0 ? "native_vulkan" : "xenos_fallback";
+      (void)Video().renderer.Set(next_val);
+      SaveAllSettingsToConfig();
+      restart_needed_ = true;
+    }
+  }
+#endif
   static constexpr const char* kPresetValues[] = {"performance", "balanced", "quality"};
-  static constexpr const char* kPresetLabels[] = {"FAST (MOBILE)", "BALANCED", "HIGH QUALITY"};
+  static constexpr const char* kPresetLabels[] = {"FAST (MOBILE)", "CONSOLE", "HIGH"};
   if (DrawChoiceSettingRow("##v_preset", "PERFORMANCE PRESET", "wos.perf_preset", kPresetValues,
                            kPresetLabels, 3, row_cursor, selected_row_, nav_delta_x, nav_confirm,
                            is_focused) != 0) {
@@ -1719,17 +1735,17 @@ void TouchOverlay::DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool na
         (void)WriteSettingText("gpu.vsync", "false");
         (void)WriteSettingText("gpu.frame_limit", "60");
       } else if (preset == "balanced") {
-        (void)Video().render_scale.Set(1.5);
+        (void)Video().render_scale.Set(1.25);
         (void)Video().msaa.Set(0);
         (void)Video().anisotropy.Set(4);
-        (void)Video().host_aa.Set("off");
+        (void)Video().host_aa.Set("fxaa");
         (void)WriteSettingText("gpu.vsync", "false");
         (void)WriteSettingText("gpu.frame_limit", "60");
       } else {
-        (void)Video().render_scale.Set(0.0);
+        (void)Video().render_scale.Set(1.5);
         (void)Video().msaa.Set(0);
         (void)Video().anisotropy.Set(8);
-        (void)Video().host_aa.Set("taa");
+        (void)Video().host_aa.Set("fxaa");
         (void)WriteSettingText("gpu.vsync", "false");
         (void)WriteSettingText("gpu.frame_limit", "60");
       }
@@ -1801,11 +1817,14 @@ void TouchOverlay::DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool na
       SaveAllSettingsToConfig();
     }
 
-    static constexpr const char* kTaaValues[] = {"off", "taa"};
-    static constexpr const char* kTaaLabels[] = {"OFF", "TAA"};
-    if (DrawChoiceSettingRow("##v_native_taa", "POST-PROCESS AA", "wos.host_aa", kTaaValues,
-                             kTaaLabels, 2, row_cursor, selected_row_, nav_delta_x, nav_confirm,
-                             is_focused) != 0) {
+    if (Video().host_aa.Get() == "taa") {
+      (void)Video().host_aa.Set("fxaa");
+    }
+    static constexpr const char* kFxaaNativeValues[] = {"off", "fxaa"};
+    static constexpr const char* kFxaaNativeLabels[] = {"OFF", "FXAA"};
+    if (DrawChoiceSettingRow("##v_native_taa", "POST-PROCESS AA", "wos.host_aa", kFxaaNativeValues,
+                             kFxaaNativeLabels, 2, row_cursor, selected_row_, nav_delta_x,
+                             nav_confirm, is_focused) != 0) {
 #if defined(WOS_ENABLE_NATIVE_RENDERER)
       native_renderer::SyncSettings();
 #endif

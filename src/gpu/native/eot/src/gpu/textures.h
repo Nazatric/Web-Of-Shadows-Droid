@@ -25,7 +25,8 @@ u32 PrepareTextureForSampling(VideoState &s, GuestTexture &t,
 u32 SamplingSwizzle(const GuestTexture &t, u32 fetch_swizzle);
 
 bool EnsureResolveMirror(VideoState &s, GuestTexture &t, bool depth_source, float scale = 0.0f,
-                         plume::RenderFormat depth_format = plume::RenderFormat::UNKNOWN);
+                         plume::RenderFormat depth_format = plume::RenderFormat::UNKNOWN,
+                         float scale_x = 0.0f);
 
 void NoteResolveDestination(VideoState &s, const GuestTexture &t);
 

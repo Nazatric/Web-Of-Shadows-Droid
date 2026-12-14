@@ -964,6 +964,7 @@ void PresentLocked(VideoState &s, u32 front_buffer_texture_va) {
     pc.resourceDescriptorIndex2 = lut_index != kInvalidDescriptorIndex ? lut_index : 0u;
     pc.param0 = 1.0f;
     SelectPresentBlitMode(front->host.width, front->host.height, fit_w, fit_h, pc.extra);
+    pc.extra[3] = Settings::Fxaa() ? 1.0f : 0.0f;
     pc.colorAdjust[0] = static_cast<float>(std::clamp(Settings::Brightness(), -0.5, 0.5));
     pc.colorAdjust[1] = static_cast<float>(std::clamp(Settings::Contrast(), 0.25, 3.0));
     pc.colorAdjust[2] = static_cast<float>(std::clamp(Settings::Saturation(), 0.0, 3.0));
@@ -1094,8 +1095,13 @@ void Video::PresentOverlayOnly() {
 
 }
 
+#if defined(__ANDROID__)
+REXCVAR_DEFINE_STRING(wos_upscale, "bilinear", "WoS",
+                      "Filter that scales the picture to the screen: bilinear, bicubic or lanczos")
+#else
 REXCVAR_DEFINE_STRING(wos_upscale, "lanczos", "WoS",
                       "Filter that scales the picture to the screen: bilinear, bicubic or lanczos")
+#endif
     .allowed({"bilinear", "bicubic", "lanczos"});
 
 namespace eot::gpu {

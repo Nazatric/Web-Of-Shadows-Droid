@@ -3,6 +3,7 @@
 // BSD 3-Clause
 
 #include "gpu/settings.h"
+#include "gpu/patches/aspect_ratio.h"
 
 #include <algorithm>
 #include <atomic>
@@ -63,8 +64,8 @@ REXCVAR_DEFINE_BOOL(eot_fast_setters_verify, false, "EdgeOfTime/Debug", "Check f
 REXCVAR_DEFINE_BOOL(wos_fast_setters, true, "WoS",
                     "fix105: native SetTexture/SetVertexShader/SetPixelShader/SetStreamSource/"
                     "SetIndices (EoT's, with Web of Shadows' offsets) instead of the game's own");
-REXCVAR_DEFINE_STRING(eot_host_aa, "off", "EdgeOfTime/Graphics", "Our anti-aliasing, off or TAA")
-    .allowed({"off", "taa"});
+REXCVAR_DEFINE_STRING(eot_host_aa, "off", "EdgeOfTime/Graphics", "Our anti-aliasing, off, fxaa, or TAA")
+    .allowed({"off", "fxaa", "taa"});
 REXCVAR_DEFINE_DOUBLE(eot_taa_feedback, 0.8, "EdgeOfTime/Graphics", "TAA history strength")
     .range(0.3, 0.95);
 REXCVAR_DEFINE_BOOL(eot_motion_vectors, false, "EdgeOfTime/Graphics", "Per-object motion vectors");
@@ -199,6 +200,10 @@ std::string Settings::RenderDocDll() { return std::string(REXCVAR_GET(eot_rdc_dl
 std::string Settings::RenderDocPath() { return std::string(REXCVAR_GET(eot_rdc_path)); }
 bool Settings::PresentGamma() { return REXCVAR_GET(eot_present_gamma); }
 bool Settings::Taa() { return kHostAaAvailable && REXCVAR_GET(eot_host_aa) == "taa"; }
+bool Settings::Fxaa() {
+  const std::string aa = REXCVAR_GET(eot_host_aa);
+  return aa == "fxaa" || (!kHostAaAvailable && aa == "taa");
+}
 bool Settings::MotionVectors() { return REXCVAR_GET(eot_motion_vectors); }
 double Settings::TaaFeedback() { return REXCVAR_GET(eot_taa_feedback); }
 bool Settings::Bloom() { return REXCVAR_GET(eot_bloom); }
@@ -296,7 +301,23 @@ f32 RenderScaleFactor() {
   return ComputeRenderScale();
 }
 
-u32 InternalRenderWidth() { return ScaleDim(kGuestRenderWidth); }
+f32 RenderScaleFactorX() {
+  const f32 sy = ComputeRenderScale();
+  const std::string aspect_mode = Settings::EffectiveAspectRatio();
+  if (aspect_mode == "16:9") {
+    return sy;
+  }
+  const f32 aspect = std::clamp(TargetPanelAspect(), 0.5f, 4.5f);
+  constexpr f32 kBaseAspect = 16.0f / 9.0f;
+  if (aspect <= kBaseAspect + 0.01f) {
+    return sy;
+  }
+  const u32 h = std::max(1u, static_cast<u32>(std::lround(kGuestRenderHeight * sy)));
+  const u32 w = (static_cast<u32>(static_cast<f64>(h) * aspect) + 1u) & ~1u;
+  return static_cast<f32>(static_cast<f64>(w) / static_cast<f64>(kGuestRenderWidth));
+}
+
+u32 InternalRenderWidth() { return ScaleDimX(kGuestRenderWidth); }
 u32 InternalRenderHeight() { return ScaleDim(kGuestRenderHeight); }
 
 }

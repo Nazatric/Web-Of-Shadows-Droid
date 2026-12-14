@@ -27,6 +27,7 @@ struct Settings {
   static i32 DiagVerbosity();
   static bool Vsync();
   static bool Taa();
+  static bool Fxaa();
   static double TaaFeedback();
   static bool MotionVectors();
   static bool Bloom();
@@ -89,6 +90,7 @@ constexpr u32 kGuestRenderHeight = 720;
 void SetAutoRenderHeight(u32 height);
 void SetDisplayHeight(u32 height);
 f32 RenderScaleFactor();
+f32 RenderScaleFactorX();
 u32 InternalRenderWidth();
 u32 InternalRenderHeight();
 inline i32 ScalePx(i32 v) { return static_cast<i32>(std::lround(v * RenderScaleFactor())); }
@@ -98,6 +100,9 @@ inline u32 ScaleDimBy(u32 v, float s) {
 }
 inline u32 ScaleDim(u32 v) {
   return std::max(1u, static_cast<u32>(std::lround(v * RenderScaleFactor())));
+}
+inline u32 ScaleDimX(u32 v) {
+  return std::max(1u, static_cast<u32>(std::lround(v * RenderScaleFactorX())));
 }
 inline f32 ShadowMapTargetScale() {
   const i32 size = Settings::ShadowMapSize();

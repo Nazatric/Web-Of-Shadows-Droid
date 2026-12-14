@@ -104,6 +104,7 @@ struct Targets {
   u32 width = 0;
   u32 height = 0;
   float scale = 1.0f;
+  float scaleX = 1.0f;
   i32 offsetX = 0;
   i32 offsetY = 0;
   velocity::Target *velocity = nullptr;
@@ -177,10 +178,13 @@ bool ResolveTargets(VideoState &s, DeviceView dev, Targets &t) {
     t.width = t.depth->width;
     t.height = t.depth->height;
   }
-  if (t.colorCount)
+  if (t.colorCount) {
     t.scale = t.color[0]->scale;
-  else if (t.depth)
+    t.scaleX = t.color[0]->scaleX;
+  } else if (t.depth) {
     t.scale = t.depth->scale;
+    t.scaleX = t.depth->scaleX;
+  }
   t.samples = t.colorCount ? t.color[0]->host.sampleCount
                            : (t.depth ? t.depth->host.sampleCount : 1u);
   return t.colorCount || t.depth;
@@ -263,10 +267,13 @@ bool ResolveTargetsFromWords(VideoState &s, const TargetWords &tw, Targets &t) {
     t.width = t.depth->width;
     t.height = t.depth->height;
   }
-  if (t.colorCount)
+  if (t.colorCount) {
     t.scale = t.color[0]->scale;
-  else if (t.depth)
+    t.scaleX = t.color[0]->scaleX;
+  } else if (t.depth) {
     t.scale = t.depth->scale;
+    t.scaleX = t.depth->scaleX;
+  }
   t.samples = t.colorCount ? t.color[0]->host.sampleCount
                            : (t.depth ? t.depth->host.sampleCount : 1u);
   return t.colorCount || t.depth;
@@ -609,24 +616,26 @@ ViewportInfo ComputeViewport(DeviceView dev, const Targets &t, float jitter_x, f
     if (!no_zshift && scene && offset != 0.0f && std::isfinite(offset) && zmax > zmin)
       v.posOffset[2] += offset / (zmax - zmin);
   }
+  const float Sx = t.scaleX > 0.0f ? t.scaleX : t.scale;
+  const float Sy = t.scale;
   if ((dev.U32(dev::kVtxControl) & 1) == 0) {
     // WoS port (fix40): D3D9's pixel centres (PA_SU_VTX_CNTL.PIX_CENTER = 0) by half a HOST
     // pixel, not half a guest one: at 1.5x a guest half pixel is 0.75 host pixels, which moved
     // full-screen quads drawn from x = 0 past the first column's sample point - the loading
     // screen's black cover left the scene showing in a 1-pixel strip down the left edge (and
     // along the top). At 1x the two are the same.
-    const float sc = std::max(1.0f, t.scale);
-    v.posOffset[0] += 1.0f / std::max(1.0f, w * sc);
-    v.posOffset[1] -= 1.0f / std::max(1.0f, h * sc);
+    const float scx = std::max(1.0f, Sx);
+    const float scy = std::max(1.0f, Sy);
+    v.posOffset[0] += 1.0f / std::max(1.0f, w * scx);
+    v.posOffset[1] -= 1.0f / std::max(1.0f, h * scy);
   }
   if ((jitter_x != 0.0f || jitter_y != 0.0f) && xs_en && ys_en && t.width == kGuestRenderWidth &&
       t.height == kGuestRenderHeight) {
-    v.posOffset[0] += jitter_x * 2.0f / std::max(1.0f, w * t.scale);
-    v.posOffset[1] -= jitter_y * 2.0f / std::max(1.0f, h * t.scale);
+    v.posOffset[0] += jitter_x * 2.0f / std::max(1.0f, w * Sx);
+    v.posOffset[1] -= jitter_y * 2.0f / std::max(1.0f, h * Sy);
   }
-  const float S = t.scale;
-  const float hx0 = std::round(x0 * S), hx1 = std::round((x0 + w) * S);
-  const float hy0 = std::round(y0 * S), hy1 = std::round((y0 + h) * S);
+  const float hx0 = std::round(x0 * Sx), hx1 = std::round((x0 + w) * Sx);
+  const float hy0 = std::round(y0 * Sy), hy1 = std::round((y0 + h) * Sy);
   v.vp = plume::RenderViewport(hx0, hy0, std::max(hx1 - hx0, 1.0f), std::max(hy1 - hy0, 1.0f),
                                zmin, zmax);
 
@@ -645,9 +654,9 @@ ViewportInfo ComputeViewport(DeviceView dev, const Targets &t, float jitter_x, f
   sc.bottom = std::min({static_cast<i32>(t.height), win.bottom, scr.bottom});
   if (sc.right <= sc.left || sc.bottom <= sc.top)
     sc = plume::RenderRect(0, 0, static_cast<i32>(t.width), static_cast<i32>(t.height));
-  sc = plume::RenderRect(ScalePxBy(sc.left, S), ScalePxBy(sc.top, S),
-                         std::max(ScalePxBy(sc.right, S), ScalePxBy(sc.left, S) + 1),
-                         std::max(ScalePxBy(sc.bottom, S), ScalePxBy(sc.top, S) + 1));
+  sc = plume::RenderRect(ScalePxBy(sc.left, Sx), ScalePxBy(sc.top, Sy),
+                         std::max(ScalePxBy(sc.right, Sx), ScalePxBy(sc.left, Sx) + 1),
+                         std::max(ScalePxBy(sc.bottom, Sy), ScalePxBy(sc.top, Sy) + 1));
   if (t.offsetX || t.offsetY) {
     v.vp.x += static_cast<float>(t.offsetX);
     v.vp.y += static_cast<float>(t.offsetY);
@@ -2225,7 +2234,8 @@ void BindTexturesAndSamplers(VideoState &s, DeviceView dev, u32 texture_mask,
       if (sign_x == 3) {
         const bool srgb_view = gt->host.format == plume::RenderFormat::BC1_UNORM_SRGB ||
                                gt->host.format == plume::RenderFormat::BC2_UNORM_SRGB ||
-                               gt->host.format == plume::RenderFormat::BC3_UNORM_SRGB;
+                               gt->host.format == plume::RenderFormat::BC3_UNORM_SRGB ||
+                               gt->host.format == plume::RenderFormat::R8G8B8A8_UNORM_SRGB;
         if (!srgb_view)
           biased_bits |= 2;
       }
@@ -5347,9 +5357,10 @@ void ReplayClearLocked(VideoState &s, const ClearPacket &pk) {
     whole = gx0 <= 0 && gy0 <= 0 && gx1 >= static_cast<i32>(targets.width) &&
             gy1 >= static_cast<i32>(targets.height);
     if (!whole) {
-      const float k = targets.scale;
-      rect = plume::RenderRect(ScalePxBy(gx0, k), ScalePxBy(gy0, k), ScalePxBy(gx1, k),
-                               ScalePxBy(gy1, k));
+      const float kx = targets.scaleX > 0.0f ? targets.scaleX : targets.scale;
+      const float ky = targets.scale;
+      rect = plume::RenderRect(ScalePxBy(gx0, kx), ScalePxBy(gy0, ky), ScalePxBy(gx1, kx),
+                               ScalePxBy(gy1, ky));
       rects = &rect;
       rect_count = 1;
     }

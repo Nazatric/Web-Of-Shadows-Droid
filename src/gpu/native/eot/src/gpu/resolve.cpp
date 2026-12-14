@@ -54,8 +54,8 @@ namespace tu = rex::graphics::texture_util;
 
 namespace {
 
-bool MirrorAtScale(const GuestTexture &t, float k) {
-  return t.host.width == ScaleDimBy(t.width, k) && t.host.height == ScaleDimBy(t.height, k);
+bool MirrorAtScale(const GuestTexture &t, float kx, float ky) {
+  return t.host.width == ScaleDimBy(t.width, kx) && t.host.height == ScaleDimBy(t.height, ky);
 }
 
 bool LocateAlias(const GuestTexture &d, const GuestTexture &t, i32 &tx, i32 &ty) {
@@ -307,7 +307,8 @@ void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
     PerfScope mirror_scope(s.perf.resolve_mirror_ms);
     dest = dest_texture_va ? GetGuestTexture(s, dest_texture_va, false) : nullptr;
     if (dest && !EnsureResolveMirror(s, *dest, depth_source, surf->scale,
-                                     depth_source ? surf->host.format : plume::RenderFormat::UNKNOWN))
+                                     depth_source ? surf->host.format : plume::RenderFormat::UNKNOWN,
+                                     surf->scaleX))
       dest = nullptr;
   }
 
@@ -333,7 +334,7 @@ void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
                          rh == static_cast<i32>(surf->height);
   bool redirect_hit = false;
   if (depth_source && surf->redirectMirror) {
-    const i32 hx = ScalePxBy(dx, surf->scale), hy = ScalePxBy(dy, surf->scale);
+    const i32 hx = ScalePxBy(dx, surf->scaleX), hy = ScalePxBy(dy, surf->scale);
     if (dest == surf->redirectMirror.get() && whole_src && dest_level == 0 &&
         hx == surf->redirectX && hy == surf->redirectY) {
       redirect_hit = true;
@@ -455,25 +456,27 @@ void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
       target.resolvedOwnSerial = target.contentSerial;
       target.resolvedLevel = level;
       std::memcpy(target.resolvedRect, rect_now, sizeof(rect_now));
-      const float k = surf->scale;
+      const float ky = surf->scale;
+      const float kx_surf = surf->scaleX > 0.0f ? surf->scaleX : ky;
       const i32 mip_w_host = static_cast<i32>(std::max(1u, target.host.width >> level));
       const i32 mip_h_host = static_cast<i32>(std::max(1u, target.host.height >> level));
-      const bool at_k = MirrorAtScale(target, k);
-      const float kx = at_k ? k : static_cast<float>(mip_w_host) / static_cast<float>(mip_w);
-      const float ky = at_k ? k : static_cast<float>(mip_h_host) / static_cast<float>(mip_h);
-      const i32 hx0 = ScalePxBy(vx, kx), hy0 = ScalePxBy(vy, ky), hx1 = ScalePxBy(vx + vw, kx),
-                hy1 = ScalePxBy(vy + vh, ky);
+      const bool at_k = MirrorAtScale(target, kx_surf, ky);
+      const float kx = at_k ? kx_surf : static_cast<float>(mip_w_host) / static_cast<float>(mip_w);
+      const float k_out_y = at_k ? ky : static_cast<float>(mip_h_host) / static_cast<float>(mip_h);
+      const i32 hx0 = ScalePxBy(vx, kx), hy0 = ScalePxBy(vy, k_out_y),
+                hx1 = ScalePxBy(vx + vw, kx), hy1 = ScalePxBy(vy + vh, k_out_y);
       if (hx1 <= hx0 || hy1 <= hy0)
         return true;
-      const i32 sx0h = ScalePxBy(sx0, k) + src_origin_x, sy0h = ScalePxBy(sy0, k) + src_origin_y;
-      const i32 sw = at_k ? hx1 - hx0 : ScalePxBy(sx0 + vw, k) - ScalePxBy(sx0, k);
-      const i32 sh = at_k ? hy1 - hy0 : ScalePxBy(sy0 + vh, k) - ScalePxBy(sy0, k);
+      const i32 sx0h = ScalePxBy(sx0, kx_surf) + src_origin_x,
+                sy0h = ScalePxBy(sy0, ky) + src_origin_y;
+      const i32 sw = at_k ? hx1 - hx0 : ScalePxBy(sx0 + vw, kx_surf) - ScalePxBy(sx0, kx_surf);
+      const i32 sh = at_k ? hy1 - hy0 : ScalePxBy(sy0 + vh, ky) - ScalePxBy(sy0, ky);
       if (!at_k) {
         u32 n;
-        if (DiagShouldLog(0x7A00 ^ target.va ^ static_cast<u32>(k * 1000.0f), &n) && n == 0)
-          EOT_DEBUG("[resolve] {:#x} {}x{} at x{:.3f} (tile {}) into {:#x} {}x{} fmt {}, a mirror made at "
+        if (DiagShouldLog(0x7A00 ^ target.va ^ static_cast<u32>(ky * 1000.0f), &n) && n == 0)
+          EOT_DEBUG("[resolve] {:#x} {}x{} at x{:.3f}/{:.3f} (tile {}) into {:#x} {}x{} fmt {}, a mirror made at "
                     "x{:.3f} ({}x{} host): drawn scaled, {}x{} -> {}x{} host",
-                    src_va, surf->width, surf->height, k, surf->baseTile, target.va, target.width,
+                    src_va, surf->width, surf->height, kx_surf, ky, surf->baseTile, target.va, target.width,
                     target.height, static_cast<u32>(target.format), kx, target.host.width,
                     target.host.height, sw, sh, hx1 - hx0, hy1 - hy0);
       }
@@ -702,9 +705,9 @@ void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
         dest->host.sampleCount == 1 && dest->host.mipLevels == 1 && dest->host.arraySize == 1 &&
         dest->host.format == surf->host.format && surf->redirectPassFrame == s.guest_frames &&
         surf->redirectPasses >= 1 && surf->redirectPasses <= GuestSurface::kRedirectPasses &&
-        MirrorAtScale(*dest, surf->scale) &&
+        MirrorAtScale(*dest, surf->scaleX, surf->scale) &&
         (dest->host.width > surf->host.width || dest->host.height > surf->host.height)) {
-      const i32 hx = ScalePxBy(vx, surf->scale), hy = ScalePxBy(vy, surf->scale);
+      const i32 hx = ScalePxBy(vx, surf->scaleX), hy = ScalePxBy(vy, surf->scale);
       if (hx >= 0 && hy >= 0 && hx + surf->host.width <= dest->host.width &&
           hy + surf->host.height <= dest->host.height) {
         GuestSurface::RedirectPrediction &p = surf->redirectPredictions[surf->redirectPasses - 1];

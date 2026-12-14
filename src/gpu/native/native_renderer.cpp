@@ -156,6 +156,7 @@ void ApplyLiveEotTargetsAndTuning(bool mark_dirty) {
   static double last_scale = -1.0;
   static int32_t last_msaa = -1;
   static int32_t last_aniso = -1;
+  static std::string last_aspect_mode;
 
   const double scale = wos::Video().render_scale.Get();
   if (scale <= 0.01) {
@@ -172,15 +173,20 @@ void ApplyLiveEotTargetsAndTuning(bool mark_dirty) {
 
   const int32_t aniso = std::clamp(wos::Video().anisotropy.Get(), 0, 16);
   rex::cvar::SetFlagByName("wos_anisotropy", std::to_string(aniso));
-  rex::cvar::SetFlagByName("eot_host_aa", wos::Video().host_aa.Get());
+  const std::string aa_mode = wos::Video().host_aa.Get();
+  rex::cvar::SetFlagByName("eot_host_aa", aa_mode == "taa" ? "fxaa" : aa_mode);
 
+  const std::string cur_aspect = wos::Video().aspect_mode.Get();
+  const bool aspect_changed =
+      !last_aspect_mode.empty() && ((cur_aspect == "16:9") != (last_aspect_mode == "16:9"));
   if (mark_dirty && (std::abs(scale - last_scale) > 0.005 || clean_msaa != last_msaa ||
-                     aniso != last_aniso)) {
+                     aniso != last_aniso || aspect_changed)) {
     eot::gpu::state().live_targets_dirty.store(true, std::memory_order_release);
   }
   last_scale = scale;
   last_msaa = clean_msaa;
   last_aniso = aniso;
+  last_aspect_mode = cur_aspect;
 }
 
 void SyncInitialEotSettings(rex::ui::WindowSize win_size) {
@@ -190,6 +196,7 @@ void SyncInitialEotSettings(rex::ui::WindowSize win_size) {
                                  ? static_cast<float>(win_size.width_px) /
                                        static_cast<float>(win_size.height_px)
                                  : (16.0f / 9.0f);
+  eot::gpu::SetTargetPanelAspect(panel_aspect);
   if (aspect == "16:9") {
     rex::cvar::SetFlagByName("eot_aspect_ratio", "16:9");
     eot::gpu::SetConfiguredAspectRatio(16.0f / 9.0f, false);
@@ -318,9 +325,12 @@ void SyncSettings() {
   ApplyLiveEotTargetsAndTuning(true);
 }
 
-void SyncAspect(float present_aspect, bool stretch) noexcept {
+void SyncAspect(float present_aspect, bool stretch, float panel_aspect) noexcept {
   if (!Enabled()) {
     return;
+  }
+  if (panel_aspect > 0.5f) {
+    eot::gpu::SetTargetPanelAspect(panel_aspect);
   }
   eot::gpu::SetConfiguredAspectRatio(present_aspect, stretch);
 }
@@ -360,7 +370,7 @@ extern "C" const char* prospero_state_root() {
 extern "C" int wos_debug_null_slots() { return 0; }
 extern "C" int wos_debug_cube_lod_bias() { return 0; }
 extern "C" bool wos_cube_tail_clamp() { return false; }
-extern "C" bool wos_facade_reflections() { return true; }
+extern "C" bool wos_facade_reflections() { return false; }
 extern "C" bool wos_diag_extra() { return false; }
 extern "C" int wos_facade_max_distance() { return 0; }
 extern "C" int wos_facade_occlusion() { return 0; }

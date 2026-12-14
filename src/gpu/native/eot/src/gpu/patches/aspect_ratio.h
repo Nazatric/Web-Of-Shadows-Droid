@@ -18,9 +18,24 @@ inline std::atomic<bool>& StretchModeStorage() {
   return value;
 }
 
+inline std::atomic<float>& PanelAspectStorage() {
+  static std::atomic<float> value{16.0f / 9.0f};
+  return value;
+}
+
 inline void SetConfiguredAspectRatio(float aspect, bool stretch) {
   AspectRatioStorage().store(aspect, std::memory_order_relaxed);
   StretchModeStorage().store(stretch, std::memory_order_relaxed);
+}
+
+inline void SetTargetPanelAspect(float panel_aspect) {
+  if (panel_aspect > 0.5f && panel_aspect < 4.5f) {
+    PanelAspectStorage().store(panel_aspect, std::memory_order_relaxed);
+  }
+}
+
+inline float TargetPanelAspect() {
+  return PanelAspectStorage().load(std::memory_order_relaxed);
 }
 
 inline float ConfiguredAspectRatio() {

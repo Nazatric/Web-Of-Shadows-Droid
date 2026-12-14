@@ -101,6 +101,37 @@ float4 CatmullRomUpsample(Texture2D<float4> tex, SamplerState linear_sampler, fl
     return acc / weight;
 }
 
+float FxaaLuma(float3 rgb)
+{
+    return dot(rgb, float3(0.299, 0.587, 0.114));
+}
+
+float3 ApplyBlitColorAdjust(float3 rgb)
+{
+    rgb *= g_PushConstants.Param0;
+    if (g_PushConstants.ColorAdjust.w > 0.0)
+    {
+        float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
+        rgb = lerp(float3(luma, luma, luma), rgb, g_PushConstants.ColorAdjust.z);
+        rgb = (rgb - 0.5) * g_PushConstants.ColorAdjust.y + 0.5 + g_PushConstants.ColorAdjust.x;
+        rgb = pow(saturate(rgb), 1.0 / g_PushConstants.ColorAdjust.w);
+    }
+    if (g_PushConstants.Param1 > 1.5)
+    {
+        Texture2D<float4> lut = g_Texture2DDescriptorHeap[g_PushConstants.ResourceDescriptorIndex2];
+        float3 u = saturate(rgb) * (1023.0 / 1024.0) + (0.5 / 1024.0);
+        rgb = float3(lut.SampleLevel(g_SamplerDescriptorHeap[0], float2(u.r, 0.5), 0).r,
+                     lut.SampleLevel(g_SamplerDescriptorHeap[0], float2(u.g, 0.5), 0).g,
+                     lut.SampleLevel(g_SamplerDescriptorHeap[0], float2(u.b, 0.5), 0).b);
+    }
+    return rgb;
+}
+
+float3 EvalPresentSample(Texture2D<float4> tex, float2 uv)
+{
+    return ApplyBlitColorAdjust(tex.SampleLevel(g_SamplerDescriptorHeap[0u], uv, 0).rgb);
+}
+
 float4 main(in float4 position : SV_Position, in float2 texCoord : TEXCOORD) : SV_Target
 {
     Texture2D<float4> tex = g_Texture2DDescriptorHeap[g_PushConstants.ResourceDescriptorIndex];
@@ -134,21 +165,35 @@ float4 main(in float4 position : SV_Position, in float2 texCoord : TEXCOORD) : S
         s = float4(SelectChannel(src, p & 7u), SelectChannel(src, (p >> 3) & 7u),
                    SelectChannel(src, (p >> 6) & 7u), SelectChannel(src, (p >> 9) & 7u));
     }
-    float3 rgb = s.rgb * g_PushConstants.Param0;
-    if (g_PushConstants.ColorAdjust.w > 0.0)
+    float3 rgb = ApplyBlitColorAdjust(s.rgb);
+    if (g_PushConstants.Extra.w > 0.5 && g_PushConstants.Param1 > 0.5)
     {
-        float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
-        rgb = lerp(float3(luma, luma, luma), rgb, g_PushConstants.ColorAdjust.z);
-        rgb = (rgb - 0.5) * g_PushConstants.ColorAdjust.y + 0.5 + g_PushConstants.ColorAdjust.x;
-        rgb = pow(saturate(rgb), 1.0 / g_PushConstants.ColorAdjust.w);
-    }
-    if (g_PushConstants.Param1 > 1.5)
-    {
-        Texture2D<float4> lut = g_Texture2DDescriptorHeap[g_PushConstants.ResourceDescriptorIndex2];
-        float3 u = saturate(rgb) * (1023.0 / 1024.0) + (0.5 / 1024.0);
-        rgb = float3(lut.SampleLevel(g_SamplerDescriptorHeap[0], float2(u.r, 0.5), 0).r,
-                     lut.SampleLevel(g_SamplerDescriptorHeap[0], float2(u.g, 0.5), 0).g,
-                     lut.SampleLevel(g_SamplerDescriptorHeap[0], float2(u.b, 0.5), 0).b);
+        float2 rcp = 1.0 / float2(max(w, 1u), max(h, 1u));
+        float lumaM  = FxaaLuma(rgb);
+        float lumaNW = FxaaLuma(EvalPresentSample(tex, uv + float2(-0.5, -0.5) * rcp));
+        float lumaNE = FxaaLuma(EvalPresentSample(tex, uv + float2( 0.5, -0.5) * rcp));
+        float lumaSW = FxaaLuma(EvalPresentSample(tex, uv + float2(-0.5,  0.5) * rcp));
+        float lumaSE = FxaaLuma(EvalPresentSample(tex, uv + float2( 0.5,  0.5) * rcp));
+        float lumaMin = min(lumaM, min(min(lumaNW, lumaNE), min(lumaSW, lumaSE)));
+        float lumaMax = max(lumaM, max(max(lumaNW, lumaNE), max(lumaSW, lumaSE)));
+        float lumaRange = lumaMax - lumaMin;
+        if (lumaRange >= max(0.05, lumaMax * 0.125))
+        {
+            float2 dir;
+            dir.x = -((lumaNW + lumaNE) - (lumaSW + lumaSE));
+            dir.y =  ((lumaNW + lumaSW) - (lumaNE + lumaSE));
+            float dirReduce = max((lumaNW + lumaNE + lumaSW + lumaSE) * (0.25 * 0.125), 1.0 / 128.0);
+            float rcpDirMin = 1.0 / (min(abs(dir.x), abs(dir.y)) + dirReduce);
+            dir = clamp(dir * rcpDirMin, float2(-4.0, -4.0), float2(4.0, 4.0)) * rcp;
+            float3 rgbA = 0.5 * (
+                EvalPresentSample(tex, uv + dir * (1.0 / 3.0 - 0.5)) +
+                EvalPresentSample(tex, uv + dir * (2.0 / 3.0 - 0.5)));
+            float3 rgbB = rgbA * 0.5 + 0.25 * (
+                EvalPresentSample(tex, uv + dir * -0.5) +
+                EvalPresentSample(tex, uv + dir *  0.5));
+            float lumaB = FxaaLuma(rgbB);
+            rgb = (lumaB < lumaMin || lumaB > lumaMax) ? rgbA : rgbB;
+        }
     }
     float a = g_PushConstants.Param1 > 0.5 ? 1.0 : s.a;
     // WoS port: Extra.z = a resolve out of a 7e3 (2_10_10_10_FLOAT) render target. The

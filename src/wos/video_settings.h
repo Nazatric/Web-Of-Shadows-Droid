@@ -40,8 +40,8 @@ class VideoSettings final : public rex::SettingOwner {
               "Anisotropic filtering override for Native Vulkan (0=auto, 1=off, 2..16)",
               rex::Range(0, 16));
   REX_SETTING(std::string, host_aa, "off",
-              "Post-process anti-aliasing for Native Vulkan: off or taa",
-              rex::Allowed("off", "taa"));
+              "Post-process anti-aliasing for Native Vulkan: off or fxaa",
+              rex::Allowed("off", "fxaa", "taa"));
   REX_SETTING(std::string, renderer,
 #if defined(__ANDROID__)
               "native_vulkan",
@@ -49,7 +49,7 @@ class VideoSettings final : public rex::SettingOwner {
               "xenos_fallback",
 #endif
               "Graphics backend: native_vulkan (Plume native D3D hooks) or xenos_fallback",
-              rex::Allowed("native_vulkan", "xenos_fallback"));
+              rex::Allowed("native_vulkan", "xenos_fallback"), rex::kRequiresRestart);
 };
 
 VideoSettings& Video();

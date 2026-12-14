@@ -1371,8 +1371,9 @@ u32 PrepareTextureForSampling(VideoState &s, GuestTexture &t, u32 swizzle) {
 }
 
 bool EnsureResolveMirror(VideoState &s, GuestTexture &t, bool depth_source, float scale,
-                         plume::RenderFormat depth_format) {
-  const float k = scale > 0.0f ? scale : RenderScaleFactor();
+                         plume::RenderFormat depth_format, float scale_x) {
+  const float ky = scale > 0.0f ? scale : RenderScaleFactor();
+  const float kx = scale_x > 0.0f ? scale_x : (scale > 0.0f ? scale : RenderScaleFactorX());
   const auto info_it = infos().find(t.va);
   if (info_it == infos().end())
     return false;
@@ -1396,9 +1397,9 @@ bool EnsureResolveMirror(VideoState &s, GuestTexture &t, bool depth_source, floa
                                          : ResolveDestinationFormat(t.format, depth_source);
     if (want == plume::RenderFormat::UNKNOWN)
       return false;
-    const u32 want_w = ScaleDimBy(InfoWidth(info), k), want_h = ScaleDimBy(InfoHeight(info), k);
-    if (k != RenderScaleFactor() && (t.host.width != want_w || t.host.height != want_h))
-      EOT_DEBUG("[textures] {:#x}: resolve mirror at x{:.2f}: {}x{}", t.va, k, want_w, want_h);
+    const u32 want_w = ScaleDimBy(InfoWidth(info), kx), want_h = ScaleDimBy(InfoHeight(info), ky);
+    if (ky != RenderScaleFactor() && (t.host.width != want_w || t.host.height != want_h))
+      EOT_DEBUG("[textures] {:#x}: resolve mirror at x{:.2f}/{:.2f}: {}x{}", t.va, kx, ky, want_w, want_h);
     if (!t.host.texture || t.host.format != want || t.host.width != want_w ||
         t.host.height != want_h) {
       EOT_DEBUG("[textures] {:#x}: switching mirror to resolve format {} {}x{} (was {} {}x{})",
