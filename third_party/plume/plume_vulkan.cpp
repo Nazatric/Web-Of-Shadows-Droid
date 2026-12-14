@@ -151,6 +151,8 @@ namespace plume {
             return VK_FORMAT_R8G8B8A8_UNORM;
         case RenderFormat::R8G8B8A8_UNORM:
             return VK_FORMAT_R8G8B8A8_UNORM;
+        case RenderFormat::R8G8B8A8_UNORM_SRGB:
+            return VK_FORMAT_R8G8B8A8_SRGB;
         case RenderFormat::R8G8B8A8_UINT:
             return VK_FORMAT_R8G8B8A8_UINT;
         case RenderFormat::R8G8B8A8_SNORM:
@@ -272,8 +274,9 @@ namespace plume {
         case VK_FORMAT_R16G16B16A16_SFLOAT:
             return RenderFormat::R16G16B16A16_FLOAT;
         case VK_FORMAT_R8G8B8A8_UNORM:
-        case VK_FORMAT_R8G8B8A8_SRGB:
             return RenderFormat::R8G8B8A8_UNORM;
+        case VK_FORMAT_R8G8B8A8_SRGB:
+            return RenderFormat::R8G8B8A8_UNORM_SRGB;
         case VK_FORMAT_B8G8R8A8_UNORM:
         case VK_FORMAT_B8G8R8A8_SRGB:
             return RenderFormat::B8G8R8A8_UNORM;
@@ -1567,7 +1570,7 @@ namespace plume {
 
         VkPipelineRasterizationStateCreateInfo rasterization = {};
         rasterization.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
-        rasterization.depthClampEnable = !desc.depthClipEnabled;
+        rasterization.depthClampEnable = (!desc.depthClipEnabled && device->depthClampSupported);
         rasterization.rasterizerDiscardEnable = VK_FALSE;
         rasterization.polygonMode = toVk(desc.fillMode);
         rasterization.lineWidth = 1.0f;
@@ -2965,7 +2968,7 @@ namespace plume {
 
         VkCommandPoolCreateInfo poolInfo = {};
         poolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
-        poolInfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        poolInfo.flags = 0;
         poolInfo.queueFamilyIndex = queue->device->queueFamilyIndices[toFamilyIndex(queue->type)];
 
         VkResult res = vkCreateCommandPool(queue->device->vk, &poolInfo, nullptr, &commandPool);
@@ -2998,7 +3001,9 @@ namespace plume {
     }
 
     void VulkanCommandList::begin() {
-        vkResetCommandBuffer(vk, 0);
+        vkResetCommandPool(queue->device->vk, commandPool, 0);
+        hasCachedViewport = false;
+        hasCachedScissor = false;
 
         VkCommandBufferBeginInfo beginInfo = {};
         beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
@@ -3265,40 +3270,85 @@ namespace plume {
 
     void VulkanCommandList::setViewports(const RenderViewport *viewports, uint32_t count) {
         if (count > 1) {
+            hasCachedViewport = false;
             thread_local std::vector<VkViewport> viewportVector;
             viewportVector.clear();
 
             for (uint32_t i = 0; i < count; i++) {
-                viewportVector.emplace_back(VkViewport{ viewports[i].x, viewports[i].y, viewports[i].width, viewports[i].height, viewports[i].minDepth, viewports[i].maxDepth });
+                float w = std::isfinite(viewports[i].width) ? std::max(1.0f, viewports[i].width) : 1.0f;
+                float h = std::isfinite(viewports[i].height) ? std::max(1.0f, viewports[i].height) : 1.0f;
+                float x = std::isfinite(viewports[i].x) ? viewports[i].x : 0.0f;
+                float y = std::isfinite(viewports[i].y) ? viewports[i].y : 0.0f;
+                float minD = std::isfinite(viewports[i].minDepth) ? viewports[i].minDepth : 0.0f;
+                float maxD = std::isfinite(viewports[i].maxDepth) ? viewports[i].maxDepth : 1.0f;
+                viewportVector.emplace_back(VkViewport{ x, y, w, h, minD, maxD });
             }
 
             if (!viewportVector.empty()) {
                 vkCmdSetViewport(vk, 0, uint32_t(viewportVector.size()), viewportVector.data());
             }
         }
-        else {
-            // Single element fast path.
-            VkViewport viewport = VkViewport{ viewports[0].x, viewports[0].y, viewports[0].width, viewports[0].height, viewports[0].minDepth, viewports[0].maxDepth };
+        else if (count == 1 && viewports != nullptr) {
+            RenderViewport sanitized = viewports[0];
+            if (!std::isfinite(sanitized.x)) sanitized.x = 0.0f;
+            if (!std::isfinite(sanitized.y)) sanitized.y = 0.0f;
+            sanitized.width = std::isfinite(sanitized.width) ? std::max(1.0f, sanitized.width) : 1.0f;
+            sanitized.height = std::isfinite(sanitized.height) ? std::max(1.0f, sanitized.height) : 1.0f;
+            if (!std::isfinite(sanitized.minDepth)) sanitized.minDepth = 0.0f;
+            if (!std::isfinite(sanitized.maxDepth)) sanitized.maxDepth = 1.0f;
+
+            if (hasCachedViewport &&
+                cachedViewport.x == sanitized.x &&
+                cachedViewport.y == sanitized.y &&
+                cachedViewport.width == sanitized.width &&
+                cachedViewport.height == sanitized.height &&
+                cachedViewport.minDepth == sanitized.minDepth &&
+                cachedViewport.maxDepth == sanitized.maxDepth) {
+                return;
+            }
+            cachedViewport = sanitized;
+            hasCachedViewport = true;
+
+            VkViewport viewport = VkViewport{ sanitized.x, sanitized.y, sanitized.width, sanitized.height, sanitized.minDepth, sanitized.maxDepth };
             vkCmdSetViewport(vk, 0, 1, &viewport);
         }
     }
 
     void VulkanCommandList::setScissors(const RenderRect *scissorRects, uint32_t count) {
         if (count > 1) {
+            hasCachedScissor = false;
             thread_local std::vector<VkRect2D> scissorVector;
             scissorVector.clear();
 
             for (uint32_t i = 0; i < count; i++) {
-                scissorVector.emplace_back(VkRect2D{ VkOffset2D{ scissorRects[i].left, scissorRects[i].top }, VkExtent2D{ uint32_t(scissorRects[i].right - scissorRects[i].left), uint32_t(scissorRects[i].bottom - scissorRects[i].top) } });
+                const int32_t left = std::max(0, scissorRects[i].left);
+                const int32_t top = std::max(0, scissorRects[i].top);
+                const uint32_t w = scissorRects[i].right > left ? uint32_t(scissorRects[i].right - left) : 0u;
+                const uint32_t h = scissorRects[i].bottom > top ? uint32_t(scissorRects[i].bottom - top) : 0u;
+                scissorVector.emplace_back(VkRect2D{ VkOffset2D{ left, top }, VkExtent2D{ w, h } });
             }
 
             if (!scissorVector.empty()) {
                 vkCmdSetScissor(vk, 0, uint32_t(scissorVector.size()), scissorVector.data());
             }
         }
-        else {
-            // Single element fast path.
-            VkRect2D scissor = VkRect2D{ VkOffset2D{ scissorRects[0].left, scissorRects[0].top }, VkExtent2D{ uint32_t(scissorRects[0].right - scissorRects[0].left), uint32_t(scissorRects[0].bottom - scissorRects[0].top) } };
+        else if (count == 1 && scissorRects != nullptr) {
+            RenderRect sanitized;
+            sanitized.left = std::max(0, scissorRects[0].left);
+            sanitized.top = std::max(0, scissorRects[0].top);
+            sanitized.right = std::max(sanitized.left, scissorRects[0].right);
+            sanitized.bottom = std::max(sanitized.top, scissorRects[0].bottom);
+            if (hasCachedScissor &&
+                cachedScissor.left == sanitized.left &&
+                cachedScissor.top == sanitized.top &&
+                cachedScissor.right == sanitized.right &&
+                cachedScissor.bottom == sanitized.bottom) {
+                return;
+            }
+            cachedScissor = sanitized;
+            hasCachedScissor = true;
+
+            VkRect2D scissor = VkRect2D{ VkOffset2D{ sanitized.left, sanitized.top }, VkExtent2D{ uint32_t(sanitized.right - sanitized.left), uint32_t(sanitized.bottom - sanitized.top) } };
             vkCmdSetScissor(vk, 0, 1, &scissor);
         }
     }
@@ -4249,6 +4299,7 @@ namespace plume {
 
         // Fill capabilities.
         capabilities.bcCompression = (deviceFeatures.features.textureCompressionBC != VK_FALSE);
+        depthClampSupported = (deviceFeatures.features.depthClamp != VK_FALSE);
 #if defined(__ANDROID__)
         // Disable robustBufferAccess on mobile tilers (Mali/Adreno) to eliminate per-fetch bounds checks.
         deviceFeatures.features.robustBufferAccess = VK_FALSE;

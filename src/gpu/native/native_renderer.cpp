@@ -18,6 +18,7 @@
 #include "gpu/device.h"
 #include "gpu/imgui_overlay.h"
 #include "gpu/native/native_overlay_renderer.h"
+#include "gpu/patches/aspect_ratio.h"
 #include "gpu/pipeline/pso_precache.h"
 #include "gpu/shaders/guest_shaders.h"
 #include "wos/boot_clock.h"
@@ -88,6 +89,27 @@ class SurfaceLifecycleListener final : public rex::ui::IUIEventListener {
 };
 
 std::unique_ptr<SurfaceLifecycleListener> g_surface_listener;
+rex::ui::IUISystem* g_registered_ui = nullptr;
+
+void SuspendNativeSurface() {
+  g_surface_suspended.store(true, std::memory_order_release);
+  if (g_overlay_renderer) {
+    g_overlay_renderer->ReleaseTextures();
+  }
+  eot::gpu::Video::SuspendSurface();
+}
+
+void ResumeNativeSurface(rex::ui::IUISystem& ui, uint32_t width_px, uint32_t height_px) {
+  auto win = ui.GetNativeWindow();
+  const rex::ui::WindowSize sz = ui.GetWindowSize();
+  const uint32_t w = width_px ? width_px : sz.width_px;
+  const uint32_t h = height_px ? height_px : sz.height_px;
+  if (win && win->window && g_compat_window) {
+    g_compat_window->Update(win->window, w, h);
+    eot::gpu::Video::ResumeSurface(g_compat_window.get());
+    g_surface_suspended.store(false, std::memory_order_release);
+  }
+}
 
 void PushSettingToEot(std::string_view sdk_key, std::string_view cvar_name) {
   if (auto found = REX_SETTINGS().Find(sdk_key); found && *found) {
@@ -95,43 +117,55 @@ void PushSettingToEot(std::string_view sdk_key, std::string_view cvar_name) {
   }
 }
 
+void ApplyLiveEotTargetsAndTuning(bool mark_dirty) {
+  static double last_scale = -1.0;
+  static int32_t last_msaa = -1;
+  static int32_t last_aniso = -1;
+
+  const double scale = wos::Video().render_scale.Get();
+  if (scale <= 0.01) {
+    rex::cvar::SetFlagByName("eot_resolution", "display");
+    rex::cvar::SetFlagByName("eot_render_scale", "1.0");
+  } else {
+    rex::cvar::SetFlagByName("eot_resolution", "native");
+    rex::cvar::SetFlagByName("eot_render_scale", std::to_string(std::clamp(scale, 0.5, 2.0)));
+  }
+
+  const int32_t msaa = wos::Video().msaa.Get();
+  const int32_t clean_msaa = (msaa == 2 || msaa == 4 || msaa == 8) ? msaa : 0;
+  rex::cvar::SetFlagByName("wos_msaa", std::to_string(clean_msaa));
+
+  const int32_t aniso = std::clamp(wos::Video().anisotropy.Get(), 0, 16);
+  rex::cvar::SetFlagByName("wos_anisotropy", std::to_string(aniso));
+  rex::cvar::SetFlagByName("eot_host_aa", wos::Video().host_aa.Get());
+
+  if (mark_dirty && (std::abs(scale - last_scale) > 0.005 || clean_msaa != last_msaa ||
+                     aniso != last_aniso)) {
+    eot::gpu::state().live_targets_dirty.store(true, std::memory_order_release);
+  }
+  last_scale = scale;
+  last_msaa = clean_msaa;
+  last_aniso = aniso;
+}
+
 void SyncInitialEotSettings(rex::ui::WindowSize win_size) {
   const std::string aspect = wos::Video().aspect_mode.Get();
+  const bool stretch = (aspect == "stretch");
+  const float panel_aspect = (win_size.width_px > 0 && win_size.height_px > 0)
+                                 ? static_cast<float>(win_size.width_px) /
+                                       static_cast<float>(win_size.height_px)
+                                 : (16.0f / 9.0f);
   if (aspect == "16:9") {
     rex::cvar::SetFlagByName("eot_aspect_ratio", "16:9");
+    eot::gpu::SetConfiguredAspectRatio(16.0f / 9.0f, false);
   } else {
-    // Ultrawide / stretch adapts to panel ratio.
     rex::cvar::SetFlagByName("eot_aspect_ratio", "auto");
+    eot::gpu::SetConfiguredAspectRatio(panel_aspect, stretch);
   }
 
   PushSettingToEot("gpu.vsync", "eot_vsync");
   PushSettingToEot("gpu.frame_limit", "eot_fps_limit");
-
-  // Map perf_preset / internal resolution scale into eot_resolution / eot_render_scale cleanly.
-  const std::string preset = wos::Video().perf_preset.Get();
-  if (preset == "quality" && win_size.height_px >= 720) {
-    rex::cvar::SetFlagByName("eot_resolution", "display");
-    rex::cvar::SetFlagByName("wos_msaa", "0");
-    rex::cvar::SetFlagByName("wos_anisotropy", "8");
-  } else if (preset == "balanced") {
-    rex::cvar::SetFlagByName("eot_resolution", "1080p");
-    rex::cvar::SetFlagByName("wos_msaa", "0");
-    rex::cvar::SetFlagByName("wos_anisotropy", "4");
-  } else {
-    rex::cvar::SetFlagByName("eot_resolution", "native");
-    rex::cvar::SetFlagByName("wos_msaa", "0");
-    rex::cvar::SetFlagByName("wos_anisotropy", "2");
-  }
-
-  if (auto found = REX_SETTINGS().Find("gpu.resolution_scale_y"); found && *found) {
-    const double sy = std::strtod((*found)->GetText().c_str(), nullptr);
-    if (sy >= 0.5 && sy <= 3.0) {
-      rex::cvar::SetFlagByName("eot_render_scale", std::to_string(sy));
-      if (sy > 1.01) {
-        rex::cvar::SetFlagByName("eot_resolution", "native");
-      }
-    }
-  }
+  ApplyLiveEotTargetsAndTuning(false);
 }
 
 }  // namespace
@@ -195,6 +229,18 @@ bool Start(rex::ui::IUISystem& ui) {
         ui.DrawOverlays(*g_overlay_renderer);
       });
 
+  g_registered_ui = &ui;
+  ui.SetSuspendHandler([]() { SuspendNativeSurface(); });
+  ui.SetRestoreHandler([&ui](u32 width_px, u32 height_px) {
+    if (eot::gpu::Video::OutputWidth() == 0 || g_surface_suspended.load(std::memory_order_acquire)) {
+      ResumeNativeSurface(ui, width_px, height_px);
+    } else {
+      if (g_compat_window) {
+        g_compat_window->Update(g_compat_window->GetNativeWindowHandle(), width_px, height_px);
+      }
+      eot::gpu::Video::RequestResize();
+    }
+  });
   g_surface_listener = std::make_unique<SurfaceLifecycleListener>(ui);
   g_event_guard = std::make_unique<rex::ScopeGuard>(ui.AddEventListener(*g_surface_listener));
   g_enabled.store(true, std::memory_order_release);
@@ -206,6 +252,11 @@ bool Start(rex::ui::IUISystem& ui) {
 void Shutdown() {
   const bool was_enabled = g_enabled.exchange(false, std::memory_order_acq_rel);
   eot::gpu::SetOverlayDrawHook({});
+  if (g_registered_ui) {
+    g_registered_ui->SetSuspendHandler({});
+    g_registered_ui->SetRestoreHandler({});
+    g_registered_ui = nullptr;
+  }
   g_event_guard.reset();
   g_surface_listener.reset();
   if (was_enabled) {
@@ -227,6 +278,14 @@ void SyncSettings() {
   rex::cvar::SetFlagByName("eot_aspect_ratio", aspect == "16:9" ? "16:9" : "auto");
   PushSettingToEot("gpu.vsync", "eot_vsync");
   PushSettingToEot("gpu.frame_limit", "eot_fps_limit");
+  ApplyLiveEotTargetsAndTuning(true);
+}
+
+void SyncAspect(float present_aspect, bool stretch) noexcept {
+  if (!Enabled()) {
+    return;
+  }
+  eot::gpu::SetConfiguredAspectRatio(present_aspect, stretch);
 }
 
 void RecordSwapTiming() noexcept {

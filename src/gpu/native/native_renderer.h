@@ -24,6 +24,9 @@ void Shutdown();
 /** Pushes live video/graphics settings from REX_SETTINGS() into eot cvars. */
 void SyncSettings();
 
+/** Updates the active presenter aspect ratio and stretch flag for Native Vulkan. */
+void SyncAspect(float present_aspect, bool stretch) noexcept;
+
 /** Records a Swap interval for FPS / frame-time telemetry on the native renderer path. */
 void RecordSwapTiming() noexcept;
 

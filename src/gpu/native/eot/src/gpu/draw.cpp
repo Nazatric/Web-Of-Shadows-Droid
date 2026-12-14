@@ -2257,7 +2257,8 @@ void BindTexturesAndSamplers(VideoState &s, DeviceView dev, u32 texture_mask,
     // another format overwrote is sampled as opaque white (full sky) instead.
     if (gt->resolveOwned && s.white_texture_index != kInvalidDescriptorIndex &&
         dimension != static_cast<u8>(xe::DataDimension::k3D) &&
-        dimension != static_cast<u8>(xe::DataDimension::kCube)) {
+        dimension != static_cast<u8>(xe::DataDimension::kCube) &&
+        gt->width <= 512 && gt->height <= 512) {
       static const bool white_stale = wos_stale_alias_white();
       if (white_stale) {
         auto it = s.resolve_writes.find(gt->baseAddress);

@@ -365,6 +365,8 @@ struct VideoState {
   u32 last_front_buffer_va = 0;
 
   std::atomic<bool> pending_up_armed{false};
+  std::atomic<bool> surface_suspended{false};
+  std::atomic<bool> live_targets_dirty{false};
   std::mutex guest_mutex;
   u32 current_vs_va = 0, current_ps_va = 0;
   const char *current_origin = "";

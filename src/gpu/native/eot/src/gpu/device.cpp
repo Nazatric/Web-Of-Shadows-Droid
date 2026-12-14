@@ -1596,6 +1596,7 @@ void Video::RequestResize() {
 
 void Video::SuspendSurface() {
   auto &s = state();
+  s.surface_suspended.store(true, std::memory_order_release);
   std::lock_guard lock(s.mutex);
   if (!s.ready || !s.device)
     return;
@@ -1643,6 +1644,7 @@ void Video::ResumeSurface(rex::ui::Window *window) {
     return;
   }
   GetBlitPipeline(s, s.swap_chain->getFormat());
+  s.surface_suspended.store(false, std::memory_order_release);
   EOT_INFO("[gpu] surface resumed ({}x{})", s.swap_chain->getWidth(), s.swap_chain->getHeight());
 }
 

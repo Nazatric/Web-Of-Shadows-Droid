@@ -474,15 +474,22 @@ GuestSurface *GetGuestSurfaceWords(VideoState &s, u32 surface_va, const u32 word
     return surf;
   };
   if (slot && SurfaceHasImage(*slot)) {
-    slot->va = surface_va;
-    slot->surfaceInfo = decoded.surfaceInfo;
-    slot->info = decoded.info;
-    slot->hiControl = decoded.hiControl;
-    slot->sizeBits = decoded.sizeBits;
-    slot->width = decoded.width;
-    slot->height = decoded.height;
-    slot->colorExpBias = decoded.colorExpBias;
-    return remember(slot.get());
+    const float want_scale = SurfaceRenderScale(*slot);
+    const u32 want_samples = HostSampleCountFor(s, *slot);
+    if (std::fabs(slot->scale - want_scale) > 0.01f || slot->host.sampleCount != want_samples) {
+      DestroySurfaceImages(s, *slot);
+      s.surface_generation++;
+    } else {
+      slot->va = surface_va;
+      slot->surfaceInfo = decoded.surfaceInfo;
+      slot->info = decoded.info;
+      slot->hiControl = decoded.hiControl;
+      slot->sizeBits = decoded.sizeBits;
+      slot->width = decoded.width;
+      slot->height = decoded.height;
+      slot->colorExpBias = decoded.colorExpBias;
+      return remember(slot.get());
+    }
   }
   if (slot) {
     DestroySurfaceImages(s, *slot);

@@ -30,6 +30,18 @@ class VideoSettings final : public rex::SettingOwner {
 #endif
               "Graphics performance preset: performance, balanced, or quality",
               rex::Allowed("performance", "balanced", "quality"));
+  REX_SETTING(double, render_scale, 1.0,
+              "Internal render scale multiplier (0.5..2.0, or 0.0 for panel native)",
+              rex::Range(0.0, 2.0));
+  REX_SETTING(int32_t, msaa, 0,
+              "Multisample anti-aliasing sample count for Native Vulkan (0, 2, 4)",
+              rex::Range(0, 8));
+  REX_SETTING(int32_t, anisotropy, 2,
+              "Anisotropic filtering override for Native Vulkan (0=auto, 1=off, 2..16)",
+              rex::Range(0, 16));
+  REX_SETTING(std::string, host_aa, "off",
+              "Post-process anti-aliasing for Native Vulkan: off or taa",
+              rex::Allowed("off", "taa"));
   REX_SETTING(std::string, renderer,
 #if defined(__ANDROID__)
               "native_vulkan",
@@ -37,7 +49,7 @@ class VideoSettings final : public rex::SettingOwner {
               "xenos_fallback",
 #endif
               "Graphics backend: native_vulkan (Plume native D3D hooks) or xenos_fallback",
-              rex::Allowed("native_vulkan", "xenos_fallback"), rex::kInitOnly);
+              rex::Allowed("native_vulkan", "xenos_fallback"));
 };
 
 VideoSettings& Video();

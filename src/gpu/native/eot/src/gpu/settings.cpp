@@ -38,15 +38,13 @@ REXCVAR_DEFINE_BOOL(eot_vsync, true, "EdgeOfTime/Video", "Sync frames to display
 REXCVAR_DEFINE_BOOL(eot_profiler, false, "EdgeOfTime/Debug", "Start Tracy at boot");
 REXCVAR_DEFINE_INT32(eot_hitch_ms, 40, "EdgeOfTime/Debug", "Log frames slower than this")
     .range(0, 1000);
-REXCVAR_DEFINE_DOUBLE(eot_render_scale, 1.0, "EdgeOfTime/Video", "Internal render scale")
-    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_DOUBLE(eot_render_scale, 1.0, "EdgeOfTime/Video", "Internal render scale");
 #if defined(__ANDROID__)
 REXCVAR_DEFINE_STRING(eot_resolution, "native", "EdgeOfTime/Video", "Internal render resolution")
 #else
 REXCVAR_DEFINE_STRING(eot_resolution, "1080p", "EdgeOfTime/Video", "Internal render resolution")
 #endif
-    .allowed({"native", "720p", "1080p", "1440p", "2160p", "display"})
-    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+    .allowed({"native", "720p", "1080p", "1440p", "2160p", "display"});
 REXCVAR_DEFINE_STRING(eot_fullscreen_mode, "borderless", "EdgeOfTime/Video", "Borderless or exclusive fullscreen")
     .allowed({"borderless", "exclusive"})
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
@@ -104,8 +102,7 @@ REXCVAR_DEFINE_INT32(wos_msaa, 4, "WoS", "Multisample anti-aliasing: 0 (off), 2,
       int n = 0;
       const auto r = std::from_chars(v.data(), v.data() + v.size(), n);
       return r.ec == std::errc() && (n == 0 || n == 2 || n == 4 || n == 8);
-    })
-    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+    });
 REXCVAR_DEFINE_DOUBLE(eot_brightness, 0.0, "EdgeOfTime/Video", "Screen brightness offset");
 REXCVAR_DEFINE_DOUBLE(eot_contrast, 1.0, "EdgeOfTime/Video", "Screen contrast amount");
 REXCVAR_DEFINE_DOUBLE(eot_saturation, 1.0, "EdgeOfTime/Video", "Screen color saturation");
@@ -296,8 +293,7 @@ bool Settings::Fullscreen() {
 std::string Settings::EffectiveAspectRatio() { return Fullscreen() ? AspectRatio() : std::string("auto"); }
 
 f32 RenderScaleFactor() {
-  static const f32 s = ComputeRenderScale();
-  return s;
+  return ComputeRenderScale();
 }
 
 u32 InternalRenderWidth() { return ScaleDim(kGuestRenderWidth); }

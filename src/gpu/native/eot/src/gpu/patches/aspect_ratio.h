@@ -4,9 +4,31 @@
 // keeps the game's 16:9, and no movie needs its resolve skipped.
 #pragma once
 
+#include <atomic>
+
 namespace eot::gpu {
 
-inline float ConfiguredAspectRatio() { return 16.0f / 9.0f; }
+inline std::atomic<float>& AspectRatioStorage() {
+  static std::atomic<float> value{16.0f / 9.0f};
+  return value;
+}
+
+inline std::atomic<bool>& StretchModeStorage() {
+  static std::atomic<bool> value{false};
+  return value;
+}
+
+inline void SetConfiguredAspectRatio(float aspect, bool stretch) {
+  AspectRatioStorage().store(aspect, std::memory_order_relaxed);
+  StretchModeStorage().store(stretch, std::memory_order_relaxed);
+}
+
+inline float ConfiguredAspectRatio() {
+  return AspectRatioStorage().load(std::memory_order_relaxed);
+}
+inline bool ConfiguredStretchMode() {
+  return StretchModeStorage().load(std::memory_order_relaxed);
+}
 inline void ApplyAspectRatio() {}
 inline bool LayoutIsWidescreen() { return true; }
 inline bool MacWide() { return false; }

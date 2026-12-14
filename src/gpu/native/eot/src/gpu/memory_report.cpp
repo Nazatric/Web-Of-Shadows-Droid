@@ -53,6 +53,7 @@ const char *FormatName(plume::RenderFormat format) {
   case plume::RenderFormat::R16G16B16A16_UNORM: return "RGBA16";
   case plume::RenderFormat::R32G32_FLOAT: return "RG32F";
   case plume::RenderFormat::R8G8B8A8_UNORM: return "RGBA8";
+  case plume::RenderFormat::R8G8B8A8_UNORM_SRGB: return "RGBA8_SRGB";
   case plume::RenderFormat::B8G8R8A8_UNORM: return "BGRA8";
   case plume::RenderFormat::R16G16_FLOAT: return "RG16F";
   case plume::RenderFormat::R16G16_UNORM: return "RG16";

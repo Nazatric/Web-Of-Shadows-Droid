@@ -97,8 +97,12 @@ TextureFormatMapping MapTextureFormat(xe::TextureFormat format) {
   case xe::TextureFormat::k_8_8_8_8:
   case xe::TextureFormat::k_8_8_8_8_A:
   case xe::TextureFormat::k_8_8_8_8_AS_16_16_16_16:
-  case xe::TextureFormat::k_8_8_8_8_GAMMA_EDRAM:
     m.format = F::R8G8B8A8_UNORM;
+    m.srgbFormat = F::R8G8B8A8_UNORM_SRGB;
+    break;
+  case xe::TextureFormat::k_8_8_8_8_GAMMA_EDRAM:
+    m.format = F::R8G8B8A8_UNORM_SRGB;
+    m.srgbFormat = F::R8G8B8A8_UNORM_SRGB;
     break;
   case xe::TextureFormat::k_8:
   case xe::TextureFormat::k_8_A:

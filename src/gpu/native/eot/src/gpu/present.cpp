@@ -827,6 +827,22 @@ void PresentLocked(VideoState &s, u32 front_buffer_texture_va) {
       std::chrono::duration<f64>(std::chrono::steady_clock::now().time_since_epoch()).count();
   if (!s.ready || s.shutting_down.load(std::memory_order_acquire))
     return;
+  if (s.live_targets_dirty.exchange(false, std::memory_order_acq_rel)) {
+    const i32 req_msaa = Settings::Msaa();
+    const u32 want_msaa = (req_msaa == 2 || req_msaa == 4 || req_msaa == 8)
+                              ? static_cast<u32>(req_msaa)
+                              : 1u;
+    if (s.host_msaa_samples != want_msaa) {
+      s.host_msaa_samples = want_msaa;
+    }
+    s.surface_generation++;
+    s.texture_generation.fetch_add(1, std::memory_order_relaxed);
+  }
+  if (s.surface_suspended.load(std::memory_order_acquire) || !s.swap_chain) {
+    SubmitOpenListLocked(s);
+    AdvanceAndWaitReused(s);
+    return;
+  }
   DrainShaderGraveyardLocked(s);
   s.last_front_buffer_va = front_buffer_texture_va;
   BeginCommandList(s);
@@ -902,14 +918,16 @@ void PresentLocked(VideoState &s, u32 front_buffer_texture_va) {
     if (TakeMovieDrawnFlag())
       g_movie_presented_ns.store(std::chrono::steady_clock::now().time_since_epoch().count(),
                                  std::memory_order_release);
-    const float aspect = std::clamp(ConfiguredAspectRatio(), 0.5f, 4.5f);
-    fit_h = out_w / aspect;
-    if (fit_h > out_h) {
-      fit_h = out_h;
-      fit_w = out_h * aspect;
+    if (!ConfiguredStretchMode()) {
+      const float aspect = std::clamp(ConfiguredAspectRatio(), 0.5f, 4.5f);
+      fit_h = out_w / aspect;
+      if (fit_h > out_h) {
+        fit_h = out_h;
+        fit_w = out_h * aspect;
+      }
+      fit_x = (out_w - fit_w) * 0.5f;
+      fit_y = (out_h - fit_h) * 0.5f;
     }
-    fit_x = (out_w - fit_w) * 0.5f;
-    fit_y = (out_h - fit_h) * 0.5f;
   }
 
   cmd->setFramebuffer(s.swap_framebuffers[image].get());
