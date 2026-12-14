@@ -92,6 +92,13 @@ struct PerfCounters {
   u32 uploads_preloaded = 0;
   u32 uploads_skipped = 0;
   u32 resolve_copies = 0;
+  // Why a resolve took the copy path instead of the zero-copy hand-off (resolve.cpp).
+  u32 copy_reason_depth = 0;
+  u32 copy_reason_partial = 0;
+  u32 copy_reason_mirror = 0;
+  u32 copy_reason_meta = 0;
+  u32 copy_reason_regret = 0;
+  u32 copy_reason_other = 0;
   u32 draws_skipped = 0;
   u32 surface_transfers = 0;
   u32 resolve_transfers = 0;

@@ -48,3 +48,98 @@
 4. **Raw Unoptimized SPIR-V (`assets/shaders/wos_shader_cache.cpp.gz`):**
    - Inspected all `1,161` shaders (`445` VS, `716` PS, `54 MB` decoded SPIR-V, up to `8,323` instructions/shader).
    - Can apply safe `RelaxedPrecision` / `B10G11R11_UFLOAT` fast-HDR (`k_2_10_10_10_FLOAT` / `FAST (MOBILE)`) and `ResumeSurface` swapchain cleanup (`device.cpp:1712-1715`) to eliminate redundant `resize()`.
+
+---
+
+## Part 3: 2026-12-15 Round — Shader Cache Repack, Resolve Allocation, Copy Telemetry
+
+### 3.1 Shader cache: 191 orphaned modules found and dropped (`[OBSERVED]`)
+
+`assets/shaders/wos_shader_cache.cpp.gz` was unpacked and its 1,161-entry table audited against
+the ZSTD blob:
+
+- `67,603,346` bytes decompressed, but only `50,947,973` bytes are pointed at by an entry
+  (`spirvOffset/Size`, `full*`, `pos*`, `vel*`).
+- The remaining `16,655,373` bytes are `191` complete SMOL-V modules (`0x534D4F4C` magic) that no
+  entry references — leftovers of an older pack. They cost 25% of the blob for nothing: ZSTD
+  decompression, RAM, APK size.
+- Span geometry: 3,202 referenced modules, zero overlaps, every span starts with SMOL magic.
+
+`scripts/shaders/optimize_shader_cache.py` + `tools/smolv_codec.cpp` now do this offline:
+
+1. decode every referenced module with the runtime's own `third_party/smolv/smolv.cpp`;
+2. `spirv-opt -O --target-env=vulkan1.1`, then `spirv-val` — a module that fails either step
+   keeps its original bytes (338 modules had no size win and were kept verbatim);
+3. re-encode to SMOL-V, drop the orphans, repack the blob contiguously, rewrite offsets/sizes and
+   the `g_spirvCache*` constants;
+4. decode and `spirv-val` the **repacked** blob before writing anything.
+
+Measured on this host (release in `[VERIFIED IN CODE]`, device pending):
+
+| | Before | After | Change |
+|---|---:|---:|---:|
+| Decompressed blob | 67,603,346 B | 50,658,512 B | **−25.1%** |
+| ZSTD blob | 11,737,561 B | 8,390,807 B | **−28.5%** |
+| `wos_shader_cache.cpp.gz` | 15,111,229 B | 10,824,992 B | **−28.4%** |
+| Modules referenced | 3,202 | 3,202 | 0 |
+| `spirv-val` pass | 3,202/3,202 | 3,202/3,202 | 100% |
+
+Of the 25.1% blob reduction, **24.6 points are the orphan drop** and only **0.57 points** are
+`spirv-opt -O` (50,947,973 → 50,658,512 bytes). The optimiser is still run and validated, but the
+honest claim is the repack; do not attribute FPS to it. What it does buy is ~17 MB less
+decompressed cache (`[shaders] cache ready: 1161 shaders, 64 MB decompressed` in
+`LOGS/Spiderman Web Of Shadows_010.log`) and less ZSTD work at boot.
+
+The new CI job **Shader cache (SPIR-V validation)** builds the codec and runs
+`--verify` on every push, so a bad entry table/offset/module fails CI instead of booting to a
+driver error.
+
+`RelaxedPrecision`/FP16 was evaluated and **not** applied: `-O` never introduces FP16, and
+`--relax-float-ops` decorates every float (positions, UVs, matrices, depth), which is exactly what
+the brief forbids. Selective FP16 needs our own def-use taint pass and a device A/B; neither
+exists yet.
+
+### 3.2 Resolve: why a copy instead of a hand-off (`[OBSERVED]` + `[INFERRED]`)
+
+`resolve.cpp:503-510` is the zero-copy `SurfaceTransferToMirror` gate; it requires the mirror and
+the source image to have **equal** `desc.flags`, `desc.dimension`, `desc.committed` and
+`transientPool`. `resolve.cpp:522-524` is the raw-copy gate that catches everything else.
+
+`EnsureResolveMirror` (`textures.cpp`) allocated every colour mirror over 256 px from
+`s.transient_mirror_pool` and set `committed = frame_shape && w*h >= 256²`, while
+`CreateSurfaceImage` never uses the pool and sets `committed = w*h >= 256²`. So for any
+non-frame-sized colour target (512², 1024×576, …) two of the four comparisons could never match,
+and the resolve took the copy path every frame. `[INFERRED]` — the exact split of the 38 copies
+was not logged on device.
+
+Changes:
+- `textures.cpp` (`fix102`): colour mirrors are allocated exactly like surface images (no
+  transient pool, `committed` by pixel count); the pool stays for depth mirrors, which are never
+  handed off (`!depth_source`).
+- `resolve.cpp`: every raw copy now records why the hand-off gate refused it, and `present.cpp`
+  prints it once per `[perf]` line:
+  `[copies: depth N partial N mirror N meta N regret N other N]`. The next device log will say
+  where the 38 copies actually come from instead of guessing.
+
+### 3.3 B10G11R11 / transient depth (`[NOT APPLIED]`)
+
+`B10G11R11_UFLOAT_PACK32` is not in Plume's `RenderFormat` list, and more importantly every
+16f/2-10-10-10-FLOAT render target currently maps to `R16G16B16A16_FLOAT` in
+`format.cpp:36`. Switching that on wholesale changes alpha from 4 half floats to none and the
+mantissa from 10 bits to 5-6 bits on **every** HDR target (scene, bloom, adaptation). Whether the
+game samples those alphas is unproven, and the port cannot verify banding without a device.
+Per the project gates this stays out until shader evidence shows an alpha-free target and a
+device A/B exists.
+
+The same applies to forcing `VK_ATTACHMENT_STORE_OP_DONT_CARE` on depth: post passes sample the
+depth mirror (soft particles/DOF), so a blanket discard would corrupt them. It needs a per-pass
+"never sampled" proof first.
+
+### 3.4 What is left for 60 FPS (`[OBSERVED]` in `_010.log`)
+
+`38.62 ms/frame` at 600 frames: `full 16f+z@1x 22.30 ms / 1683 draws`, `resolve 7.00 ms`
+(47 resolves: 38 copies, 1 handed, 3 dead), `full 8@1x 2.10 ms / 1 draw`, `small 16f 2.02 ms /
+36 draws`, `resolve-depth 1.78 ms`, `present 1.44 ms`. The scene pass and the resolve copies are
+the two big levers; this round makes the copies observable and removes the mirror-allocation
+mismatch. Cut the 1,683-draw scene pass requires guest-side pass deduplication (RE), not renderer
+tuning.

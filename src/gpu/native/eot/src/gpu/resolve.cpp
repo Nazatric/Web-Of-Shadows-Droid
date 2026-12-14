@@ -543,6 +543,24 @@ void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
             plume::RenderTextureCopyLocation::Subresource(src_host->texture.get(), 0, 0),
             static_cast<u32>(hx0), static_cast<u32>(hy0), 0, whole_host ? nullptr : &box);
         s.perf.resolve_copies++;
+        // Record which hand-off condition kept this resolve on the copy path, so the
+        // per-frame log tells us where the remaining copies come from.
+        if (depth_source) {
+          s.perf.copy_reason_depth++;
+        } else if (&target != dest || !dest_ref || !own_image) {
+          s.perf.copy_reason_mirror++;
+        } else if (level != 0 || !covers_image || !whole_host) {
+          s.perf.copy_reason_partial++;
+        } else if (!(target.host.desc.flags == src_host->desc.flags &&
+                     target.host.desc.dimension == src_host->desc.dimension &&
+                     target.host.desc.committed == src_host->desc.committed &&
+                     target.host.transientPool == src_host->transientPool)) {
+          s.perf.copy_reason_meta++;
+        } else if (regretted) {
+          s.perf.copy_reason_regret++;
+        } else {
+          s.perf.copy_reason_other++;
+        }
         mark(target, level);
         return true;
       }

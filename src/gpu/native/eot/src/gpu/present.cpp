@@ -673,12 +673,21 @@ void LogPerfLocked(VideoState &s) {
   }
 #endif
   // WoS port (fix49): the full breakdown at info level - the console log is what we get
+  const auto copy_reasons = [&p]() {
+    if (!p.resolve_copies)
+      return std::string();
+    std::string s = std::format(" [copies: depth {} partial {} mirror {} meta {} regret {} other {}]",
+                                p.copy_reason_depth / p.frames, p.copy_reason_partial / p.frames,
+                                p.copy_reason_mirror / p.frames, p.copy_reason_meta / p.frames,
+                                p.copy_reason_regret / p.frames, p.copy_reason_other / p.frames);
+    return s;
+  }();
   EOT_INFO("[perf] {} frames, {:.2f} ms/frame wall (p50 {:.2f} p95 {:.2f} p99 {:.2f} max {:.2f}) | cpu ms/frame: capture {:.2f} wait {:.2f} idle {:.2f} draw {:.2f} ({} draws, {} noop; "
             "setup {:.2f} tgt {:.2f} psolk {:.2f} ({} memo, {} hot) streams {:.2f} [vtxcopy {:.2f}] const {:.2f} [float {:.2f} bind {:.2f}, {} file hits, {} mask-fast, {} mask-miss] rec {:.2f} [state {:.2f} vbind {:.2f}]; idx {:.2f} outside) resolve {:.2f} ({}; {} copies, {} handed, {} noop, {} dead, {} refresh, {} twin, {:.1f} alias deferred, {:.2f} alias copied; mirror {:.2f} fb {:.2f} bind {:.2f} alias {:.2f} msaa {:.2f}) upload {:.2f} ({}) link "
             "{:.2f} ({}) pso {:.2f} ({}) | guest d3d {:.2f} ({} calls) winmiss {} (@{:#x}) | idxcache hit {} miss {} evict {} vtxcache hit {} miss {} vram {}/{} "
             "| hostbind/f vb {:.1f}/{:.1f} (1s {:.1f}) ib {:.1f}/{:.1f} fb reuse {:.1f} tgtmemo {:.1f} (miss g{:.0f} w{:.0f} s{:.0f}) sorted {:.0f}/{:.0f} tex hit {:.1f}/{:.1f} pso/vp/sc/st {:.1f} (hit {:.1f})/{:.1f}/{:.1f}/{:.1f} barrier {:.1f}/{:.1f} "
             "| present acquire {:.2f} blit {:.2f} submit {:.2f} fence {:.2f} house {:.2f} pace {:.2f} | KB/frame vtx {} "
-            "idx {} const {} | gpu {}",
+            "idx {} const {} | gpu {}{}",
             p.frames, p.frame_ms / n, wall_p50, wall_p95, wall_p99, wall_max, p.capture_ms / n, p.present_wait_ms / n, p.worker_idle_ms / n,
             p.draw_ms / n, p.draws / p.frames, p.draws_skipped / p.frames,
             p.setup_ms / n, p.replay_targets_ms / n,
@@ -719,7 +728,7 @@ void LogPerfLocked(VideoState &s) {
             p.present_house_ms / n, g_pace_ms / n,
             p.vertex_bytes / p.frames / 1024,
             p.index_bytes / p.frames / 1024, p.constant_bytes / p.frames / 1024,
-            GpuTimingSummary(p));
+            GpuTimingSummary(p), copy_reasons);
   if (p.uploads || p.uploads_skipped)
     EOT_DEBUG("[uploads] {} ({} new, {} made again ({} reloaded by the game), {} of changed memory) in {:.1f} ms: {:.2f} M blocks at "
               "{:.1f} ns, CPU mip chains {:.1f} ms | worst frame {} uploads in {:.1f} ms | new textures the "

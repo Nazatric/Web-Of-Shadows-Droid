@@ -1462,8 +1462,14 @@ bool EnsureResolveMirror(VideoState &s, GuestTexture &t, bool depth_source, floa
         frame_shape |= gw == static_cast<u32>(fw) && gh == static_cast<u32>(fh);
         near_frame |= std::abs(static_cast<i32>(gw) - fw) <= 2 && std::abs(static_cast<i32>(gh) - fh) <= 2;
       }
-      desc.committed = frame_shape && u64(desc.width) * desc.height >= 256ull * 256ull;
-      plume::RenderPool *pool = !frame_shape && !near_frame && gw > 256 && gh > 256
+      // WoS port (fix102): a colour mirror that a resolve could hand off must be allocated the
+      // same way as the surface image it replaces (CreateSurfaceImage: no pool, dedicated when
+      // >= 256x256). The hand-off gate in resolve.cpp compares committed/pool, so a mirror that
+      // differed fell back to a full copy every frame. The transient pool stays for depth
+      // mirrors, which are never handed off (!depth_source) and are re-created most often.
+      const u64 pixels = u64(desc.width) * desc.height;
+      desc.committed = is_depth ? (frame_shape && pixels >= 256ull * 256ull) : pixels >= 256ull * 256ull;
+      plume::RenderPool *pool = is_depth && !frame_shape && !near_frame && gw > 256 && gh > 256
                                     ? s.transient_mirror_pool.get()
                                     : nullptr;
       t.host.format = want;

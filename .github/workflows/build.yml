@@ -71,6 +71,26 @@ jobs:
       - name: The checksum script
         run: scripts/ci/annotate.sh scripts/ci/test-sha256sums.sh
 
+  # The guest shader cache is 1,161 shaders / 3,202 SMOL-V modules packed into one blob. A bad
+  # table offset or a module the driver would reject is a boot crash on device, not a test
+  # failure, so every module is decoded here with the runtime's own SMOL-V codec and run through
+  # spirv-val. scripts/shaders/optimize_shader_cache.py rebuilds the cache offline; this job is
+  # the gate that what is committed still validates.
+  shader-cache:
+    name: Shader cache (SPIR-V validation)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install spirv-tools
+        run: sudo apt-get update && sudo apt-get install -y spirv-tools zstd
+      - name: Decode and validate every bundled shader module
+        run: |
+          mkdir -p out
+          c++ -std=c++17 -O2 -I third_party/smolv tools/smolv_codec.cpp \
+            third_party/smolv/smolv.cpp -o out/smolv_codec
+          scripts/ci/annotate.sh python3 scripts/shaders/optimize_shader_cache.py \
+            --verify --codec out/smolv_codec
+
   # Codegen is the step a title build cannot do without, and its recipe (clang 20 from apt.llvm.org,
   # libstdc++ headers from a GCC install) only runs once the game files are available. This job
   # runs it on every push, so the day the owner supplies the dump is not the day it breaks.
