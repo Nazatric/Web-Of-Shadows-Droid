@@ -3999,25 +3999,17 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
   {
     PerfScope bind_scope(s.perf.bind_ms);
     u32 texture_mask = vs->textureFetchMask | (ps ? ps->textureFetchMask : 0u);
-    // WoS port (fix74): the city facade glass's city-reflection cube (slot 3) flashes and
-    // speckles on the PS5 (fix69-73: inputs, constants, cube content and LOD all verified;
-    // the lookup direction jumps between cube faces). Until that is found, the facade
-    // shaders sample it as black unless wos_facade_reflections = true.
-    // fix75: not unbound (a black cube) - some facades then vanish at mid distance (their
-    // output alpha depends on it); the sky-light cube of slot 0 stands in instead (below)
-    bool facade_glass = false;
-    if (ps) {
-      static const bool reflections = wos_facade_reflections();
-      const u64 h = ps->hash;
-      facade_glass = !reflections && (h == 0x5acb3796e01eed3cull || h == 0x5f18a4e3ead2ec0cull ||
-                                      h == 0x6075f07454832b24ull || h == 0xc447a6667bf82a6dull);
-    }
+    // WoS port (fix74/fix75): the city-reflection cube (slot 3) is broken/white on
+    // facades, characters, and reflective props; substitute the valid sky-light cube
+    // (slot 0) whenever both are bound unless wos_facade_reflections is enabled.
+    static const bool reflections = wos_facade_reflections();
     const u32 dc = dev.U32(dev::kDepthControl);
     const u32 zfunc = (dc >> 4) & 7;
     const bool scene_draw = !pk.rectList && (dc & 2) &&
                             (zfunc == 1 || zfunc == 3 || zfunc == 4 || zfunc == 6);
     BindTexturesAndSamplers(s, dev, texture_mask, sc, scene_draw ? &targets : nullptr);
-    if (facade_glass && sc.textureCubeIndices[0] != kNullTextureCubeDescriptorIndex) {
+    if (!reflections && sc.textureCubeIndices[3] != kNullTextureCubeDescriptorIndex &&
+        sc.textureCubeIndices[0] != kNullTextureCubeDescriptorIndex) {
       sc.textureCubeIndices[3] = sc.textureCubeIndices[0];
       sc.samplerIndices[3] = sc.samplerIndices[0];
     }
