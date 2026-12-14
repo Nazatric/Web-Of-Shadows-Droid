@@ -217,7 +217,9 @@ void ResolveGuest(u32 device_va, u32 flags, u32 src_rect_va, u32 dest_texture_va
 static void ClearResolveDestination(VideoState &s, const ResolvePacket &pk) {
   GuestSurface *surf = pk.srcVa ? GetGuestSurfaceWords(s, pk.srcVa, pk.srcWords) : nullptr;
   GuestTexture *dest = pk.destVa ? GetGuestTexture(s, pk.destVa, false) : nullptr;
-  if (!surf || !dest || surf->isDepth || !EnsureResolveMirror(s, *dest, false, surf->scale) ||
+  if (!surf || !dest || surf->isDepth ||
+      !EnsureResolveMirror(s, *dest, false, surf->scale, plume::RenderFormat::UNKNOWN,
+                           surf->scaleX) ||
       !dest->host.renderable)
     return;
   for (u32 m = 0; m < dest->host.mipLevels; ++m) {
@@ -757,7 +759,8 @@ void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
           continue;
         if (t->resolveProvisional &&
             (!EnsureResolveMirror(s, *t, depth_source, surf->scale,
-                                  depth_source ? surf->host.format : plume::RenderFormat::UNKNOWN) ||
+                                  depth_source ? surf->host.format : plume::RenderFormat::UNKNOWN,
+                                  surf->scaleX) ||
              !t->host.texture || !t->host.renderable || t->host.isDepth != depth_source))
           continue;
         {
@@ -771,7 +774,8 @@ void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
             dest_ref.get() == dest && tx == 0 && ty == 0 && vx == 0 && vy == 0 &&
             vw == static_cast<i32>(dest->width) && vh == static_cast<i32>(dest->height) &&
             cx1 == static_cast<i32>(t->width) && cy1 == static_cast<i32>(t->height) &&
-            MirrorAtScale(*dest, surf->scale) && MirrorAtScale(*t, surf->scale) &&
+            MirrorAtScale(*dest, surf->scaleX, surf->scale) &&
+            MirrorAtScale(*t, surf->scaleX, surf->scale) &&
             dest->host.valid() && t->host.mipLevels == 1 && t->host.arraySize == 1 &&
             t->host.depth == 1 && t->host.sampleCount == 1 && dest->host.sampleCount == 1 &&
             t->host.format == dest->host.format && t->host.width <= dest->host.width &&
