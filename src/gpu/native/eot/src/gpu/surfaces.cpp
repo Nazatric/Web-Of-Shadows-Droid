@@ -592,6 +592,7 @@ plume::RenderFramebuffer *ImageFramebuffer(VideoState &s, HostTexture &image) {
 
 bool HelperBlit(VideoState &s, HostTexture &src, HostTexture &dst, plume::RenderPipeline *pso,
                 u32 second_descriptor = 0, const float *src_rect = nullptr) {
+  FlushPendingResolveCopies(s);
   if (!pso || !src.valid() || !dst.valid())
     return false;
   plume::RenderFramebuffer *fb = ImageFramebuffer(s, dst);
@@ -784,6 +785,7 @@ void DropBorrow(GuestSurface &surf) {
 
 void SurfaceTransferToMirror(VideoState &s, GuestSurface &surf, HostTexture &src,
                              GuestTexture &target, const std::shared_ptr<GuestTexture> &target_ref) {
+  FlushPendingResolveCopies(s);
   const bool from_single = &src == &surf.single;
   const bool host_keeps = from_single && surf.host.sampleCount > 1 && surf.host.valid() &&
                           (!surf.contentInSingle || surf.imagesAgree);
@@ -936,6 +938,7 @@ void FlushAliasDependents(VideoState &s, GuestTexture &src) {
 bool FlushAliasCopy(VideoState &s, GuestTexture &t) {
   if (!t.aliasPending)
     return true;
+  FlushPendingResolveCopies(s);
   t.aliasPending = false;
   std::shared_ptr<GuestTexture> src = t.aliasSource.lock();
   t.aliasSource.reset();

@@ -109,6 +109,7 @@ u32 ResolveStoreSwizzle(u32 fetch3) {
 }
 
 void ClearSource(VideoState &s, GuestSurface &surf, const float *clear_rgba, float clear_z) {
+  FlushPendingResolveCopies(s);
   surf.redirectMirror.reset();
   float rgba[4] = {0.0f, 0.0f, 0.0f, 0.0f};
   if (!surf.isDepth && clear_rgba) {
@@ -188,6 +189,91 @@ bool CaptureResolve(u32 device_va, u32 flags, u32 src_rect_va, u32 dest_texture_
 
 }
 
+void FlushPendingResolveCopies(VideoState &s) {
+  const u32 n = s.pending_resolve_copy_count;
+  if (!n)
+    return;
+  // The queue must survive until a command list can record it: never drop copies on the floor.
+  if (!s.command_list_open || !s.command_list)
+    return;
+  s.pending_resolve_copy_count = 0;
+  // Deferred shader-read transitions were requested before the copies, so they must be
+  // recorded before them: the copies overwrite what those draws were about to read.
+  FlushPendingTransitions(s);
+  // WoS port (fix115): one barrier for every queued copy's source and destination, then the
+  // copies themselves. This collapses 36 resolve copies (72 separate barriers, 36 render-pass
+  // breaks) into one vkCmdPipelineBarrier and 36 vkCmdCopyImage on the same command buffer.
+  // The GPU time of a deferred copy belongs to the "resolve" category, not to whichever draw
+  // flushed the queue, so open that span here and close it after the copies.
+  GpuTimingMark(s, s.command_list, kGpuCatResolve);
+  HostTextureTransition transitions[2 * kMaxPendingResolveCopies];
+  u32 transition_count = 0;
+  for (u32 i = 0; i < n; ++i) {
+    const PendingResolveCopy &c = s.pending_resolve_copies[i];
+    const HostTextureTransition pair[2] = {
+        {c.src, plume::RenderTextureLayout::COPY_SOURCE},
+        {c.dst, plume::RenderTextureLayout::COPY_DEST}};
+    for (const HostTextureTransition &t : pair) {
+      bool seen = false;
+      for (u32 k = 0; k < transition_count; ++k)
+        seen |= transitions[k].host == t.host;
+      if (!seen && transition_count < 2 * kMaxPendingResolveCopies)
+        transitions[transition_count++] = t;
+    }
+  }
+  TransitionManyLocked(s, transitions, transition_count);
+  for (u32 i = 0; i < n; ++i) {
+    const PendingResolveCopy &c = s.pending_resolve_copies[i];
+    if (GpuTimingDiagActive(s))
+      GpuTimingDiagMark(s, s.command_list,
+                        std::format("resolve copy {:#x} {}x{} {}", c.dst_va, c.width, c.height,
+                                    c.depth ? "depth" : "colour"));
+    s.command_list->copyTextureRegion(
+        plume::RenderTextureCopyLocation::Subresource(c.dst->texture.get(), c.level, 0),
+        plume::RenderTextureCopyLocation::Subresource(c.src->texture.get(), 0, 0), c.dst_x,
+        c.dst_y, 0, c.has_box ? &c.box : nullptr);
+    s.perf.resolve_copies++;
+  }
+  GpuTimingMark(s, s.command_list, kGpuCatOther);
+}
+
+void QueueResolveCopy(VideoState &s, HostTexture &dst, u32 level, HostTexture &src, u32 dst_x,
+                      u32 dst_y, const plume::RenderBox *box, u32 dst_va, u32 width, u32 height,
+                      bool depth) {
+  // Copies that read what a queued copy wrote (or overwrite what a queued copy reads) need the
+  // queue retired first so the single layout barrier cannot reorder them.
+  bool cross_dependency = false;
+  for (u32 i = 0; i < s.pending_resolve_copy_count; ++i) {
+    const PendingResolveCopy &c = s.pending_resolve_copies[i];
+    cross_dependency |= c.dst == &src || c.src == &dst;
+  }
+  if (cross_dependency || s.pending_resolve_copy_count >= kMaxPendingResolveCopies)
+    FlushPendingResolveCopies(s);
+  if (!s.command_list_open) {
+    // Nothing can record the copy and nothing would flush it before the destination is read, so
+    // it is dropped exactly as the old inline path dropped it; say so once instead of hiding it.
+    static bool warned = false;
+    if (!warned) {
+      warned = true;
+      EOT_WARN("[resolve] copy {:#x} requested with no open command list; dropped", dst_va);
+    }
+    return;
+  }
+  PendingResolveCopy &c = s.pending_resolve_copies[s.pending_resolve_copy_count++];
+  c.src = &src;
+  c.dst = &dst;
+  c.level = level;
+  c.dst_x = dst_x;
+  c.dst_y = dst_y;
+  c.has_box = box != nullptr;
+  c.depth = depth;
+  c.dst_va = dst_va;
+  c.width = width;
+  c.height = height;
+  if (box)
+    c.box = *box;
+}
+
 void ResolveGuest(u32 device_va, u32 flags, u32 src_rect_va, u32 dest_texture_va,
                   u32 dest_point_va, u32 dest_level, u32 clear_color_va, float clear_z) {
   auto &s = state();
@@ -215,6 +301,7 @@ void ResolveGuest(u32 device_va, u32 flags, u32 src_rect_va, u32 dest_texture_va
 }
 
 static void ClearResolveDestination(VideoState &s, const ResolvePacket &pk) {
+  FlushPendingResolveCopies(s);
   GuestSurface *surf = pk.srcVa ? GetGuestSurfaceWords(s, pk.srcVa, pk.srcWords) : nullptr;
   GuestTexture *dest = pk.destVa ? GetGuestTexture(s, pk.destVa, false) : nullptr;
   if (!surf || !dest || surf->isDepth ||
@@ -393,6 +480,40 @@ void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
     plume::RenderViewport last_resolve_vp;
     plume::RenderRect last_resolve_sc;
     bool resolve_dynamic_valid = false;
+    // WoS port (fix115): one-time dump at guest frame 1500 of every resolve that cannot be
+    // handed off, with the exact source/destination geometry so the persistent 36 partial copies
+    // are identified from a device log (src_va, dst_va, src_size, rect, dst_size, fmt, level,
+    // slice, route).
+    auto dump_resolve = [&](GuestTexture &target, u32 level, i32 vx, i32 vy, i32 vw, i32 vh,
+                            const char *route) {
+      if (s.guest_frames + 1 != 1500)
+        return;
+      static u32 lines = 0;
+      if (lines >= 96)
+        return;
+      ++lines;
+      const i32 mip_w = static_cast<i32>(std::max(1u, target.width >> level));
+      const i32 mip_h = static_cast<i32>(std::max(1u, target.height >> level));
+      const bool whole = vx == 0 && vy == 0 && vw == static_cast<i32>(surf->width) &&
+                         vh == static_cast<i32>(surf->height) && vw == mip_w && vh == mip_h;
+      const bool covers = whole && target.host.mipLevels == 1;
+      const i32 mip_w_host = static_cast<i32>(std::max(1u, target.host.width >> level));
+      const i32 mip_h_host = static_cast<i32>(std::max(1u, target.host.height >> level));
+      const bool whole_host = whole && src_host->width == static_cast<u32>(mip_w_host) &&
+                              src_host->height == static_cast<u32>(mip_h_host);
+      EOT_INFO("[resdump] t1500 {} part {} src {:#x} dst {:#x} src {}x{} host {}x{} fmt {} "
+               "guest_cfmt {} guest_dfmt {} dst {}x{} host {}x{} mips {} arr {} fmt {} level {} "
+               "slice 0 rect {},{},{},{} dstrect {},{} flags {:#x} alias {} depth {} whole_host {} "
+               "covers {} samples {}",
+               route, (level != 0 || !covers || !whole_host) ? 1 : 0, src_va, dest_texture_va,
+               surf->width, surf->height, src_host->width, src_host->height,
+               static_cast<u32>(src_host->format), static_cast<u32>(surf->colorFormat),
+               static_cast<u32>(surf->depthFormat), target.width, target.height,
+               target.host.width, target.host.height, target.host.mipLevels,
+               target.host.arraySize, static_cast<u32>(target.host.format), level, vx, vy, vw,
+               vh, dx, dy, flags, alias_src != nullptr, depth_source ? 1 : 0,
+               whole_host ? 1 : 0, covers ? 1 : 0, src_host->sampleCount);
+    };
     auto blit = [&](GuestTexture &target, u32 level, i32 vx, i32 vy, i32 vw, i32 vh, i32 sx0,
                     i32 sy0) -> bool {
       const i32 mip_w = static_cast<i32>(std::max(1u, target.width >> level));
@@ -514,6 +635,7 @@ void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
         }
         target.host.needsClear = false;
         surf->handoffMirrorOrdinal = ordinal;
+        FlushPendingResolveCopies(s);
         SurfaceTransferToMirror(s, *surf, *src_host, target, dest_ref);
         src_host = &target.host;
         mark(target, level);
@@ -528,21 +650,12 @@ void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
           target.storeSwapRB = reorder;
           target.bindingGeneration++;
         }
-        auto *cmd = s.command_list;
-        const HostTextureTransition transitions[] = {
-            {src_host, plume::RenderTextureLayout::COPY_SOURCE},
-            {&target.host, plume::RenderTextureLayout::COPY_DEST}};
-        TransitionManyLocked(s, transitions, 2);
         const plume::RenderBox box(sx0h, sy0h, sx0h + (hx1 - hx0), sy0h + (hy1 - hy0));
-        if (GpuTimingDiagActive(s))
-          GpuTimingDiagMark(s, cmd,
-                            std::format("resolve copy {:#x} {}x{} {}", dest_texture_va, hx1 - hx0,
-                                        hy1 - hy0, depth_source ? "depth" : "colour"));
-        cmd->copyTextureRegion(
-            plume::RenderTextureCopyLocation::Subresource(target.host.texture.get(), level, 0),
-            plume::RenderTextureCopyLocation::Subresource(src_host->texture.get(), 0, 0),
-            static_cast<u32>(hx0), static_cast<u32>(hy0), 0, whole_host ? nullptr : &box);
-        s.perf.resolve_copies++;
+        if (level != 0 || !covers_image || !whole_host)
+          dump_resolve(target, level, vx, vy, vw, vh, "copy");
+        QueueResolveCopy(s, target.host, level, *src_host, static_cast<u32>(hx0),
+                         static_cast<u32>(hy0), whole_host ? nullptr : &box, dest_texture_va,
+                         static_cast<u32>(hx1 - hx0), static_cast<u32>(hy1 - hy0), depth_source);
         // Record which hand-off condition kept this resolve on the copy path, so the
         // per-frame log tells us where the remaining copies come from.
         if (depth_source) {
@@ -576,6 +689,7 @@ void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
                    alias_src ? " msaa-alias" : "", depth_source && !whole ? " depth-subrect" : "",
                    ms_src ? " multisampled-source" : "");
       }
+      FlushPendingResolveCopies(s);
       plume::RenderFramebuffer *fb = nullptr;
       {
         EOT_CPU_ZONE("resolve framebuffer");
@@ -632,6 +746,8 @@ void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
                          : GetBlitPipeline(s, color_fmt);
       if (!pso)
         return false;
+      if (level != 0 || !covers_image || !whole_host)
+        dump_resolve(target, level, vx, vy, vw, vh, ms_src ? "blit-ms" : "blit");
       if (s.bound_pipeline != pso) {
         cmd->setPipeline(pso);
         s.bound_pipeline = pso;
@@ -837,6 +953,7 @@ void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
   if (Settings::DiagDump() &&
       ((Settings::DiagFrame() > 0 && s.guest_frames + 1 == static_cast<u64>(Settings::DiagFrame())) ||
        s.guest_frames + 1 == static_cast<u64>(Settings::DumpFrame()))) {
+    FlushPendingResolveCopies(s);
     static u32 k = 0;
     static u32 stats = 0;
     // WoS port: on the console, beside the log; only the first diagnostic frame's

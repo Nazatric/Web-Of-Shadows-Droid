@@ -537,6 +537,7 @@ static u64 SliceHash(const GuestTexture &t, const TextureInfo &info, u32 k) {
 }
 
 void UploadFromGuest(VideoState &s, GuestTexture &t, const TextureInfo &info) {
+  FlushPendingResolveCopies(s);
   if (ContentHashEligible(t)) {
     t.contentHash = ContentHash(t, info);
     t.contentCheckFrame = s.guest_frames;

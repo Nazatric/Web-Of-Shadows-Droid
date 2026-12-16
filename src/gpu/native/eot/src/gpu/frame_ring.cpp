@@ -80,6 +80,8 @@ void BeginCommandList(VideoState &s) {
   s.command_list->setGraphicsDescriptorSet(s.sampler_descriptor_set.get(), 3);
   s.command_list->setGraphicsDescriptorSet(s.texture_descriptor_set.get(), 4);
   s.command_list_open = true;
+  // Resolve copies queued before this list opened (see gpu/resolve.cpp) are recorded here.
+  FlushPendingResolveCopies(s);
   GpuTimingFrameBegin(s, s.command_list, cur);
 #if EOT_GPU_PROFILING
   SetGPUProfilerCommandList(static_cast<plume::D3D12CommandList *>(s.command_list)->d3d);
@@ -100,6 +102,7 @@ void BeginCommandList(VideoState &s) {
 void SubmitOpenListLocked(VideoState &s) {
   if (!s.command_list_open)
     return;
+  FlushPendingResolveCopies(s);
   const u32 cur = s.frame.load(std::memory_order_relaxed);
   FlushGeometryStaging(s);
   GpuTimingFrameEnd(s.command_list);
@@ -171,6 +174,7 @@ void ParkBuffer(VideoState &s, std::unique_ptr<plume::RenderBuffer> b) {
 }
 
 void ParkHostTexture(VideoState &s, HostTexture &host) {
+  FlushPendingResolveCopies(s);
   const u64 bytes = host.texture ? HostTextureBytes(host) : 0;
   if (host.texture && s.host_texture_pool.size() < kHostTexturePoolMax &&
       bytes <= kHostTexturePoolMaxBytes) {
@@ -188,6 +192,7 @@ void ParkHostTexture(VideoState &s, HostTexture &host) {
 }
 
 void DestroyHostTexture(VideoState &s, HostTexture &host) {
+  FlushPendingResolveCopies(s);
   ReleaseTextureSRVLocked(s, host);
   if (host.texture) {
     const auto *dead = host.texture.get();
@@ -220,6 +225,8 @@ void DestroyHostTexture(VideoState &s, HostTexture &host) {
 bool CreateOrRecycleHostTexture(VideoState &s, HostTexture &host,
                                 const plume::RenderTextureDesc &desc, const char *tag,
                                 plume::RenderPool *pool) {
+  // A queued resolve copy may name this image; retire it before the image is replaced.
+  FlushPendingResolveCopies(s);
   const bool renderable = (desc.flags & plume::RenderTextureFlag::RENDER_TARGET) ||
                           (desc.flags & plume::RenderTextureFlag::DEPTH_TARGET);
   const bool transient = pool != nullptr;
@@ -289,31 +296,29 @@ void TransitionLocked(VideoState &s, HostTexture &host, plume::RenderTextureLayo
 void TransitionManyLocked(VideoState &s, const HostTextureTransition *transitions, u32 count) {
   if (!transitions || !count || !s.command_list_open)
     return;
-  constexpr u32 kBatch = 8;
-  for (u32 first = 0; first < count; first += kBatch) {
-    plume::RenderTextureBarrier barriers[kBatch];
-    u32 barrier_count = 0;
-    plume::RenderBarrierStages stages = plume::RenderBarrierStage::NONE;
-    const u32 end = std::min(first + kBatch, count);
-    for (u32 i = first; i < end; ++i) {
-      HostTexture *host = transitions[i].host;
-      const plume::RenderTextureLayout layout = transitions[i].layout;
-      if (!host || !host->texture || host->layout == layout)
-        continue;
-      barriers[barrier_count++] = plume::RenderTextureBarrier(host->texture.get(), layout);
-      if (layout == plume::RenderTextureLayout::COPY_SOURCE ||
-          layout == plume::RenderTextureLayout::COPY_DEST)
-        stages |= plume::RenderBarrierStage::COPY;
-      else
-        stages |= plume::RenderBarrierStage::GRAPHICS;
-      host->layout = layout;
-    }
-    if (!barrier_count)
+  thread_local std::vector<plume::RenderTextureBarrier> barriers;
+  barriers.clear();
+  plume::RenderBarrierStages stages = plume::RenderBarrierStage::NONE;
+  // WoS port (fix115): issue one vkCmdPipelineBarrier for every resource in the batch instead
+  // of splitting at 8. Fewer pipeline barriers, and one endActiveRenderPass per batch.
+  for (u32 i = 0; i < count; ++i) {
+    HostTexture *host = transitions[i].host;
+    const plume::RenderTextureLayout layout = transitions[i].layout;
+    if (!host || !host->texture || host->layout == layout)
       continue;
-    s.command_list->barriers(stages, barriers, barrier_count);
-    s.perf.texture_barrier_calls++;
-    s.perf.texture_barrier_resources += barrier_count;
+    barriers.emplace_back(host->texture.get(), layout);
+    if (layout == plume::RenderTextureLayout::COPY_SOURCE ||
+        layout == plume::RenderTextureLayout::COPY_DEST)
+      stages |= plume::RenderBarrierStage::COPY;
+    else
+      stages |= plume::RenderBarrierStage::GRAPHICS;
+    host->layout = layout;
   }
+  if (barriers.empty())
+    return;
+  s.command_list->barriers(stages, barriers.data(), static_cast<u32>(barriers.size()));
+  s.perf.texture_barrier_calls++;
+  s.perf.texture_barrier_resources += static_cast<u32>(barriers.size());
 }
 
 }

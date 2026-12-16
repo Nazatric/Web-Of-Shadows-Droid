@@ -390,6 +390,7 @@ bool SelectTargetImages(VideoState &s, Targets &t, const DrawClass &c) {
 
 bool BindImages(VideoState &s, HostTexture *const colors[4], u32 color_count, HostTexture *depth,
                 bool init_clear) {
+  FlushPendingResolveCopies(s);
   HostTextureTransition transitions[kMaxPendingTransitions + 5];
   u32 transition_count = 0;
   for (u32 i = 0; i < s.pending_transition_count; ++i)
@@ -2089,6 +2090,8 @@ bool FlushAliasCopyForDraw(VideoState &s, GuestTexture &t) {
 void BindTexturesAndSamplers(VideoState &s, DeviceView dev, u32 texture_mask,
                              SharedConstants &sc, const Targets *refresh_targets,
                              u64 vs_hash) {
+  // A resolve copy queued earlier in the frame must land before anything samples its destination.
+  FlushPendingResolveCopies(s);
   const u32 sampler_policy = static_cast<u32>(Settings::Anisotropy());
   const bool refresh_copies = refresh_targets && Settings::SceneCopyRefresh();
   struct DeferGuard {
@@ -4269,6 +4272,29 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
     }
   }
 
+  {
+    // WoS port (fix115): one-time audit of the 36 per-frame non-fullscreen 16f targets
+    // ("small 16f" in [perf]), paired with the 36 partial resolves. Logs at guest frame 1500.
+    static bool dumped = false;
+    if (!dumped && s.guest_frames + 1 == 1500 &&
+        !(targets.width == kGuestRenderWidth && targets.height == kGuestRenderHeight) &&
+        targets.colorCount && targets.color[0] &&
+        static_cast<u32>(targets.colorImage[0] ? targets.colorImage[0]->format
+                                              : targets.color[0]->host.format) == 10u) {
+      static u32 lines = 0;
+      if (lines++ < 64)
+        EOT_INFO("[small16f] t{} target {}x{} (guest {}x{} cfmt {}) color {} depth {} samples {} "
+                 "additive {} vs {:016x} ps {:016x} rt0 {:#x} prim {} {} {}",
+                 s.guest_frames + 1, targets.width, targets.height, targets.color[0]->width,
+                 targets.color[0]->height, static_cast<u32>(targets.color[0]->colorFormat),
+                 targets.colorCount, targets.depth != nullptr, targets.samples, targets.additive,
+                 vs ? vs->hash : 0, ps ? ps->hash : 0, targets.color[0]->va,
+                 static_cast<u32>(pk.topology),
+                 pk.indexed ? pk.index_count : pk.vertexCount, pk.rectList ? "rectlist" : "draw");
+    }
+    if (s.guest_frames + 1 >= 1501)
+      dumped = true;
+  }
   if (!BindTargets(s, targets)) {
     Dropped("framebuffer creation failed", 0x6012);
     return;
@@ -5388,6 +5414,7 @@ void ReplayClearLocked(VideoState &s, const ClearPacket &pk) {
   BeginCommandList(s);
   if (!s.command_list_open)
     return;
+  FlushPendingResolveCopies(s);
   Targets targets;
   if (!ResolveTargetsFromWords(s, pk.targets, targets))
     return;

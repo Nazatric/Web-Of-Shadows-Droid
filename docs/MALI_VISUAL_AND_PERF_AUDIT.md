@@ -15,7 +15,7 @@
 
 ### 1.2 Root Causes Found in `src/gpu/native/eot/`
 1. **Scrambled Cubemap Packed Mip Tails (`textures.cpp:1679-1715` + `native_renderer.cpp:372`):**
-   - `textures.cpp:1680` (`fix70`) documented that packed mip tails (`levels <= 16` texels, e.g., levels `3..7` of reflection cubemap `bccf000`) upload as scrambled noise (`levels 0-2 right, 3-7 noise; 2D tails are fine`), yet `wos_cube_tail_clamp()` in `native_renderer.cpp:372` returned **`false`**.
+   - `textures.cpp:1680` (`fix70`) documented that packed mip tails (`levels <= 16` texels, e.g., levels `3..7` of reflection cubemap `bccf000`) upload as scrambled noise (`levels 0-2 right, 3-7 noise; 2D tails are fine`); `wos_cube_tail_clamp()` in `native_renderer.cpp:372` now returns **`true`** (the earlier "returned false" note here was stale).
    - Enabling `wos_cube_tail_clamp() = true` clamps cubemap samplers to `packed_level - 1`, preventing reflective materials (Spider-Man's blue suit, Symbiotes, metal props) from sampling scrambled mip-tail noise.
 2. **Broken City-Reflection Cube (`slot 3`, `draw.cpp:4002-4023`):**
    - `fix74`/`fix75` proved `sc.textureCubeIndices[3]` caused white/speckling reflections on building facades and substituted `sc.textureCubeIndices[0]` (sky-light cube) **only** for 4 hardcoded facade shaders (`0x5acb3796...`, `0x5f18a4e3...`, `0x6075f074...`, `0xc447a666...`), leaving character and prop shaders still sampling `slot 3` when bound.
@@ -143,3 +143,145 @@ depth mirror (soft particles/DOF), so a blanket discard would corrupt them. It n
 the two big levers; this round makes the copies observable and removes the mirror-allocation
 mismatch. Cut the 1,683-draw scene pass requires guest-side pass deduplication (RE), not renderer
 tuning.
+
+---
+
+## Part 4: 2026-12-16 Round — Mali pool lifetime, committed vertex spans, batched resolves, fp16 fragment ALU
+
+Baseline for this round is `015e5a5`; the device evidence is `LOGS/Spiderman Web Of Shadows_011.log`
+and `LOGS/logcat.txt` (the crash run). No device is attached to this workstation, so every item
+below is `[VERIFIED IN CODE]` / `[VERIFIED LOCALLY]` and **`[UNVERIFIED ON DEVICE]`** until the next
+log is uploaded.
+
+### 4.1 Mali `vkCmdSetViewport` `SIGSEGV` (`0x485e`) — command pool lifetime
+
+`[OBSERVED]` `logcat.txt`: `SIGSEGV (SEGV_ACCERR)` in `libGLES_mali.so` (`pc 0x1c85afc`), thread
+`reeot render`, `x2 = 0x485e` (18,526), `x21 = 0x485f`, `x10 - x0 = 0x6c8d0` (= 18,526 × 24 — a
+stride-24 driver array indexed past its end). `18,526 ≈ 46.2 × 401`: the counter tracks the whole
+session (`vkCmdSetViewport` runs ~46×/frame), so the array is driver state that survives
+`vkResetCommandPool` rather than a single-frame overflow.
+
+Changes (`third_party/plume/plume_vulkan.cpp`, `plume_vulkan.h`, `fix112`):
+- `VulkanCommandList::createPoolAndBuffer()` factored out of `begin()`.
+- On ARM Mali (`vendorID 0x13B5`) `begin()` now destroys and recreates the pool **and** its
+  command buffer every 64 resets (`kMaliPoolRecreateEvery`), after the slot fence has been waited
+  (`AdvanceAndWaitReused`), and resets with `VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT`.
+  One-time stderr log: `[plume] ARM Mali: command pool recreated every 64 resets`.
+- `hasCachedViewport`/`hasCachedScissor` are cleared on every reset (they were already), so no
+  `vkCmdSetViewport` is skipped across a pool recreation.
+
+The redundant-viewport half of the original plan was already in place (46.2 `vp` calls/frame vs
+~1,450 draws), so no call sites were removed.
+
+### 4.2 Dropped draws whose span ran past `D3DVertexBuffer.Size` (`fix113`)
+
+`[OBSERVED]` `_010.log` (cap 40 lines): `stream 0 va 0x7780020 19520 bytes stride 4 obj 0x20f79bc:
+vertices 5120..5123 (16 bytes from 20480) vs 4880 | vs a34717da2ac91573` (also
+`ba677358934efae7`, `0696834fc6696f33`) — the requested span is 4 vertices past the *declared*
+size but still inside mapped guest RAM, so the draw was dropped for a bookkeeping mismatch.
+
+Change (`draw.cpp`, `BuildVertexViews`): when the span exceeds `st_info.sizeBytes` but starts below
+`0x20000000`, ends below `0x20000000` and `mem::gpu_readable()` proves the pages exist, the full
+span is uploaded and `[vfetch] … committed guest RAM, kept` is logged (first 4). Only genuinely
+unreadable spans are clamped/dropped. The other three clamps (`draw.cpp:3343`, `3492`, `4710`) are
+probe/verify hashes, not draw paths, and stay clamped.
+
+### 4.3 Character/prop reflections still sampling a broken `Cube slot 3` (`fix114`)
+
+`fix74`/`fix75` substituted the sky-light cube for four facade shader hashes only. Characters and
+props still bound their own (scrambled-tail) cube. This round:
+- `VideoState::frame_cube0_index/sampler/frame` cache the frame's *valid* `Cube slot 0`;
+- `BindTexturesAndSamplers` takes the vertex-shader hash and, for
+  `vs c03b94b072238697` / `vs 5fc06db9a2db0d56`, substitutes slot 3 with this frame's slot 0 sky
+  cube when slot 0 is unbound and the cached cube is ≤ 2 frames old (24 logged substitutions);
+- a one-time `[cube]` log (24 unique `vs/slot/va/size`) prints
+  `slot, va, w×h, guest_fmt, host_fmt, mips, resolve_owned, depth, sign_x, sign_w, srgb_view` so the
+  next device log identifies the real slot-3 root cause (dynamic vs static archive cube).
+
+### 4.4 Resolve copies: one barrier, N copies (`fix115`)
+
+`[OBSERVED]` `_011.log` (gameplay window): `gpu 36.59 ms/frame: full 16f+z@1x 21.52 (1450 draws)
+resolve 6.12 … small 16f 1.98 (36 draws) …`, `barrier 89.3/171.8` calls/resources, and
+`[copies: depth 2 partial 36 mirror 0 meta 0 regret 0 other 0]`. The 36 `partial` copies are
+resolution-independent (still 36 at `360p`, `gpu 17.71`, and in the Pause Menu, `gpu 14.60`), which
+`[INFERRED]` matches 6 faces × 6 mips of one per-frame cube — the frame-1500 dump below settles it.
+
+Before: every raw resolve copy issued its own `vkCmdPipelineBarrier` (ending the active render pass)
+and its own `vkCmdCopyImage`, i.e. 36 resolve copies ≈ 36 render-pass breaks and 72 barrier
+resources. Now (`resolve.cpp`, `device.h`, `frame_ring.cpp`):
+- `QueueResolveCopy` appends `{src, dst, level, x, y, box, identity}` to
+  `VideoState::pending_resolve_copies` (96 deep, flushed on a cross-dependency);
+- `FlushPendingResolveCopies` emits **one** `vkCmdPipelineBarrier` covering every queued source
+  (`COPY_SOURCE`) and destination (`COPY_DEST`), followed by N `vkCmdCopyImage`;
+- the queue is flushed before anything can observe a destination: `SubmitOpenListLocked`,
+  `BeginCommandList`, `BindImages`, `BindTexturesAndSamplers`, `UploadFromGuest`, `ClearSource`,
+  `ClearResolveDestination`, `HelperBlit`, `SurfaceTransferToMirror`, `FlushAliasCopy`, `PresentLocked`
+  and the framebuffer/descriptor teardown paths; a flush with no open command list now keeps the
+  queue instead of dropping it;
+- `TransitionManyLocked` no longer splits at 8 resources per `vkCmdPipelineBarrier` (the last split
+  was a silent extra render-pass break every 8 barriers);
+- the GPU timing marks stay on the `resolve` category around the flush, so the deferred copies are
+  still counted as resolve time and not as whichever draw happened to flush them.
+
+### 4.5 Evidence for the next device run (`--relax-fragment` / B10G11R11)
+
+One-time dumps added at guest frame 1500 (2 frames of logging, cap 96/64 lines):
+- `[resdump] t1500 <route> part N src <va> dst <va> src WxH host WxH fmt F guest_cfmt C guest_dfmt D
+  dst WxH host WxH mips M arr A fmt F level L rect …,… dstrect …,… flags … alias … depth …
+  whole_host … covers … samples …` — every resolve that cannot be handed off;
+- `[small16f] t1500 target WxH (guest WxH cfmt C) colour …, depth …, samples …, additive …, vs …,
+  ps …, rt0 <va>, prim …` — the 36 small 16f draws, paired with the copies.
+
+`B10G11R11_UFLOAT_PACK32` still stays out: `format.cpp:36` maps `k_2_10_10_10_FLOAT`,
+`k_2_10_10_10_FLOAT_AS_16_16_16_16`, `k_16_16_16_16` and `k_16_16_16_16_FLOAT` all to
+`R16G16B16A16_FLOAT`, and the guest format of the 16f targets is not in any log yet. The `guest_cfmt`
+/`cfmt` fields above are what decides it; only `k_2_10_10_10_FLOAT` is a provable 32-bit,
+alpha-light source. A blanket switch would change alpha and mantissa on every HDR target.
+
+### 4.6 Fragment-only `RelaxedPrecision` (`--relax-fragment`)
+
+`spirv-opt` only offers the global `--relax-float-ops` (vertex positions included), so the pass is
+implemented in `scripts/shaders/optimize_shader_cache.py` on the disassembly:
+- it only runs on modules with `OpEntryPoint Fragment` and only inside that entry function;
+- candidates are the ids on the **colour-output chain**: backwards from every `OpStore` to an
+  `Output` variable through float arithmetic (`OpFAdd/FSub/FMul/FDiv/FMod/FNegate/OpDot/
+  OpVectorTimesScalar/OpSelect/OpPhi/OpComposite*/OpVectorShuffle/OpConvertFToF/OpExtInst`);
+- locals are resolved with a real **may-def (reaching definitions) analysis** over the fragment
+  block graph rather than a "nearest previous store" guess: the guess is wrong as soon as a value
+  is branch- or loop-carried (these shaders accumulate into a local and store it to the output at
+  the end), and being wrong inside the taint closure is exactly how a varying would get relaxed.
+  Every `OpLoad` is followed to the set of stores whose definition can reach it, in both the
+  closure and the colour walk; a variable written through a pointer the analysis cannot follow
+  stops the walk instead of being guessed;
+- the walk **stops** at `OpLoad` from Input/Uniform/PushConstant (UVs, positions, matrices,
+  constants), at image sample/fetch/read/gather results, at matrix results, and at calls/parameters;
+- a taint closure excludes anything that feeds an image coordinate/lod, a derivative, an
+  `InterpolateAt*`, an F→I conversion, an access-chain index or an atomic, even when it also feeds
+  the colour output;
+- the relaxed module is reassembled with `spirv-as --target-env=vulkan1.1` and must pass
+  `spirv-val`; a module that fails either step keeps its original bytes. Vertex shaders are never
+  touched;
+- `scripts/shaders/relax_audit.py` re-checks the result with a separate parser and a producer graph
+  built from value operands only (result types, sampled images, samplers and access-chain base
+  pointers excluded), walked backwards from every sample/fetch/read coordinate, derivative,
+  `InterpolateAt*`, pack/unpack, `Normalize`/`Reflect`/`Cross`/matrix helper, F→I conversion,
+  access-chain index and atomic operand; it fails if a decorated id is inside that closure or
+  outside the fragment entry function. `relax_audit.py <cache.gz>` audits the whole blob through
+  the runtime's SMOL-V codec: the shipped cache gives **3,202/3,202 modules audited, 0 problems**;
+- the walk also stops at matrix transforms (`OpVectorTimesMatrix`, `OpMatrixTimesVector`,
+  `OpMatrixTimesMatrix`, `OpOuterProduct`, `OpTranspose`, `OpDeterminant`, `OpMatrixInverse`) and
+  at `Normalize`/`Reflect`/`Refract`/`Cross`/`FaceForward`/`Length`/`Distance`, so a UV or a normal
+  that feeds rasterisation maths is never relaxed even when its result eventually reaches colour.
+
+Acceptance rule: a relaxed module is kept even though it is larger - each
+`OpDecorate %id RelaxedPrecision` is three SPIR-V words and SMOL-V keeps them - as long as the
+growth is `<= max(512, 64 + 24 * decorated_ids)` bytes (twice the measured 13.7 B/id). The allowance is derived from the module's
+own decorations, so the pass is not defeated by the "only keep smaller modules" repack rule while a
+module that grew for any other reason still has to get smaller. Measured on the samples: raw
+`62,504 -> 65,720 B`, SMOL-V `20,176 -> 23,841 B` for 268 relaxed ids (about 13.7 B/id). The next
+`--verify` run reports 3,202/3,202 as usual.
+
+Result on the shipped cache: 1,431/3,202 modules relaxed (312,583 decorated ids) and 1,395 modules
+repacked; blob `50,658,512 -> 54,677,882 B` (+7.9%), ZSTD `8,390,807 -> 10,984,025 B`, so the cache
+is still `-19.1%` in blob and `-6.4%` in ZSTD against the original 67,603,346 / 11,737,561 B - the
+decorations are the whole cost, and they are paid once at build time instead of every frame.

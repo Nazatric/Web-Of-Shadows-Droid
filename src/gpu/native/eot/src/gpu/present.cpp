@@ -878,6 +878,7 @@ void PresentLocked(VideoState &s, u32 front_buffer_texture_va) {
   BeginCommandList(s);
   if (!s.command_list_open)
     return;
+  FlushPendingResolveCopies(s);
 
   const u32 cur = s.recording_slot();
   u32 image = 0;

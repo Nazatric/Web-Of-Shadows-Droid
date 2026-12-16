@@ -195,6 +195,24 @@ struct HostTextureTransition {
 };
 constexpr u32 kMaxPendingTransitions = 24;
 
+// WoS port (fix115): resolve copies into separate mips/faces are queued instead of issuing a
+// two-resource vkCmdPipelineBarrier + vkCmdCopyImage per resolve. Flushed in one
+// vkCmdPipelineBarrier (all sources COPY_SOURCE, all destinations COPY_DEST) + N copies.
+struct PendingResolveCopy {
+  HostTexture *src = nullptr;
+  HostTexture *dst = nullptr;
+  u32 level = 0;
+  u32 dst_x = 0;
+  u32 dst_y = 0;
+  bool has_box = false;
+  bool depth = false;
+  u32 dst_va = 0;
+  u32 width = 0;
+  u32 height = 0;
+  plume::RenderBox box;
+};
+constexpr u32 kMaxPendingResolveCopies = 96;
+
 struct VideoState {
   std::unique_ptr<plume::RenderInterface> render_iface;
   std::unique_ptr<plume::RenderDevice> device;
@@ -263,6 +281,8 @@ struct VideoState {
   bool command_list_submitted[kNumFrames] = {};
   HostTextureTransition pending_transitions[kMaxPendingTransitions];
   u32 pending_transition_count = 0;
+  PendingResolveCopy pending_resolve_copies[kMaxPendingResolveCopies];
+  u32 pending_resolve_copy_count = 0;
   bool defer_shader_read_transitions = false;
 
   u64 presented_frames = 0;
@@ -476,6 +496,10 @@ void DrainDescriptorSlotsLocked(VideoState &s, u32 slot);
 
 void TransitionLocked(VideoState &s, HostTexture &host, plume::RenderTextureLayout layout);
 void TransitionManyLocked(VideoState &s, const HostTextureTransition *transitions, u32 count);
+void FlushPendingResolveCopies(VideoState &s);
+void QueueResolveCopy(VideoState &s, HostTexture &dst, u32 level, HostTexture &src, u32 dst_x,
+                      u32 dst_y, const plume::RenderBox *box, u32 dst_va, u32 width, u32 height,
+                      bool depth);
 
 plume::RenderColor ArgbToRenderColor(u32 argb);
 
