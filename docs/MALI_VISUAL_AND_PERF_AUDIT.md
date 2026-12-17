@@ -285,3 +285,58 @@ Result on the shipped cache: 1,431/3,202 modules relaxed (312,583 decorated ids)
 repacked; blob `50,658,512 -> 54,677,882 B` (+7.9%), ZSTD `8,390,807 -> 10,984,025 B`, so the cache
 is still `-19.1%` in blob and `-6.4%` in ZSTD against the original 67,603,346 / 11,737,561 B - the
 decorations are the whole cost, and they are paid once at build time instead of every frame.
+
+## Part 5: 2026-12-16/17 Round — Chrome reflections, restart-pending RENDERER row, zero-copy resolve hand-off, depth strip coalescing
+
+### 5.1 Chrome Spider-Man / symbiotes: the port substituted the sky cube for every slot-3 reflection (`[OBSERVED]` + `[VERIFIED IN CODE]`)
+
+`[OBSERVED]` `_014.log` (native `2712x1220`, `12:51:18`):
+- `[cube] vs c03b94b072238697 slot 0 va 0xeb001140 128x128 guest_fmt 20 -> host_fmt 76 ...
+  mips 8 resolve_owned false` — the only cube that VS binds is the 128x128 `k_DXT4_5` sky cube at
+  slot 0.
+- `[cube] vs 18770e8f0f1a01c2: slot 3 bound without slot 0; using this frame's slot-0 sky cube
+  descriptor 70 (fix114)` (and `1fc664de2c8d3ee4`, `6ba7fc8e4d4d4edc`) — the character/prop vertex
+  shaders bind their reflection cube at slot 3 only.
+- `[textures] cube maps with packed mips sampled down to level 2 at most (128x128; fix70)` — every
+  cube sample is LOD-clamped to level 2.
+
+`[VERIFIED IN CODE]` `src/gpu/native/native_renderer.cpp:372-373`: `wos_cube_tail_clamp()` returns
+`true` and `wos_facade_reflections()` returns `false`. With `reflections == false`,
+`draw.cpp` `BindTexturesAndSamplers` replaced `textureCubeIndices[3]` with `textureCubeIndices[0]`
+(the sky cube) for **every** draw that bound both, and with the frame's cached slot-0 sky cube for
+slot-3-only draws (`fix114`). So characters and props never sampled their own city-reflection
+cube: they reflected the sky cube, with the LOD clamp making that reflection sharp — the "chrome"
+look. The pairing is confirmed by the PSO records: `cache/pso/*.csv` pairs
+`18770e8f0f1a01c2 -> ps 13730b0e497655cd`, `1fc664de2c8d3ee4 -> ps 4c7428a0aa3a335b`,
+`6ba7fc8e4d4d4edc -> ps e15df86969cf02b7`; the character VS `c03b94b072238697` pairs with
+`ps a30e3d41af5d4cf2` (one Cube image type in its SPIR-V).
+
+Fix in this round (`draw.cpp`):
+- the sky-cube substitution now runs **only** when the slot-3 cube cannot be trusted as uploaded
+  content: not uploaded, `uploadFailed`, `resolveOwned` (cube faces are not resolved by this port),
+  or a single-mip / `< 8x8` dummy. An uploaded archive cube keeps its own descriptor, so the
+  guest's reflection cube is sampled as authored;
+- the fallback still applies when the cube is unusable, and logs *why* (`resolve-owned cube`,
+  `upload failed`, `is not uploaded`, `is a dummy`, `not bound`) with the descriptor it used;
+- `[cube]` now dumps every shader that binds a cube (48 unique `vs/slot/va/size`), not just the two
+  character hashes, and adds `uploaded` / `upload_failed`, so the next device log proves which cube
+  each VS binds and whether the fallback fired.
+
+`[UNVERIFIED ON DEVICE]`: needs a device run to confirm the character reflections are now the city
+cube (and not the port's old "broken/white" state that motivated `fix74`).
+
+Still open (`[UNKNOWN]`, no device evidence): the packed-mip tail of cubes (levels 3-7 of a 128x128
+cube were dumped as noise when `fix70` was written; the upload path does call
+`GetGuestTextureLayout` / `GetPackedMipOffset` with `depth = 1` for cubes, and the SDK computes the
+same `z_blocks = 4` for `depth = 1` and `depth = 6`, so the clamp stays until a dump shows the tail
+is right) and the missing skyscraper walls (no `[layout]`/`[vfetch]` drop evidence in `_014.log`).
+
+### 5.2 `RENDERER *` row snapped back after a tap (`[VERIFIED IN CODE]`)
+
+`src/wos/video_settings.h:52` declares `renderer` with `rex::kRequiresRestart`. In the pinned SDK
+(`rexglue-sdk` `80d48f4`, `include/rex/setting.h`), `Setting<T>::Set()` writes the *staged* value
+for a restart-pending setting while `Get()` returns the *active* value; `GetText()` renders the
+staged value. `src/touch/overlay.cpp` read `Video().renderer.Get()`, so after tapping `<`/`>`
+the row re-rendered with the old active backend until relaunch even though the config had been
+written. It now reads `GetText()` and shows `(APPLIES ON RESTART)` while staged differs from the
+active backend.

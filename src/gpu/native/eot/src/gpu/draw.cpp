@@ -2290,18 +2290,18 @@ void BindTexturesAndSamplers(VideoState &s, DeviceView dev, u32 texture_mask,
         s.frame_cube0_sampler = sampler;
         s.frame_cube0_frame = s.guest_frames;
       }
-      // WoS port (fix114): one-time descriptor dump for the character/profile shaders that sample
-      // the city-reflection cube at slot 3 (vs c03b94b072238697 / 5fc06db9a2db0d56), so a device
-      // run proves whether that cube is an uploaded archive cube or a resolve-owned render target.
-      if (vs_hash == 0xc03b94b072238697ull || vs_hash == 0x5fc06db9a2db0d56ull) {
-        static u64 logged[24];
+      // WoS port: one-time descriptor dump for every shader that binds a cube map, so a device
+      // log proves which cube each VS samples and whether it is an uploaded archive cube or a
+      // resolve-owned render target.
+      {
+        static u64 logged[48];
         static std::atomic<u32> logged_count{0};
         const u64 key = (vs_hash ^ (u64(slot) << 60)) + (u64(gt->va) << 16) + (u64(gt->width) << 4);
         bool seen = false;
-        const u32 n = std::min(logged_count.load(std::memory_order_relaxed), 24u);
+        const u32 n = std::min(logged_count.load(std::memory_order_relaxed), 48u);
         for (u32 i = 0; i < n; ++i)
           seen |= logged[i] == key;
-        if (!seen && logged_count.load(std::memory_order_relaxed) < 24) {
+        if (!seen && logged_count.load(std::memory_order_relaxed) < 48) {
           logged[logged_count++] = key;
           const u32 fc0 = rex::memory::load_and_swap<u32>(fc_raw);
           const u32 sign_x = (fc0 >> 2) & 3;
@@ -2313,10 +2313,12 @@ void BindTexturesAndSamplers(VideoState &s, DeviceView dev, u32 texture_mask,
               gt->host.format == plume::RenderFormat::R8G8B8A8_UNORM_SRGB ||
               gt->host.format == plume::RenderFormat::ASTC_4X4_UNORM_SRGB;
           EOT_INFO("[cube] vs {:016x} slot {} va {:#x} {}x{} guest_fmt {} -> host_fmt {} {}x{} mips {} "
-                   "resolve_owned {} depth {} sign_x {} sign_w {} srgb_view {}",
+                   "resolve_owned {} uploaded {} upload_failed {} depth {} sign_x {} sign_w {} "
+                   "srgb_view {}",
                    vs_hash, slot, gt->va, gt->width, gt->height, static_cast<u32>(gt->format),
                    static_cast<u32>(gt->host.format), gt->host.width, gt->host.height,
-                   gt->host.mipLevels, gt->resolveOwned, gt->host.isDepth, sign_x, sign_w, srgb_view);
+                   gt->host.mipLevels, gt->resolveOwned, gt->uploaded, gt->uploadFailed,
+                   gt->host.isDepth, sign_x, sign_w, srgb_view);
         }
       }
       break;
@@ -4069,18 +4071,33 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
                             (zfunc == 1 || zfunc == 3 || zfunc == 4 || zfunc == 6);
     BindTexturesAndSamplers(s, dev, texture_mask, sc, scene_draw ? &targets : nullptr, vs->hash);
     if (!reflections && sc.textureCubeIndices[3] != kNullTextureCubeDescriptorIndex) {
-      if (sc.textureCubeIndices[0] != kNullTextureCubeDescriptorIndex) {
-        sc.textureCubeIndices[3] = sc.textureCubeIndices[0];
-        sc.samplerIndices[3] = sc.samplerIndices[0];
-      } else if (s.frame_cube0_index != kInvalidDescriptorIndex &&
-                 s.guest_frames - s.frame_cube0_frame <= 2) {
-        sc.textureCubeIndices[3] = s.frame_cube0_index;
-        sc.samplerIndices[3] = s.frame_cube0_sampler;
+      // WoS port: substitute the sky cube only when the slot-3 cube cannot be trusted as
+      // uploaded content - a resolve-owned render target (cube faces are not resolved yet),
+      // an empty/failed upload, or a single-mip dummy. Sampling the sky cube for every draw
+      // that bound slot 3 painted it onto characters and props, which is the chrome look;
+      // an uploaded archive cube is sampled as the guest authored it.
+      const GuestTexture *cube3 = s.draw_bound_textures[3];
+      const bool cube3_usable = cube3 && cube3->uploaded && !cube3->uploadFailed &&
+                                !cube3->resolveOwned && cube3->host.mipLevels > 1 &&
+                                cube3->width >= 8 && cube3->height >= 8;
+      if (!cube3_usable) {
+        if (sc.textureCubeIndices[0] != kNullTextureCubeDescriptorIndex) {
+          sc.textureCubeIndices[3] = sc.textureCubeIndices[0];
+          sc.samplerIndices[3] = sc.samplerIndices[0];
+        } else if (s.frame_cube0_index != kInvalidDescriptorIndex &&
+                   s.guest_frames - s.frame_cube0_frame <= 2) {
+          sc.textureCubeIndices[3] = s.frame_cube0_index;
+          sc.samplerIndices[3] = s.frame_cube0_sampler;
+        }
         static u32 substituted = 0;
         if (substituted++ < 24)
-          EOT_INFO("[cube] vs {:016x}: slot 3 bound without slot 0; using this frame's slot-0 "
-                   "sky cube descriptor {} (fix114)",
-                   vs->hash, s.frame_cube0_index);
+          EOT_INFO("[cube] vs {:016x}: slot 3 {} -> sky cube descriptor {} (fix114)",
+                   vs->hash,
+                   cube3 ? (cube3->resolveOwned ? "is a resolve-owned cube" :
+                            cube3->uploadFailed ? "upload failed" :
+                            !cube3->uploaded ? "is not uploaded" : "is a dummy")
+                          : "is not bound",
+                   sc.textureCubeIndices[3]);
       }
     }
   }

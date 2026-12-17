@@ -1703,12 +1703,16 @@ void TouchOverlay::DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool na
 #endif
 #if defined(WOS_ENABLE_NATIVE_RENDERER)
   {
-    const std::string cur_renderer = Video().renderer.Get();
+    // WoS port: the renderer setting is restart-scoped, so Set() stages it and leaves the
+    // active value until relaunch. Get() returns the active layer, which made the row snap
+    // back to the old backend after a tap; GetText() renders the staged value.
+    const std::string cur_renderer = Video().renderer.GetText();
     int r_idx = cur_renderer == "xenos_fallback" ? 1 : 0;
     const bool pending_restart = (r_idx == 0) != native_active;
     const char* r_label = (r_idx == 0)
-                              ? (pending_restart ? "NATIVE VULKAN (RESTART)" : "NATIVE VULKAN (FAST)")
-                              : (pending_restart ? "XENOS (RESTART)" : "XENOS (COMPAT)");
+                              ? (pending_restart ? "NATIVE VULKAN (APPLIES ON RESTART)"
+                                                 : "NATIVE VULKAN (FAST)")
+                              : (pending_restart ? "XENOS (APPLIES ON RESTART)" : "XENOS (COMPAT)");
     if (const int step = DrawNativeRow("##v_renderer", "RENDERER *", r_label, row_cursor,
                                        selected_row_, nav_delta_x, nav_confirm, is_focused, false);
         step != 0) {
