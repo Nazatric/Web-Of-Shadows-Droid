@@ -4312,6 +4312,73 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
     if (s.guest_frames + 1 >= 1501)
       dumped = true;
   }
+
+  {
+    // WoS port (fix123): one-time audit of the single full-frame R8G8B8A8_UNORM draw
+    // ("full 8@1x" in [perf]: 1.93 ms, up to 6.4 ms on spikes, 1 draw a frame). Bounded to the
+    // first 8 unique vs/ps/target signatures so a device log names the pass instead of guessing.
+    // Also logs the first 4 full-frame R16G16B16A16_FLOAT targets with their guest color format
+    // (cfmt 3 = k_2_10_10_10_FLOAT, 7 = k_16_16_16_16_FLOAT) for the B10G11R11 audit.
+    const u32 color0_fmt =
+        targets.colorCount && targets.colorImage[0]
+            ? static_cast<u32>(targets.colorImage[0]->format)
+            : (targets.colorCount && targets.color[0]
+                   ? static_cast<u32>(targets.color[0]->host.format)
+                   : 0u);
+    if (targets.width == kGuestRenderWidth && targets.height == kGuestRenderHeight &&
+        targets.colorCount && color0_fmt == 20u && !targets.depth && targets.samples == 1 &&
+        !targets.additive) {
+      static u64 seen_vs[8];
+      static u64 seen_ps[8];
+      static u32 seen_va[8];
+      static u32 seen_count = 0;
+      const u64 vsh = vs ? vs->hash : 0;
+      const u64 psh = ps ? ps->hash : 0;
+      const u32 rt0 = targets.color[0] ? targets.color[0]->va : 0;
+      bool seen = false;
+      for (u32 i = 0; i < seen_count; ++i)
+        seen |= seen_vs[i] == vsh && seen_ps[i] == psh && seen_va[i] == rt0;
+      if (!seen && seen_count < 8) {
+        seen_vs[seen_count] = vsh;
+        seen_ps[seen_count] = psh;
+        seen_va[seen_count] = rt0;
+        seen_count++;
+        EOT_INFO("[full8] t{} target {}x{} (guest {}x{} cfmt {}) color {} depth {} samples {} "
+                 "additive {} vs {:016x} ps {:016x} rt0 {:#x} host_fmt {} prim {} {}{}",
+                 s.guest_frames + 1, targets.width, targets.height, targets.color[0]->width,
+                 targets.color[0]->height, static_cast<u32>(targets.color[0]->colorFormat),
+                 targets.colorCount, targets.depth != nullptr, targets.samples, targets.additive,
+                 vsh, psh, rt0, color0_fmt, static_cast<u32>(pk.topology),
+                 pk.indexed ? pk.index_count : pk.vertexCount, pk.rectList ? " rectlist" : "");
+      }
+    }
+    if (targets.width == kGuestRenderWidth && targets.height == kGuestRenderHeight &&
+        targets.colorCount && color0_fmt == 10u) {
+      static u64 seen_vs[4];
+      static u64 seen_ps[4];
+      static u32 seen_va[4];
+      static u32 seen_count = 0;
+      const u64 vsh = vs ? vs->hash : 0;
+      const u64 psh = ps ? ps->hash : 0;
+      const u32 rt0 = targets.color[0] ? targets.color[0]->va : 0;
+      bool seen = false;
+      for (u32 i = 0; i < seen_count; ++i)
+        seen |= seen_vs[i] == vsh && seen_ps[i] == psh && seen_va[i] == rt0;
+      if (!seen && seen_count < 4) {
+        seen_vs[seen_count] = vsh;
+        seen_ps[seen_count] = psh;
+        seen_va[seen_count] = rt0;
+        seen_count++;
+        EOT_INFO("[full16] t{} target {}x{} (guest {}x{} cfmt {}) color {} depth {} samples {} "
+                 "additive {} vs {:016x} ps {:016x} rt0 {:#x} host_fmt {} prim {} {}{}",
+                 s.guest_frames + 1, targets.width, targets.height, targets.color[0]->width,
+                 targets.color[0]->height, static_cast<u32>(targets.color[0]->colorFormat),
+                 targets.colorCount, targets.depth != nullptr, targets.samples, targets.additive,
+                 vsh, psh, rt0, color0_fmt, static_cast<u32>(pk.topology),
+                 pk.indexed ? pk.index_count : pk.vertexCount, pk.rectList ? " rectlist" : "");
+      }
+    }
+  }
   if (!BindTargets(s, targets)) {
     Dropped("framebuffer creation failed", 0x6012);
     return;

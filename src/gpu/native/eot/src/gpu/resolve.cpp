@@ -814,6 +814,86 @@ void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
                   dest_texture_va, dest->width, dest->height, static_cast<u32>(dest->format), dest->host.width,
                   dest->host.height, vw, vh, vx, vy, ScalePxBy(vw, surf->scale), ScalePxBy(vh, surf->scale));
     }
+    // WoS port (fix122): the depth pass's predicated-tiling resolve arrives as three full-width
+    // row strips (0,0,1280,256) (0,256,1280,256) (0,512,1280,208), and the guest issues the whole
+    // set twice per frame for the same drawn surface (_014.log: 6 blits, resolve-depth 1.5-2.4
+    // ms). Learn the strip shape from a frame whose strips cover the whole surface, then blit
+    // the whole surface once per frame and no-op the rest while the surface is not redrawn.
+    bool depth_strip_skip = false;
+    bool depth_strip_promote = false;
+    if (depth_source && !redirect_hit && !alias_src && vw > 0 && vh > 0 && dest_level == 0 &&
+        dest->host.mipLevels == 1 && surf->width > 0 && surf->height > 0 &&
+        dest->width == surf->width && dest->height == surf->height) {
+      const u64 frame = s.guest_frames;
+      const bool band = vx == 0 && vw == static_cast<i32>(surf->width) && vy >= 0 &&
+                        vy + vh <= static_cast<i32>(surf->height);
+      if (!band) {
+        // A sub-rect depth resolve means the predicated-tiling shape changed: drop the learned
+        // full-surface promotion and let this rect take the normal blit path.
+        surf->stripFullLearn = false;
+        surf->stripFrame = ~0ull;
+        surf->stripPromotedFrame = ~0ull;
+        surf->stripBottom = 0;
+        surf->stripCount = 0;
+        surf->stripCovered = true;
+      } else if (surf->stripPromotedFrame == frame &&
+                 surf->stripPromotedSerial == surf->writeSerial &&
+                 surf->stripPromotedDest == dest_texture_va &&
+                 surf->stripPromotedLevel == dest_level) {
+        depth_strip_skip = true;
+      } else {
+        const bool same_set = surf->stripFrame == frame &&
+                              surf->stripSerial == surf->writeSerial &&
+                              surf->stripDest == dest_texture_va &&
+                              surf->stripLevel == dest_level;
+        if (!same_set) {
+          const bool new_frame = surf->stripFrame != frame;
+          if (new_frame) {
+            // The previous frame's strip set is complete. A promoted frame accumulated no
+            // strips (stripCount stays 0), so the learned flag survives it. Promote only on a
+            // new frame's first strip: a mid-frame redraw/destination switch is not evidence
+            // that the whole surface is finished.
+            const bool was_learned = surf->stripFullLearn;
+            if (surf->stripCount > 0)
+              surf->stripFullLearn =
+                  surf->stripCovered && surf->stripBottom == surf->height;
+            if (!was_learned && surf->stripFullLearn) {
+              u32 n;
+              if (DiagShouldLog(0x7B121, &n) && n < 4)
+                EOT_INFO("[strip122] learned depth strips t{} {:#x} {}x{} -> {:#x} ({} strips)",
+                         frame + 1, src_va, surf->width, surf->height, dest_texture_va,
+                         surf->stripCount);
+            }
+            if (surf->stripFullLearn)
+              depth_strip_promote = true;
+          }
+          surf->stripFrame = frame;
+          surf->stripSerial = surf->writeSerial;
+          surf->stripDest = dest_texture_va;
+          surf->stripLevel = dest_level;
+          surf->stripBottom = 0;
+          surf->stripCount = 0;
+          surf->stripCovered = true;
+          if (depth_strip_promote) {
+            surf->stripPromotedFrame = frame;
+            surf->stripPromotedSerial = surf->writeSerial;
+            surf->stripPromotedDest = dest_texture_va;
+            surf->stripPromotedLevel = dest_level;
+            u32 n;
+            if (DiagShouldLog(0x7B122, &n) && n < 4)
+              EOT_INFO("[strip122] promote depth t{} {:#x} {}x{} -> {:#x} (whole-surface copy)",
+                       frame + 1, src_va, surf->width, surf->height, dest_texture_va);
+          }
+        }
+        if (!depth_strip_promote) {
+          if (static_cast<u32>(vy) > surf->stripBottom)
+            surf->stripCovered = false;
+          else
+            surf->stripBottom = std::max(surf->stripBottom, static_cast<u32>(vy + vh));
+          surf->stripCount++;
+        }
+      }
+    }
     if (vw > 0 && vh > 0 && redirect_hit) {
       dest->contentSerial++;
       dest->resolvedSurfaceUid = surf->uid;
@@ -826,6 +906,19 @@ void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
       dest->host.needsClear = false;
       s.perf.resolve_noops++;
       mark(*dest, dest_level);
+    } else if (vw > 0 && vh > 0 && depth_strip_skip) {
+      // The whole depth surface was copied to this destination earlier this frame (from the
+      // same serial) and has not been redrawn since: nothing left to copy for this strip.
+      s.perf.resolve_noops++;
+    } else if (vw > 0 && vh > 0 && depth_strip_promote) {
+      if (!blit(*dest, dest_level, 0, 0, static_cast<i32>(surf->width),
+                static_cast<i32>(surf->height), 0, 0)) {
+        // Never let a failed whole-surface resolve turn later strips into blank no-ops.
+        surf->stripPromotedFrame = ~0ull;
+        surf->stripPromotedSerial = 0;
+        surf->stripFullLearn = false;
+        blit(*dest, dest_level, vx, vy, vw, vh, x0, y0);
+      }
     } else if (vw > 0 && vh > 0) {
       blit(*dest, dest_level, vx, vy, vw, vh, x0, y0);
     }

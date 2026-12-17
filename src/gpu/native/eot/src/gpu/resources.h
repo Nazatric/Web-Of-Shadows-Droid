@@ -188,6 +188,22 @@ struct GuestSurface {
   u8 clearStencil = 0;
   u64 writeSerial = 1;
   u64 singleSerial = 0;
+  // WoS port (fix122): predicated-tiling depth strip coalescing. A depth resolve that arrives
+  // as full-width row strips covering the whole surface is learned from one frame, then the
+  // next frames blit the whole surface once and skip the remaining strips (and the guest's
+  // duplicate strip set) while the surface has not been redrawn.
+  u64 stripFrame = ~0ull;
+  u64 stripSerial = 0;
+  u32 stripDest = 0;
+  u32 stripLevel = 0;
+  u32 stripBottom = 0;
+  u32 stripCount = 0;
+  bool stripCovered = true;
+  bool stripFullLearn = false;
+  u64 stripPromotedFrame = ~0ull;
+  u64 stripPromotedSerial = 0;
+  u32 stripPromotedDest = 0;
+  u32 stripPromotedLevel = 0;
   bool singleDirty = false;
   bool drawn = false;
   u64 lastUseFrame = 0;

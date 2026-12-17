@@ -113,11 +113,14 @@ static bool TextureCameraWide(const GuestSurface &surf) {
 static void HostAllocationSize(const GuestSurface &surf, u32 &w, u32 &h) {
   w = surf.width;
   h = surf.height;
-  if ((surf.width == kGuestRenderWidth && surf.height == kGuestRenderHeight) ||
-      (surf.isDepth && surf.width == 1024 && surf.height == 1024))
-    return;
-  w = (w + 79u) / 80u * 80u;
-  h = (h + 63u) / 64u * 64u;
+  // WoS port (fix121): a host render target is allocated at the guest's exact size. The
+  // 80x64 padding this used to apply to every surface that was not a full render size (the
+  // bloom / luminance chain: 512x256, 256x128, 128x64, 32x16, 8x4, 2x1, 1x1) made the host
+  // image wider/taller than the resolve mirror EnsureResolveMirror allocates at the exact
+  // logical size (ScaleDimBy(InfoWidth, kx)), so the hand-off gate's whole_host was false on
+  // all 36 bloom resolves and every one took the copy path (36 partial copies a frame,
+  // resolve 3.3-4.0 ms). The camera-shape minimum below stays: it is the sub-rect bucket a
+  // camera target is rendered into, not padding.
   if (IsTextureCameraShape(surf)) {
     const u32 bucket_width = TextureCameraWide(surf) ? kGuestRenderWidth : kTextureCameraWideFrom;
     w = std::max(w, (bucket_width + 79u) / 80u * 80u);

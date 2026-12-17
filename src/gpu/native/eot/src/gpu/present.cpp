@@ -846,6 +846,11 @@ void PresentLocked(VideoState &s, u32 front_buffer_texture_va) {
     }
     s.surface_generation++;
     s.texture_generation.fetch_add(1, std::memory_order_relaxed);
+    // WoS port (fix123): prove in the device log that a resolution / MSAA / filter change
+    // actually took effect live (not waiting for relaunch).
+    EOT_INFO("[gpu] live targets: internal render {}x{} (scale {:.3f}x = {}, msaa {})",
+             InternalRenderWidth(), InternalRenderHeight(), RenderScaleFactor(),
+             Settings::Resolution(), want_msaa);
   }
   if (s.surface_suspended.load(std::memory_order_acquire) || !s.swap_chain) {
     SubmitOpenListLocked(s);

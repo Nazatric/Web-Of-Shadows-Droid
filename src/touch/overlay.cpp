@@ -1726,80 +1726,133 @@ void TouchOverlay::DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool na
 #endif
   static constexpr const char* kPresetValues[] = {"performance", "balanced", "quality"};
   static constexpr const char* kPresetLabels[] = {"FAST (MOBILE)", "CONSOLE", "HIGH"};
-  if (DrawChoiceSettingRow("##v_preset", "PERFORMANCE PRESET", "wos.perf_preset", kPresetValues,
-                           kPresetLabels, 3, row_cursor, selected_row_, nav_delta_x, nav_confirm,
-                           is_focused) != 0) {
-    const std::string preset = Video().perf_preset.Get();
-    if (native_active) {
-      if (preset == "performance") {
-        (void)Video().render_scale.Set(1.0);
-        (void)Video().msaa.Set(0);
-        (void)Video().anisotropy.Set(2);
-        (void)Video().host_aa.Set("off");
-        (void)WriteSettingText("gpu.vsync", "false");
-        (void)WriteSettingText("gpu.frame_limit", "60");
-      } else if (preset == "balanced") {
-        (void)Video().render_scale.Set(1.25);
-        (void)Video().msaa.Set(0);
-        (void)Video().anisotropy.Set(4);
-        (void)Video().host_aa.Set("fxaa");
-        (void)WriteSettingText("gpu.vsync", "false");
-        (void)WriteSettingText("gpu.frame_limit", "60");
-      } else {
-        (void)Video().render_scale.Set(1.5);
-        (void)Video().msaa.Set(0);
-        (void)Video().anisotropy.Set(8);
-        (void)Video().host_aa.Set("fxaa");
-        (void)WriteSettingText("gpu.vsync", "false");
-        (void)WriteSettingText("gpu.frame_limit", "60");
+  {
+    const std::string stored_preset = ReadSettingText("wos.perf_preset", kPresetValues[0]);
+    int stored_idx = 0;
+    for (int i = 0; i < 3; ++i) {
+      if (stored_preset == kPresetValues[i]) {
+        stored_idx = i;
+        break;
       }
+    }
+    // WoS port (fix123): the preset row must show what is actually live. A preset is a one-shot
+    // write of INTERNAL RESOLUTION / MSAA / anisotropy / post AA; those rows stay editable and
+    // apply live. Showing FAST (MOBILE) while the config held a different render_scale (e.g.
+    // 0.0 = the full 2712x1220 panel from an earlier session, _014.log 12:50:57) was lying about
+    // the active resolution. Show CUSTOM whenever the live values no longer match the preset.
+    double want_scale = 1.0;
+    int want_aniso = 2;
+    bool want_fxaa = false;
+    const char* fallback_res = "1";
+    const char* fallback_aniso = "0";
+    bool fallback_quality = false;
+    if (stored_preset == "balanced") {
+      want_scale = 1.25;
+      want_aniso = 4;
+      want_fxaa = true;
+      fallback_aniso = "2";
+    } else if (stored_preset == "quality") {
+      want_scale = 1.5;
+      want_aniso = 8;
+      want_fxaa = true;
+      fallback_res = "2";
+      fallback_aniso = "3";
+      fallback_quality = true;
+    }
+    const bool preset_matches =
+        native_active
+            ? (std::abs(Video().render_scale.Get() - want_scale) < 0.005 &&
+               Video().msaa.Get() == 0 &&
+               std::clamp(Video().anisotropy.Get(), 0, 16) == want_aniso &&
+               Video().host_aa.Get() == (want_fxaa ? "fxaa" : "off"))
+            : (ReadSettingText("gpu.resolution_scale_x", "1") == fallback_res &&
+               ReadSettingText("gpu.resolution_scale_y", "1") == fallback_res &&
+               ReadSettingText("gpu.xenos.native_2x_msaa", "false") ==
+                   (fallback_quality ? "true" : "false") &&
+               ReadSettingText("gpu.xenos.gamma_render_target_as_unorm16", "false") ==
+                   (fallback_quality ? "true" : "false") &&
+               ReadSettingText("gpu.anisotropic_override", "0") == fallback_aniso);
+    const int step = DrawNativeRow("##v_preset", "PERFORMANCE PRESET",
+                                   preset_matches ? kPresetLabels[stored_idx] : "CUSTOM",
+                                   row_cursor, selected_row_, nav_delta_x, nav_confirm, is_focused,
+                                   false);
+    if (step != 0) {
+      // From CUSTOM, either direction lands on FAST (MOBILE) first: it is the mobile default.
+      const int base = preset_matches ? stored_idx : (step > 0 ? 2 : 1);
+      const int preset_idx = WrapIndex(base, step, 3);
+      const std::string preset = kPresetValues[preset_idx];
+      (void)WriteSettingText("wos.perf_preset", preset);
+      if (native_active) {
+        if (preset == "performance") {
+          (void)Video().render_scale.Set(1.0);
+          (void)Video().msaa.Set(0);
+          (void)Video().anisotropy.Set(2);
+          (void)Video().host_aa.Set("off");
+          (void)WriteSettingText("gpu.vsync", "false");
+          (void)WriteSettingText("gpu.frame_limit", "60");
+        } else if (preset == "balanced") {
+          (void)Video().render_scale.Set(1.25);
+          (void)Video().msaa.Set(0);
+          (void)Video().anisotropy.Set(4);
+          (void)Video().host_aa.Set("fxaa");
+          (void)WriteSettingText("gpu.vsync", "false");
+          (void)WriteSettingText("gpu.frame_limit", "60");
+        } else {
+          (void)Video().render_scale.Set(1.5);
+          (void)Video().msaa.Set(0);
+          (void)Video().anisotropy.Set(8);
+          (void)Video().host_aa.Set("fxaa");
+          (void)WriteSettingText("gpu.vsync", "false");
+          (void)WriteSettingText("gpu.frame_limit", "60");
+        }
 #if defined(WOS_ENABLE_NATIVE_RENDERER)
-      native_renderer::SyncSettings();
+        native_renderer::SyncSettings();
 #endif
-      SaveAllSettingsToConfig();
-    } else {
-      const std::string prev_scale = ReadSettingText("gpu.resolution_scale_x", "1");
-      const std::string prev_msaa = ReadSettingText("gpu.xenos.native_2x_msaa", "false");
-      const std::string prev_unorm =
-          ReadSettingText("gpu.xenos.gamma_render_target_as_unorm16", "false");
-      if (preset == "performance") {
-        (void)WriteSettingText("gpu.resolution_scale_x", "1");
-        (void)WriteSettingText("gpu.resolution_scale_y", "1");
-        (void)WriteSettingText("gpu.xenos.native_2x_msaa", "false");
-        (void)WriteSettingText("gpu.xenos.gamma_render_target_as_unorm16", "false");
-        (void)WriteSettingText("gpu.anisotropic_override", "0");
-        (void)WriteSettingText("gpu.vulkan.allow_present_mode_mailbox", "true");
-        (void)WriteSettingText("gpu.vsync", "false");
-        (void)WriteSettingText("gpu.vblank_rate", "60.0");
-        (void)WriteSettingText("gpu.xenos.occlusion_query_enable", "false");
-        (void)WriteSettingText("gpu.xenos.async_shader_compilation", "true");
-      } else if (preset == "balanced") {
-        (void)WriteSettingText("gpu.resolution_scale_x", "1");
-        (void)WriteSettingText("gpu.resolution_scale_y", "1");
-        (void)WriteSettingText("gpu.xenos.native_2x_msaa", "false");
-        (void)WriteSettingText("gpu.xenos.gamma_render_target_as_unorm16", "false");
-        (void)WriteSettingText("gpu.anisotropic_override", "2");
-        (void)WriteSettingText("gpu.vulkan.allow_present_mode_mailbox", "true");
-        (void)WriteSettingText("gpu.vsync", "false");
-        (void)WriteSettingText("gpu.vblank_rate", "60.0");
-        (void)WriteSettingText("gpu.xenos.occlusion_query_enable", "false");
-        (void)WriteSettingText("gpu.xenos.async_shader_compilation", "true");
+        SaveAllSettingsToConfig();
       } else {
-        (void)WriteSettingText("gpu.resolution_scale_x", "2");
-        (void)WriteSettingText("gpu.resolution_scale_y", "2");
-        (void)WriteSettingText("gpu.xenos.native_2x_msaa", "true");
-        (void)WriteSettingText("gpu.xenos.gamma_render_target_as_unorm16", "true");
-        (void)WriteSettingText("gpu.anisotropic_override", "3");
-        (void)WriteSettingText("gpu.vulkan.allow_present_mode_mailbox", "true");
-        (void)WriteSettingText("gpu.vsync", "true");
-        (void)WriteSettingText("gpu.vblank_rate", "60.0");
-        (void)WriteSettingText("gpu.xenos.occlusion_query_enable", "true");
-        (void)WriteSettingText("gpu.xenos.async_shader_compilation", "true");
-      }
-      if (ReadSettingText("gpu.resolution_scale_x", "1") != prev_scale ||
-          ReadSettingText("gpu.xenos.native_2x_msaa", "false") != prev_msaa ||
-          ReadSettingText("gpu.xenos.gamma_render_target_as_unorm16", "false") != prev_unorm) {
-        restart_needed_ = true;
+        const std::string prev_scale = ReadSettingText("gpu.resolution_scale_x", "1");
+        const std::string prev_msaa = ReadSettingText("gpu.xenos.native_2x_msaa", "false");
+        const std::string prev_unorm =
+            ReadSettingText("gpu.xenos.gamma_render_target_as_unorm16", "false");
+        if (preset == "performance") {
+          (void)WriteSettingText("gpu.resolution_scale_x", "1");
+          (void)WriteSettingText("gpu.resolution_scale_y", "1");
+          (void)WriteSettingText("gpu.xenos.native_2x_msaa", "false");
+          (void)WriteSettingText("gpu.xenos.gamma_render_target_as_unorm16", "false");
+          (void)WriteSettingText("gpu.anisotropic_override", "0");
+          (void)WriteSettingText("gpu.vulkan.allow_present_mode_mailbox", "true");
+          (void)WriteSettingText("gpu.vsync", "false");
+          (void)WriteSettingText("gpu.vblank_rate", "60.0");
+          (void)WriteSettingText("gpu.xenos.occlusion_query_enable", "false");
+          (void)WriteSettingText("gpu.xenos.async_shader_compilation", "true");
+        } else if (preset == "balanced") {
+          (void)WriteSettingText("gpu.resolution_scale_x", "1");
+          (void)WriteSettingText("gpu.resolution_scale_y", "1");
+          (void)WriteSettingText("gpu.xenos.native_2x_msaa", "false");
+          (void)WriteSettingText("gpu.xenos.gamma_render_target_as_unorm16", "false");
+          (void)WriteSettingText("gpu.anisotropic_override", "2");
+          (void)WriteSettingText("gpu.vulkan.allow_present_mode_mailbox", "true");
+          (void)WriteSettingText("gpu.vsync", "false");
+          (void)WriteSettingText("gpu.vblank_rate", "60.0");
+          (void)WriteSettingText("gpu.xenos.occlusion_query_enable", "false");
+          (void)WriteSettingText("gpu.xenos.async_shader_compilation", "true");
+        } else {
+          (void)WriteSettingText("gpu.resolution_scale_x", "2");
+          (void)WriteSettingText("gpu.resolution_scale_y", "2");
+          (void)WriteSettingText("gpu.xenos.native_2x_msaa", "true");
+          (void)WriteSettingText("gpu.xenos.gamma_render_target_as_unorm16", "true");
+          (void)WriteSettingText("gpu.anisotropic_override", "3");
+          (void)WriteSettingText("gpu.vulkan.allow_present_mode_mailbox", "true");
+          (void)WriteSettingText("gpu.vsync", "true");
+          (void)WriteSettingText("gpu.vblank_rate", "60.0");
+          (void)WriteSettingText("gpu.xenos.occlusion_query_enable", "true");
+          (void)WriteSettingText("gpu.xenos.async_shader_compilation", "true");
+        }
+        if (ReadSettingText("gpu.resolution_scale_x", "1") != prev_scale ||
+            ReadSettingText("gpu.xenos.native_2x_msaa", "false") != prev_msaa ||
+            ReadSettingText("gpu.xenos.gamma_render_target_as_unorm16", "false") != prev_unorm) {
+          restart_needed_ = true;
+        }
       }
     }
   }

@@ -340,3 +340,119 @@ staged value. `src/touch/overlay.cpp` read `Video().renderer.Get()`, so after ta
 the row re-rendered with the old active backend until relaunch even though the config had been
 written. It now reads `GetText()` and shows `(APPLIES ON RESTART)` while staged differs from the
 active backend.
+
+### 5.3 Zero-copy bloom resolves: host targets were padded 80x64 against an exact mirror (`[OBSERVED]` + `[VERIFIED IN CODE]`)
+
+`[OBSERVED]` `_014.log` steady gameplay (`12:52:03`, native `2712x1220`):
+- `[perf] ... resolve 0.34 (47; 38 copies, 1 handed, 0 noop, 6 dead, ...) ... gpu 32.48 ms/frame:
+  full 16f+z@1x 17.65 (1771 draws) resolve 3.38 other 2.64 small 16f 2.17 (36 draws)
+  full 8@1x 1.93 (1 draws) resolve-depth 1.45 ... [copies: depth 2 partial 36 mirror 0
+  meta 0 regret 0 other 0]` (`12:52:33`: `resolve 2.56`, `resolve-depth 0.96`, again
+  `[copies: ... partial 36]`).
+- `[resdump] t1500` (43 lines): 36 `copy` resolves, all `guest_cfmt 7` consonant with the 36
+  `[small16f]` draws (`cfmt 7`, sizes `512x256`, `256x128`, `128x64`, `64x32`, `32x16`, `16x8`,
+  `8x4`, `4x2`, `2x1`, `1x1`), and for example `src 512x256 host 560x256 ... dst 512x256
+  host 512x256 ... whole_host 0 covers 1`; one `blit` for a `1x1` `guest_cfmt 14`; six `blit`
+  depth strips (`0,0,1280,256`, `0,256,1280,256`, `0,512,1280,208`, each twice,
+  `0x82f70d80 -> 0x82f70d4c`).
+
+`[VERIFIED IN CODE]` root cause: `surfaces.cpp` `HostAllocationSize` (before fix121) padded
+**every** non-full-render surface to `80x64` multiples (`w = (w+79)/80*80`, `h = (h+63)/64*64`),
+so a `512x256` bloom target became a `560x256` host image (etc.). `EnsureResolveMirror`
+(`textures.cpp:1421-1422`) allocates the resolve mirror at `ScaleDimBy(InfoWidth(info), kx)` =
+the exact `512x256`, so the hand-off gate in `resolve.cpp` (`whole_host = whole &&
+src_host->width == mip_w_host && src_host->height == mip_h_host`) was false for all 36 targets
+and each took `QueueResolveCopy` instead of `SurfaceTransferToMirror`.
+
+Fix in `surfaces.cpp:113-129` (fix121): `HostAllocationSize` uses the guest `width x height`
+exactly and only keeps the `IsTextureCameraShape` bucket minimum (`>= 1280x720` / 80x64
+aligned) for picture-in-picture camera targets. All bloom/adaptation targets are `<= 256` on at
+least one axis, so `SurfaceRenderScale` returns `1.0` (`surfaces.cpp:185-186`) and
+`DescribeSurfaceImage` now produces `width x height` equal to the mirror size. With
+`same_format` (host `fmt 10` = `R16G16B16A16_FLOAT` on both sides), `at_k`, `whole_host`,
+`covers_image` (`mips 1`), and matching flags/dimension/committed/pool (`fix102`), the hand-off
+gate in `resolve.cpp:624-644` now takes `SurfaceTransferToMirror` (zero copy).
+
+Expected on device: `partial` copies `36 -> 0`, `handed` `1 -> 37+`, `resolve` drops by most of
+`3.3-3.7 ms`; the `1x1` `cfmt 14` resolve has different source/mirror formats (`fmt 35` vs
+`fmt 10`) and stays a 1x1 blit. `[UNVERIFIED ON DEVICE]`.
+
+### 5.4 Predicated-tiling depth strips coalesced to one full-surface resolve (`[OBSERVED]` + `[VERIFIED IN CODE]`)
+
+`[OBSERVED]` `_014.log` `[tiling]` `12:51:17`: `surface 0x82f70e08 drawn whole at 1280x720
+(predicated tiling)` and `0x82f70d80`; `[resdump] t1500` shows `0x82f70d80 -> 0x82f70d4c` as
+three full-width bands (`0,0,1280,256`; `0,256,1280,256`; `0,512,1280,208`) issued twice per
+frame (`6` blits), costing `resolve-depth 1.45-1.50 ms` GPU.
+
+Fix (fix122): `GuestSurface` (`resources.h:191-215`) carries per-source strip state.
+
+- Only `depth_source` resolves whose destination geometry equals the source (`dest_level 0`,
+  `mips 1`, same width/height), that are not `redirect_hit`/`alias_src`, and whose rects are
+  full-width bands (`vx == 0 && vw == surface width`) enter learning.
+- A frame's bands accumulate contiguous coverage from row 0 (`stripCovered`, `stripBottom`); a
+  strip starting above `stripBottom` marks a gap and prevents learning. On the next frame the
+  first band promotes only if the previous frame's set covered `[0, height)` (and was not
+  interrupted by a sub-rect/alias/redirect).
+- The promoted frame resolves the whole surface once via `blit(*dest, 0, 0, 0, surf width,
+  surf height, 0, 0)`, recording `stripPromotedFrame/Serial/Dest/Level`; all following strips
+  (including the guest's duplicate set) no-op while `writeSerial` is unchanged
+  (`resolve.cpp:886-890`). Because the whole-surface resolve is now `whole_host`, the existing
+  depth copy route (`QueueResolveCopy` with `depth=true`) is used - a route already exercised on
+  device (`[copies: depth 2]` in `_014.log`); the 6 sampled strip blits become one copy + 5
+  no-ops per frame.
+- A non-band sub-rect resets learning (`stripFullLearn=false`), so a changed tiling shape never
+  skips pixels. A mid-frame redraw (`writeSerial` change) or destination/level switch resets
+  accumulation without promoting; promotion only happens on a new frame's first strip.
+- Bounded logs `[strip122] learned depth strips ...` and `[strip122] promote depth ...` (4 each)
+  let the next device log confirm the learned shape. Skipped strips increment
+  `perf.resolve_noops`.
+
+Expected on device: `resolve-depth` blits/dispatch disappear and `[perf]` shows `copies: depth`
++1 while `resolve-depth` drops from `1.45-1.50 ms`; the visual depth must match the strips.
+`[UNVERIFIED ON DEVICE]`.
+
+### 5.5 B10G11R11 audit and `full 8@1x` pass identification (`[OBSERVED]` + `[VERIFIED IN CODE]`)
+
+- `_014.log` contains **zero** `cfmt 3`/`cfmt 12`/`guest_cfmt 3`/`guest_cfmt 12`
+  (`k_2_10_10_10_FLOAT` / `_AS_16_16_16_16`) targets: all 36 `[small16f]` draws are `cfmt 7`
+  (`k_16_16_16_16_FLOAT`), all 36 partial resolves are `guest_cfmt 7`, and the PSO dump only has
+  host `rtFormats` `10`, `20`, `35`. Plume's `RenderFormat` has no `B10G11R11_UFLOAT_PACK32`, and
+  switching the `cfmt 7 -> R16G16B16A16_FLOAT` hosts to 11/11/10 would drop alpha and 16-bit
+  mantissa on the entire bloom/adaptation chain and break the same-format zero-copy hand-off
+  that fix121 enables. **Decision: not enabled.** The new `[full16]` audit (first 4 unique
+  full-frame host-fmt-10 targets, `draw.cpp:4360-4380`) will catch any future `cfmt 3` pass on
+  device without guessing.
+- `full 8@1x` is `[perf]`'s name (from `GpuTargetCategory`) for a single full-frame
+  `1280x720`, host format `20` (`R8G8B8A8_UNORM`), no-depth, 1x, non-additive draw: `1.93 ms`
+  (1 draw) in `_014.log` `12:52:03` (`2.18 ms` in `12:52:33`). New bounded `[full8]` dump
+  (`draw.cpp:4317-4358`, first 8 unique `vs/ps/rt0`) prints target/guest cfmt/vs/ps/rt0/prim so
+  the next device log names the pass before any optimization is attempted.
+  `[UNVERIFIED ON DEVICE]` (log emission only).
+
+### 5.6 Preset row honesty and live 720p/900p/1080p apply (`[OBSERVED]` + `[VERIFIED IN CODE]`)
+
+`[OBSERVED]` `_014.log:32`: `[gpu] internal render 2712x1220 (display = 1.694x the guest's
+1280x720)` while Options previously showed `FAST (MOBILE)`: the saved config
+`Spiderman Web Of Shadows.toml` has `[wos] render_scale = 0.0` (`NATIVE (PANEL)`) with no
+`perf_preset` (default label `performance`). The preset row rendered the stored label without
+comparing the live values, and a preset only writes its fields when the row is changed
+(`overlay.cpp:1729-1760`).
+
+Fix in `overlay.cpp:1730-1785` (fix123): the row resolves the stored preset's expected values
+per active backend (native: `render_scale`, `msaa`, `anisotropy`, `host_aa`; Xenos fallback:
+`resolution_scale_x/y`, `native_2x_msaa`, `gamma_render_target_as_unorm16`,
+`anisotropic_override`) and shows `CUSTOM` whenever the live config differs from the stored
+preset. Choosing a preset still performs the same one-shot writes (including
+`render_scale = 1.0/1.25/1.5` for FAST/CONSOLE/HIGH); it does not pin the resolution row, and
+the preset is **not** auto-applied at boot so user-chosen 720p/900p/1080p survives restarts.
+
+Live path verified in code: INTERNAL RESOLUTION (`overlay.cpp:1624-1650`) writes
+`Video().render_scale` and calls `native_renderer::SyncSettings()` →
+`ApplyLiveEotTargetsAndTuning` (`native_renderer.cpp:155-190`) sets
+`eot_resolution = "native"`, `eot_render_scale = scale` (or `"display"` for `0.0` =
+NATIVE PANEL) and raises `live_targets_dirty`; `PresentLocked` (`present.cpp:839-853`)
+increments `surface_generation`/`texture_generation`, so the next surface lookup recreates
+host images at the new scale (`surfaces.cpp:496-501`). Resolution rows are 720 rows
+(`640/1280/1600` width per aspect), 900 rows (1.25x) and 1080 rows (1.5x); a new log line
+`[gpu] live targets: internal render WxH (scale X.XXXx = native, msaa N)` (`present.cpp:849-853`)
+proves each change applied live in the next device log. `[UNVERIFIED ON DEVICE]`.
