@@ -1412,18 +1412,24 @@ bool EnsureResolveMirror(VideoState &s, GuestTexture &t, bool depth_source, floa
       return false;
     t.bindingGeneration++;
   }
-  if ((!t.resolveOwned || t.resolveProvisional) &&
-      (!t.host.texture || (depth_source == t.host.isDepth && t.host.renderable))) {
+  // WoS port (fix124): a resolve-owned mirror whose host is missing (a live scale rebuild)
+  // or whose size/format no longer matches the scale this resolve runs at must be recreated,
+  // not only when the texture is not resolve-owned yet / provisional. Otherwise mirrors made
+  // before a live render_scale change stayed at the old dimensions and every resolve missed
+  // the hand-off (src_host != dst_host).
+  const bool depth_matches = !t.host.texture || (depth_source == t.host.isDepth && t.host.renderable);
+  if (depth_matches) {
     const plume::RenderFormat want = depth_source && depth_format != plume::RenderFormat::UNKNOWN
                                          ? depth_format
                                          : ResolveDestinationFormat(t.format, depth_source);
     if (want == plume::RenderFormat::UNKNOWN)
       return false;
     const u32 want_w = ScaleDimBy(InfoWidth(info), kx), want_h = ScaleDimBy(InfoHeight(info), ky);
-    if (ky != RenderScaleFactor() && (t.host.width != want_w || t.host.height != want_h))
-      EOT_DEBUG("[textures] {:#x}: resolve mirror at x{:.2f}/{:.2f}: {}x{}", t.va, kx, ky, want_w, want_h);
-    if (!t.host.texture || t.host.format != want || t.host.width != want_w ||
-        t.host.height != want_h) {
+    const bool host_fits = t.host.texture && t.host.format == want && t.host.width == want_w &&
+                           t.host.height == want_h;
+    if (!host_fits) {
+      if (ky != RenderScaleFactor() && (t.host.width != want_w || t.host.height != want_h))
+        EOT_DEBUG("[textures] {:#x}: resolve mirror at x{:.2f}/{:.2f}: {}x{}", t.va, kx, ky, want_w, want_h);
       EOT_DEBUG("[textures] {:#x}: switching mirror to resolve format {} {}x{} (was {} {}x{})",
                 t.va, static_cast<u32>(want), want_w, want_h, static_cast<u32>(t.host.format),
                 t.host.width, t.host.height);
@@ -1502,7 +1508,76 @@ bool EnsureResolveMirror(VideoState &s, GuestTexture &t, bool depth_source, floa
                depth_source ? "depth" : "colour", t.host.isDepth ? "depth" : "colour");
     return false;
   }
+  t.mirrorScaleX = kx;
+  t.mirrorScaleY = ky;
+  t.mirrorBaseScaleX = RenderScaleFactorX();
+  t.mirrorBaseScaleY = RenderScaleFactor();
   return true;
+}
+
+// WoS port (fix124): a live render_scale change leaves every existing resolve-owned mirror at
+// the old resolution. Guest surfaces rebuild on their next lookup, but a resolve-owned
+// GuestTexture kept its old host forever (EnsureResolveMirror skipped reallocation once
+// resolveOwned was set), so src_host and the mirror could never match and the copy path /
+// hand-off regret stayed on. Recreate those mirrors now at the new scale; root integer scale
+// factors follow RenderScaleFactor linearly, while 1x small targets and 1024 depth shadow tiles
+// keep their own rules. EnsureResolveMirror's host_fits check is the final guarantee: even if
+// this prediction were off, the next resolve rebuilds it to the exact passed surf scale.
+u32 RebuildResolveMirrorsForLiveScale(VideoState &s) {
+  const float new_bx = RenderScaleFactorX();
+  const float new_by = RenderScaleFactor();
+  u32 rebuilt = 0;
+  for (auto &[va, ptr] : s.textures) {
+    GuestTexture *t = ptr.get();
+    if (!t || !t->resolveOwned || !t->host.texture)
+      continue;
+    auto info_it = infos().find(va);
+    if (info_it == infos().end())
+      continue;
+    const TextureInfo &info = info_it->second;
+    const bool was_depth = t->host.isDepth;
+    const plume::RenderFormat old_fmt = t->host.format;
+    float kx = new_bx, ky = new_by;
+    if (was_depth && t->width == 1024 && t->height == 1024) {
+      kx = ky = ShadowMapTargetScale();
+    } else if (t->width <= 256 || t->height <= 256) {
+      kx = ky = 1.0f;
+    } else if (t->mirrorScaleX > 0.0f && t->mirrorScaleY > 0.0f &&
+               t->mirrorBaseScaleX > 0.0f && t->mirrorBaseScaleY > 0.0f) {
+      kx = std::max(1.0f, t->mirrorScaleX * (new_bx / t->mirrorBaseScaleX));
+      ky = std::max(1.0f, t->mirrorScaleY * (new_by / t->mirrorBaseScaleY));
+    }
+    const plume::RenderFormat want =
+        was_depth && old_fmt != plume::RenderFormat::UNKNOWN
+            ? old_fmt
+            : ResolveDestinationFormat(t->format, was_depth);
+    if (want == plume::RenderFormat::UNKNOWN)
+      continue;
+    const u32 want_w = ScaleDimBy(InfoWidth(info), kx);
+    const u32 want_h = ScaleDimBy(InfoHeight(info), ky);
+    if (t->host.format == want && t->host.width == want_w && t->host.height == want_h &&
+        t->host.isDepth == was_depth)
+      continue;
+    SurfacesReleaseMirror(s, *t);
+    TextureReleaseBorrower(s, *t);
+    FlushAliasDependents(s, *t);
+    ParkHostTexture(s, t->host);
+    t->aliasPending = false;
+    t->aliasSource.reset();
+    t->aliasSourceImage = nullptr;
+    t->host = HostTexture{};
+    t->bindingGeneration++;
+    t->contentSerial++;
+    s.mirror_generation++;
+    if (!EnsureResolveMirror(s, *t, was_depth, ky,
+                             was_depth ? old_fmt : plume::RenderFormat::UNKNOWN, kx) ||
+        !t->host.texture)
+      continue;
+    rebuilt++;
+  }
+  if (rebuilt)
+    s.texture_generation.fetch_add(1, std::memory_order_relaxed);
+  return rebuilt;
 }
 
 plume::RenderFramebuffer *GetMipFramebuffer(VideoState &s, GuestTexture &t, u32 mip) {

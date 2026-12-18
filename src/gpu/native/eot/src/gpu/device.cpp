@@ -1033,9 +1033,19 @@ bool BuildPipelineLayout(VideoState &s) {
     EOT_ERROR("createDescriptorSet for the bindless texture heap failed");
     return false;
   }
+  for (auto &graveyard : s.descriptor_graveyard)
+    graveyard.clear();
   s.descriptor_slot_used.assign(kBindlessTextureCount, false);
+  s.descriptor_free_list.clear();
+  s.descriptor_free_list.reserve(kBindlessTextureCount - kNullTextureDescriptorCount);
+  for (u32 i = kBindlessTextureCount; i > kNullTextureDescriptorCount; --i)
+    s.descriptor_free_list.push_back(i - 1);
   for (u32 i = 0; i < kNullTextureDescriptorCount; ++i)
     s.descriptor_slot_used[i] = true;
+  s.descriptor_active = kNullTextureDescriptorCount;
+  s.descriptor_peak = s.descriptor_active;
+  s.descriptor_exhausted = 0;
+  s.descriptor_recycled = 0;
   if (!BuildNullTextureDescriptors(s))
     return false;
   // WoS port (fix101): opaque white, sampled in place of a resolve target whose memory a

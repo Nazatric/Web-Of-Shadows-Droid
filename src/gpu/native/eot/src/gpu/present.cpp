@@ -836,7 +836,13 @@ void PresentLocked(VideoState &s, u32 front_buffer_texture_va) {
       std::chrono::duration<f64>(std::chrono::steady_clock::now().time_since_epoch()).count();
   if (!s.ready || s.shutting_down.load(std::memory_order_acquire))
     return;
-  if (s.live_targets_dirty.exchange(false, std::memory_order_acq_rel)) {
+  const u64 live_epoch = s.live_targets_epoch.load(std::memory_order_acquire);
+  const i64 live_deadline = s.live_targets_deadline_ns.load(std::memory_order_acquire);
+  const i64 live_now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                           std::chrono::steady_clock::now().time_since_epoch())
+                           .count();
+  if (live_epoch != s.live_targets_applied_epoch && live_now >= live_deadline) {
+    s.live_targets_applied_epoch = live_epoch;
     const i32 req_msaa = Settings::Msaa();
     const u32 want_msaa = (req_msaa == 2 || req_msaa == 4 || req_msaa == 8)
                               ? static_cast<u32>(req_msaa)
@@ -846,11 +852,12 @@ void PresentLocked(VideoState &s, u32 front_buffer_texture_va) {
     }
     s.surface_generation++;
     s.texture_generation.fetch_add(1, std::memory_order_relaxed);
-    // WoS port (fix123): prove in the device log that a resolution / MSAA / filter change
-    // actually took effect live (not waiting for relaunch).
-    EOT_INFO("[gpu] live targets: internal render {}x{} (scale {:.3f}x = {}, msaa {})",
+    s.resolve_mirrors_stale = true;
+    // WoS port (fix123/fix124): prove in the device log that a resolution / MSAA / filter change
+    // actually took effect live, only after the debounce window settled.
+    EOT_INFO("[gpu] live targets: internal render {}x{} (scale {:.3f}x = {}, msaa {}, epoch {})",
              InternalRenderWidth(), InternalRenderHeight(), RenderScaleFactor(),
-             Settings::Resolution(), want_msaa);
+             Settings::Resolution(), want_msaa, live_epoch);
   }
   if (s.surface_suspended.load(std::memory_order_acquire) || !s.swap_chain) {
     SubmitOpenListLocked(s);
@@ -884,6 +891,12 @@ void PresentLocked(VideoState &s, u32 front_buffer_texture_va) {
   if (!s.command_list_open)
     return;
   FlushPendingResolveCopies(s);
+  if (s.resolve_mirrors_stale) {
+    const u32 rebuilt = RebuildResolveMirrorsForLiveScale(s);
+    s.resolve_mirrors_stale = false;
+    EOT_INFO("[mirrors] rebuilt {} stale resolve mirrors for live scale {:.3f}x ({}x{})",
+             rebuilt, RenderScaleFactor(), InternalRenderWidth(), InternalRenderHeight());
+  }
 
   const u32 cur = s.recording_slot();
   u32 image = 0;

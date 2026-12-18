@@ -29,8 +29,14 @@ namespace eot::gpu {
 
 constexpr u32 kNumFrames = 2;
 
-constexpr u32 kBindlessTextureCount = 32768;
+// WoS port (fix124): keep the bindless table well below the Mali driver's working range.
+// A device fault was observed with descriptor indices around 18,526 (0x485e), well inside the
+// old 32,768-entry range; the port never reused retired slots efficiently and scanned the
+// whole table on every allocation. 12,288 leaves ample high-index headroom and the free list
+// below recycles retired slots in O(1).
+constexpr u32 kBindlessTextureCount = 12288;
 constexpr u32 kBindlessSamplerCount = 512;
+constexpr i64 kLiveTargetsSettleNs = 120 * 1000 * 1000;  // debounce slider/preset changes
 
 constexpr u32 kSamplerLinearClamp = 0;
 constexpr u32 kSamplerPointClamp = 1;
@@ -234,6 +240,11 @@ struct VideoState {
   std::unique_ptr<plume::RenderPipelineLayout> pipeline_layout;
   std::unique_ptr<plume::RenderDescriptorSet> texture_descriptor_set;
   std::vector<bool> descriptor_slot_used;
+  std::vector<u32> descriptor_free_list;
+  u32 descriptor_active = 0;
+  u32 descriptor_peak = 0;
+  u32 descriptor_exhausted = 0;
+  u64 descriptor_recycled = 0;
   std::unique_ptr<plume::RenderTexture> null_textures[kNullTextureDescriptorCount];
   std::unique_ptr<plume::RenderTextureView> null_texture_views[kNullTextureDescriptorCount];
   bool null_texture_barriers_submitted = false;
@@ -400,7 +411,10 @@ struct VideoState {
 
   std::atomic<bool> pending_up_armed{false};
   std::atomic<bool> surface_suspended{false};
-  std::atomic<bool> live_targets_dirty{false};
+  std::atomic<u64> live_targets_epoch{0};
+  std::atomic<i64> live_targets_deadline_ns{0};
+  u64 live_targets_applied_epoch = 0;
+  bool resolve_mirrors_stale = false;
   std::mutex guest_mutex;
   u32 current_vs_va = 0, current_ps_va = 0;
   const char *current_origin = "";

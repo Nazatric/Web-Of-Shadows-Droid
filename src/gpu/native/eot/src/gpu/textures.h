@@ -28,6 +28,10 @@ bool EnsureResolveMirror(VideoState &s, GuestTexture &t, bool depth_source, floa
                          plume::RenderFormat depth_format = plume::RenderFormat::UNKNOWN,
                          float scale_x = 0.0f);
 
+// WoS port (fix124): rebuild every resolve-owned mirror whose host no longer matches the
+// live render scale (called once after a debounced live target change).
+u32 RebuildResolveMirrorsForLiveScale(VideoState &s);
+
 void NoteResolveDestination(VideoState &s, const GuestTexture &t);
 
 void PreloadAnnouncedTextures(VideoState &s, f64 budget_ms);

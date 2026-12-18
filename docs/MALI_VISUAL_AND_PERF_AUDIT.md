@@ -456,3 +456,114 @@ host images at the new scale (`surfaces.cpp:496-501`). Resolution rows are 720 r
 (`640/1280/1600` width per aspect), 900 rows (1.25x) and 1080 rows (1.5x); a new log line
 `[gpu] live targets: internal render WxH (scale X.XXXx = native, msaa N)` (`present.cpp:849-853`)
 proves each change applied live in the next device log. `[UNVERIFIED ON DEVICE]`.
+
+## Part 6: 2026-12-18 Round — Bindless slot safety, debounced live targets, stale resolve mirrors (`fix124`)
+
+### 6.1 Bindless descriptor slot crash (`[OBSERVED]` + `[VERIFIED IN CODE]`)
+
+`[OBSERVED]` device evidence from the 15:16 crash run (`LOGS/Spiderman Web Of Shadows_002.log`):
+- startup log line 31 reports `Vulkan on Mali-G720 MC7 ready: swapchain 2712x1220, 32768
+  bindless texture slots`;
+- the runtime log ends abruptly at `2026-12-17 15:16:24.777` (`_002.log:894`) right after
+  `wos: load gate ...` / `wos: jobs [job=0090F810 ...]` with no orderly shutdown line;
+- the corresponding device tombstone captured in that run (logcat rotated out of the current
+  `LOGS/`, recorded in the prior session) is `15:16:24.818` `SIGSEGV` in the `reeot render`
+  thread (`tid 22340`), fault address `0x6ca35ca00c`, registers `x2 = 0x485e` (18,526),
+  `x21 = 0x485f`, with the faulting access at `x10 + 0x84`; `18,526 * 24 = 0x6c8d0` is the
+  descriptor-array stride, and frames `#04-#08` resolve inside `libGLES_mali.so`
+  (`0x15c1160`, `0x1692470`, `0x168a740`, `0x16af3fc`, `0x16b1924`).
+
+`[OBSERVED]` limitation: the crashing APK's `libmain.so` is not present in the workspace
+(`find` found no matching artifact), so the `libmain.so`/guest-side addresses could not be
+symbolized with `addr2line`/`llvm-symbolizer`; the `libGLES_mali.so` addresses are library
+offsets from a different device build and are not portable. This remains an open symbolization
+item for the next crash capture (upload `libmain.so` + unstripped APK build).
+
+`[INFERRED]` root cause: 18,526 is inside the old 32,768-slot bindless table, and the old
+allocator linearly scanned `descriptor_slot_used` from slot 3 while retired texture views were
+only freed through the two-frame graveyard. Slots were never bounded safely nor reused in O(1),
+so a long-lived set of cached/swizzled views could walk descriptors into high index territory
+inside the Mali driver's descriptor buffer.
+
+Fix (`fix124`, `[VERIFIED IN CODE]`):
+- `device.h:37` lowers the bindless texture table from `32,768` to `12,288`
+  (`kBindlessTextureCount = 12288`) — below the observed 18,526 faulting index — and adds
+  `descriptor_free_list` plus active/peak/exhausted/recycled counters (`device.h:243-247`).
+- `device.cpp:1039-1049` initializes a LIFO free list of all slots `12287..3` (keeping slots
+  `0..2` for the null 2D/cube/3D descriptors), sets `descriptor_active = 3`,
+  `descriptor_peak = 3`, and clears retired graveyards on layout creation.
+- `frame_ring.cpp:495-513` `AllocateDescriptorSlot` now pops a free slot in O(1) and tracks the
+  active peak; `DrainDescriptorSlotsLocked` clears the descriptor back to the null view and
+  pushes retired slots back onto the free list. Retirement is unchanged in being deferred to the
+  graveyard of the recording frame and drained only in `AdvanceAndWaitReused` after
+  `waitForCommandFence` for that frame (`frame_ring.cpp:127-150`), so a recycled slot cannot be
+  overwritten while the in-flight GPU still references it.
+- `frame_ring.cpp:546-575` bounds exhaustion logging to the first 8 events and reports active,
+  peak and pending retired counts so a device log proves whether the cap is approached.
+
+`[UNVERIFIED ON DEVICE]`: crash freedom with the 12,288 cap and free-list recycling still needs a
+device run; the next log's ready line will print `12288 bindless texture slots`.
+
+### 6.2 Live target changes debounced and mirror rebuilds (`[OBSERVED]` + `[VERIFIED IN CODE]`)
+
+`[OBSERVED]` `_004.log`:
+- `12:01:25.701` `[gpu] live targets: internal render 3202x1440 (scale 2.000x = native, msaa 1)`;
+- `12:01:26.580..28.629` six rapid changes in ~3 seconds:
+  `800x360 -> 1200x540 -> 1600x720 -> 2000x900 -> 1600x720 -> 2000x900`.
+The old path flipped an atomic `live_targets_dirty` flag and rebuilt targets on the very next
+present for every slider tick/preset write, churning surface images and orphaned mirrors.
+
+Fix (`fix124`, `[VERIFIED IN CODE]`):
+- `device.h:39,414-415`: `kLiveTargetsSettleNs = 120 ms`; `live_targets_epoch` +
+  `live_targets_deadline_ns` replace the boolean dirty flag.
+- `native_renderer.cpp:175-194` (`ApplyLiveEotTargetsAndTuning`): on a changed scale/MSAA/aniso/
+  aspect it stores the new deadline (release) then increments the epoch (release), so a later
+  present that observes the new epoch also observes the new deadline.
+- `present.cpp:836-861`: applies only when `live_epoch != live_targets_applied_epoch` and
+  `now >= live_deadline`; then bumps `surface_generation`/`texture_generation`, sets
+  `resolve_mirrors_stale`, and logs `[gpu] live targets: ... epoch N`. Rapid drags coalesce into
+  one rebuild 120 ms after the last change.
+
+`[OBSERVED]` stale resolve mirrors in `_003.log`/`_004.log`:
+- `_003.log:317` (`15:49:12.433`, 14 s after the live change to `2712x1220` at `15:48:57.971`):
+  `[resdump] t1500 blit part 1 src ... host 2712x1220 ... dst ... host 2000x900 ... whole_host 0`
+  — the source surface had the new `2.0x`/panel size but its resolve-own texture mirror was still
+  at the old `1.25x` `2000x900`, forcing a blit on every resolve.
+- `_004.log:332` (`12:01:40.844`) mirrors the same mismatch after the `2.000x` change.
+- `[VERIFIED IN CODE]` cause: `EnsureResolveMirror` (`textures.cpp:1395`) only reallocated when
+  `!t.resolveOwned || t.resolveProvisional`, so once a `GuestTexture` became resolve-owned its
+  host never followed a live `render_scale` change; `resolve.cpp` passed the surface's new scale
+  but the mirror stayed at its old dimensions.
+
+Fix (`fix124`, `[VERIFIED IN CODE]`):
+- `textures.cpp:1408-1514` `EnsureResolveMirror` now always tests whether the existing host
+  matches the requested depth/format/width/height (`host_fits`) and rebuilds it when not, even if
+  resolve-owned; it also records the mirror's scale/base-scale metadata
+  (`resources.h:133-138`, `textures.cpp:1511-1514`).
+- `textures.cpp:1526-1580` adds `RebuildResolveMirrorsForLiveScale`: after a debounced live target
+  change it walks resolve-owned textures with hosts, predicts the new scale (shadow 1024x1024 ->
+  `ShadowMapTargetScale`, `<=256` -> `1x`, otherwise previous mirror scale projected by
+  `new_base / old_base`), skips already-matching hosts, and otherwise releases the old mirror
+  (`SurfacesReleaseMirror`, `TextureReleaseBorrower`, `FlushAliasDependents`, `ParkHostTexture`)
+  and recreates it via `EnsureResolveMirror` at the new scale.
+- `present.cpp:893-899` calls the rebuild once after `FlushPendingResolveCopies` when
+  `resolve_mirrors_stale` is set and logs
+  `[mirrors] rebuilt N stale resolve mirrors for live scale X.XXXx (WxH)`.
+- Because `EnsureResolveMirror` itself now enforces `host_fits` on every resolve, a prediction
+  that differs from a special surface rule (e.g. camera/PiP buckets) is still corrected to the
+  exact passed surface scale on its next resolve; the sweep exists so untouched mirrors are also
+  updated immediately (preventing stale-mirror copies across all resolve-owned textures).
+
+`[UNVERIFIED ON DEVICE]`: needs a device log showing one `[gpu] live targets ... epoch` line per
+settled change, a matching `[mirrors] rebuilt N ...` line, and `[resdump]` entries whose
+`src host WxH` equals `dst host WxH` after a live scale change.
+
+### 6.3 Local verification for this round
+
+- Syntax checks (`-fsyntax-only`, Android defines): `device.cpp`, `frame_ring.cpp`, `textures.cpp`,
+  `present.cpp`, `native_renderer.cpp` all pass after adding temporary out-of-tree stubs for the
+  build-generated `shaders/*.hlsl.spirv.h` headers and `SDL3/SDL_events.h` used only by the
+  standalone syntax checker.
+- Local host tests: `wos_touch_test` (`touch tests passed`) and `wos_runtime_test`
+  (`unresolved_hook_test: all checks passed`) both exit 0.
+- Shader cache untouched by this commit (`fix124` changes no shader blobs).

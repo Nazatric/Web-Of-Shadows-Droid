@@ -181,7 +181,16 @@ void ApplyLiveEotTargetsAndTuning(bool mark_dirty) {
       !last_aspect_mode.empty() && ((cur_aspect == "16:9") != (last_aspect_mode == "16:9"));
   if (mark_dirty && (std::abs(scale - last_scale) > 0.005 || clean_msaa != last_msaa ||
                      aniso != last_aniso || aspect_changed)) {
-    eot::gpu::state().live_targets_dirty.store(true, std::memory_order_release);
+    auto &s = eot::gpu::state();
+    const i64 now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                           std::chrono::steady_clock::now().time_since_epoch())
+                           .count();
+    // Publish the new deadline before the epoch: a reader that observes the new
+    // epoch with acquire therefore also observes its deadline (never an older,
+    // already-expired deadline from the previous edit).
+    s.live_targets_deadline_ns.store(now_ns + eot::gpu::kLiveTargetsSettleNs,
+                                     std::memory_order_release);
+    s.live_targets_epoch.fetch_add(1, std::memory_order_acq_rel);
   }
   last_scale = scale;
   last_msaa = clean_msaa;

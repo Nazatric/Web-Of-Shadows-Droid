@@ -127,6 +127,13 @@ struct GuestTexture {
   u64 lastUseFrame = 0;
   u64 lastSampledFrame = 0;
   u64 lastResolvedFrame = 0;
+  // WoS port (fix124): live scale changes invalidate/recreate resolution-scaled mirrors.
+  // Remember the scale a mirror was created at (and the base scale factor at the time) so a
+  // slider/preset change can only rebuild the mirrors whose dimensions actually follow it.
+  f32 mirrorScaleX = 0.0f;
+  f32 mirrorScaleY = 0.0f;
+  f32 mirrorBaseScaleX = 0.0f;
+  f32 mirrorBaseScaleY = 0.0f;
   u64 resolveWriteSeq = 0;  // WoS port (fix101): VideoState::resolve_write_seq of its last resolve
   u64 aliasVisitToken = 0;
   u64 perfSamples = 0;

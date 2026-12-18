@@ -475,11 +475,17 @@ u64 UploadRingCapacityBytes(u32 *chunks) {
 namespace eot::gpu {
 
 u32 AllocateDescriptorSlot(VideoState &s) {
-  for (size_t i = kNullTextureDescriptorCount; i < s.descriptor_slot_used.size(); ++i) {
-    if (!s.descriptor_slot_used[i]) {
-      s.descriptor_slot_used[i] = true;
-      return static_cast<u32>(i);
-    }
+  while (!s.descriptor_free_list.empty()) {
+    const u32 slot = s.descriptor_free_list.back();
+    s.descriptor_free_list.pop_back();
+    if (slot < kNullTextureDescriptorCount || slot >= s.descriptor_slot_used.size() ||
+        s.descriptor_slot_used[slot])
+      continue;
+    s.descriptor_slot_used[slot] = true;
+    s.descriptor_active++;
+    s.descriptor_peak = std::max(s.descriptor_peak, s.descriptor_active);
+    s.descriptor_recycled++;
+    return slot;
   }
   return kInvalidDescriptorIndex;
 }
@@ -491,8 +497,13 @@ void DrainDescriptorSlotsLocked(VideoState &s, u32 slot) {
                                            plume::RenderTextureLayout::SHADER_READ,
                                            s.null_texture_views[d.null_index].get());
     }
-    if (d.slot >= kNullTextureDescriptorCount && d.slot < s.descriptor_slot_used.size())
+    if (d.slot >= kNullTextureDescriptorCount && d.slot < s.descriptor_slot_used.size() &&
+        s.descriptor_slot_used[d.slot]) {
       s.descriptor_slot_used[d.slot] = false;
+      if (s.descriptor_active > 0)
+        s.descriptor_active--;
+      s.descriptor_free_list.push_back(d.slot);
+    }
   }
   s.descriptor_graveyard[slot].clear();
 }
@@ -535,7 +546,11 @@ plume::RenderSwizzle ToHostSwizzle(u32 source) {
 u32 PublishView(VideoState &s, HostTexture &host, plume::RenderTextureView *view) {
   const u32 slot = AllocateDescriptorSlot(s);
   if (slot == kInvalidDescriptorIndex) {
-    EOT_ERROR("bindless texture heap full at {} slots", kBindlessTextureCount);
+    s.descriptor_exhausted++;
+    if (s.descriptor_exhausted <= 8)
+      EOT_ERROR("bindless texture heap full at {} slots (active {}, peak {}, retired pending {}+{})",
+                kBindlessTextureCount, s.descriptor_active, s.descriptor_peak,
+                s.descriptor_graveyard[0].size(), s.descriptor_graveyard[1].size());
     return kInvalidDescriptorIndex;
   }
   s.texture_descriptor_set->setTexture(slot, host.texture.get(),
@@ -555,7 +570,10 @@ u32 BindStencilSRVLocked(VideoState &s, HostTexture &host) {
     return kInvalidDescriptorIndex;
   const u32 slot = AllocateDescriptorSlot(s);
   if (slot == kInvalidDescriptorIndex) {
-    EOT_ERROR("bindless texture heap full at {} slots", kBindlessTextureCount);
+    s.descriptor_exhausted++;
+    if (s.descriptor_exhausted <= 8)
+      EOT_ERROR("bindless texture heap full at {} slots (active {}, peak {})", kBindlessTextureCount,
+                s.descriptor_active, s.descriptor_peak);
     return kInvalidDescriptorIndex;
   }
   D3D12_SHADER_RESOURCE_VIEW_DESC desc = {};
