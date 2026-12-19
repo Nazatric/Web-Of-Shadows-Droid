@@ -712,6 +712,22 @@ void UploadFromGuest(VideoState &s, GuestTexture &t, const TextureInfo &info) {
                    ? (out_pitch * h + kTexturePlacementAlignment - 1) /
                          kTexturePlacementAlignment * kTexturePlacementAlignment
                    : host_slice_bytes);
+    // WoS port: bounded packed-mip-tail upload audit (cube faces / packed textures). Proves
+    // which guest offset, block origin and host pitch each packed level uses on device.
+    if (packed) {
+      static u32 packed_logged = 0;
+      if (packed_logged < 48) {
+        ++packed_logged;
+        EOT_INFO("[packed] {:#x} {}x{} fmt {} level {} stored {} at {:#x} blocks {}/{}/{} "
+                 "guest_pitch {} extent {} host_fmt {} host {}x{} host_slice {} out_pitch {} "
+                 "out_bpb {} slices {} tiled {}",
+                 t.va, width, height, static_cast<u32>(info.format), level,
+                 packed ? layout.packed_level : level, address, x_blocks, y_blocks, z_blocks,
+                 lvl->row_pitch_bytes, lvl->level_data_extent_bytes,
+                 static_cast<u32>(host.format), host.width, host.height, out_slice_bytes,
+                 out_pitch, out_bpb, slices, info.is_tiled);
+      }
+    }
     UploadAlloc staging;
     if (!UploadAllocate(out_slice_bytes * slices, kTexturePlacementAlignment, &staging))
       return;

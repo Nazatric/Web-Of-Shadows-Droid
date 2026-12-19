@@ -2305,7 +2305,11 @@ void BindTexturesAndSamplers(VideoState &s, DeviceView dev, u32 texture_mask,
           logged[logged_count++] = key;
           const u32 fc0 = rex::memory::load_and_swap<u32>(fc_raw);
           const u32 sign_x = (fc0 >> 2) & 3;
+          const u32 sign_y = (fc0 >> 4) & 3;
+          const u32 sign_z = (fc0 >> 6) & 3;
           const u32 sign_w = (fc0 >> 8) & 3;
+          const u32 swizzle =
+              (rex::memory::load_and_swap<u32>(fc_raw + 12) >> 1) & 0xFFF;
           const bool srgb_view =
               gt->host.format == plume::RenderFormat::BC1_UNORM_SRGB ||
               gt->host.format == plume::RenderFormat::BC2_UNORM_SRGB ||
@@ -2313,12 +2317,12 @@ void BindTexturesAndSamplers(VideoState &s, DeviceView dev, u32 texture_mask,
               gt->host.format == plume::RenderFormat::R8G8B8A8_UNORM_SRGB ||
               gt->host.format == plume::RenderFormat::ASTC_4X4_UNORM_SRGB;
           EOT_INFO("[cube] vs {:016x} slot {} va {:#x} {}x{} guest_fmt {} -> host_fmt {} {}x{} mips {} "
-                   "resolve_owned {} uploaded {} upload_failed {} depth {} sign_x {} sign_w {} "
-                   "srgb_view {}",
+                   "resolve_owned {} uploaded {} upload_failed {} depth {} sign_x {} sign_y {} sign_z {} "
+                   "sign_w {} swizzle {:#x} srgb_view {}",
                    vs_hash, slot, gt->va, gt->width, gt->height, static_cast<u32>(gt->format),
                    static_cast<u32>(gt->host.format), gt->host.width, gt->host.height,
                    gt->host.mipLevels, gt->resolveOwned, gt->uploaded, gt->uploadFailed,
-                   gt->host.isDepth, sign_x, sign_w, srgb_view);
+                   gt->host.isDepth, sign_x, sign_y, sign_z, sign_w, swizzle, srgb_view);
         }
       }
       break;
