@@ -898,6 +898,15 @@ bool SurfaceTakeBack(VideoState &s, GuestSurface &surf) {
   }
   GpuTimingMark(s, s.command_list, kGpuCatResolve);
   LogTransfer(s, surf, "take back from mirror");
+  {
+    static u32 takeback_logged = 0;
+    if (takeback_logged < 16) {
+      ++takeback_logged;
+      EOT_INFO("[twin] take back {:#x} from mirror {:#x} {}x{} fmt {}->{} serial {} borrowed {}",
+               surf.va, lender->va, dst.width, dst.height, static_cast<u32>(lender->host.format),
+               static_cast<u32>(dst.format), lender->contentSerial, surf.borrowedSerial);
+    }
+  }
   NoteHandoffRegret(s, surf);
   const HostTextureTransition transitions[] = {
       {&lender->host, plume::RenderTextureLayout::COPY_SOURCE},

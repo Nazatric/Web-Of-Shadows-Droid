@@ -567,3 +567,136 @@ settled change, a matching `[mirrors] rebuilt N ...` line, and `[resdump]` entri
 - Local host tests: `wos_touch_test` (`touch tests passed`) and `wos_runtime_test`
   (`unresolved_hook_test: all checks passed`) both exit 0.
 - Shader cache untouched by this commit (`fix124` changes no shader blobs).
+
+## Part 7: Commit 2 — Visual parity audit (packed cube tails, format gaps, Xenos signs/swizzle, COLOR0, FP16)
+
+### 7.1 Packed-mip-tail diagnostic (`[OBSERVED]` + `[VERIFIED IN CODE]`)
+
+`_004.log:353-354` shows the only guest cubes bound in gameplay (`vs 346a3edd1e861b0c slot 0
+va 0xeb001140 128x128 guest_fmt 20 -> host_fmt 76 mips 8 resolve_owned false uploaded true`,
+and the same for `guest_fmt 18` at slot 5) and `_004.log` has **zero** `[packed]` lines because
+the diagnostic did not exist. The math was verified against the SDK: `textures.cpp:607-654`
+passes `depth = is_3d ? depth : 1`, absolute `level`, block-space `x/y/z_blocks` and
+`array_layer_stride_bytes` per face to `GetGuestTextureLayout`/`GetPackedMipOffset`, matching
+`rexglue-sdk/src/xenos/texture_layout.cpp`; `TextureInfo::FromFetchConstant`
+(`rexglue-sdk/src/xenos/texture_info.cpp:68`) sets `has_packed_mips = fetch.packed_mips`, so the
+packed path is live for cubes in our build too.
+
+**Change:** `textures.cpp:715-733` (fix: bounded 48-line `[packed]`) logs `va w h fmt level
+stored address x/y/z_blocks guest_pitch extent host_fmt host_size host_slice out_pitch out_bpb
+slices tiled` for every packed level uploaded. This is the device-side proof needed before
+touching `fix70`'s cube LOD clamp or the uploader; no behavior change.
+`[UNVERIFIED ON DEVICE]`.
+
+### 7.2 Texture format gaps (`[VERIFIED IN CODE]` + `[OBSERVED]`)
+
+`MapTextureFormat` (`format.cpp:56-173`) maps all formats observed in `_004.log`
+(`fmt 2 k_8 -> R8_UNORM` for the 1280x720/640x360 Bink frames at `12:01:18-19`, `fmt 18/20`
+BC2/BC3 -> ASTC host fmt 76 for cubes, `fmt 10` RGBA16F targets, `fmt 20` RGBA8
+`full8` targets). Still unmapped: `k_10_11_11` (16), `k_11_11_10` (17),
+`k_10_11_11_AS_16_16_16_16`, `k_11_11_10_AS_16_16_16_16`, `k_1_REVERSE`,
+`k_Cr_Y1_Cb_Y0_REP`, `k_Y1_Cr_Y0_Cb_REP`. The reference maps 10/11/11 and 11/11/10 to
+`R16G16B16A16_UNORM` through load shaders (`texture_cache.cpp:163-170`), but our uploader has
+no such converter; mapping them to a host format without one would sample uninitialized memory
+(they currently fail safely at `textures.cpp:288`). No `_004.log` texture uses them.
+`convert = true` formats (`DXT3A*`, `CTX1`, packed 10/10/10 etc.) still take the early return at
+`textures.cpp:582-590`; none appeared in `_004.log` either (the only `[textures]` lines are
+`fmt 2` Bink slices). No speculative mapping added; audit stands.
+
+### 7.3 Xenos gamma/signed swizzle, `DecodeDeclType`, `COLOR0` (`[VERIFIED IN CODE]`)
+
+- `DecodeDeclType` (`format.cpp:337-454`) matches the Xenos declaration encoding: `COLOR0`
+  `k_8_8_8_8` gets `B8G8R8A8_UNORM` when the D3DCOLOR swizzle field is `0x18`
+  (`format.cpp:355,377-378`) and otherwise RGBA8 UNORM/SNORM/SINT/UINT; bit 9 is cleared for
+  float decls `30/31/32/36/37/38/57` (fix38), `k_16_16`/integer variants are SINT/UINT
+  (fix58), packed DEC3N (7) and 10/11/11 (16/17) are `R32_UINT` with the shader-decode flags
+  (`vertex_layout.cpp:358-410`; MVK path binds `R32_FLOAT`). `_004.log` layouts show
+  `[COLOR0 s0 +12 fmt 25]` / `[POSITION0 fmt 6]` etc. and no unmapped-decl warnings.
+- Sampling signs: `GuestTexture::gammaSigned` (`textures.cpp:1189`) uses only
+  `fetch.sign_x == TextureSign::kGamma`, and `draw.cpp:2223-2237` derives the biased/gamma/
+  signed masks from `sign_x` and `sign_w` only, with an `srgb_view` exemption for BC/RGBA8/ASTC
+  sRGB views. Reference `SwizzleSigns` (`texture_layout.cpp:429-462`) derives a **per-output
+  component** sign from `fetch.dword_0` bits `2 + swizzle*2` (`X/Y/Z/W` signs at bits
+  2-3/4-5/6-7/8-9) and marks constant swizzles. So our path does not consume `sign_y`/`sign_z`
+  or the swizzle-selected sign per output lane; that is a `[VERIFIED IN CODE]` discrepancy, but
+  the current mapping is device-tuned (fix101 etc.) and the SPIR-V is precompiled guest code, so
+  it is **not changed** without a device A/B. `[cube]` (`draw.cpp:2306-2325`) now logs all four
+  signs and the 12-bit fetch swizzle (`sign_y`, `sign_z`, `swizzle` added) for the next device
+  run. `[UNVERIFIED ON DEVICE]`.
+
+### 7.4 FP16 / B10G11R11 (`[VERIFIED IN CODE]` + audit decision)
+
+`k_2_10_10_10_FLOAT` and `k_2_10_10_10_FLOAT_AS_16_16_16_16` (`cfmt 3/12`) map to
+`R16G16B16A16_FLOAT` in `ConvertColorRenderTargetFormat`/`ResolveDestinationFormat`
+(`format.cpp:32-36,203`). No FP16 decoration was added: guest SPIR-V is precompiled and
+`RelaxedPrecision` would taint positions/UV/depth as noted in Part 2.1. `B10G11R11_UFLOAT`
+is not a Plume `RenderFormat` and would drop alpha and mantissa bits; decision unchanged.
+
+## Part 8: Commit 3 — Resolve hand-off copy provenance, cfmt 12, full8 pass
+
+### 8.1 `[copies: depth 3 ... regret 25 ...]` provenance (`[OBSERVED]` + `[VERIFIED IN CODE]`)
+
+`_004.log:1066` steady gameplay: `resolve 0.32 (48; 29 copies, 10 handed, 2 noop, 1 dead, ...
+10 twin ...)` with `[copies: depth 3 partial 0 mirror 0 meta 0 regret 25 other 0]`. The
+per-frame split shows `fix121`/`fix102` removed the 36 partial bloom copies (`partial 0`): all
+remaining copies are the 3 depth resolves and 25 `regret` copies. Code path verified:
+`resolve.cpp:624-643` is the zero-copy hand-off gate (now `host_fits` in `EnsureResolveMirror`
+and exact mirror sizes from `HostAllocationSize` removed the partial misses), and the copy path
+at `resolve.cpp:644-679` covers the rest. `regret` copies arise by design: `NoteHandoffRegret`
+(`surfaces.cpp:664-669`) sets a per-ordinal bit when handed content is taken back
+(`SurfaceTakeBack`, `surfaces.cpp:876-920`), and `resolve.cpp:543` refuses a second hand-off
+for that ordinal so a surface that is redrawn after being resolved is copied into its mirror
+instead of ping-ponging take-back copies. No provably redundant copy exists in that set under
+the current single-host-target model; no hand-off gate was loosened without device evidence.
+
+**Changes (bounded, diagnostic only):**
+- `resolve.cpp:656-686`: `[copyreason]` (max 32 lines each for `depth` and `regret`) logs
+  source/destination VAs, host sizes/formats, level, rect/dest rect, scale, surface size,
+  ordinal, regret mask and every gate term (`own/dstref/whole_host/covers/at_k/ms/alias/
+  fmt_same`). The next device log identifies every remaining copy and validates the 3 depth
+  copies (`resolve-depth` strips after `fix122`).
+- `surfaces.cpp:900-911`: `[twin]` (max 16 lines) logs each take-back (`surf va, mirror va,
+  w, h, formats, serials`), naming the 10 `twin` transfers.
+No copy elision beyond the already-committed `host_fits`/allocation fixes; `[UNVERIFIED ON
+DEVICE]` for the new logs.
+
+### 8.2 `0x82f70e08` / `cfmt 12` audit — keep RGBA16F, no B10G11R11 (`[OBSERVED]`)
+
+`_004.log:355-362` `[full16] t1722 target 1280x720 (guest 1280x720 cfmt 12) color 1 depth true
+... rt0 0x82f70e08 host_fmt 10` for four pixel shaders (`ef121786372856bc` 4056 verts,
+`117e93e7c2d2a72a` 600, `9358f9a65d58526a` 606, `f6fbcecea904ac2b` 39); `[tiling]`
+`_004.log:346,351` shows `0x82f70e08 drawn whole at 1280x720 (predicated tiling)` and its
+resolve. `cfmt 12 = k_2_10_10_10_FLOAT_AS_16_16_16_16` (7e3 RGB + UNORM alpha, reference
+`format.h:71`) is represented as `R16G16B16A16_FLOAT` (`format.cpp:32-36`), and because
+`ResolveDestinationFormat` defaults to `R16G16B16A16_FLOAT` (`format.cpp:203`) the target and
+mirror share host format 10. The decoded SPIR-V dumps in
+`/data/user/0/com.oc.ide/files/usr/tmp/opencode/shaders/` store a `v4float` RGBA output
+(`ef121786372856bc_spirv.spvasm:2513-2514`, `117e93e7c2d2a72a_spirv.spvasm:6193-6194`,
+likewise `9358f9a65d58526a` and `f6fbcecea904ac2b`), with `FClamp` on the `v4float` value;
+switching to `B10G11R11_UFLOAT`/`R11G11B10` would drop the alpha lane (and reduce mantissa
+precision for 7e3) on this resolved full-frame pass. **Decision: keep RGBA16F, no
+B10G11R11**, consistent with Part 5.5; `clamp7e3` blit path stays.
+
+### 8.3 `full 8@1x` pass identification (`[OBSERVED]` + SPIR-V evidence)
+
+`_004.log:349,572-575,603` `[full8]` names the full-frame RGBA8 draws: mostly
+`vs b3a008449dbb3fa1` with four pixel shaders — `539fc9f00bfb0b9c` (3 samples, `t1721`),
+`ab7c930ca8025eb0` (8 samples, `t2358` ×4 targets), `195fa714edc41a84` (2 samples, `t2467`) —
+and intro draws `01254d650ae4ac5f` / `a25695e6484bf8fa` (5 samples, `t232/t233`). `full 8@1x`
+costs `1.65 ms/frame` (1 draw) steady in `_004.log:1066` and up to `2.4-3.2 ms` in
+`_003.log:536/590`. The decoded SPIR-V confirms these are fragment passes performing 2-8
+texture fetches/samples into one RGBA8 target; no host-side texture-slot change or duplicate
+state is evident from the recorder, so no optimization is forced without device profiling.
+The existing bounded `[full8]`/`[full16]` logs (`draw.cpp:4317-4380`) stay as the device
+provenance gate. `[UNVERIFIED ON DEVICE]`.
+
+### 8.4 Verification (local)
+
+- `/data/user/0/com.oc.ide/files/usr/tmp/ccheck.sh` (`-fsyntax-only` on all modified files):
+  clean.
+- `wos_touch_test`: `touch tests passed`; `wos_runtime_test`: `unresolved_hook_test: all checks
+  passed` (exit 0 each).
+- `python3 scripts/shaders/optimize_shader_cache.py --verify --codec .../smolv_codec`:
+  `decode: 3202 ok, 0 failed`, `spirv-val: 3202/3202 modules valid` (cache untouched).
+- All code changes in Commit 2 (`textures.cpp`, `draw.cpp`) and Commit 3 (`resolve.cpp`,
+  `surfaces.cpp`) are diagnostics/audit only; device verification is pending.

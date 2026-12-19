@@ -653,6 +653,29 @@ void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
         const plume::RenderBox box(sx0h, sy0h, sx0h + (hx1 - hx0), sy0h + (hy1 - hy0));
         if (level != 0 || !covers_image || !whole_host)
           dump_resolve(target, level, vx, vy, vw, vh, "copy");
+        {
+          // WoS port: bounded copy provenance for the per-frame [copies: ...] line. Depth
+          // copies and regret copies are logged separately so a device log names each source,
+          // destination, geometry and the hand-off condition that kept it a copy.
+          const bool want = depth_source || regretted;
+          static u32 copy_logged[2] = {0, 0};
+          u32 &logged = copy_logged[depth_source ? 0 : 1];
+          if (want && logged < 32) {
+            ++logged;
+            EOT_INFO("[copyreason] {} src {:#x} host {}x{} fmt {} -> dst {:#x} host {}x{} fmt {} "
+                     "level {} rect {},{},{},{} dstrect {},{} scale {:.3f}/{:.3f} surf {}x{} "
+                     "ordinal {} mask {:#x} regret {} own {} dstref {} whole_host {} "
+                     "covers {} at_k {} ms {} alias {} fmt_same {}",
+                     depth_source ? "depth" : "regret", src_va, src_host->width, src_host->height,
+                     static_cast<u32>(src_host->format), dest_texture_va, target.host.width,
+                     target.host.height, static_cast<u32>(target.host.format), level, vx, vy, vw,
+                     vh, hx0, hy0, kx_surf, ky, surf->width, surf->height, ordinal,
+                     target.handoffRegretMask, regretted ? 1 : 0,
+                     own_image ? 1 : 0, (&target == dest && dest_ref) ? 1 : 0, whole_host ? 1 : 0,
+                     covers_image ? 1 : 0, at_k ? 1 : 0, ms_src ? 1 : 0, alias_src ? 1 : 0,
+                     same_format ? 1 : 0);
+          }
+        }
         QueueResolveCopy(s, target.host, level, *src_host, static_cast<u32>(hx0),
                          static_cast<u32>(hy0), whole_host ? nullptr : &box, dest_texture_va,
                          static_cast<u32>(hx1 - hx0), static_cast<u32>(hy1 - hy0), depth_source);
