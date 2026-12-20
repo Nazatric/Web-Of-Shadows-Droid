@@ -1,6 +1,10 @@
 # Spider-Man: Web of Shadows // Android
 
 <p align="center">
+  <img src="docs/assets/wos-art.jpg" alt="Spider-Man: Web of Shadows app icon" width="180">
+</p>
+
+<p align="center">
   <img src="docs/assets/wos-logo.png" alt="Spider-Man: Web of Shadows" width="880">
 </p>
 
@@ -12,8 +16,6 @@
 </p>
 
 ## Overview
-
-<img src="docs/assets/wos-art.jpg" alt="Spider-Man: Web of Shadows - red suit and symbiote key art" width="240" align="right">
 
 A static PowerPC-to-ARM64 recompilation of **Spider-Man: Web of Shadows** (Xbox 360, Title ID `41560815`) for Android, built on the ReXGlue SDK with SDL3 and dual Vulkan backends. The title's guest code is recompiled ahead of time; the APK runs natively on the device with no PC required at runtime. The project is an active work-in-progress focused on native renderer performance, visual parity, and clean mobile controls.
 
