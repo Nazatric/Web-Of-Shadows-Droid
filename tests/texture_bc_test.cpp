@@ -146,34 +146,115 @@ bool CompareRgba(const uint8_t* got, const uint8_t ref[16][4], const char* name)
 }
 
 void TestTargetMappings() {
-  plume::RenderDeviceCapabilities caps{};
-  caps.bcCompression = false;
-  caps.astcCompression = true;
-  caps.etc2Compression = true;
+  plume::RenderDeviceCapabilities caps_no_astc{};
+  caps_no_astc.bcCompression = false;
+  caps_no_astc.astcCompression = false;
+  caps_no_astc.etc2Compression = true;
+
+  plume::RenderDeviceCapabilities caps_astc{};
+  caps_astc.bcCompression = false;
+  caps_astc.astcCompression = true;
+  caps_astc.etc2Compression = true;
 
   struct Case {
     plume::RenderFormat src;
-    plume::RenderFormat dst;
+    plume::RenderFormat dst_no_astc;
+    plume::RenderFormat dst_astc;
     uint32_t bpp;
   };
   const Case cases[] = {
-      {plume::RenderFormat::BC1_UNORM, plume::RenderFormat::R8G8B8A8_UNORM, 4},
-      {plume::RenderFormat::BC1_UNORM_SRGB, plume::RenderFormat::R8G8B8A8_UNORM_SRGB, 4},
-      {plume::RenderFormat::BC2_UNORM, plume::RenderFormat::R8G8B8A8_UNORM, 4},
-      {plume::RenderFormat::BC2_UNORM_SRGB, plume::RenderFormat::R8G8B8A8_UNORM_SRGB, 4},
-      {plume::RenderFormat::BC3_UNORM, plume::RenderFormat::R8G8B8A8_UNORM, 4},
-      {plume::RenderFormat::BC3_UNORM_SRGB, plume::RenderFormat::R8G8B8A8_UNORM_SRGB, 4},
-      {plume::RenderFormat::BC4_UNORM, plume::RenderFormat::R8_UNORM, 1},
-      {plume::RenderFormat::BC5_UNORM, plume::RenderFormat::R8G8_UNORM, 2},
+      {plume::RenderFormat::BC1_UNORM, plume::RenderFormat::R8G8B8A8_UNORM,
+       plume::RenderFormat::ASTC_4X4_UNORM, 4},
+      {plume::RenderFormat::BC1_UNORM_SRGB, plume::RenderFormat::R8G8B8A8_UNORM_SRGB,
+       plume::RenderFormat::ASTC_4X4_UNORM_SRGB, 4},
+      {plume::RenderFormat::BC2_UNORM, plume::RenderFormat::R8G8B8A8_UNORM,
+       plume::RenderFormat::ASTC_4X4_UNORM, 4},
+      {plume::RenderFormat::BC2_UNORM_SRGB, plume::RenderFormat::R8G8B8A8_UNORM_SRGB,
+       plume::RenderFormat::ASTC_4X4_UNORM_SRGB, 4},
+      {plume::RenderFormat::BC3_UNORM, plume::RenderFormat::R8G8B8A8_UNORM,
+       plume::RenderFormat::ASTC_4X4_UNORM, 4},
+      {plume::RenderFormat::BC3_UNORM_SRGB, plume::RenderFormat::R8G8B8A8_UNORM_SRGB,
+       plume::RenderFormat::ASTC_4X4_UNORM_SRGB, 4},
+      {plume::RenderFormat::BC4_UNORM, plume::RenderFormat::R8_UNORM,
+       plume::RenderFormat::R8_UNORM, 1},
+      {plume::RenderFormat::BC5_UNORM, plume::RenderFormat::R8G8_UNORM,
+       plume::RenderFormat::R8G8_UNORM, 2},
   };
   for (const Case& c : cases) {
     Check(IsBcFormat(c.src), "BC format recognised");
-    Check(TranscodeTargetFormat(c.src, caps) == c.dst,
-          "TranscodeTargetFormat always yields the exact uncompressed format");
-    Check(UncompressedTargetFormat(c.src) == c.dst, "uncompressed target mapping");
-    Check(!IsHardwareCompressedTarget(c.dst), "decoded destination is uncompressed");
+    Check(TranscodeTargetFormat(c.src, caps_no_astc) == c.dst_no_astc,
+          "TranscodeTargetFormat falls back to exact uncompressed format without ASTC");
+    Check(TranscodeTargetFormat(c.src, caps_astc) == c.dst_astc,
+          "TranscodeTargetFormat uses ASTC 4x4 for BC1/2/3 and keeps BC4/5 lossless");
+    Check(UncompressedTargetFormat(c.src) == c.dst_no_astc, "uncompressed target mapping");
+    Check(!IsHardwareCompressedTarget(c.dst_no_astc), "decoded destination is uncompressed");
     Check(UncompressedBytesPerPixel(c.src) == c.bpp, "uncompressed bytes per pixel");
   }
+}
+
+void TestAstc4x4Transcode() {
+  auto read_bits = [](const uint8_t b[16], int off, int n) -> uint32_t {
+    uint32_t v = 0;
+    for (int i = 0; i < n; ++i) {
+      const int p = off + i;
+      v |= ((b[p >> 3] >> (p & 7)) & 1u) << i;
+    }
+    return v;
+  };
+  auto bitrev8 = [](uint8_t x) -> uint8_t {
+    x = static_cast<uint8_t>(((x & 0xF0u) >> 4) | ((x & 0x0Fu) << 4));
+    x = static_cast<uint8_t>(((x & 0xCCu) >> 2) | ((x & 0x33u) << 2));
+    return static_cast<uint8_t>(((x & 0xAAu) >> 1) | ((x & 0x55u) << 1));
+  };
+
+  // Void-extent solid BC1 block
+  uint8_t flat[8], astc[16], ref[16][4];
+  const uint8_t zeros[4] = {0, 0, 0, 0};
+  PutColorBlock(flat, Pack565(31, 0, 0), Pack565(31, 0, 0), zeros);
+  TranscodeLinearSlice(plume::RenderFormat::BC1_UNORM, plume::RenderFormat::ASTC_4X4_UNORM,
+                       flat, 8, 1, 1, astc, 16);
+  Check((read_bits(astc, 0, 11) & 0x1FFu) == 0x1FCu && astc[9] == 255 && astc[11] == 0 &&
+            astc[13] == 0 && astc[15] == 255,
+        "BC1 solid block encodes exact ASTC void-extent");
+
+  // 1-plane RGB Q4 BC1 opaque round-trip (max error <= 1 per channel)
+  uint8_t bc1[8];
+  const uint8_t rows[4] = {0xE4, 0x1B, 0x4E, 0xB1};
+  PutColorBlock(bc1, Pack565(31, 0, 0), Pack565(0, 0, 31), rows);
+  RefColorBlock(bc1, true, ref);
+  TranscodeLinearSlice(plume::RenderFormat::BC1_UNORM, plume::RenderFormat::ASTC_4X4_UNORM,
+                       bc1, 8, 1, 1, astc, 16);
+  Check(read_bits(astc, 0, 11) == 0x042u && read_bits(astc, 11, 2) == 0u &&
+            read_bits(astc, 13, 4) == 8u,
+        "BC1 opaque block header is 4x4 1-plane LDR RGB Q4");
+  const int r0 = int(read_bits(astc, 17, 8)), r1 = int(read_bits(astc, 25, 8));
+  const int g0 = int(read_bits(astc, 33, 8)), g1 = int(read_bits(astc, 41, 8));
+  const int b0 = int(read_bits(astc, 49, 8)), b1 = int(read_bits(astc, 57, 8));
+  uint8_t wb[4];
+  for (int k = 0; k < 4; ++k)
+    wb[k] = bitrev8(astc[15 - k]);
+  static constexpr int kWq[4] = {0, 21, 43, 64};
+  int max_err = 0;
+  for (int i = 0; i < 16; ++i) {
+    const int w = kWq[(wb[i >> 2] >> (2 * (i & 3))) & 3];
+    const int r = (r0 * (64 - w) + r1 * w + 32) >> 6;
+    const int g = (g0 * (64 - w) + g1 * w + 32) >> 6;
+    const int b = (b0 * (64 - w) + b1 * w + 32) >> 6;
+    max_err = std::max({max_err, std::abs(r - int(ref[i][0])),
+                        std::abs(g - int(ref[i][1])), std::abs(b - int(ref[i][2]))});
+  }
+  Check(max_err <= 1, "BC1 opaque ASTC 4x4 round-trip error <= 1/255");
+
+  // 2-plane RGBA Q4 BC3 varying alpha header check (dual-plane, CEM=12, CCS=3 alpha)
+  uint8_t bc3[16];
+  const uint8_t aidx[6] = {0x92, 0x49, 0x24, 0x92, 0x49, 0x24};
+  PutChannelBlock(bc3, 240, 20, aidx);
+  PutColorBlock(bc3 + 8, Pack565(31, 63, 0), Pack565(0, 0, 31), rows);
+  TranscodeLinearSlice(plume::RenderFormat::BC3_UNORM, plume::RenderFormat::ASTC_4X4_UNORM,
+                       bc3, 16, 1, 1, astc, 16);
+  Check(read_bits(astc, 0, 11) == 0x442u && read_bits(astc, 11, 2) == 0u &&
+            read_bits(astc, 13, 4) == 12u && read_bits(astc, 62, 2) == 3u,
+        "BC3 varying-alpha block header is 4x4 2-plane LDR RGBA CCS=alpha");
 }
 
 void TestBc1() {
@@ -444,6 +525,7 @@ void TestPackedMipOffsets() {
 
 int main() {
   TestTargetMappings();
+  TestAstc4x4Transcode();
   TestBc1();
   TestBc2();
   TestBc3();

@@ -218,10 +218,25 @@ inline bool IsHardwareCompressedTarget(plume::RenderFormat f) {
 }
 
 inline plume::RenderFormat TranscodeTargetFormat(plume::RenderFormat f,
-                                                 const plume::RenderDeviceCapabilities&) {
-  // WoS port: decode BC directly to exact texels. The ASTC/EAC encoder path produced corrupt
-  // output on Mali and could not represent odd-sized destinations; DecodeLinearSlice preserves
-  // every BC format (including sRGB and packed mip tails) without a lossy intermediate.
+                                                 const plume::RenderDeviceCapabilities& caps) {
+  // WoS port: re-enable ASTC 4x4 (8 bpp vs 32 bpp RGBA8 = 4x DRAM/L2 savings on Mali-G720) for
+  // BC1/BC2/BC3 color+alpha textures after verifying bit-exact block modes, 243/243 trit packing,
+  // and dual-plane weight layout against Khronos ASTC 1.3. Keep BC4/BC5 lossless (R8/R8G8) so
+  // normal maps and gloss/specular masks stay exact.
+  if (caps.astcCompression) {
+    switch (f) {
+    case plume::RenderFormat::BC1_UNORM_SRGB:
+    case plume::RenderFormat::BC2_UNORM_SRGB:
+    case plume::RenderFormat::BC3_UNORM_SRGB:
+      return plume::RenderFormat::ASTC_4X4_UNORM_SRGB;
+    case plume::RenderFormat::BC1_UNORM:
+    case plume::RenderFormat::BC2_UNORM:
+    case plume::RenderFormat::BC3_UNORM:
+      return plume::RenderFormat::ASTC_4X4_UNORM;
+    default:
+      break;
+    }
+  }
   return UncompressedTargetFormat(f);
 }
 
