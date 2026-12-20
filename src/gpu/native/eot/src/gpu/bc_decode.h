@@ -5,9 +5,13 @@
 #include <cstring>
 
 #include <plume_render_interface_types.h>
-#include <rex/types.h>
 
 namespace eot::gpu::bc {
+
+using u8 = std::uint8_t;
+using u16 = std::uint16_t;
+using u32 = std::uint32_t;
+using u64 = std::uint64_t;
 
 inline bool IsBcFormat(plume::RenderFormat f) {
   switch (f) {
@@ -214,27 +218,10 @@ inline bool IsHardwareCompressedTarget(plume::RenderFormat f) {
 }
 
 inline plume::RenderFormat TranscodeTargetFormat(plume::RenderFormat f,
-                                                 const plume::RenderDeviceCapabilities& caps) {
-  if (caps.astcCompression) {
-    switch (f) {
-    case plume::RenderFormat::BC1_UNORM_SRGB:
-    case plume::RenderFormat::BC2_UNORM_SRGB:
-    case plume::RenderFormat::BC3_UNORM_SRGB:
-      return plume::RenderFormat::ASTC_4X4_UNORM_SRGB;
-    case plume::RenderFormat::BC1_UNORM:
-    case plume::RenderFormat::BC2_UNORM:
-    case plume::RenderFormat::BC3_UNORM:
-      return plume::RenderFormat::ASTC_4X4_UNORM;
-    default:
-      break;
-    }
-  }
-  if (caps.etc2Compression) {
-    if (f == plume::RenderFormat::BC4_UNORM)
-      return plume::RenderFormat::ETC2_EAC_R11_UNORM;
-    if (f == plume::RenderFormat::BC5_UNORM)
-      return plume::RenderFormat::ETC2_EAC_R11G11_UNORM;
-  }
+                                                 const plume::RenderDeviceCapabilities&) {
+  // WoS port: decode BC directly to exact texels. The ASTC/EAC encoder path produced corrupt
+  // output on Mali and could not represent odd-sized destinations; DecodeLinearSlice preserves
+  // every BC format (including sRGB and packed mip tails) without a lossy intermediate.
   return UncompressedTargetFormat(f);
 }
 

@@ -53,6 +53,37 @@ macro (wos_add_fiber_switch_test)
 endmacro ()
 
 # ---------------------------------------------------------------------------
+# Direct BC1/2/3/4/5 decode and packed mip-tail unit test. Self-contained; when the SDK tree is
+# available it also links the real GetPackedMipOffset for the packed-tail assertions.
+# ---------------------------------------------------------------------------
+macro (wos_add_texture_bc_test)
+  set(_wos_bc_sdk_dir "${REXSDK_DIR}")
+  if (NOT _wos_bc_sdk_dir AND EXISTS
+      "${CMAKE_CURRENT_SOURCE_DIR}/third_party/rexglue-sdk/src/xenos/texture_layout.cpp")
+    set(_wos_bc_sdk_dir "${CMAKE_CURRENT_SOURCE_DIR}/third_party/rexglue-sdk")
+  endif ()
+  set(_wos_bc_test_sources tests/texture_bc_test.cpp)
+  if (_wos_bc_sdk_dir AND EXISTS "${_wos_bc_sdk_dir}/src/xenos/texture_layout.cpp"
+      AND EXISTS "${_wos_bc_sdk_dir}/include/rex/xenos/texture.h")
+    list(APPEND _wos_bc_test_sources
+      "${_wos_bc_sdk_dir}/src/xenos/texture_layout.cpp"
+      "${_wos_bc_sdk_dir}/src/xenos/texture_info_format.cpp")
+  endif ()
+  add_executable(wos_texture_bc_test ${_wos_bc_test_sources})
+  target_include_directories(wos_texture_bc_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/native/eot/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/plume"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/stub")
+  if (_wos_bc_sdk_dir AND EXISTS "${_wos_bc_sdk_dir}/include/rex/xenos/texture.h")
+    target_include_directories(wos_texture_bc_test PRIVATE
+      "${_wos_bc_sdk_dir}/include" "${_wos_bc_sdk_dir}/src" "${_wos_bc_sdk_dir}/thirdparty")
+    target_compile_definitions(wos_texture_bc_test PRIVATE WOS_TEST_WITH_REX_SDK)
+  endif ()
+  target_compile_features(wos_texture_bc_test PRIVATE cxx_std_23)
+  add_test(NAME wos_texture_bc_test COMMAND wos_texture_bc_test)
+endmacro ()
+
+# ---------------------------------------------------------------------------
 # The touch model alone, for a quick test run without the SDK.
 # ---------------------------------------------------------------------------
 if (WOS_TOUCH_TESTS_ONLY)
@@ -70,6 +101,7 @@ if (WOS_TOUCH_TESTS_ONLY)
   target_compile_features(wos_runtime_test PRIVATE cxx_std_23)
   add_test(NAME wos_runtime_test COMMAND wos_runtime_test)
 
+  wos_add_texture_bc_test()
   wos_add_fiber_switch_test()
   return()
 endif ()
@@ -430,5 +462,6 @@ if (WOS_BUILD_TESTS)
   target_compile_features(wos_runtime_test PRIVATE cxx_std_23)
   add_test(NAME wos_runtime_test COMMAND wos_runtime_test)
 
+  wos_add_texture_bc_test()
   wos_add_fiber_switch_test()
 endif ()

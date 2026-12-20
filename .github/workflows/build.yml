@@ -55,7 +55,7 @@ jobs:
           scripts/ci/annotate.sh cmake -S . -B out/tests -G Ninja -DWOS_BUILD_TESTS=ON -DWOS_TOUCH_TESTS_ONLY=ON $extra
       - name: Build and run
         run: |
-          scripts/ci/annotate.sh cmake --build out/tests --target wos_touch_test wos_runtime_test
+          scripts/ci/annotate.sh cmake --build out/tests --target wos_touch_test wos_runtime_test wos_texture_bc_test
           if [ "$RUNNER_ARCH" = ARM64 ]; then
             scripts/ci/annotate.sh cmake --build out/tests --target wos_fiber_ucontext_test
           fi

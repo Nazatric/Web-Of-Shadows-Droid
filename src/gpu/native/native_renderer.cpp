@@ -377,8 +377,6 @@ extern "C" const char* prospero_state_root() {
 }
 
 extern "C" int wos_debug_null_slots() { return 0; }
-extern "C" int wos_debug_cube_lod_bias() { return 0; }
-extern "C" bool wos_cube_tail_clamp() { return true; }
 extern "C" bool wos_facade_reflections() { return false; }
 extern "C" bool wos_diag_extra() { return false; }
 extern "C" int wos_facade_max_distance() { return 0; }

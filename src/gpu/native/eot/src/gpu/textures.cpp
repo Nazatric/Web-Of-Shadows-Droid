@@ -39,8 +39,6 @@
 
 extern "C" const char *prospero_state_root();
 
-extern "C" int wos_debug_cube_lod_bias();  // wos_ps5_native_renderer.cpp (fix71)
-extern "C" bool wos_cube_tail_clamp();
 extern "C" bool wos_debug_cube_faces();
 
 namespace eot::gpu {
@@ -1774,45 +1772,6 @@ plume::RenderSamplerDesc DecodeSamplerFromFetch(const u32 fc[6], bool mipmapped_
   d.minLOD = static_cast<float>(fetch.mip_min_level);
   if (d.maxLOD != 0.0f)
     d.maxLOD = synthesized_mips ? 15.0f : static_cast<float>(fetch.mip_max_level);
-  // WoS port (fix70): the packed mip tail (levels <= 16 texels) of cube maps comes out scrambled
-  // (dumped host levels of the facade's reflection cube bccf000: levels 0-2 right, 3-7 noise;
-  // 2D tails are fine). Sampled at distance it lit/darkened whole facades in patches that moved
-  // with the view - the glass "shimmer" (gone with the cube slots unbound, fix69). Until the
-  // cube tail layout is fixed, cube maps stop at the last level above the tail.
-  // fix71: the clamp did not stop the shimmer (fix70 run) and sharpens distant reflections -
-  // off unless wos_cube_tail_clamp; wos_debug_cube_lod_bias adds whole mip levels to every
-  // cube map's sampler (does the shimmer follow the reflection's level of detail?)
-  static const int cube_bias = wos_debug_cube_lod_bias();
-  static const bool tail_clamp = wos_cube_tail_clamp();
-  if (fetch.dimension == xe::DataDimension::kCube && cube_bias != 0) {
-    d.mipLODBias += static_cast<float>(cube_bias);
-    static bool logged = false;
-    if (!logged) {
-      logged = true;
-      EOT_INFO("[textures] cube maps sampled with {} extra mip levels of bias (fix71 diagnostic)",
-               cube_bias);
-    }
-  }
-  if (tail_clamp && fetch.dimension == xe::DataDimension::kCube && fetch.packed_mips &&
-      d.maxLOD > 0.0f) {
-    const u32 w = fetch.size_2d.width + 1, h = fetch.size_2d.height + 1;
-    u32 log2_min = 0;
-    while ((1u << log2_min) < std::min(w, h))
-      ++log2_min;
-    const u32 packed_level = log2_min <= 4 ? 0 : log2_min - 4;
-    if (packed_level >= 1 && d.maxLOD > static_cast<float>(packed_level - 1)) {
-      d.maxLOD = static_cast<float>(packed_level - 1);
-      if (d.minLOD > d.maxLOD)
-        d.minLOD = d.maxLOD;
-      static bool logged = false;
-      if (!logged) {
-        logged = true;
-        EOT_INFO("[textures] cube maps with packed mips sampled down to level {} at most "
-                 "({}x{}; fix70)",
-                 packed_level - 1, w, h);
-      }
-    }
-  }
   return d;
 }
 
