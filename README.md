@@ -10,7 +10,7 @@
 
 <p align="center">
   <a href="BUILDING.md"><img src="https://img.shields.io/badge/PLATFORM-ANDROID%20ARM64-3DDC84?style=for-the-badge" alt="Platform: Android ARM64"></a>
-  <a href="docs/MALI_VISUAL_AND_PERF_AUDIT.md"><img src="https://img.shields.io/badge/GRAPHICS-VULKAN-D92332?style=for-the-badge" alt="Graphics: Vulkan"></a>
+  <img src="https://img.shields.io/badge/GRAPHICS-VULKAN-D92332?style=for-the-badge" alt="Graphics: Vulkan">
   <a href="https://github.com/Nazatric/Web-Of-Shadows-Droid/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/Nazatric/Web-Of-Shadows-Droid/build.yml?branch=main&style=for-the-badge&label=CI" alt="CI Status"></a>
   <img src="https://img.shields.io/badge/STATUS-ACTIVE%20WIP-E5E7EB?style=for-the-badge" alt="Status: Active WIP">
 </p>
@@ -31,20 +31,20 @@ flowchart LR
   Title --> Runtime --> GPU --> Surface
 ```
 
-The host shell lives in `src/` and `android/`. The native renderer (`src/gpu/native/eot/` + `third_party/plume`) translates the title's draws directly to Vulkan; the compatibility path uses the SDK's Xenos emulation layer. Both feed the same SDL3 Android surface, where the swapchain-resolution C++ overlay renders the touch controls and the port Options menu.
+The host shell lives in `src/` and `android/`. The native renderer (`src/gpu/native/renderer/` + `third_party/plume`) translates the title's draws directly to Vulkan; the compatibility path uses the SDK's Xenos emulation layer. Both feed the same SDL3 Android surface, where the swapchain-resolution C++ overlay renders the touch controls and the port Options menu.
 
 ## Renderer Comparison
 
 | | Native (Plume Vulkan) | Xenos (Compat) |
 | :--- | :--- | :--- |
 | Role | Default Android path (`wos.renderer = native_vulkan`) | Restart-scoped fallback (`wos.renderer = xenos_fallback`) |
-| Pipeline | Host-native Vulkan path in `src/gpu/native/eot/` plus Plume | SDK Xenos-to-Vulkan emulation with Xenos tuning flags |
+| Pipeline | Host-native Vulkan path in `src/gpu/native/renderer/` plus Plume | SDK Xenos-to-Vulkan emulation with Xenos tuning flags |
 | Visual status | Active development; direct BC1-BC5 decode, zero-copy resolve hand-offs, and per-pass GPU timing | Legacy/fallback path; keeps the classic Xenos pipeline toggles |
 | Live resolution | Internal resolution presets from `0.5x (360p)` to `2x (1440p)` or `NATIVE (PANEL)`, applied live | `1x / 2x / 3x` presets; changes apply after relaunch and may clamp on non-sparse GPUs |
 | Anti-aliasing | MSAA (`OFF / 2X / 4X`), post-process `OFF / FXAA`, anisotropic filtering `AUTO / OFF / 2X..16X`, all live | Native 2x MSAA, post-process `OFF / FXAA / FXAA+`, anisotropic override, 16-bit gamma target |
 | Best use case | Normal play and performance testing on Mali/Adreno | Comparing behavior or working around a Native renderer/driver artifact |
 
-Latest device log (`LOGS/Spiderman Web Of Shadows_007.log`, Mali-G720 MC7, 2400x1080 at 1.5x, 60 FPS cap): the resolve path reports `0 copies, 40 handed, 0 twin`, and sampled 600-frame windows range from roughly 10-31 ms GPU time depending on scene. Native renderer visual parity work continues; see [docs/MALI_VISUAL_AND_PERF_AUDIT.md](docs/MALI_VISUAL_AND_PERF_AUDIT.md).
+Latest device log (`LOGS/Spiderman Web Of Shadows_011.log`, Mali-G720 MC7, 2400x1080 at 1.5x, 60 FPS cap): zero crashes across a 3+ minute session (menus, swinging, combat, cutscenes), steady 3D visuals and inline prompt alignment; performance optimization at 1080p is ongoing.
 
 ## Setup Guide (BYOG)
 
@@ -122,6 +122,7 @@ The suite covers the touch model, runtime/hook logic, and direct BC1-BC5 + packe
 Built on open-source work in `third_party/` and related dependencies:
 
 - **ReXGlue SDK** (`third_party/rexglue-sdk`, v0.12.0) and patches in `patches/rexglue-sdk/` - Xbox 360 static recompilation runtime.
+- **Native Vulkan Renderer Base** (`src/gpu/native/renderer/`, BSD 3-Clause, `LICENSE.upstream`) - adapted from open-source Xbox 360-to-Vulkan native rendering work (goliath-tilers / Rien Gupta) and PS5 Web of Shadows native renderer hook architecture.
 - **Plume** (`third_party/plume`, MIT, renderbag and contributors) - Vulkan abstractions.
 - **SMOL-V** (`third_party/smolv`, public domain, Aras Pranckevicius) - SPIR-V compression codec.
 - **Zstandard** (`third_party/zstd`, BSD/GPLv2, Meta Platforms) - module compression.

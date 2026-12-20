@@ -1446,7 +1446,7 @@ bool Video::CreateHostDevice(rex::ui::Window *window) {
     if (auto *rt = rex::Runtime::instance())
       root = rt->cache_root();
     if (root.empty())
-      root = rex::filesystem::GetUserFolder() / "reeot";
+      root = rex::filesystem::GetUserFolder() / "renderer";
     // WoS port: bumped to v2 after vertex layout (DEC3N->R32_FLOAT, 16-bit TexCoord->SSCALED)
     // and viewportCount=1/scissorCount=1 pipeline state fixes so stale Mali cache blobs are not reused.
     const std::filesystem::path old_vk_cache = root / "pso" / "plume_vk_pipeline_cache.bin";
@@ -1701,7 +1701,7 @@ void FlushVulkanPipelineCache(bool force) {
   if (auto *rt = rex::Runtime::instance())
     root = rt->cache_root();
   if (root.empty())
-    root = rex::filesystem::GetUserFolder() / "reeot";
+    root = rex::filesystem::GetUserFolder() / "renderer";
   const std::string vk_cache_path = (root / "pso" / "plume_vk_pipeline_cache_v2.bin").string();
   if (s.device->savePipelineCache(vk_cache_path, true)) {
     std::error_code ec;

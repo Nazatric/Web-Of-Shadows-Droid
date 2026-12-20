@@ -172,13 +172,13 @@ void PublishHead(Queue &q, u64 head) {
 
 void WorkerMain() {
 #if defined(_WIN32)
-  SetThreadDescription(GetCurrentThread(), L"reeot render");
+  SetThreadDescription(GetCurrentThread(), L"wos render");
 #elif defined(__APPLE__)
-  pthread_setname_np("reeot render");
+  pthread_setname_np("wos render");
 #elif defined(__PROSPERO__)
-  pthread_set_name_np(pthread_self(), "reeot render");
+  pthread_set_name_np(pthread_self(), "wos render");
 #else
-  pthread_setname_np(pthread_self(), "reeot render");
+  pthread_setname_np(pthread_self(), "wos render");
 #endif
 #if defined(__ANDROID__)
   PinThreadToPhysicalCore(1, "the render thread");

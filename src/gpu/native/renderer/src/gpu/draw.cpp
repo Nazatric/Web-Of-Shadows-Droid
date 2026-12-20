@@ -37,7 +37,7 @@
 
 #include "core/logging.h"
 #include "core/memory_helpers.h"
-#include "goliath/debug/freecam.h"
+#include "wos/debug/freecam.h"
 #include "gpu/render_thread.h"
 #include "gpu/backend.h"
 

@@ -212,7 +212,7 @@ class CacheBlob {
 // small download; its cache source then defines this as 1. This weak 0 is for
 // every other build: the console's tools refuse a title with a symbol left
 // undefined, weak or not.
-extern "C" __attribute__((weak)) const unsigned char reeot_spirv_cache_external = 0;
+extern "C" __attribute__((weak)) const unsigned char wos_spirv_cache_external = 0;
 
 // Reads that file into direct memory; it must be the one made with this
 // eboot.bin's entry table, which its size stands in for
@@ -317,7 +317,7 @@ bool GuestShadersInit() {
 #if defined(__PROSPERO__)
   CacheBlob external;
   // Read as memory: the weak 0 above may not be the definition the link keeps
-  if (*static_cast<const volatile unsigned char *>(&reeot_spirv_cache_external) && g_shaderCacheEntryCount &&
+  if (*static_cast<const volatile unsigned char *>(&wos_spirv_cache_external) && g_shaderCacheEntryCount &&
       decompressed_size) {
     if (!ReadExternalSpirv(external, compressed_size))
       return false;
@@ -326,7 +326,7 @@ bool GuestShadersInit() {
 #endif
   if (g_shaderCacheEntryCount == 0 || decompressed_size == 0) {
     EOT_ERROR("[shaders] the embedded shader cache is empty: build "
-              "reeot_shader_cache_regen and rebuild; no guest shader will run");
+              "wos_shader_cache_regen and rebuild; no guest shader will run");
     return false;
   }
   c.blob.resize(decompressed_size);

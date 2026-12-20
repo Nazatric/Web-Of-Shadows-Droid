@@ -19,72 +19,72 @@
 
 #include "core/logging.h"
 
-REXCVAR_DEFINE_INT32(eot_trace_frames, 0, "EdgeOfTime/Debug", "Frames of D3D call tracing")
+REXCVAR_DEFINE_INT32(eot_trace_frames, 0, "Renderer/Debug", "Frames of D3D call tracing")
     .range(0, 100000);
 
-REXCVAR_DEFINE_INT32(eot_trace_start_frame, 0, "EdgeOfTime/Debug", "Frame the trace starts")
+REXCVAR_DEFINE_INT32(eot_trace_start_frame, 0, "Renderer/Debug", "Frame the trace starts")
     .range(0, 100000000);
 
-REXCVAR_DEFINE_INT32(eot_summary_frames, 0, "EdgeOfTime/Debug", "Frames of call summaries")
+REXCVAR_DEFINE_INT32(eot_summary_frames, 0, "Renderer/Debug", "Frames of call summaries")
     .range(0, 1000000);
 
-REXCVAR_DEFINE_INT32(eot_diag, 1, "EdgeOfTime/Debug", "Renderer log verbosity")
+REXCVAR_DEFINE_INT32(eot_diag, 1, "Renderer/Debug", "Renderer log verbosity")
     .range(0, 2);
 
 #if defined(__ANDROID__)
-REXCVAR_DEFINE_BOOL(eot_vsync, false, "EdgeOfTime/Video", "Sync frames to display");
+REXCVAR_DEFINE_BOOL(eot_vsync, false, "Renderer/Video", "Sync frames to display");
 #else
-REXCVAR_DEFINE_BOOL(eot_vsync, true, "EdgeOfTime/Video", "Sync frames to display");
+REXCVAR_DEFINE_BOOL(eot_vsync, true, "Renderer/Video", "Sync frames to display");
 #endif
-REXCVAR_DEFINE_BOOL(eot_profiler, false, "EdgeOfTime/Debug", "Start Tracy at boot");
-REXCVAR_DEFINE_INT32(eot_hitch_ms, 40, "EdgeOfTime/Debug", "Log frames slower than this")
+REXCVAR_DEFINE_BOOL(eot_profiler, false, "Renderer/Debug", "Start Tracy at boot");
+REXCVAR_DEFINE_INT32(eot_hitch_ms, 40, "Renderer/Debug", "Log frames slower than this")
     .range(0, 1000);
-REXCVAR_DEFINE_DOUBLE(eot_render_scale, 1.0, "EdgeOfTime/Video", "Internal render scale");
+REXCVAR_DEFINE_DOUBLE(eot_render_scale, 1.0, "Renderer/Video", "Internal render scale");
 #if defined(__ANDROID__)
-REXCVAR_DEFINE_STRING(eot_resolution, "native", "EdgeOfTime/Video", "Internal render resolution")
+REXCVAR_DEFINE_STRING(eot_resolution, "native", "Renderer/Video", "Internal render resolution")
 #else
-REXCVAR_DEFINE_STRING(eot_resolution, "1080p", "EdgeOfTime/Video", "Internal render resolution")
+REXCVAR_DEFINE_STRING(eot_resolution, "1080p", "Renderer/Video", "Internal render resolution")
 #endif
     .allowed({"native", "720p", "1080p", "1440p", "2160p", "display"});
-REXCVAR_DEFINE_STRING(eot_fullscreen_mode, "borderless", "EdgeOfTime/Video", "Borderless or exclusive fullscreen")
+REXCVAR_DEFINE_STRING(eot_fullscreen_mode, "borderless", "Renderer/Video", "Borderless or exclusive fullscreen")
     .allowed({"borderless", "exclusive"})
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
-REXCVAR_DEFINE_INT32(eot_pip_scale, 50, "EdgeOfTime/Video", "Picture-in-picture resolution")
+REXCVAR_DEFINE_INT32(eot_pip_scale, 50, "Renderer/Video", "Picture-in-picture resolution")
     .range(25, 100)
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 #if defined(__ANDROID__)
-REXCVAR_DEFINE_STRING(eot_aspect_ratio, "auto", "EdgeOfTime/Video", "Fullscreen aspect ratio")
+REXCVAR_DEFINE_STRING(eot_aspect_ratio, "auto", "Renderer/Video", "Fullscreen aspect ratio")
 #else
-REXCVAR_DEFINE_STRING(eot_aspect_ratio, "16:9", "EdgeOfTime/Video", "Fullscreen aspect ratio")
+REXCVAR_DEFINE_STRING(eot_aspect_ratio, "16:9", "Renderer/Video", "Fullscreen aspect ratio")
 #endif
     .allowed({"auto", "4:3", "16:9", "16:10", "21:9", "32:9"});
-REXCVAR_DEFINE_INT32(eot_fps_limit, 60, "EdgeOfTime/Video", "Frame rate cap")
+REXCVAR_DEFINE_INT32(eot_fps_limit, 60, "Renderer/Video", "Frame rate cap")
     .range(0, 1000);
-REXCVAR_DEFINE_BOOL(eot_fast_setters_verify, false, "EdgeOfTime/Debug", "Check fast setters match");
+REXCVAR_DEFINE_BOOL(eot_fast_setters_verify, false, "Renderer/Debug", "Check fast setters match");
 REXCVAR_DEFINE_BOOL(wos_fast_setters, true, "WoS",
                     "fix105: native SetTexture/SetVertexShader/SetPixelShader/SetStreamSource/"
                     "SetIndices (EoT's, with Web of Shadows' offsets) instead of the game's own");
-REXCVAR_DEFINE_STRING(eot_host_aa, "off", "EdgeOfTime/Graphics", "Our anti-aliasing, off, fxaa, or TAA")
+REXCVAR_DEFINE_STRING(eot_host_aa, "off", "Renderer/Graphics", "Our anti-aliasing, off, fxaa, or TAA")
     .allowed({"off", "fxaa", "taa"});
-REXCVAR_DEFINE_DOUBLE(eot_taa_feedback, 0.8, "EdgeOfTime/Graphics", "TAA history strength")
+REXCVAR_DEFINE_DOUBLE(eot_taa_feedback, 0.8, "Renderer/Graphics", "TAA history strength")
     .range(0.3, 0.95);
-REXCVAR_DEFINE_BOOL(eot_resolve_clamp_7e3, false, "EdgeOfTime/Graphics",
+REXCVAR_DEFINE_BOOL(eot_resolve_clamp_7e3, false, "Renderer/Graphics",
                     "Force [0, 31.875] HelperBlit clamp on 7e3 (cfmt 3/12) resolves");
-REXCVAR_DEFINE_BOOL(eot_motion_vectors, false, "EdgeOfTime/Graphics", "Per-object motion vectors");
-REXCVAR_DEFINE_BOOL(eot_bloom, true, "EdgeOfTime/Graphics", "Glow around bright lights");
-REXCVAR_DEFINE_BOOL(eot_depth_of_field, true, "EdgeOfTime/Graphics", "Depth of field blur");
-REXCVAR_DEFINE_BOOL(eot_scene_copy_refresh, true, "EdgeOfTime/Graphics", "Refresh copies for glass effects");
-REXCVAR_DEFINE_BOOL(eot_motion_blur, true, "EdgeOfTime/Graphics", "Motion blur on or off");
-REXCVAR_DEFINE_BOOL(eot_color_grading, true, "EdgeOfTime/Graphics", "Scene color grading");
-REXCVAR_DEFINE_DOUBLE(eot_fov_scale, 1.0, "EdgeOfTime/Graphics", "Field of view scale")
+REXCVAR_DEFINE_BOOL(eot_motion_vectors, false, "Renderer/Graphics", "Per-object motion vectors");
+REXCVAR_DEFINE_BOOL(eot_bloom, true, "Renderer/Graphics", "Glow around bright lights");
+REXCVAR_DEFINE_BOOL(eot_depth_of_field, true, "Renderer/Graphics", "Depth of field blur");
+REXCVAR_DEFINE_BOOL(eot_scene_copy_refresh, true, "Renderer/Graphics", "Refresh copies for glass effects");
+REXCVAR_DEFINE_BOOL(eot_motion_blur, true, "Renderer/Graphics", "Motion blur on or off");
+REXCVAR_DEFINE_BOOL(eot_color_grading, true, "Renderer/Graphics", "Scene color grading");
+REXCVAR_DEFINE_DOUBLE(eot_fov_scale, 1.0, "Renderer/Graphics", "Field of view scale")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
-REXCVAR_DEFINE_INT32(eot_shadow_cascades, 0, "EdgeOfTime/Graphics", "Shadow cascades per camera");
-REXCVAR_DEFINE_DOUBLE(eot_shadow_distance_scale, 1.0, "EdgeOfTime/Graphics", "Shadow distance multiplier");
-REXCVAR_DEFINE_INT32(eot_debug_quality_level, -1, "EdgeOfTime/Debug", "Force the pak language id");
+REXCVAR_DEFINE_INT32(eot_shadow_cascades, 0, "Renderer/Graphics", "Shadow cascades per camera");
+REXCVAR_DEFINE_DOUBLE(eot_shadow_distance_scale, 1.0, "Renderer/Graphics", "Shadow distance multiplier");
+REXCVAR_DEFINE_INT32(eot_debug_quality_level, -1, "Renderer/Debug", "Force the pak language id");
 #if defined(__ANDROID__)
-REXCVAR_DEFINE_INT32(eot_shadow_map_size, 1024, "EdgeOfTime/Graphics", "Shadow map resolution")
+REXCVAR_DEFINE_INT32(eot_shadow_map_size, 1024, "Renderer/Graphics", "Shadow map resolution")
 #else
-REXCVAR_DEFINE_INT32(eot_shadow_map_size, 0, "EdgeOfTime/Graphics", "Shadow map resolution")
+REXCVAR_DEFINE_INT32(eot_shadow_map_size, 0, "Renderer/Graphics", "Shadow map resolution")
 #endif
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 #if defined(__ANDROID__)
@@ -106,44 +106,44 @@ REXCVAR_DEFINE_INT32(wos_msaa, 4, "WoS", "Multisample anti-aliasing: 0 (off), 2,
       const auto r = std::from_chars(v.data(), v.data() + v.size(), n);
       return r.ec == std::errc() && (n == 0 || n == 2 || n == 4 || n == 8);
     });
-REXCVAR_DEFINE_DOUBLE(eot_brightness, 0.0, "EdgeOfTime/Video", "Screen brightness offset");
-REXCVAR_DEFINE_DOUBLE(eot_contrast, 1.0, "EdgeOfTime/Video", "Screen contrast amount");
-REXCVAR_DEFINE_DOUBLE(eot_saturation, 1.0, "EdgeOfTime/Video", "Screen color saturation");
-REXCVAR_DEFINE_DOUBLE(eot_gamma, 1.0, "EdgeOfTime/Video", "Screen gamma curve");
-REXCVAR_DEFINE_INT32(eot_perf_frames, 600, "EdgeOfTime/Debug", "Perf log every N frames");
+REXCVAR_DEFINE_DOUBLE(eot_brightness, 0.0, "Renderer/Video", "Screen brightness offset");
+REXCVAR_DEFINE_DOUBLE(eot_contrast, 1.0, "Renderer/Video", "Screen contrast amount");
+REXCVAR_DEFINE_DOUBLE(eot_saturation, 1.0, "Renderer/Video", "Screen color saturation");
+REXCVAR_DEFINE_DOUBLE(eot_gamma, 1.0, "Renderer/Video", "Screen gamma curve");
+REXCVAR_DEFINE_INT32(eot_perf_frames, 600, "Renderer/Debug", "Perf log every N frames");
 
-REXCVAR_DEFINE_INT32(eot_vram_report_seconds, 0, "EdgeOfTime/Debug", "Seconds between VRAM reports")
+REXCVAR_DEFINE_INT32(eot_vram_report_seconds, 0, "Renderer/Debug", "Seconds between VRAM reports")
     .range(0, 3600);
-REXCVAR_DEFINE_BOOL(eot_vram_csv, false, "EdgeOfTime/Debug", "Write VRAM allocation CSVs");
+REXCVAR_DEFINE_BOOL(eot_vram_csv, false, "Renderer/Debug", "Write VRAM allocation CSVs");
 
-REXCVAR_DEFINE_INT32(eot_diag_frame, 0, "EdgeOfTime/Debug", "Frame to log in detail")
+REXCVAR_DEFINE_INT32(eot_diag_frame, 0, "Renderer/Debug", "Frame to log in detail")
     .range(0, 100000000);
-REXCVAR_DEFINE_INT32(eot_diag_scene_from, 0, "EdgeOfTime/Debug", "First frame for scene diag")
+REXCVAR_DEFINE_INT32(eot_diag_scene_from, 0, "Renderer/Debug", "First frame for scene diag")
     .range(0, 100000000);
-REXCVAR_DEFINE_BOOL(eot_diag_scene, false, "EdgeOfTime/Debug", "Detail log the first scene");
-REXCVAR_DEFINE_INT32(eot_diag_hitch, 0, "EdgeOfTime/Debug", "Detail log slow frames");
-REXCVAR_DEFINE_BOOL(eot_record, false, "EdgeOfTime/Debug", "Record GPU frames periodically");
-REXCVAR_DEFINE_BOOL(eot_diag_hitch_any, false, "EdgeOfTime/Debug", "Hitch diag on any frame");
-REXCVAR_DEFINE_BOOL(eot_d3d12_debug, false, "EdgeOfTime/Debug", "D3D12 debug layer");
-REXCVAR_DEFINE_BOOL(eot_diag_dump, false, "EdgeOfTime/Debug", "Dump resolve images");
+REXCVAR_DEFINE_BOOL(eot_diag_scene, false, "Renderer/Debug", "Detail log the first scene");
+REXCVAR_DEFINE_INT32(eot_diag_hitch, 0, "Renderer/Debug", "Detail log slow frames");
+REXCVAR_DEFINE_BOOL(eot_record, false, "Renderer/Debug", "Record GPU frames periodically");
+REXCVAR_DEFINE_BOOL(eot_diag_hitch_any, false, "Renderer/Debug", "Hitch diag on any frame");
+REXCVAR_DEFINE_BOOL(eot_d3d12_debug, false, "Renderer/Debug", "D3D12 debug layer");
+REXCVAR_DEFINE_BOOL(eot_diag_dump, false, "Renderer/Debug", "Dump resolve images");
 
-REXCVAR_DEFINE_INT32(eot_rdc_frame, 0, "EdgeOfTime/Debug", "Frame to capture in RenderDoc")
+REXCVAR_DEFINE_INT32(eot_rdc_frame, 0, "Renderer/Debug", "Frame to capture in RenderDoc")
     .range(0, 100000000);
 
 REXCVAR_DEFINE_STRING(eot_rdc_dll,
                       "C:/Users/rieng/Documents/GitHub/renderdoc/x64/Development/renderdoc.dll",
-                      "EdgeOfTime/Debug", "Path to renderdoc.dll");
+                      "Renderer/Debug", "Path to renderdoc.dll");
 
-REXCVAR_DEFINE_STRING(eot_rdc_path, "captures/reeot", "EdgeOfTime/Debug", "RenderDoc capture path");
+REXCVAR_DEFINE_STRING(eot_rdc_path, "captures/wos", "Renderer/Debug", "RenderDoc capture path");
 
-REXCVAR_DEFINE_INT32(eot_dump_every, 0, "EdgeOfTime/Debug", "Save a frame every N")
+REXCVAR_DEFINE_INT32(eot_dump_every, 0, "Renderer/Debug", "Save a frame every N")
     .range(0, 1000000);
-REXCVAR_DEFINE_INT32(eot_dump_burst, 1, "EdgeOfTime/Debug", "Frames saved per dump")
+REXCVAR_DEFINE_INT32(eot_dump_burst, 1, "Renderer/Debug", "Frames saved per dump")
     .range(1, 64);
 
-REXCVAR_DEFINE_BOOL(eot_present_gamma, true, "EdgeOfTime/Video", "Use the console gamma ramp");
+REXCVAR_DEFINE_BOOL(eot_present_gamma, true, "Renderer/Video", "Use the console gamma ramp");
 
-REXCVAR_DEFINE_BOOL(eot_present_log, false, "EdgeOfTime/Debug", "Log each present time");
+REXCVAR_DEFINE_BOOL(eot_present_log, false, "Renderer/Debug", "Log each present time");
 
 namespace eot::gpu {
 
@@ -187,7 +187,7 @@ std::atomic<i32> g_dump_frame{-1};  // -1: none armed by L3+R3 yet
 }
 // WoS port (fix103): the automatic dump of guest frame 3000 (a ~2 s freeze) is off unless
 // eot_auto_dump_frame names a frame; L3+R3 still arms its own
-REXCVAR_DEFINE_INT32(eot_auto_dump_frame, 0, "EdgeOfTime/Debug",
+REXCVAR_DEFINE_INT32(eot_auto_dump_frame, 0, "Renderer/Debug",
                      "Guest frame dumped automatically with eot_diag_dump (0 = only L3+R3)");
 i32 Settings::DumpFrame() {
   const i32 armed = g_dump_frame.load(std::memory_order_relaxed);
@@ -325,7 +325,7 @@ u32 InternalRenderHeight() { return ScaleDim(kGuestRenderHeight); }
 
 }
 
-REXCVAR_DEFINE_STRING(eot_quality_preset, "custom", "EdgeOfTime/Graphics", "Graphics quality preset")
+REXCVAR_DEFINE_STRING(eot_quality_preset, "custom", "Renderer/Graphics", "Graphics quality preset")
     .allowed({"low", "medium", "high", "ultra", "custom"});
 
 namespace {

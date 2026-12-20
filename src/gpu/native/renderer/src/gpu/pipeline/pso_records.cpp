@@ -174,10 +174,10 @@ u32 VersionComment(std::string_view line) {
 }
 
 const char *const kCompiledInRows[] = {
-#include "gpu/pipeline/cache/eot_pipelines.inc"
+#include "gpu/pipeline/cache/wos_pipelines.inc"
     nullptr};
 const char *const kCompiledInTemplateRows[] = {
-#include "gpu/pipeline/cache/eot_pso_templates.inc"
+#include "gpu/pipeline/cache/wos_pso_templates.inc"
     nullptr};
 
 struct Capture {
@@ -431,7 +431,7 @@ const std::vector<PsoRecord> &CompiledInPipelines() {
     }
     if (bad || !have_layout)
       EOT_WARN("[pso] {} compiled-in rows did not parse (schema v{}); regenerate "
-               "cache/eot_pipelines.inc with tools/pso/pso_merge.py",
+               "cache/wos_pipelines.inc with tools/pso/pso_merge.py",
                bad, kPsoCsvVersion);
     return v;
   }();
@@ -490,7 +490,7 @@ const std::vector<PsoTemplate> &CompiledInTemplates() {
     }
     if (bad)
       EOT_WARN("[pso] {} compiled-in template rows did not parse; regenerate "
-               "cache/eot_pso_templates.inc with tools/pso/pso_gen_templates.py",
+               "cache/wos_pso_templates.inc with tools/pso/pso_gen_templates.py",
                bad);
     return v;
   }();
@@ -549,7 +549,7 @@ std::string PsoDir() {
   if (auto *rt = rex::Runtime::instance())
     root = rt->cache_root();
   if (root.empty())
-    root = rex::filesystem::GetUserFolder() / "reeot";
+    root = rex::filesystem::GetUserFolder() / "renderer";
   return (root / "pso").string();
 }
 

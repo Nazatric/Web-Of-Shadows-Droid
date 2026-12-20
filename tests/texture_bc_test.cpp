@@ -1,6 +1,6 @@
 // Unit tests for the direct BC1/2/3/4/5 decoder and packed mip-tail placement.
 // Runs with the standard library, Plume's type header and (when the SDK is checked out) the real
-// SDK GetPackedMipOffset. See docs/MALI_VISUAL_AND_PERF_AUDIT.md.
+// SDK GetPackedMipOffset.
 
 #include <algorithm>
 #include <array>

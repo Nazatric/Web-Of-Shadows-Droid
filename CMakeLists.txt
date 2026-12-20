@@ -71,7 +71,7 @@ macro (wos_add_texture_bc_test)
   endif ()
   add_executable(wos_texture_bc_test ${_wos_bc_test_sources})
   target_include_directories(wos_texture_bc_test PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/native/eot/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/native/renderer/src"
     "${CMAKE_CURRENT_SOURCE_DIR}/third_party/plume"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/stub")
   if (_wos_bc_sdk_dir AND EXISTS "${_wos_bc_sdk_dir}/include/rex/xenos/texture.h")
@@ -246,12 +246,12 @@ if (WOS_ENABLE_NATIVE_RENDERER)
   get_filename_component(wos_dxc_dir "${WOS_DXC}" DIRECTORY)
   set(wos_dxc_lib_env "${wos_dxc_dir}/../lib:${wos_dxc_dir}/../../lib/x64:$ENV{LD_LIBRARY_PATH}")
 
-  set(wos_eot_gen "${CMAKE_CURRENT_BINARY_DIR}/wos_eot_gen")
-  set(wos_eot_src "${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/native/eot/src")
-  set(wos_eot_hlsl "${wos_eot_src}/gpu/shaders/hlsl")
-  file(MAKE_DIRECTORY "${wos_eot_gen}/shaders")
-  file(GLOB wos_eot_hlsli "${wos_eot_hlsl}/*.hlsli")
-  set(wos_eot_shader_headers)
+  set(wos_renderer_gen "${CMAKE_CURRENT_BINARY_DIR}/wos_renderer_gen")
+  set(wos_renderer_src "${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/native/renderer/src")
+  set(wos_renderer_hlsl "${wos_renderer_src}/gpu/shaders/hlsl")
+  file(MAKE_DIRECTORY "${wos_renderer_gen}/shaders")
+  file(GLOB wos_renderer_hlsli "${wos_renderer_hlsl}/*.hlsli")
+  set(wos_renderer_shader_headers)
   foreach (shader
            copy_vs:vs_6_0 imgui_vs:vs_6_0 blit_ps:ps_6_0 copy_depth_ps:ps_6_0
            copy_depth_f24_ps:ps_6_0 imgui_ps:ps_6_0 taa_ps:ps_6_0
@@ -266,20 +266,20 @@ if (WOS_ENABLE_NATIVE_RENDERER)
     if (profile MATCHES "^vs")
       list(APPEND arguments -fvk-invert-y)
     endif ()
-    set(header "${wos_eot_gen}/shaders/${stem}.hlsl.spirv.h")
+    set(header "${wos_renderer_gen}/shaders/${stem}.hlsl.spirv.h")
     add_custom_command(
       OUTPUT "${header}"
       COMMAND ${CMAKE_COMMAND} -E env "LD_LIBRARY_PATH=${wos_dxc_lib_env}"
               "${WOS_DXC}" -T ${profile} -HV 2021 -all-resources-bound -Wno-ignored-attributes
-              ${arguments} -I "${wos_eot_hlsl}" -Fh "${header}" "${wos_eot_hlsl}/${stem}.hlsl"
+              ${arguments} -I "${wos_renderer_hlsl}" -Fh "${header}" "${wos_renderer_hlsl}/${stem}.hlsl"
               -Vn "g_${stem}_spirv"
-      DEPENDS "${wos_eot_hlsl}/${stem}.hlsl" ${wos_eot_hlsli}
+      DEPENDS "${wos_renderer_hlsl}/${stem}.hlsl" ${wos_renderer_hlsli}
       COMMENT "wos: compiling native renderer shader ${stem}.hlsl (${profile}, SPIR-V)"
       VERBATIM)
-    list(APPEND wos_eot_shader_headers "${header}")
+    list(APPEND wos_renderer_shader_headers "${header}")
   endforeach ()
 
-  set(wos_shader_cache_cpp "${wos_eot_gen}/wos_shader_cache.cpp")
+  set(wos_shader_cache_cpp "${wos_renderer_gen}/wos_shader_cache.cpp")
   add_custom_command(
     OUTPUT "${wos_shader_cache_cpp}"
     COMMAND sh -c "gzip -dc \"${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/wos_shader_cache.cpp.gz\" > \"${wos_shader_cache_cpp}\""
@@ -287,9 +287,9 @@ if (WOS_ENABLE_NATIVE_RENDERER)
     COMMENT "wos: decompressing pre-translated WoS SPIR-V shader cache"
     VERBATIM)
 
-  add_library(wos_eot_shader_cache OBJECT "${wos_shader_cache_cpp}")
-  target_include_directories(wos_eot_shader_cache PRIVATE "${wos_eot_src}/gpu/shaders")
-  target_compile_options(wos_eot_shader_cache PRIVATE -O0 -w -fvisibility=hidden)
+  add_library(wos_renderer_shader_cache OBJECT "${wos_shader_cache_cpp}")
+  target_include_directories(wos_renderer_shader_cache PRIVATE "${wos_renderer_src}/gpu/shaders")
+  target_compile_options(wos_renderer_shader_cache PRIVATE -O0 -w -fvisibility=hidden)
 
   set(wos_plume_dir "${CMAKE_CURRENT_SOURCE_DIR}/third_party/plume")
   add_library(wos_plume OBJECT "${wos_plume_dir}/plume_vulkan.cpp")
@@ -308,12 +308,12 @@ if (WOS_ENABLE_NATIVE_RENDERER)
 
   set(wos_zstd_dir "${CMAKE_CURRENT_SOURCE_DIR}/third_party/zstd")
   file(GLOB wos_zstd_sources "${wos_zstd_dir}/common/*.c" "${wos_zstd_dir}/decompress/*.c")
-  add_library(wos_eot_zstd OBJECT ${wos_zstd_sources})
-  target_include_directories(wos_eot_zstd PRIVATE "${wos_zstd_dir}" "${wos_zstd_dir}/common")
-  target_compile_definitions(wos_eot_zstd PRIVATE ZSTD_DISABLE_ASM ZSTD_TRACE=0 XXH_NAMESPACE=ZSTD_)
-  target_compile_options(wos_eot_zstd PRIVATE -O3 -w -fvisibility=hidden)
+  add_library(wos_renderer_zstd OBJECT ${wos_zstd_sources})
+  target_include_directories(wos_renderer_zstd PRIVATE "${wos_zstd_dir}" "${wos_zstd_dir}/common")
+  target_compile_definitions(wos_renderer_zstd PRIVATE ZSTD_DISABLE_ASM ZSTD_TRACE=0 XXH_NAMESPACE=ZSTD_)
+  target_compile_options(wos_renderer_zstd PRIVATE -O3 -w -fvisibility=hidden)
 
-  set(wos_eot_sources
+  set(wos_renderer_sources
       gpu/settings.cpp gpu/device.cpp gpu/frame_ring.cpp gpu/present.cpp gpu/imgui_overlay.cpp
       gpu/format.cpp gpu/textures.cpp gpu/surfaces.cpp gpu/vertex_layout.cpp gpu/draw.cpp
       gpu/render_thread.cpp gpu/resolve.cpp gpu/trace.cpp gpu/pipeline/pipeline_cache.cpp
@@ -321,20 +321,20 @@ if (WOS_ENABLE_NATIVE_RENDERER)
       gpu/pipeline/pso_precache.cpp gpu/pipeline/pso_predictor.cpp gpu/taa.cpp
       gpu/shaders/guest_shaders.cpp gpu/hooks/state.cpp gpu/hooks/resource.cpp
       platform/display.cpp)
-  list(TRANSFORM wos_eot_sources PREPEND "${wos_eot_src}/")
+  list(TRANSFORM wos_renderer_sources PREPEND "${wos_renderer_src}/")
   add_library(
-    wos_eot OBJECT
-    ${wos_eot_sources}
-    ${wos_eot_shader_headers}
+    wos_renderer OBJECT
+    ${wos_renderer_sources}
+    ${wos_renderer_shader_headers}
     "${CMAKE_CURRENT_SOURCE_DIR}/third_party/smolv/smolv.cpp")
   set_source_files_properties(
-    "${wos_eot_src}/gpu/hooks/state.cpp"
-    "${wos_eot_src}/gpu/hooks/resource.cpp"
-    PROPERTIES COMPILE_OPTIONS "-include;${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/native/eot/wos_eot_names.h")
-  set(wos_eot_includes
+    "${wos_renderer_src}/gpu/hooks/state.cpp"
+    "${wos_renderer_src}/gpu/hooks/resource.cpp"
+    PROPERTIES COMPILE_OPTIONS "-include;${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/native/renderer/wos_renderer_names.h")
+  set(wos_renderer_includes
       "${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/native/compat"
-      "${wos_eot_src}"
-      "${wos_eot_gen}"
+      "${wos_renderer_src}"
+      "${wos_renderer_gen}"
       "${CMAKE_CURRENT_SOURCE_DIR}/third_party/smolv"
       "${wos_zstd_dir}"
       "${CMAKE_CURRENT_SOURCE_DIR}/third_party/renderdoc"
@@ -345,12 +345,12 @@ if (WOS_ENABLE_NATIVE_RENDERER)
       "${REXSDK_DIR}/include"
       "${REXSDK_DIR}/thirdparty/xxHash"
       "${REXSDK_DIR}/thirdparty/fmt/include")
-  rexglue_apply_target_settings(wos_eot)
-  target_link_libraries(wos_eot PRIVATE rex::sdk)
-  target_include_directories(wos_eot BEFORE PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/native/compat")
-  target_include_directories(wos_eot SYSTEM PRIVATE ${wos_eot_includes})
-  target_compile_definitions(wos_eot PRIVATE NDEBUG NOMINMAX WIN32_LEAN_AND_MEAN PLUME_NO_VOLK_IMPLEMENTATION)
-  target_compile_options(wos_eot PRIVATE -O3 -w -fvisibility=hidden)
+  rexglue_apply_target_settings(wos_renderer)
+  target_link_libraries(wos_renderer PRIVATE rex::sdk)
+  target_include_directories(wos_renderer BEFORE PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/native/compat")
+  target_include_directories(wos_renderer SYSTEM PRIVATE ${wos_renderer_includes})
+  target_compile_definitions(wos_renderer PRIVATE NDEBUG NOMINMAX WIN32_LEAN_AND_MEAN PLUME_NO_VOLK_IMPLEMENTATION)
+  target_compile_options(wos_renderer PRIVATE -O3 -w -fvisibility=hidden)
 
   target_sources(
     wos_common PRIVATE
@@ -363,7 +363,7 @@ if (WOS_ENABLE_NATIVE_RENDERER)
     src/gpu/native/native_overlay_renderer.cpp
     src/hooks/native_renderer_hooks.cpp
     PROPERTIES
-    INCLUDE_DIRECTORIES "${wos_eot_includes}"
+    INCLUDE_DIRECTORIES "${wos_renderer_includes}"
     COMPILE_OPTIONS "-w")
   target_compile_definitions(wos_common PRIVATE WOS_ENABLE_NATIVE_RENDERER=1 PLUME_NO_VOLK_IMPLEMENTATION)
   if (ANDROID)
@@ -413,9 +413,9 @@ if (WOS_BUILD_TITLE)
       target_sources(
         main PRIVATE
         $<TARGET_OBJECTS:wos_plume>
-        $<TARGET_OBJECTS:wos_eot>
-        $<TARGET_OBJECTS:wos_eot_zstd>
-        $<TARGET_OBJECTS:wos_eot_shader_cache>)
+        $<TARGET_OBJECTS:wos_renderer>
+        $<TARGET_OBJECTS:wos_renderer_zstd>
+        $<TARGET_OBJECTS:wos_renderer_shader_cache>)
       target_compile_definitions(main PRIVATE WOS_ENABLE_NATIVE_RENDERER=1)
     endif ()
     target_link_libraries(main PRIVATE log dl android)
