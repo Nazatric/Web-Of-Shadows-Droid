@@ -13,6 +13,7 @@
 #include "touch/layout.h"
 #include "touch/sprites.h"
 #include "touch/state.h"
+#include "touch/wos_touch_sprites.h"
 
 namespace {
 
@@ -52,24 +53,24 @@ void TestJson() {
 void TestLayout() {
   using namespace wos::touch;
   const Layout layout = DefaultLayout();
-  Check(layout.controls.size() == 17, "default layout has 17 controls (no rstick)");
-  Check(layout.Find("a") != nullptr && layout.Find("a")->button == kA, "A button");
+  Check(layout.version == kCurrentLayoutVersion && layout.version == 4, "default layout is v4");
+  Check(layout.controls.size() == 18, "default v4 layout has 18 controls (no rstick)");
+  Check(layout.Find("boost") != nullptr && layout.Find("boost")->button == kA, "Jump/Boost = A");
   Check(layout.Find("lstick")->IsStick() && layout.Find("rstick") == nullptr,
         "only left stick exists; camera is direct touch-drag");
-  Check(layout.Find("lt")->kind == ControlKind::kLeftTrigger, "left trigger");
-
-  // The Web of Shadows mapping (see the comment above DefaultLayout).
-  Check(layout.Find("x")->button == kX && layout.Find("y")->button == kY && layout.Find("b")->button == kB,
-        "X, Y and B buttons");
-  Check(layout.Find("rt")->kind == ControlKind::kRightTrigger, "RT swings: an analog trigger");
-  Check(layout.Find("lb")->button == kLeftShoulder && layout.Find("rb")->button == kRightShoulder,
-        "shoulders");
-  Check(layout.Find("l3")->button == kLeftThumb && layout.Find("r3")->button == kRightThumb,
-        "stick clicks: suit switch and camera re-center");
-  Check(layout.Find("dpup")->button == kDPadUp && layout.Find("dpdown")->button == kDPadDown &&
-            layout.Find("dpleft")->button == kDPadLeft && layout.Find("dpright")->button == kDPadRight,
-        "D-pad");
-  Check(layout.Find("start")->button == kStart && layout.Find("back")->button == kBack, "system buttons");
+  Check(layout.Find("sense")->kind == ControlKind::kLeftTrigger, "Spider-Sense = LT");
+  Check(layout.Find("attack")->button == kX && layout.Find("strike")->button == kY &&
+            layout.Find("shot")->button == kB,
+        "Attack=X, Strike=Y, Shot/Grab=B");
+  Check(layout.Find("swing")->kind == ControlKind::kRightTrigger, "Web Swing = analog RT");
+  Check(layout.Find("climb")->button == kLeftShoulder &&
+            layout.Find("shield")->button == kRightShoulder &&
+            layout.Find("wall")->button == kRightShoulder &&
+            layout.Find("sprint")->button == kLeftShoulder,
+        "shoulders mapped");
+  Check(layout.Find("suit")->button == kLeftThumb, "Suit switch = L3");
+  Check(layout.Find("pause")->button == kStart && layout.Find("map")->button == kBack,
+        "system buttons");
   const Control* lstick = layout.Find("lstick");
   Check(lstick && lstick->floating && lstick->zone.Contains(0.15f, 0.6f) &&
             !lstick->zone.Contains(0.75f, 0.6f),
@@ -78,28 +79,8 @@ void TestLayout() {
     for (const Control& d : layout.controls) {
       Check(&c == &d || c.id != d.id, "control ids are unique");
     }
+    Check(wos_sprites::Find(c.sprite) != nullptr, "every v4 default control sprite exists in wos atlas");
   }
-
-  // Every default control has a sprite in the atlas, sticks their knob and highlight too, and the
-  // labels their glyphs.
-  for (const Control& c : layout.controls) {
-    const sprites::Sprite* shape = sprites::Find(sprites::ShapeFor(c));
-    Check(shape != nullptr, "default control has a sprite");
-    if (c.IsStick()) {
-      Check(sprites::Find(sprites::NubFor(shape->name)) != nullptr, "stick has a knob");
-      Check(sprites::Find(sprites::NubHighlightFor(shape->name)) != nullptr, "knob has a highlight");
-    } else {
-      Check(sprites::Find(sprites::HighlightFor(shape->name)) != nullptr, "shape has a highlight");
-    }
-    if (!c.label.empty() && (c.button & (kDPadUp | kDPadDown | kDPadLeft | kDPadRight)) == 0 &&
-        !c.IsStick()) {
-      Check(sprites::Find(sprites::GlyphFor(c.label)) != nullptr, "label has a glyph");
-    }
-  }
-  Check(sprites::ShapeFor(*layout.Find("dpleft")) == "dpad_element_west", "D-pad left is the west arrow");
-  Check(sprites::GlyphFor("rt") == "icon_wos_swing" && sprites::GlyphFor("SWING") == "icon_wos_swing" &&
-            sprites::GlyphFor("ATTACK") == "icon_wos_melee" && sprites::GlyphFor("A") == "icon_button_a",
-        "glyphs by action label or legacy label, whatever the case");
   Check(sprites::Find("icon_prev") != nullptr && sprites::Find("icon_next") != nullptr &&
             sprites::Find("icon_video") != nullptr && sprites::Find("icon_game_start") != nullptr &&
             sprites::Find("icon_cog") != nullptr &&
@@ -118,15 +99,20 @@ void TestLayout() {
   Check(sprites::Find("no_such_sprite") == nullptr, "unknown sprite");
   Check(!sprites::All().empty() && sprites::kAtlasWidth > 0 && sprites::kAtlasHeight > 0, "atlas table");
 
-  const std::string text = LayoutToJson(layout);
+  Layout modified = layout;
+  modified.left_handed = true;
+  modified.Find("attack")->opacity = 0.55f;
+  modified.Find("map")->visible = false;
+  const std::string text = LayoutToJson(modified);
   const auto back = LayoutFromJson(text);
   Check(back.has_value(), "layout json parses");
+  Check(back->version == 4 && back->left_handed, "v4 version and left_handed survive");
   Check(back->controls.size() == layout.controls.size(), "layout round trip keeps the controls");
-  Check(text.find("\"label\":\"SUIT\"") != std::string::npos, "labels are written");
-  Check(text.find("\"sprite\":\"button_circle_wide\"") != std::string::npos, "sprites are written");
+  CheckNear(back->Find("attack")->opacity, 0.55f, 1e-4f, "per-button opacity survives");
+  Check(!back->Find("map")->visible, "per-button visible survives");
   Check(text.find("\"floating\":true") != std::string::npos && text.find("\"zone\"") != std::string::npos,
         "floating sticks and zones are written");
-  for (const Control& c : layout.controls) {
+  for (const Control& c : modified.controls) {
     const Control* other = back->Find(c.id);
     Check(other != nullptr, "control survives the round trip");
     if (other) {
@@ -140,12 +126,13 @@ void TestLayout() {
     }
   }
 
-  // A partial document keeps the defaults for what it does not say.
-  const auto partial = LayoutFromJson(R"({"controls":[{"id":"a","x":0.5,"y":0.5}]})");
-  Check(partial.has_value(), "partial layout parses");
+  // A partial v4 document keeps the defaults for what it does not say.
+  const auto partial = LayoutFromJson(R"({"version":4,"controls":[{"id":"boost","x":0.5,"y":0.5,"opacity":0.4}]})");
+  Check(partial.has_value(), "partial v4 layout parses");
   Check(partial->controls.size() == layout.controls.size(), "partial layout fills the defaults");
-  CheckNear(partial->Find("a")->x, 0.5f, 1e-6, "partial layout applies its values");
-  Check(partial->Find("a")->button == kA, "partial layout keeps the button");
+  CheckNear(partial->Find("boost")->x, 0.5f, 1e-6, "partial layout applies its values");
+  CheckNear(partial->Find("boost")->opacity, 0.4f, 1e-6, "partial layout applies opacity");
+  Check(partial->Find("boost")->button == kA, "partial layout keeps the button");
   Check(!LayoutFromJson("[]").has_value(), "a non-object is not a layout");
   Check(!LayoutFromJson("garbage").has_value(), "garbage is not a layout");
 }
@@ -168,9 +155,9 @@ void TestState() {
   Check(state.Read().buttons == 0, "idle pad is neutral");
 
   const Layout layout = state.GetLayout();  // a copy: Find points into it
-  const Control& a = *layout.Find("a");
+  const Control& a = *layout.Find("boost");
   const Control& lstick = *layout.Find("lstick");
-  const Control& b = *layout.Find("b");
+  const Control& b = *layout.Find("shot");
 
   // One finger on A, one on the left stick, moved up and right, one on B: three pointers.
   state.PointerDown(1, a.x * w, a.y * h);
@@ -218,7 +205,7 @@ void TestState() {
   Check(s.buttons == 0 && s.thumb_lx == 0, "release all is neutral");
 
   // Triggers.
-  const Control& lt = *layout.Find("lt");
+  const Control& lt = *layout.Find("sense");
   state.PointerDown(6, lt.x * w, lt.y * h);
   s = state.Read();
   Check(s.left_trigger == 255 && s.right_trigger == 0 && s.buttons == 0, "left trigger");
@@ -226,12 +213,12 @@ void TestState() {
 
   // Touch in empty left area hits nothing; small control wins; direct screen-drag camera works
   // anywhere on the right/center area without spawning a right stick.
-  const Control& r3 = *layout.Find("r3");
-  state.PointerDown(7, 0.10f * w, 0.08f * h);
-  Check(state.PointerTarget(7).empty(), "empty left-top area hits nothing");
+  const Control& suit = *layout.Find("suit");
+  state.PointerDown(7, 0.30f * w, 0.08f * h);
+  Check(state.PointerTarget(7).empty(), "empty top-center area hits nothing");
   state.PointerUp(7);
-  state.PointerDown(8, r3.x * w, r3.y * h);
-  Check(state.PointerTarget(8) == "r3", "small control is hit");
+  state.PointerDown(8, suit.x * w, suit.y * h);
+  Check(state.PointerTarget(8) == "suit", "small control is hit");
   state.PointerUp(8);
 
   const float fx = 0.60f * w;
@@ -283,9 +270,9 @@ void TestState() {
   Check(state.Read().buttons == 0, "editing layout pauses pad output");
   state.SetEditingLayout(false);
 
-  // The draw snapshot mirrors the layout in pixels.
+  // The draw snapshot reflects the default context (climb/wall/sprint/talk hidden).
   const DrawList list = state.Snapshot();
-  Check(list.items.size() == 17, "snapshot lists the 17 controls");
+  Check(!list.items.empty() && list.items.size() < 18, "default context hides contextual controls");
   CheckNear(list.items.front().radius, lstick.radius * m, 1e-3, "snapshot radius in pixels");
 }
 
@@ -592,14 +579,14 @@ void TestResponsiveTapsAndMenuHub() {
   // 4. Ultra-fast gameplay button down+up before ReadAt() still delivers 1 poll cleanly.
   state.SetUiContext(GameUiMode::kGameplay, GuestSnapshot{.memory_ready = true}, 12400);
   const Layout def = DefaultLayout();
-  const Control* x_btn = def.Find("x");
-  Check(x_btn != nullptr, "default layout has X button");
+  const Control* x_btn = def.Find("attack");
+  Check(x_btn != nullptr, "default layout has attack (X) button");
   if (x_btn) {
     state.PointerDown(30, x_btn->x * w, x_btn->y * h, 12410);
     state.PointerUp(30, 12418);
     Check((state.ReadAt(12422).buttons & kX) != 0,
           "fast gameplay button tap before ReadAt is not lost");
-    Check(state.SnapshotAt(12425).items.size() == def.controls.size(),
+    Check(!state.SnapshotAt(12425).items.empty(),
           "gameplay snapshot stays valid after quick tap");
     Check(state.ReadAt(12500).buttons == 0, "fast gameplay latch clears after release window");
   }
@@ -625,10 +612,10 @@ void TestResponsiveTapsAndMenuHub() {
   // 6. Default-constructed ControlState starts with DefaultLayout() active immediately.
   ControlState fresh;
   fresh.SetWindowSize(w, h);
-  Check(fresh.GetLayout().controls.size() == 17,
-        "fresh ControlState initializes DefaultLayout without waiting for first UI draw");
+  Check(fresh.GetLayout().controls.size() == 18,
+        "fresh ControlState initializes DefaultLayout v4 without waiting for first UI draw");
   Check(!fresh.HasActiveAnimation(14000), "idle fresh ControlState has no active animation");
-  const Control* fresh_x = def.Find("x");
+  const Control* fresh_x = def.Find("attack");
   if (fresh_x) {
     fresh.PointerDown(50, fresh_x->x * w, fresh_x->y * h, 14010);
     Check((fresh.ReadAt(14015).buttons & kX) != 0, "fresh ControlState registers gameplay press");
@@ -676,17 +663,192 @@ void TestResponsiveTapsAndMenuHub() {
       R"({"id":"r3","x":0.785,"y":0.082},{"id":"back","x":0.855,"y":0.082},)"
       R"({"id":"start","x":0.93,"y":0.082}]})";
   const auto migrated = LayoutFromJson(legacy_json);
-  Check(migrated.has_value() && migrated->version == kCurrentLayoutVersion,
-        "legacy saved layout migrates to v3");
+  Check(migrated.has_value() && migrated->version == kCurrentLayoutVersion &&
+            migrated->version == 4,
+        "legacy saved layout migrates cleanly to v4");
   if (migrated) {
     CheckNear(migrated->opacity, 0.65f, 1e-4, "migration preserves custom opacity");
     CheckNear(migrated->scale, 1.15f, 1e-4, "migration preserves custom scale");
     Check(migrated->Find("rstick") == nullptr, "migration strips legacy rstick");
-    const Control* dpl = migrated->Find("dpleft");
-    const Control* dpr = migrated->Find("dpright");
-    Check(dpl && dpr && (dpr->x - dpl->x) >= 0.075f,
-          "migrated v3 D-pad separates LEFT and RIGHT cleanly");
+    Check(migrated->controls.size() == 18 && migrated->Find("swing") != nullptr &&
+              migrated->Find("attack") != nullptr,
+          "migration adopts v4 gameplay controls cleanly");
   }
+}
+
+void TestV4TouchSystem() {
+  using namespace wos::touch;
+  using namespace wos::hooks;
+
+  ControlState state;
+  const float w = 1536.0f;
+  const float h = 864.0f;
+  const float m = std::min(w, h);
+  state.SetWindowSize(w, h);
+  const Layout def = DefaultLayout();
+  state.SetLayout(def);
+
+  auto find_item = [](const DrawList& dl, std::string_view id) -> const DrawItem* {
+    for (const DrawItem& it : dl.items) {
+      if (it.control && it.control->id == id) return &it;
+    }
+    return nullptr;
+  };
+
+  // 1. Stick modes: kAuto hidden until touch, kFaint faint, kFixed anchored.
+  state.SetStickMode(StickMode::kAuto);
+  Check(!find_item(state.SnapshotAt(1000), "lstick")->stick_visible, "kAuto hides stick at rest");
+  state.PointerDown(1, 0.16f * w, 0.62f * h, 1010);
+  Check(find_item(state.SnapshotAt(1015), "lstick")->stick_visible, "kAuto shows stick on touch");
+  state.PointerUp(1, 1020);
+  state.SetStickMode(StickMode::kFaint);
+  {
+    const DrawItem* st = find_item(state.SnapshotAt(1030), "lstick");
+    Check(st && st->stick_visible && st->opacity < 0.6f, "kFaint shows faint stick at rest");
+  }
+  state.SetStickMode(StickMode::kFixed);
+  {
+    const DrawItem* st = find_item(state.SnapshotAt(1040), "lstick");
+    Check(st && st->stick_visible && !st->floating, "kFixed anchors stick visibly");
+  }
+  state.SetStickMode(StickMode::kAuto);
+
+  // 2. Context transitions + Red/Black suit + carrying prop + lock-on.
+  GuestSnapshot g{};
+  g.memory_ready = true;
+  g.frontend_state = 4;
+  g.game_ptr = 0x40000000u;
+  g.world_ready_byte = 1;
+  g.gameplay_state_valid = true;
+  g.is_swinging = true;
+  state.SetUiContext(GameUiMode::kGameplay, g, 2000);
+  {
+    const DrawList dl = state.SnapshotAt(2000);
+    Check(dl.gameplay_context == GameplayContext::kAirborne, "swinging enters kAirborne");
+    Check(find_item(dl, "climb") != nullptr, "kAirborne shows climb");
+    Check(find_item(dl, "swing")->is_primary, "kAirborne promotes swing to primary");
+    Check(find_item(dl, "boost")->icon_name == "icon_boost", "kAirborne swaps jump to boost");
+  }
+  g.is_swinging = false;
+  g.combo_count = 5;
+  g.is_black_suit = true;
+  g.is_locked_on = true;
+  state.SetUiContext(GameUiMode::kGameplay, g, 2100);
+  {
+    const DrawList dl = state.SnapshotAt(2100);
+    Check(dl.gameplay_context == GameplayContext::kCombat, "combo enters kCombat");
+    Check(find_item(dl, "climb") == nullptr, "kCombat hides climb");
+    Check(find_item(dl, "shield") != nullptr && find_item(dl, "dodge") != nullptr &&
+              find_item(dl, "special") != nullptr,
+          "kCombat shows shield, dodge, special");
+    Check(find_item(dl, "suit")->icon_name == "icon_suit_black", "black suit icon swap");
+    Check(find_item(dl, "shot")->icon_name == "icon_grab", "black suit swaps shot to grab");
+    Check(find_item(dl, "sense")->icon_name == "icon_lock", "lock-on swaps sense to lock");
+  }
+  g.is_carrying_prop = true;
+  state.SetUiContext(GameUiMode::kGameplay, g, 2150);
+  Check(find_item(state.SnapshotAt(2150), "shot")->icon_name == "icon_throw",
+        "carrying prop swaps shot/grab to throw");
+  g.is_carrying_prop = false;
+
+  // 3. QTE & Story Choice hide everything except pause and expose live state.
+  g.qte_active = true;
+  g.qte_button_id = guest_addrs::kGameBtnX;
+  state.SetUiContext(GameUiMode::kGameplay, g, 2200);
+  {
+    const DrawList dl = state.SnapshotAt(2200);
+    Check(dl.gameplay_context == GameplayContext::kQte &&
+              dl.qte_button_id == guest_addrs::kGameBtnX,
+          "QTE context propagates exact button id");
+    Check(dl.items.size() == 1 && dl.items[0].control->id == "pause",
+          "QTE keeps only pause reachable");
+  }
+  g.qte_active = false;
+  g.story_choice_active = true;
+  state.SetUiContext(GameUiMode::kGameplay, g, 2250);
+  {
+    const DrawList dl = state.SnapshotAt(2250);
+    Check(dl.gameplay_context == GameplayContext::kStory && dl.items.size() == 1 &&
+              dl.items[0].control->id == "pause",
+          "Story choice keeps only pause reachable");
+  }
+  g.story_choice_active = false;
+  g.combo_count = 0;
+  g.is_locked_on = false;
+  g.is_black_suit = false;
+  state.SetUiContext(GameUiMode::kGameplay, g, 2300);
+
+  // 4. Multi-touch pointer isolation: floating stick + camera swipe + Web Swing hold + Boost tap.
+  const Control& swing = *def.Find("swing");
+  const Control& boost = *def.Find("boost");
+  state.PointerDown(10, 0.16f * w, 0.62f * h, 3000);
+  state.PointerMove(10, 0.16f * w + 0.08f * m, 0.62f * h, 3005);
+  state.PointerDown(11, 0.50f * w, 0.50f * h, 3006);
+  state.PointerMove(11, 0.50f * w + 0.05f * m, 0.50f * h, 3010);
+  state.PointerDown(12, swing.x * w, swing.y * h, 3011);
+  state.PointerDown(13, boost.x * w, boost.y * h, 3012);
+  {
+    const PadState p = state.ReadAt(3015);
+    Check(p.thumb_lx > 10000, "multi-touch keeps stick active");
+    Check(p.thumb_rx > 10000, "multi-touch keeps camera swipe active");
+    Check(p.right_trigger == 255, "multi-touch keeps Web Swing RT active");
+    Check((p.buttons & kA) != 0, "multi-touch keeps Boost A active");
+  }
+  state.PointerUp(13, 3020);
+  Check((state.ReadAt(3025).buttons & kA) == 0 && state.ReadAt(3025).right_trigger == 255,
+        "releasing Boost keeps Web Swing held");
+  state.ReleaseAll();
+
+  // 5. Special wheel tap toggle + hold-slide across left-downward arc fan, plus dodge atomic RB+A.
+  const Control& sp = *def.Find("special");
+  const float r = m * 0.155f;
+  state.PointerDown(20, sp.x * w, sp.y * h, 4000);
+  state.PointerUp(20, 4050);
+  Check(state.SnapshotAt(4060).special_open, "tapping special opens radial fan");
+  // Tap petal 2 (Shot/Grab LB+B at +0.02r, +0.98r).
+  state.PointerDown(21, sp.x * w + 0.02f * r, sp.y * h + 0.98f * r, 4100);
+  state.PointerUp(21, 4120);
+  Check((state.ReadAt(4125).buttons & (kLeftShoulder | kB)) == (kLeftShoulder | kB),
+        "tapping special petal 2 emits LB+B");
+  Check(!state.SnapshotAt(4200).special_open, "petal tap closes radial fan");
+
+  const Control& dodge = *def.Find("dodge");
+  state.PointerDown(22, dodge.x * w, dodge.y * h, 4300);
+  Check((state.ReadAt(4310).buttons & (kRightShoulder | kA)) == (kRightShoulder | kA),
+        "dodge preempts expired special pulse and emits atomic RB+A");
+  state.PointerUp(22, 4320);
+
+  // 6. Editor Undo / Mirror / Opacity / Visible / Reset / Snap.
+  const float orig_x = state.GetLayout().Find("attack")->x;
+  state.SetSnapGrid(true);
+  state.PushUndo();
+  state.MoveControl("attack", 0.713f, 0.447f);
+  Check(std::fabs(std::round(state.GetLayout().Find("attack")->x * 50.0f) -
+                  state.GetLayout().Find("attack")->x * 50.0f) < 1e-3f,
+        "snap grid snaps moved coordinate");
+  Check(state.Undo(), "editor undo succeeds");
+  CheckNear(state.GetLayout().Find("attack")->x, orig_x, 1e-5f, "undo restores position");
+  state.MirrorActiveLayout();
+  Check(state.GetLayout().left_handed, "mirror toggles left_handed");
+  CheckNear(state.GetLayout().Find("attack")->x, 1.0f - orig_x, 1e-4f, "mirror flips X");
+  state.MirrorActiveLayout();
+  state.SetControlOpacity("attack", 0.45f);
+  CheckNear(state.GetLayout().Find("attack")->opacity, 0.45f, 1e-4f, "per-button opacity set");
+  state.SetControlVisible("attack", false);
+  Check(!state.GetLayout().Find("attack")->visible, "per-button visible set");
+  state.ResetControl("attack");
+  Check(state.GetLayout().Find("attack")->visible &&
+            std::fabs(state.GetLayout().Find("attack")->opacity - 1.0f) < 1e-4f,
+        "ResetControl restores default button");
+
+  // 7. Haptic callback fires on suit switch.
+  int haptics = 0;
+  state.SetHapticsEnabled(true);
+  state.SetHapticCallback([&](int ms) { if (ms > 0) ++haptics; });
+  const Control& suit = *def.Find("suit");
+  state.PointerDown(30, suit.x * w, suit.y * h, 5000);
+  state.PointerUp(30, 5020);
+  Check(haptics > 0, "suit switch emits haptic pulse");
 }
 
 void TestStateMatrixInvariants() {
@@ -873,6 +1035,7 @@ int main() {
   TestContextUiModes();
   TestResponsiveTapsAndMenuHub();
   TestStateMatrixInvariants();
+  TestV4TouchSystem();
   if (g_failures != 0) {
     std::fprintf(stderr, "%d failure(s)\n", g_failures);
     return EXIT_FAILURE;

@@ -110,8 +110,8 @@ Layout DefaultLayout() {
   stick.label = "Move";
   stick.kind = ControlKind::kLeftStick;
   stick.x = 0.128f;
-  stick.y = 0.560f;
-  stick.radius = 0.142f;  // 246 / (2 * 864)
+  stick.y = 0.500f;
+  stick.radius = 0.128f;  // Clear above minimap while resting/faint/editing.
   stick.sprite = "stick_base";
   stick.floating = true;
   stick.zone = Zone{0.0f, 0.22f, 0.45f, 0.96f};

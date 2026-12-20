@@ -478,24 +478,24 @@ int ControlState::SpecialSectorAtLocked(float x, float y) const {
   if (!sp || width_ <= 0.0f || height_ <= 0.0f) {
     return -1;
   }
+  const float min_dim = std::min(width_, height_);
   const float cx = sp->x * width_;
   const float cy = sp->y * height_;
-  const float dx = x - cx;
-  const float dy = y - cy;
-  const float r_min = HitRadius(*sp) * 0.75f;
-  const float r_max = std::min(width_, height_) * 0.30f;
-  const float dist = Length(dx, dy);
-  if (dist < r_min || dist > r_max) {
-    return -1;
+  const float r = min_dim * 0.155f;
+  const float hit_r = min_dim * 0.068f;
+  // Exact left/down-left arc fan away from shield/attack buttons (must match DrawSpecialWheel).
+  const float ox[3] = {-1.02f * r, -0.76f * r, 0.02f * r};
+  const float oy[3] = {-0.10f * r, 0.72f * r, 0.98f * r};
+  int best = -1;
+  float best_d = hit_r;
+  for (int i = 0; i < 3; ++i) {
+    const float d = Length(x - (cx + ox[i]), y - (cy + oy[i]));
+    if (d <= best_d) {
+      best_d = d;
+      best = i;
+    }
   }
-  // 3 sectors around Special (left=Attack LB+X, center=Strike LB+Y, right=Shot/Grab LB+B).
-  if (dx < -r_min * 0.45f) {
-    return 0;
-  }
-  if (dx > r_min * 0.45f) {
-    return 2;
-  }
-  return 1;
+  return best;
 }
 
 void ControlState::SetUiContext(wos::hooks::GameUiMode mode,
@@ -961,6 +961,12 @@ void ControlState::PointerDown(uint32_t pointer_id, float x, float y, int64_t no
     return;
   }
   if (hit->id == "dodge") {
+    // Atomic Evade: expire any stale already-read pulse so dodge fires immediately.
+    if (!pulses_.empty() && now_ms >= pulse_end_ms_ && pulse_reads_ >= 1) {
+      pulses_.pop_front();
+      pulse_reads_ = 0;
+      pulse_end_ms_ = pulses_.empty() ? 0 : now_ms + pulses_.front().duration_ms;
+    }
     // Atomic Evade: RB (block) + current left stick direction + A (jump).
     QueuePulseLocked(static_cast<uint16_t>(kRightShoulder | kA), 140, now_ms, 2);
     EmitHapticLocked(14);

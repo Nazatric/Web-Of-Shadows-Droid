@@ -834,15 +834,17 @@ void TouchOverlay::DrawSpecialWheel(ImDrawList& dl, const DrawList& list, float 
   const float cx = (sp ? sp->x : 0.675f) * list.width;
   const float cy = (sp ? sp->y : 0.245f) * list.height;
   const float min_dim = std::min(list.width, list.height);
-  const float r = min_dim * 0.145f;
+  const float r = min_dim * 0.155f;
   const ImU32 accent = list.is_black_suit ? IM_COL32(216, 220, 255, 255)
                                           : IM_COL32(255, 57, 74, 255);
   const char* icons[3] = {"icon_attack", "icon_strike",
                           list.is_black_suit ? "icon_grab" : "icon_shot"};
-  const ImVec2 offsets[3] = {ImVec2(-r, 0.0f), ImVec2(0.0f, -r * 0.85f), ImVec2(r, 0.0f)};
+  // Left/down-left arc fan away from shield/attack (matches ControlState::SpecialSectorAtLocked).
+  const ImVec2 offsets[3] = {ImVec2(-1.02f * r, -0.10f * r), ImVec2(-0.76f * r, 0.72f * r),
+                             ImVec2(0.02f * r, 0.98f * r)};
   for (int i = 0; i < 3; ++i) {
     const ImVec2 pos(cx + offsets[i].x, cy + offsets[i].y);
-    const float br = min_dim * 0.056f;
+    const float br = min_dim * 0.052f;
     const bool hover = (list.special_hover_sector == i);
     const ImU32 plate_tint = WithAlpha(IM_COL32(255, 255, 255, 255), alpha);
     const ImU32 icon_tint = hover ? WithAlpha(accent, alpha)
@@ -2775,7 +2777,7 @@ void TouchOverlay::DrawEditorBar(ImGuiIO& io) {
   const float w = io.DisplaySize.x;
   const float h = io.DisplaySize.y;
   PushNativeCardStyle(io);
-  const float bar_w = std::clamp(w * 0.80f, 380.0f, 880.0f);
+  const float bar_w = std::clamp(w * 0.56f, 360.0f, 700.0f);
   ImGui::SetNextWindowPos(ImVec2((w - bar_w) * 0.5f, std::max(8.0f, h * 0.02f)),
                           ImGuiCond_Always);
   ImGui::SetNextWindowSize(ImVec2(bar_w, 0.0f), ImGuiCond_Always);

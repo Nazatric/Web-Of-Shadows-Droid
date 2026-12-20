@@ -90,7 +90,8 @@ if (WOS_TOUCH_TESTS_ONLY)
   enable_testing()
   add_executable(wos_touch_test tests/touch_test.cpp src/touch/json.cpp src/touch/layout.cpp
                                      src/touch/state.cpp src/touch/sprites.cpp
-                                     src/touch/kenney_sprites.cpp src/hooks/game_state_model.cpp)
+                                     src/touch/kenney_sprites.cpp src/touch/wos_touch_sprites.cpp
+                                     src/hooks/game_state_model.cpp)
   target_include_directories(wos_touch_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_compile_features(wos_touch_test PRIVATE cxx_std_23)
   add_test(NAME wos_touch_test COMMAND wos_touch_test)
@@ -461,7 +462,8 @@ if (WOS_BUILD_TESTS)
   enable_testing()
   add_executable(wos_touch_test tests/touch_test.cpp src/touch/json.cpp src/touch/layout.cpp
                                      src/touch/state.cpp src/touch/sprites.cpp
-                                     src/touch/kenney_sprites.cpp src/hooks/game_state_model.cpp)
+                                     src/touch/kenney_sprites.cpp src/touch/wos_touch_sprites.cpp
+                                     src/hooks/game_state_model.cpp)
   target_include_directories(wos_touch_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_compile_features(wos_touch_test PRIVATE cxx_std_23)
   add_test(NAME wos_touch_test COMMAND wos_touch_test)
