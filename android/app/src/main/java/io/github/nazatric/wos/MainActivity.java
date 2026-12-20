@@ -47,6 +47,7 @@ public class MainActivity extends SDLActivity {
     private static native void nativeLooseAxes(float lx, float ly, float rx, float ry, float lt,
                                                float rt, float hx, float hy);
     private static native void nativeLooseRelease();
+    private native void nativeRegisterHaptics();
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -101,6 +102,7 @@ public class MainActivity extends SDLActivity {
         try {
             super.loadLibraries();
             nativeBridgeReady = true;
+            nativeRegisterHaptics();
             SetupLog.log(logs, "native libraries loaded from %s (SDL as %s)",
                          getApplicationInfo().nativeLibraryDir, sdlLibraryName());
         } catch (Throwable failure) {

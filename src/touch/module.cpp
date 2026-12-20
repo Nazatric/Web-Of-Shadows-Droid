@@ -5,8 +5,14 @@
 #include <rex/driver_registration.h>
 #include <rex/logging/log_category.h>
 
+#include "touch/controls.h"
 #include "touch/driver.h"
 #include "touch/log.h"
+
+#if defined(__ANDROID__)
+#include <jni.h>
+#include <mutex>
+#endif
 
 namespace wos::touch {
 
@@ -18,6 +24,35 @@ std::unique_ptr<rex::IDriver> CreateDriver() { return CreateTouchDriver(); }
 const rex::DriverRegistration kRegistrations[] = {
     {rex::DriverType::kInput, kDriverName, rex::GraphicsFamily::kNone, &CreateDriver},
 };
+
+#if defined(__ANDROID__)
+std::mutex g_haptic_mutex;
+JavaVM* g_java_vm = nullptr;
+jobject g_activity_ref = nullptr;
+jmethodID g_haptic_method = nullptr;
+
+void DispatchAndroidHaptic(int duration_ms) {
+  std::lock_guard lock(g_haptic_mutex);
+  if (!g_java_vm || !g_activity_ref || !g_haptic_method || duration_ms <= 0) {
+    return;
+  }
+  JNIEnv* env = nullptr;
+  bool attached = false;
+  if (g_java_vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK) {
+    if (g_java_vm->AttachCurrentThread(&env, nullptr) != JNI_OK || !env) {
+      return;
+    }
+    attached = true;
+  }
+  env->CallVoidMethod(g_activity_ref, g_haptic_method, static_cast<jint>(duration_ms));
+  if (env->ExceptionCheck()) {
+    env->ExceptionClear();
+  }
+  if (attached) {
+    g_java_vm->DetachCurrentThread();
+  }
+}
+#endif
 
 }  // namespace
 
@@ -36,7 +71,9 @@ rex::Result<void> TouchInputModule::Init() {
   return rex::Ok();
 }
 
-void TouchInputModule::Shutdown() {}
+void TouchInputModule::Shutdown() {
+  Controls().SetHapticCallback(nullptr);
+}
 
 rex::IInterface* TouchInputModule::QueryInterface(std::string_view name, rex::u32 version) {
   return rex::FindModuleInterface<rex::IDriverModule>(*this, name, version);
@@ -45,3 +82,31 @@ rex::IInterface* TouchInputModule::QueryInterface(std::string_view name, rex::u3
 std::span<const rex::DriverRegistration> TouchInputModule::GetDrivers() const { return kRegistrations; }
 
 }  // namespace wos::touch
+
+#if defined(__ANDROID__)
+extern "C" JNIEXPORT void JNICALL
+Java_io_github_nazatric_wos_MainActivity_nativeRegisterHaptics(JNIEnv* env, jobject activity) {
+  std::lock_guard lock(wos::touch::g_haptic_mutex);
+  if (env->GetJavaVM(&wos::touch::g_java_vm) != JNI_OK || !wos::touch::g_java_vm) {
+    return;
+  }
+  if (wos::touch::g_activity_ref) {
+    env->DeleteGlobalRef(wos::touch::g_activity_ref);
+    wos::touch::g_activity_ref = nullptr;
+  }
+  jclass cls = env->GetObjectClass(activity);
+  wos::touch::g_haptic_method =
+      cls ? env->GetMethodID(cls, "triggerHapticPulse", "(I)V") : nullptr;
+  if (env->ExceptionCheck()) {
+    env->ExceptionClear();
+    wos::touch::g_haptic_method = nullptr;
+  }
+  if (cls) {
+    env->DeleteLocalRef(cls);
+  }
+  if (wos::touch::g_haptic_method) {
+    wos::touch::g_activity_ref = env->NewGlobalRef(activity);
+    wos::touch::Controls().SetHapticCallback(&wos::touch::DispatchAndroidHaptic);
+  }
+}
+#endif
