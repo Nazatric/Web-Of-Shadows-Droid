@@ -684,7 +684,7 @@ struct ConstFileCache {
   u64 lastUseSeq = 0;
   u32 regs = 0;
 };
-constexpr u32 kConstFileWays = 4;
+constexpr u32 kConstFileWays = 8;
 constexpr u64 kRawConstHeader = 256;
 
 extern "C" bool wos_stack_garbage_zero();
@@ -717,8 +717,8 @@ bool UploadFloatFile(VideoState &s, DeviceView dev, u32 offset, u32 stage, u32 r
     return true;
   }
 
-  // Secondary check across all 4 ways using XXH3 fingerprint + exact memcmp to avoid
-  // re-uploading alternating shaders/materials (eliminates A->B->A constant thrash).
+  // Secondary check across all ways using XXH3 fingerprint + exact memcmp to avoid
+  // re-uploading alternating shaders/materials (eliminates A->B->C->D->A constant thrash).
   const u64 h = XXH3_64bits(src, bytes);
   u32 victim = 0;
   u64 oldest_seq = UINT64_MAX;
@@ -748,9 +748,10 @@ bool UploadFloatFile(VideoState &s, DeviceView dev, u32 offset, u32 stage, u32 r
   // Always byte-swap & sanitize 0xBE in L1/L2 cached scratch memory, then issue a single
   // write-only streaming memcpy into write-combined staging (never read-modify-write WC).
   std::memcpy(dst_c.bytes, src, bytes);
-  rex::memory::copy_and_swap_32_unaligned(dst_c.swapped, reinterpret_cast<const u32 *>(dst_c.bytes),
+  rex::memory::copy_and_swap_32_unaligned(dst_c.swapped, reinterpret_cast<const u32 *>(src),
                                           regs * 4);
-  if (wos_stack_garbage_zero()) {
+  static const bool kZeroBe = wos_stack_garbage_zero();
+  if (kZeroBe) {
     auto *w = reinterpret_cast<u32 *>(dst_c.swapped);
     u32 fixed = 0;
     for (u32 i = 0, n = regs * 4; i < n; ++i) {
