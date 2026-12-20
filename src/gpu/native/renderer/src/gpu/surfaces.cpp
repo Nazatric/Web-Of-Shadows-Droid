@@ -188,9 +188,12 @@ float SurfaceRenderScale(const GuestSurface &surf) {
   if (!surf.isDepth && surf.baseTile == 0 && surf.colorFormat == 1 &&
       surf.width == kGuestRenderWidth / 2 && surf.height == kGuestRenderHeight / 2)
     return std::max(1.0f, base * 0.5f);
-  for (u32 k = 0; k < 4; ++k)
+  if (surf.width == kGuestRenderWidth && surf.height == kGuestRenderHeight)
+    return base;
+  for (u32 k = 1; k < 4; ++k) {
     if (surf.width == (kGuestRenderWidth >> k) && surf.height == (kGuestRenderHeight >> k))
-      return base;
+      return surf.isDepth ? base : std::min(base, 1.0f);
+  }
   return TextureCameraScale(TextureCameraWide(surf));
 }
 
