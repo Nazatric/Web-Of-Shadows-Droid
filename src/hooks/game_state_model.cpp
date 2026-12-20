@@ -33,6 +33,12 @@ GameUiMode ClassifyGuestState(const GuestSnapshot& s) noexcept {
       s.cutscene_active_byte != 0 ||
       (s.cutscene_debug_off == 0 && s.cutscene_mgr_ptr != 0 && s.cutscene_mgr_playing != 0);
   if (cutscene_playing) {
+    // Interactive QTE / tutorial prompt firing over an in-engine cutscene MUST keep gameplay
+    // touch controls visible so the player is never softlocked (e.g. Prelude "Tap [RT] to Web-Zip").
+    if ((s.qte_active || s.qte_banner_active) && s.world_ready_byte != 0 &&
+        s.game_load_state == 0 && s.world_busy_nodes == 0) {
+      return GameUiMode::kGameplay;
+    }
     return GameUiMode::kCutscene;
   }
 
@@ -45,16 +51,16 @@ GameUiMode ClassifyGuestState(const GuestSnapshot& s) noexcept {
     if (s.frontend_state == 1) {
       return GameUiMode::kStartScreen;
     }
-    // In UIFrontEnd::Update (0x825e6a90), frontend_state 4 is normal active in-game monitoring
-    // (returns idle whenever IsLoading() is false), whereas states 5/6 are fades or loading screens
-    // while a real load barrier or world-ready gate is active.
-    // Note: fe_load_flag_b (0x82DBBD56) is Curtain_Show driven by BeginSense (LT Spider-Sense)
-    // during live gameplay (`fe_state=4 state=0 sub=0 world_ready=1 fe_flags=0/1 mask=0x0`), NOT
-    // a loading curtain — treating it as a loading barrier soft-locks touch controls on LT.
+    // Disassembly of 0x825be2c8 proves fe_load_mask (UIFrontEnd+0x2D4) is a UI widget/profile
+    // visibility bitmask (0x01/0x02 profile flags, 0x04 map, 0x08 widget+0x130, 0x10 widget+0x158,
+    // 0x20 dialog+0xE8) — NEVER a loading barrier! Treating mask!=0 as loading softlocked touch
+    // controls during Prelude's "Tap [RT] once to Web-Zip" QTE (fe_state=5, state=0, mission=4,
+    // world_ready=1, busy_nodes=0, fe_flags=0/0, mask=0xA -> 0x2 -> 0x1).
+    // Likewise fe_load_flag_b (0x82DBBD56) is Curtain_Show driven by BeginSense (LT Spider-Sense).
     if (s.frontend_state >= 4) {
       const bool load_barrier_active =
           s.game_load_state != 0 || s.world_busy_nodes != 0 || s.fe_load_flag_a != 0 ||
-          s.fe_load_mask != 0 || !s.world_ready_byte;
+          !s.world_ready_byte;
       return load_barrier_active ? GameUiMode::kLoading : GameUiMode::kGameplay;
     }
     return GameUiMode::kMenu;

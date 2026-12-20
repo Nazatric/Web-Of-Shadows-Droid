@@ -533,20 +533,25 @@ GuestSnapshot SampleGuestSnapshot(const rex::kernel::GuestMemory& mem) noexcept 
         s.in_options_menu = true;
       }
     }
+  }
 
-    // Active game-button / QTE widget check on UIFrontEnd + 0x124 (IGO3DFaceButtonSystem*).
-    // Safely reads widget list head (+0x0C) if valid and extracts active ui_button_xe_* ID (+0x154).
-    if (const auto btn_sys = TryLoadU32(mem, fe_ptr + guest_addrs::kFrontEndGameButtonsOffset)) {
-      if (IsPlausibleGuestPtr(*btn_sys)) {
-        if (const auto active_widget = TryLoadU32(mem, *btn_sys + 0x0Cu)) {
-          if (IsPlausibleGuestPtr(*active_widget)) {
-            const auto wflags = TryLoadU32(mem, *active_widget + guest_addrs::kWidgetFlagsOffset);
-            const auto bid =
-                TryLoadI32(mem, *active_widget + guest_addrs::kGameButtonWidgetIdOffset);
-            if (wflags && (*wflags & 1u) != 0u && bid && *bid >= 0 && *bid <= 11) {
-              s.qte_active = true;
-              s.qte_button_id = *bid;
-            }
+  // Track active overlay/objective/QTE banner (fe+0x130 corresponds to bit 0x08 in 0x825be2c8).
+  if ((s.fe_load_mask & 0x08u) != 0u) {
+    s.qte_banner_active = true;
+  }
+
+  // Active game-button / QTE widget check on UIFrontEnd + 0x124 (IGO3DFaceButtonSystem*).
+  // Checked independently of main_menu so scripted QTEs always resolve their exact button ID.
+  if (const auto btn_sys = TryLoadU32(mem, fe_ptr + guest_addrs::kFrontEndGameButtonsOffset)) {
+    if (IsPlausibleGuestPtr(*btn_sys)) {
+      if (const auto active_widget = TryLoadU32(mem, *btn_sys + 0x0Cu)) {
+        if (IsPlausibleGuestPtr(*active_widget)) {
+          const auto wflags = TryLoadU32(mem, *active_widget + guest_addrs::kWidgetFlagsOffset);
+          const auto bid =
+              TryLoadI32(mem, *active_widget + guest_addrs::kGameButtonWidgetIdOffset);
+          if (wflags && (*wflags & 1u) != 0u && bid && *bid >= 0 && *bid <= 11) {
+            s.qte_active = true;
+            s.qte_button_id = *bid;
           }
         }
       }
@@ -616,6 +621,7 @@ GuestSnapshot SampleGuestSnapshot(const rex::kernel::GuestMemory& mem) noexcept 
               if (const auto c =
                       TryLoadI32(mem, combo_comp + guest_addrs::kComboCounterOffset)) {
                 s.combo_count = (*c >= 0 && *c < 10000) ? *c : 0;
+                s.special_ready = (s.combo_count >= 5);
               }
             }
           }
@@ -634,6 +640,8 @@ GuestSnapshot SampleGuestSnapshot(const rex::kernel::GuestMemory& mem) noexcept 
       }
     }
   }
+
+  s.map_unlocked = (s.game_mission_state >= 4u && s.world_ready_byte != 0u && !s.is_suit_locked);
 
   return s;
 }
@@ -805,27 +813,18 @@ void SyncGuestAspectRatio(float aspect) noexcept {
   if (!g_aspect_protected) {
     const bool ok_aspect = static_cast<bool>(
         mem->Protect(guest_addrs::kAspectRatio16x9Addr, 4, rex::kernel::GuestProtect::kReadWrite));
-    const bool ok_inv_rdata = static_cast<bool>(
-        mem->Protect(guest_addrs::kInvAspectRatio16x9Addr, 4, rex::kernel::GuestProtect::kReadWrite));
-    const bool ok_inv_live = static_cast<bool>(
-        mem->Protect(guest_addrs::kInvAspectRatioLiveAddr, 4, rex::kernel::GuestProtect::kReadWrite));
     if (!ok_aspect) {
       return;
     }
-    (void)ok_inv_rdata;
-    (void)ok_inv_live;
     g_aspect_protected = true;
   }
-  const float inv_aspect = 1.0f / aspect;
+  // Keep kInvAspectRatio16x9Addr (0x8203B0BC) and kInvAspectRatioLiveAddr (0x82CDB470) at native
+  // 9/16 (0.5625f): overwriting them with 1/2.2230 shifted inline prompt button quads 1.25x away
+  // from screen center relative to text gaps ("Tap [RT]  once to Web-Zip", "Press[X]  to attack").
   if (mem->Store<rex::be_f32>(guest_addrs::kAspectRatio16x9Addr, rex::be_f32(aspect))) {
-    const auto st_rdata =
-        mem->Store<rex::be_f32>(guest_addrs::kInvAspectRatio16x9Addr, rex::be_f32(inv_aspect));
-    const auto st_live =
-        mem->Store<rex::be_f32>(guest_addrs::kInvAspectRatioLiveAddr, rex::be_f32(inv_aspect));
-    (void)st_rdata;
-    (void)st_live;
     if (std::fabs(aspect - g_last_aspect) >= 1e-3f) {
-      REXLOG_INFO("wos: synced guest 3D aspect ratio -> {:.4f} (inv {:.4f})", aspect, inv_aspect);
+      REXLOG_INFO("wos: synced guest 3D aspect ratio -> {:.4f} (2D inv_aspect kept native 9/16)",
+                  aspect);
     }
     g_last_aspect = aspect;
   }

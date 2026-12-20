@@ -199,8 +199,11 @@ struct GuestSnapshot {
   bool can_summon = false;
   bool ally_active = false;
   bool qte_active = false;
-  int32_t qte_button_id = -1;  // 0..11 (kGameBtn*), -1 when none active
+  bool qte_banner_active = false;  // Active fe+0x130 overlay/tutorial/QTE banner (fe_load_mask bit 0x08).
+  int32_t qte_button_id = -1;      // 0..11 (kGameBtn*), -1 when none active
   bool story_choice_active = false;
+  bool map_unlocked = true;        // False during loading/pre-mission-4 restricted states.
+  bool special_ready = false;      // True when combo/special meter can trigger a Special move.
 };
 
 struct MenuTapAction {
