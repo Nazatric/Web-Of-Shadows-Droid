@@ -79,7 +79,7 @@ class TouchOverlay final : public rex::ui::DialogBase {
   void DrawTweaksSection(int& row_cursor, int nav_delta_x, bool nav_confirm, bool is_focused);
   void DrawModsSection(int& row_cursor, int nav_delta_x, bool nav_confirm, bool is_focused);
   void DrawExitSection(int& row_cursor, int nav_delta_x, bool nav_confirm, bool is_focused);
-  void DrawEditor(ImGuiIO& io, const DrawList& list);
+  void DrawEditor(ImGuiIO& io, const DrawList& list, bool show_demo_backdrop);
   void DrawEditorBar(ImGuiIO& io);
   void DrawSpecialWheel(ImDrawList& dl, const DrawList& list, float alpha);
   void DrawQtePrompt(ImDrawList& dl, const DrawList& list, float alpha);

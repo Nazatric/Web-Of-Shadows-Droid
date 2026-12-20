@@ -712,8 +712,9 @@ bool TouchOverlay::Draw(ImGuiIO& io) {
       controls_.SetPreviewContext(editor_preview_ctx_);
     }
     ReleaseGuestNav();
-    DrawEditor(io, logical);
+    DrawEditor(io, logical, observed_mode != wos::hooks::GameUiMode::kGameplay);
     DrawEditorBar(io);
+    return true;  // Never draw FPS badge over the Customize Layout editor toolbar!
   } else if (in_options) {
     editor_was_open_ = false;
     controls_.SetPreviewContext(std::nullopt);
@@ -801,7 +802,7 @@ std::string_view QteIconForButtonId(int32_t bid) {
     case wos::hooks::guest_addrs::kGameBtnLB: return "icon_sprint";
     case wos::hooks::guest_addrs::kGameBtnRB: return "icon_shield";
     case wos::hooks::guest_addrs::kGameBtnLT: return "icon_sense";
-    case wos::hooks::guest_addrs::kGameBtnRT: return "icon_swing";
+    case wos::hooks::guest_addrs::kGameBtnRT: return "icon_zip";
     case wos::hooks::guest_addrs::kGameBtnLS: return "icon_suit_red";
     case wos::hooks::guest_addrs::kGameBtnRS: return "icon_camera";
     case wos::hooks::guest_addrs::kGameBtnArrow: return "icon_swipe";
@@ -851,7 +852,7 @@ void TouchOverlay::DrawSpecialWheel(ImDrawList& dl, const DrawList& list, float 
                                   : WithAlpha(IM_COL32(255, 255, 255, 255), alpha);
     BlitWosSprite(dl, wos_atlas_, hover ? "plate_primary" : "plate_default", pos, br, plate_tint);
     if (hover) {
-      dl.AddCircle(pos, br * 0.98f, WithAlpha(accent, alpha), 36, std::max(2.5f, br * 0.06f));
+      dl.AddCircle(pos, br * 0.97f, WithAlpha(accent, alpha), 36, 2.2f);
     }
     BlitWosSprite(dl, wos_atlas_, icons[i], pos, br * 0.60f, icon_tint);
   }
@@ -863,7 +864,7 @@ void TouchOverlay::DrawQtePrompt(ImDrawList& dl, const DrawList& list, float alp
   const float r = min_dim * 0.125f;
   const float pulse = 0.5f + 0.5f * std::sin(static_cast<float>(ControlState::NowMs()) * 0.012f);
   const ImU32 ring = WithAlpha(IM_COL32(255, 57, 74, 255), alpha * (0.65f + 0.35f * pulse));
-  dl.AddCircle(center, r * (1.06f + 0.06f * pulse), ring, 40, std::max(3.0f, r * 0.055f));
+  dl.AddCircle(center, r * (1.06f + 0.05f * pulse), ring, 40, std::clamp(r * 0.045f, 2.2f, 4.0f));
   BlitWosSprite(dl, wos_atlas_, "plate_qte", center, r, WithAlpha(IM_COL32(255, 255, 255, 255), alpha));
   BlitWosSprite(dl, wos_atlas_, QteIconForButtonId(list.qte_button_id), center, r * 0.62f,
                 WithAlpha(IM_COL32(255, 255, 255, 255), alpha));
@@ -877,7 +878,7 @@ void TouchOverlay::DrawStoryChoice(ImDrawList& dl, const DrawList& list, float a
   const ImU32 white = IM_COL32(255, 255, 255, 255);
   const ImU32 red_accent = IM_COL32(255, 57, 74, 255);
   const ImU32 black_accent = IM_COL32(216, 220, 255, 255);
-  const float ring_w = std::max(3.0f, r * 0.055f);
+  const float ring_w = std::clamp(r * 0.045f, 2.2f, 3.5f);
   BlitWosSprite(dl, wos_atlas_, "plate_primary", left, r, WithAlpha(white, alpha));
   dl.AddCircle(left, r * 0.96f, WithAlpha(red_accent, alpha), 40, ring_w);
   BlitWosSprite(dl, wos_atlas_, "icon_suit_red", left, r * 0.62f, WithAlpha(red_accent, alpha));
@@ -902,26 +903,29 @@ void TouchOverlay::DrawAlliesDrawer(ImDrawList& dl, const DrawList& list, float 
 }
 
 void TouchOverlay::DrawControls(ImGuiIO& io, const DrawList& list, bool behind_windows) {
+  (void)io;
   ImDrawList& dl = behind_windows ? *ImGui::GetBackgroundDrawList()
                                   : *ImGui::GetForegroundDrawList();
-  const float base_alpha = std::clamp(list.opacity * list.idle_dim, 0.05f, 1.0f);
-  const float rim = std::max(2.0f, 3.0f * io.DisplayFramebufferScale.x);
+  const float base_alpha = std::clamp(list.opacity * list.idle_dim, 0.20f, 1.0f);
+  // Keep stroke thickness in crisp logical pixels (never multiply by DisplayFramebufferScale —
+  // doing so turned a 2px active rim into a giant 40px opaque red donut on 3x Android panels).
+  constexpr float kThinRim = 2.2f;
   const bool have_wos = wos_atlas_.EnsureWos();
   const bool auto_sprint = Settings().auto_sprint.Get();
   const ImU32 accent = list.is_black_suit ? IM_COL32(216, 220, 255, 255)
                                           : IM_COL32(255, 57, 74, 255);
   const ImU32 white = IM_COL32(255, 255, 255, 255);
-  const ImU32 pressed_col = IM_COL32(255, 226, 228, 255);
+  const ImU32 pressed_col = IM_COL32(255, 232, 234, 255);
 
   for (const DrawItem& item : list.items) {
     const Control& c = *item.control;
     if (c.IsStick() && !item.stick_visible) {
       continue;
     }
-    const float alpha = std::clamp(base_alpha * item.opacity, 0.05f, 1.0f);
+    const float alpha = std::clamp(base_alpha * item.opacity, 0.20f, 1.0f);
     const ImVec2 center(item.x, item.y);
     const float flash = item.pressed ? 1.0f : std::clamp(item.press_flash, 0.0f, 1.0f);
-    const float scale_anim = c.IsStick() ? 1.0f : (1.0f - 0.06f * (item.pressed ? 1.0f : 0.0f));
+    const float scale_anim = c.IsStick() ? 1.0f : (item.pressed ? 0.94f : 1.0f);
     const float r = item.radius * scale_anim;
 
     if (have_wos) {
@@ -930,31 +934,22 @@ void TouchOverlay::DrawControls(ImGuiIO& io, const DrawList& list, bool behind_w
         if (auto_sprint && item.pressed) {
           const float travel = std::hypot(item.knob_dx, item.knob_dy);
           if (item.radius > 1.0f && travel >= item.radius * 0.86f) {
-            dl.AddCircle(center, r * 1.05f, WithAlpha(accent, alpha * 0.92f), 40, rim * 1.25f);
+            dl.AddCircle(center, r * 1.03f, WithAlpha(accent, alpha * 0.88f), 40, kThinRim);
           }
         }
         const ImVec2 knob(item.x + item.knob_dx * 0.72f, item.y + item.knob_dy * 0.72f);
         BlitWosSprite(dl, wos_atlas_, "stick_thumb", knob, r * 0.42f, WithAlpha(white, alpha));
       } else {
-        const std::string_view plate = item.is_prompt
-                                           ? "plate_prompt"
-                                           : (item.is_primary ? "plate_primary" : "plate_default");
+        // Uniform clean obsidian glass plate at rest — NO permanent thick red ring on attack/swing!
+        const std::string_view plate = item.is_prompt ? "plate_prompt" : "plate_default";
         BlitWosSprite(dl, wos_atlas_, plate, center, r, WithAlpha(white, alpha));
-        if (item.is_primary) {
-          // Reactive crimson/silver-violet split accent arcs matching plate_primary geometry.
-          constexpr float kDeg = 3.14159265f / 180.0f;
-          dl.PathClear();
-          dl.PathArcTo(center, r * 0.955f, -66.0f * kDeg, 62.0f * kDeg, 24);
-          dl.PathStroke(WithAlpha(accent, alpha), 0, rim * 1.35f);
-          dl.PathClear();
-          dl.PathArcTo(center, r * 0.955f, 114.0f * kDeg, 242.0f * kDeg, 24);
-          dl.PathStroke(WithAlpha(accent, alpha), 0, rim * 1.35f);
-        } else if (item.active) {
-          dl.AddCircle(center, r * 0.95f, WithAlpha(accent, alpha * 0.95f), 40, rim * 1.2f);
+        if (item.pressed || item.active) {
+          dl.AddCircleFilled(center, r * 0.92f, WithAlpha(accent, alpha * 0.16f), 36);
+          dl.AddCircle(center, r * 0.97f, WithAlpha(accent, alpha * 0.95f), 40, kThinRim);
         }
         if (item.hold_progress > 0.01f) {
-          DrawArcProgress(dl, center, r * 1.03f, item.hold_progress, WithAlpha(accent, alpha),
-                          rim * 1.5f);
+          DrawArcProgress(dl, center, r * 1.03f, item.hold_progress, WithAlpha(accent, alpha * 0.95f),
+                          kThinRim + 0.3f);
         }
         const ImU32 icon_tint = (c.id == "suit" || item.active)
                                     ? WithAlpha(accent, alpha)
@@ -967,12 +962,12 @@ void TouchOverlay::DrawControls(ImGuiIO& io, const DrawList& list, bool behind_w
     // Minimal geometric fallback if PNG failed to decode.
     if (c.IsStick()) {
       dl.AddCircleFilled(center, r, WithAlpha(white, alpha * 0.18f));
-      dl.AddCircle(center, r, WithAlpha(white, alpha * 0.72f), 32, rim);
+      dl.AddCircle(center, r, WithAlpha(white, alpha * 0.72f), 32, kThinRim);
       const ImVec2 knob(item.x + item.knob_dx * 0.72f, item.y + item.knob_dy * 0.72f);
       dl.AddCircleFilled(knob, r * 0.42f, WithAlpha(white, alpha * 0.65f));
     } else {
       dl.AddCircleFilled(center, r, WithAlpha(IM_COL32(9, 14, 28, 255), alpha * 0.72f));
-      dl.AddCircle(center, r, WithAlpha(item.active ? accent : white, alpha * 0.85f), 32, rim);
+      dl.AddCircle(center, r, WithAlpha(item.active ? accent : white, alpha * 0.80f), 32, kThinRim);
     }
   }
 
@@ -2234,7 +2229,7 @@ void TouchOverlay::DrawControlsSection(int& row_cursor, int nav_delta_x, bool na
     if (const int step = DrawNativeRow("##t_cam", "CAMERA SWIPE SENSITIVITY", buf, row_cursor,
                                        selected_row_, nav_delta_x, nav_confirm, is_focused, false)) {
       (void)settings.camera_sensitivity.Set(
-          std::clamp(sens + static_cast<float>(step) * 0.10f, 0.40f, 2.50f));
+          std::clamp(sens + static_cast<float>(step) * 0.25f, 0.50f, 4.00f));
     }
   }
   bool inv_y = settings.invert_camera_y.Get();
@@ -2777,24 +2772,25 @@ void TouchOverlay::DrawEditorBar(ImGuiIO& io) {
   const float w = io.DisplaySize.x;
   const float h = io.DisplaySize.y;
   PushNativeCardStyle(io);
-  const float bar_w = std::clamp(w * 0.56f, 360.0f, 700.0f);
-  ImGui::SetNextWindowPos(ImVec2((w - bar_w) * 0.5f, std::max(8.0f, h * 0.02f)),
+  const float bar_w = std::clamp(w * 0.68f, 480.0f, 780.0f);
+  ImGui::SetNextWindowPos(ImVec2((w - bar_w) * 0.5f, std::max(8.0f, h * 0.018f)),
                           ImGuiCond_Always);
   ImGui::SetNextWindowSize(ImVec2(bar_w, 0.0f), ImGuiCond_Always);
   if (ImGui::Begin("##touch-editor-bar", nullptr, kPanelWindow | ImGuiWindowFlags_AlwaysAutoResize)) {
     const Layout layout = controls_.GetLayout();
     const Control* sel = layout.Find(selected_);
 
-    // Context preview tabs: Default, Airborne, Combat, Wall, QTE, Story.
+    // Row 1: Single non-wrapping row of context preview tabs.
     static constexpr GameplayContext kTabs[] = {
         GameplayContext::kDefault, GameplayContext::kAirborne, GameplayContext::kCombat,
         GameplayContext::kWall,    GameplayContext::kQte,      GameplayContext::kStory,
     };
+    const float tab_w = (bar_w - 48.0f) / 6.0f;
     for (size_t i = 0; i < 6; ++i) {
-      if (i > 0) ImGui::SameLine();
+      if (i > 0) ImGui::SameLine(0.0f, 4.0f);
       const bool active = (editor_preview_ctx_ == kTabs[i]);
       if (active) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.84f, 0.16f, 0.22f, 0.96f));
-      if (ImGui::SmallButton(GameplayContextName(kTabs[i]))) {
+      if (ImGui::Button(GameplayContextName(kTabs[i]), ImVec2(tab_w, 26.0f))) {
         editor_preview_ctx_ = kTabs[i];
         controls_.SetPreviewContext(editor_preview_ctx_);
       }
@@ -2802,12 +2798,62 @@ void TouchOverlay::DrawEditorBar(ImGuiIO& io) {
     }
 
     ImGui::Separator();
-    ImGui::Checkbox("Global", &editor_global_mode_);
+
+    // Row 2: Selected control / Global sliders with labels cleanly outside fill bars.
+    if (editor_global_mode_) {
+      float gs = static_cast<float>(Settings().scale.Get());
+      float go = static_cast<float>(Settings().opacity.Get());
+      ImGui::TextUnformatted("ALL  Size:");
+      ImGui::SameLine();
+      ImGui::SetNextItemWidth(bar_w * 0.24f);
+      if (ImGui::SliderFloat("##ed_gs", &gs, 0.60f, 1.60f, "%.2fx")) {
+        (void)Settings().scale.Set(gs);
+      }
+      ImGui::SameLine();
+      ImGui::TextUnformatted("Opacity:");
+      ImGui::SameLine();
+      ImGui::SetNextItemWidth(bar_w * 0.24f);
+      if (ImGui::SliderFloat("##ed_go", &go, 0.20f, 1.00f, "%.0f%%")) {
+        (void)Settings().opacity.Set(go);
+      }
+    } else if (sel) {
+      const char* nm = sel->label.empty() ? sel->id.c_str() : sel->label.c_str();
+      ImGui::Text("%s  Size:", nm);
+      ImGui::SameLine();
+      float size_mul = std::clamp(sel->radius / 0.072f, 0.60f, 1.60f);
+      ImGui::SetNextItemWidth(bar_w * 0.20f);
+      if (ImGui::SliderFloat("##ed_rad", &size_mul, 0.60f, 1.60f, "%.2fx")) {
+        controls_.ScaleControl(sel->id, size_mul * 0.072f);
+      }
+      ImGui::SameLine();
+      ImGui::TextUnformatted("Opacity:");
+      ImGui::SameLine();
+      float op = std::clamp(sel->opacity, 0.20f, 1.00f);
+      ImGui::SetNextItemWidth(bar_w * 0.18f);
+      if (ImGui::SliderFloat("##ed_op", &op, 0.20f, 1.00f, "%.0f%%")) {
+        controls_.SetControlOpacity(sel->id, op);
+      }
+      ImGui::SameLine();
+      bool vis = sel->visible;
+      if (ImGui::Button(vis ? "Visible" : "Hidden")) {
+        controls_.PushUndo();
+        controls_.SetControlVisible(sel->id, !vis);
+      }
+    } else {
+      ImGui::TextUnformatted("Tap or drag any control on screen to customize");
+    }
+
+    ImGui::Separator();
+
+    // Row 3: Actions in one clean bar (Cancel + SAVE & EXIT right-aligned).
+    if (ImGui::SmallButton(editor_global_mode_ ? "Per-Btn" : "Global")) {
+      editor_global_mode_ = !editor_global_mode_;
+    }
     ImGui::SameLine();
     bool snap = Settings().snap_grid.Get();
-    if (ImGui::Checkbox("Grid", &snap)) {
-      (void)Settings().snap_grid.Set(snap);
-      controls_.SetSnapGrid(snap);
+    if (ImGui::SmallButton(snap ? "Grid: ON" : "Grid: OFF")) {
+      (void)Settings().snap_grid.Set(!snap);
+      controls_.SetSnapGrid(!snap);
     }
     ImGui::SameLine();
     if (ImGui::SmallButton("Mirror")) {
@@ -2828,53 +2874,17 @@ void TouchOverlay::DrawEditorBar(ImGuiIO& io) {
       controls_.PushUndo();
       controls_.ResetAllControls();
     }
-
-    if (editor_global_mode_) {
-      float gs = static_cast<float>(Settings().scale.Get());
-      float go = static_cast<float>(Settings().opacity.Get());
-      ImGui::SetNextItemWidth(bar_w * 0.42f);
-      if (ImGui::SliderFloat("##ed_gs", &gs, 0.55f, 2.0f, "All Size %.2fx")) {
-        (void)Settings().scale.Set(gs);
-      }
-      ImGui::SameLine();
-      ImGui::SetNextItemWidth(bar_w * 0.42f);
-      if (ImGui::SliderFloat("##ed_go", &go, 0.15f, 1.0f, "All Alpha %.0f%%")) {
-        (void)Settings().opacity.Set(go);
-      }
-    } else if (sel) {
-      ImGui::Text("Selected: %s", sel->label.empty() ? sel->id.c_str() : sel->label.c_str());
-      float radius = sel->radius;
-      ImGui::SetNextItemWidth(bar_w * 0.34f);
-      if (ImGui::SliderFloat("##ed_rad", &radius, 0.02f, 0.25f, "Size %.3f")) {
-        controls_.ScaleControl(sel->id, radius);
-      }
-      ImGui::SameLine();
-      float op = sel->opacity;
-      ImGui::SetNextItemWidth(bar_w * 0.34f);
-      if (ImGui::SliderFloat("##ed_op", &op, 0.10f, 1.0f, "Alpha %.0f%%")) {
-        controls_.SetControlOpacity(sel->id, op);
-      }
-      ImGui::SameLine();
-      bool vis = sel->visible;
-      if (ImGui::Checkbox("Show", &vis)) {
-        controls_.PushUndo();
-        controls_.SetControlVisible(sel->id, vis);
-      }
-    } else {
-      ImGui::TextUnformatted("Tap or drag any control to customize");
-    }
-
-    const float btn_h = std::max(28.0f, ImGui::GetFrameHeight() * 1.1f);
-    if (ImGui::Button("Cancel", ImVec2(bar_w * 0.30f, btn_h))) {
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Cancel")) {
       controls_.SetLayout(editor_backup_);
       controls_.SetPreviewContext(std::nullopt);
       (void)Settings().edit_mode.Set(false);
     }
     ImGui::SameLine();
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.84f, 0.16f, 0.22f, 0.96f));
-    if (ImGui::Button("SAVE & EXIT", ImVec2(-1.0f, btn_h))) {
+    if (ImGui::SmallButton("SAVE & EXIT")) {
       Layout current = controls_.GetLayout();
-      current.opacity = static_cast<float>(Settings().opacity.Get());
+      current.opacity = std::clamp(static_cast<float>(Settings().opacity.Get()), 0.20f, 1.0f);
       current.scale = static_cast<float>(Settings().scale.Get());
       current.labels = Settings().labels.Get();
       (void)Settings().left_handed.Set(current.left_handed);
@@ -2893,14 +2903,28 @@ void TouchOverlay::DrawEditorBar(ImGuiIO& io) {
   PopNativeCardStyle();
 }
 
-void TouchOverlay::DrawEditor(ImGuiIO& io, const DrawList& list) {
+void TouchOverlay::DrawEditor(ImGuiIO& io, const DrawList& list, bool show_demo_backdrop) {
   ImGui::SetNextWindowPos(ImVec2(0, 0), ImGuiCond_Always);
   ImGui::SetNextWindowSize(io.DisplaySize, ImGuiCond_Always);
   ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
   if (ImGui::Begin("##touch-editor", nullptr, kTransparentWindow)) {
     ImDrawList& dl = *ImGui::GetBackgroundDrawList();
-    // Subtle dark scrim so controls stand out cleanly while editing.
-    dl.AddRectFilled(ImVec2(0, 0), io.DisplaySize, IM_COL32(5, 7, 12, 92));
+    if (show_demo_backdrop) {
+      // Real Web of Shadows art from the player's own GAME.XEPACK instead of the dark Main Menu.
+      dl.AddRectFilled(ImVec2(0, 0), io.DisplaySize, IM_COL32(10, 12, 18, 255));
+      wos::ui::Skin& skin = wos::ui::Global();
+      if (skin.ready()) {
+        skin.Image(dl, wos::ui::kWebBackdrop, ImVec2(0, 0), io.DisplaySize,
+                   IM_COL32(255, 255, 255, 210));
+        const ImVec2 art_p0(io.DisplaySize.x * 0.25f, io.DisplaySize.y * 0.14f);
+        const ImVec2 art_p1(io.DisplaySize.x * 0.75f, io.DisplaySize.y * 0.88f);
+        skin.Image(dl, wos::ui::kTitleArt, art_p0, art_p1, IM_COL32(255, 255, 255, 235));
+      }
+      dl.AddRectFilled(ImVec2(0, 0), io.DisplaySize, IM_COL32(6, 8, 14, 130));
+    } else {
+      // Subtle dark scrim over live paused gameplay frame.
+      dl.AddRectFilled(ImVec2(0, 0), io.DisplaySize, IM_COL32(5, 7, 12, 92));
+    }
     if (Settings().snap_grid.Get()) {
       const float step_x = io.DisplaySize.x * 0.05f;
       const float step_y = io.DisplaySize.y * 0.05f;

@@ -134,7 +134,7 @@ Layout DefaultLayout() {
       MakeBtn("attack", "Attack", kX, 0.785f, 0.495f, 0.088f, "icon_attack"),
       MakeBtn("swing", "Web Swing", 0, 0.911f, 0.552f, 0.086f, "icon_swing",
               ControlKind::kRightTrigger),
-      MakeBtn("boost", "Jump / Boost", kA, 0.796f, 0.715f, 0.078f, "icon_jump"),
+      MakeBtn("boost", "Jump / Boost", kA, 0.796f, 0.692f, 0.072f, "icon_jump"),
       MakeBtn("strike", "Web Strike", kY, 0.899f, 0.335f, 0.062f, "icon_strike"),
       MakeBtn("shot", "Web Shot / Grab", kB, 0.686f, 0.635f, 0.062f, "icon_shot"),
 
