@@ -891,24 +891,31 @@ bool SurfaceTakeBack(VideoState &s, GuestSurface &surf) {
       EOT_DEBUG("[surfaces] {:#x}: borrowed content gone before the surface was drawn again", surf.va);
     return false;
   }
+  GpuTimingMark(s, s.command_list, kGpuCatResolve);
   LogTransfer(s, surf, "take back from mirror");
-  // WoS port (fix125): take the image back by swapping the whole HostTexture instead of copying
-  // it. The hand-off moved the drawn image into the mirror's host; the mirror's old host came
-  // here. Swapping the two values restores the drawn image (and its descriptor, SRV, views and
-  // layout) without a GPU copy, and hands the mirror's old image back so its next resolve clears
-  // and reuses it. The mirror's caches are invalidated below.
-  // Queued transitions/copies hold HostTexture* and texture pointers: record them against the
-  // current images before the swap moves those images to the other HostTexture.
+  // WoS port: copy pixels back from the mirror without stealing lender->host.
+  // Swapping lender->host out and marking it needsClear destroys a live resolved mirror
+  // whenever another consumer (combat post-fx, tonemap, pause blur) still samples it,
+  // producing full-screen pitch-black frames on Mali.
   FlushPendingResolveCopies(s);
-  FlushPendingTransitions(s);
-  std::swap(lender->host, dst);
-  lender->host.needsClear = true;
-  lender->contentSerial++;
-  lender->bindingGeneration++;
+  const HostTextureTransition transitions[] = {
+      {&lender->host, plume::RenderTextureLayout::COPY_SOURCE},
+      {&dst, plume::RenderTextureLayout::COPY_DEST}};
+  TransitionManyLocked(s, transitions, 2);
+  {
+    EOT_GPU_ZONE("take back twin");
+    s.command_list->copyTextureRegion(
+        plume::RenderTextureCopyLocation::Subresource(dst.texture.get(), 0, 0),
+        plume::RenderTextureCopyLocation::Subresource(lender->host.texture.get(), 0, 0), 0, 0, 0,
+        nullptr);
+  }
   dst.needsClear = false;
   surf.content = GuestSurface::Content::Drawn;
   surf.contentInSingle = &dst == &surf.single;
   surf.imagesAgree = false;
+  surf.perfTransfers++;
+  s.perf.surface_transfers++;
+  GpuTimingMark(s, s.command_list, kGpuCatOther);
   return true;
 }
 
@@ -1118,6 +1125,7 @@ void NoteSurfaceClearedDepth(GuestSurface &surf, float depth, u8 stencil, bool w
   if (both)
     surf.singleDirty = false;
   if (whole) {
+    DropBorrow(surf);
     surf.content = GuestSurface::Content::Cleared;
     surf.clearDepth = depth;
     surf.clearStencil = stencil;

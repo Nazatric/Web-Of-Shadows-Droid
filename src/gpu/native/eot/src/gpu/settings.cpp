@@ -68,6 +68,8 @@ REXCVAR_DEFINE_STRING(eot_host_aa, "off", "EdgeOfTime/Graphics", "Our anti-alias
     .allowed({"off", "fxaa", "taa"});
 REXCVAR_DEFINE_DOUBLE(eot_taa_feedback, 0.8, "EdgeOfTime/Graphics", "TAA history strength")
     .range(0.3, 0.95);
+REXCVAR_DEFINE_BOOL(eot_resolve_clamp_7e3, false, "EdgeOfTime/Graphics",
+                    "Force [0, 31.875] HelperBlit clamp on 7e3 (cfmt 3/12) resolves");
 REXCVAR_DEFINE_BOOL(eot_motion_vectors, false, "EdgeOfTime/Graphics", "Per-object motion vectors");
 REXCVAR_DEFINE_BOOL(eot_bloom, true, "EdgeOfTime/Graphics", "Glow around bright lights");
 REXCVAR_DEFINE_BOOL(eot_depth_of_field, true, "EdgeOfTime/Graphics", "Depth of field blur");
@@ -223,6 +225,7 @@ double Settings::Contrast() { return REXCVAR_GET(eot_contrast); }
 double Settings::Saturation() { return REXCVAR_GET(eot_saturation); }
 double Settings::Gamma() { return REXCVAR_GET(eot_gamma); }
 bool Settings::PresentFrameLog() { return REXCVAR_GET(eot_present_log); }
+bool Settings::ResolveClamp7e3() { return REXCVAR_GET(eot_resolve_clamp_7e3); }
 
 namespace {
 

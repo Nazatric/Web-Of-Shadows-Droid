@@ -346,16 +346,14 @@ const InputLayout *BuildInputLayout(u64 vs_hash, const std::vector<VertexInput> 
         t.format = plume::RenderFormat::R8G8B8A8_UINT;
     }
     if (in.usage == static_cast<u32>(DeclUsage::TexCoord) && t.integer && t.sixteenBit) {
-      if (g_mvk) {
-        t.format = t.byteSize == 4 ? plume::RenderFormat::R16G16_SINT
-                                   : plume::RenderFormat::R16G16B16A16_SINT;
-      } else {
-        t.format = t.byteSize == 4 ? plume::RenderFormat::R16G16_UINT
-                                   : plume::RenderFormat::R16G16B16A16_UINT;
-        layout->sintTexcoords |= 1u << in.usageIndex;
-      }
+      t.format = t.byteSize == 4 ? plume::RenderFormat::R16G16_SINT
+                                 : plume::RenderFormat::R16G16B16A16_SINT;
     }
-    if (g_mvk && (t.packedDec3 || t.packed111110))
+    // WoS port: every precompiled SPIR-V vertex shader declares NORMAL/TANGENT/BINORMAL as
+    // f32x4 and bitcasts back to uint via OpBitcast. Binding R32_UINT (uint) to an f32x4
+    // shader input violates VUID-VkGraphicsPipelineCreateInfo-pVertexInputState-08740 on Mali
+    // and corrupts DEC3N/10_11_11 normals (causing chrome/metallic artifacts).
+    if (t.packedDec3 || t.packed111110)
       t.format = plume::RenderFormat::R32_FLOAT;
     if (t.sixteenBit)
       SetSwapBit(*layout, in.usage, in.usageIndex);
@@ -365,12 +363,13 @@ const InputLayout *BuildInputLayout(u64 vs_hash, const std::vector<VertexInput> 
     // LOD (vs 14a9ec0 & co., POSITION0 = 8888 integer) collapsed to a point - the black /
     // missing medium-distance buildings. Vulkan *_USCALED/_SSCALED do the conversion; the
     // flag rides in semanticIndex (bit 8), which only the patched plume attribute setup reads.
-    // Not for BLENDINDICES (uint4 input), the sint-texcoord path or the packed formats
-    // (those reinterpret the bits in the shader).
+    // On non-MVK Vulkan (Android Mali), 16-bit integer TexCoord also uses SINT + SSCALED so the
+    // vertex format matches f32x4 shader inputs cleanly without UINT->f32x4 VUID-08740 errors.
+    // Not for BLENDINDICES (uint4 input) or the packed formats (those reinterpret the bits).
     u32 scaled = 0;
     if (t.integer && !t.packedDec3 && !t.packed111110 &&
         in.usage != static_cast<u32>(DeclUsage::BlendIndices) &&
-        !(in.usage == static_cast<u32>(DeclUsage::TexCoord) && t.sixteenBit)) {
+        !(g_mvk && in.usage == static_cast<u32>(DeclUsage::TexCoord) && t.sixteenBit)) {
       switch (t.format) {
       case plume::RenderFormat::R8G8B8A8_UINT: case plume::RenderFormat::R8G8B8A8_SINT:
       case plume::RenderFormat::R8G8_UINT: case plume::RenderFormat::R8G8_SINT:

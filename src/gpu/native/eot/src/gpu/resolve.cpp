@@ -110,10 +110,6 @@ u32 ResolveStoreSwizzle(u32 fetch3) {
 
 void ClearSource(VideoState &s, GuestSurface &surf, const float *clear_rgba, float clear_z) {
   FlushPendingResolveCopies(s);
-  // WoS port (fix125): clear the surface's own images, not the mirror's old image left in
-  // surf.host/single while the drawn image is handed to a resolve mirror.
-  if (surf.content == GuestSurface::Content::Borrowed)
-    SurfaceTakeBack(s, surf);
   surf.redirectMirror.reset();
   float rgba[4] = {0.0f, 0.0f, 0.0f, 0.0f};
   if (!surf.isDepth && clear_rgba) {
@@ -350,6 +346,10 @@ void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
     s.perf.resolve_refreshes++;
   FlushPendingTransitions(s);
   GpuTimingMark(s, s.command_list, kGpuCatResolve);
+  struct ResolveTimingGuard {
+    VideoState &state;
+    ~ResolveTimingGuard() { GpuTimingMark(state, state.command_list, kGpuCatOther); }
+  } resolve_timing_guard{s};
 
   const u32 source = flags & 7;
   const bool depth_source = source == 4;
@@ -507,9 +507,11 @@ void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
                          vw == static_cast<i32>(surf->width) &&
                          vh == static_cast<i32>(surf->height) && vw == mip_w && vh == mip_h;
       const bool same_format = src_host->format == target.host.format;
-      // WoS port: a 7e3 target is clamped on its way out (see blit_ps.hlsl), so it always
-      // takes the blit - never the image hand-off or a raw copy
-      const bool clamp7e3 = !depth_source && (surf->colorFormat == 3 || surf->colorFormat == 12);
+      // WoS port: a 7e3 target is clamped only when eot_resolve_clamp_7e3 is enabled
+      // (matching rexgpu-xenos-vulkan, same-format 7e3->7e3 resolves skip clamping so
+      // the main 3D target can take zero-copy hand-offs instead of full-screen HelperBlit).
+      const bool clamp7e3 =
+          Settings::ResolveClamp7e3() && !depth_source && (surf->colorFormat == 3 || surf->colorFormat == 12);
       const bool clampFixed = !depth_source && (surf->colorFormat == 4 || surf->colorFormat == 5);
       const bool reorder = !depth_source && ResolveStoreSwizzle(target.fetch[3]) != 0;
       const bool covers_image = whole && target.host.mipLevels == 1;

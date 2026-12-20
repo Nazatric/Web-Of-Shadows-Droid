@@ -5568,9 +5568,10 @@ void ReplayClearLocked(VideoState &s, const ClearPacket &pk) {
     if (!(flags & (1u << i)))
       continue;
     GuestSurface &surf = *targets.color[i];
-    // WoS port (fix125): clear the surface's own images; a resolve mirror may hold the
-    // drawn image while the host/single fields carry the mirror's old image.
-    if (surf.content == GuestSurface::Content::Borrowed)
+    // WoS port: a whole clear overwrites the entire surface, so DropBorrow in
+    // NoteSurfaceClearedColor releases the borrow cleanly without copying/stealing a live mirror.
+    // Partial clears still take the drawn image back first.
+    if (!whole && surf.content == GuestSurface::Content::Borrowed)
       SurfaceTakeBack(s, surf);
     HostTexture &owner = SurfaceContentImage(surf);
     const bool both = SurfaceHasSingle(surf) &&
@@ -5586,7 +5587,7 @@ void ReplayClearLocked(VideoState &s, const ClearPacket &pk) {
   }
   if (targets.depth && (flags & 0x30)) {
     GuestSurface &surf = *targets.depth;
-    if (surf.content == GuestSurface::Content::Borrowed)
+    if (!(whole && clears_all(surf.host)) && surf.content == GuestSurface::Content::Borrowed)
       SurfaceTakeBack(s, surf);
     if (whole && !targets.colorCount && clear_depth)
       SurfaceRedirectBegin(s, surf);

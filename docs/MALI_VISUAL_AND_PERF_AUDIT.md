@@ -860,3 +860,50 @@ It changes runtime behaviour; it is not another telemetry round.
 - Status: `[VERIFIED IN CODE]` for the copy paths removed and the descriptor/hand-off
   invariants; `[UNVERIFIED ON DEVICE]` for `regret 0`, `twin 0`, `depth 0`, `handed 36+` and
   for the full8/full16 milliseconds. No post-fix device log exists in this workspace yet.
+
+---
+
+## Part 11 — `fix125` Black-Screen Regression, `VUID-08740` Vertex Layout Parity Fix, and `resolve` / Barrier Optimization
+
+### 11.1 Observed `007.log` Baseline (`866fdde` / `f1ff02c`)
+
+From `LOGS/Spiderman Web Of Shadows_007.log` via `tools/analyze_wos_log.py`:
+
+- `[OBSERVED]` `12:48:57`: `26.13 ms` wall (`38.3 FPS`), GPU `25.15 ms` (`full 16f+z@1x 16.40`, `resolve 3.14`, `small 16f 1.35`, `present 1.21`, `full 8@1x 1.00`, `other 0.66`), `0 copies, 40 handed, 0 twin, 0 regret`, `barrier 33.3/60.4`.
+- `[OBSERVED]` `12:49:50`: `30.93 ms` wall (`32.3 FPS`), GPU `30.63 ms`, `resolve 3.86`.
+- `[OBSERVED]` `[drop]` lines: `0` (confirms `fix113` eliminated the dynamic VB drop regression).
+- `[OBSERVED]` `0x82f70e08` (main `1280x720` `cfmt 12` `k_2_10_10_10_FLOAT_AS_16_16_16_16`, `host_fmt 10` `RGBA16F`) resolves every frame while `[resolve]` still shows `0 copies` yet `resolve` costs `3.14–3.86 ms` GPU time.
+
+### 11.2 Fix 1 — `fix125` Full-Screen Black Flicker (`surfaces.cpp`, `draw.cpp`, `resolve.cpp`)
+
+- `[OBSERVED]` Root cause in `866fdde`:
+  1. `SurfaceTakeBack` (`src/gpu/native/eot/src/gpu/surfaces.cpp`) replaced `copyTextureRegion` with `std::swap(lender->host, dst)` and marked `lender->host.needsClear = true`. Whenever a borrowed surface needed its pixels back while another pass (combat post-fx `ps 195fa714edc41a84` / `ab7c930ca8025eb0`, tonemap, pause blur) still sampled the resolve mirror `lender`, `lender->host` became an uninitialized/cleared black texture.
+  2. `ReplayClearLocked` (`src/gpu/native/eot/src/gpu/draw.cpp`) and `ClearSource` (`src/gpu/native/eot/src/gpu/resolve.cpp`) called `SurfaceTakeBack` before **whole-surface** clears, needlessly triggering the take-back against live resolve mirrors right before overwriting the entire target.
+  3. `NoteSurfaceClearedDepth` (`surfaces.cpp`) did not call `DropBorrow(surf)` on whole depth clears (unlike `NoteSurfaceClearedColor`).
+- `[VERIFIED IN CODE]` Changes applied:
+  1. `SurfaceTakeBack` (`surfaces.cpp`) restores `TransitionManyLocked` (`COPY_SOURCE` / `COPY_DEST`) + `copyTextureRegion(dst, lender->host)` + `GpuTimingMark` cleanup so `lender->host` remains valid whenever pixels must be copied back.
+  2. `ReplayClearLocked` (`draw.cpp`) calls `SurfaceTakeBack` only for partial clears (`!whole` for color; `!(whole && clears_all(surf.host))` for depth).
+  3. `ClearSource` (`resolve.cpp`) no longer calls `SurfaceTakeBack` before wiping the whole surface; `NoteSurfaceClearedDepth` (`surfaces.cpp`) now calls `DropBorrow(surf)` when `whole` is true.
+
+### 11.3 Fix 2 — Direct `eot` vs `rexgpu-xenos-vulkan` Visual Parity: Vertex Attribute Formats (`vertex_layout.cpp`)
+
+- `[OBSERVED]` SPIR-V inspection of all 445 Vertex Shaders in `assets/shaders/wos_shader_cache.cpp.gz` via `tools/inspect_shader.py` proved that **only** `BLENDINDICES0` (`51` occurrences) is declared `type=u32x4`; every other VS input (`POSITION0`, `NORMAL0`, `TANGENT0`, `BINORMAL0`, `TEXCOORD0..`, `COLOR0`) is declared `type=f32x4` (`OpTypeVector f32 4`).
+- `[OBSERVED]` Direct comparison with `rexgpu-xenos-vulkan` (`spirv_translator_fetch.cpp`): `rexgpu-xenos-vulkan` reads raw `u32` words from an SSBO buffer (`VkBuffer` storage fetch), avoiding Vulkan vertex attribute format/shader-input type matching. `eot` instead binds hardware vertex attributes via `VkVertexInputAttributeDescription`.
+- `[OBSERVED]` In `src/gpu/native/eot/src/gpu/vertex_layout.cpp`:
+  1. `t.packedDec3 || t.packed111110` (`NORMAL0`, `TANGENT0`, `BINORMAL0` on Spider-Man `c03b94b072238697`, Symbiotes `5fc06db9a2db0d56`, buildings `346a3edd1e861b0c`, rooftops `39330dbb37f4b405`) mapped to `RenderFormat::R32_UINT` (`fmt 36`) when `!g_mvk` — binding `VK_FORMAT_R32_UINT` (`UINT`) to an `f32x4` (`SFLOAT`) shader input violates `VUID-VkGraphicsPipelineCreateInfo-pVertexInputState-08740` and corrupts packed normal/tangent/binormal vectors on Mali-G720 (causing collapsed `NdotV`, saturated Schlick Fresnel, and liquid-chrome specular wrap on suits, symbiotes, and metal props).
+  2. `TexCoord` `t.integer && t.sixteenBit` (`4fbcab03c97f0de8`, `076881bf06ffa95b`, `39330dbb37f4b405`, logged with `fmt 29` `sintTex 0x1`/`0x3`) mapped to `R16G16_UINT` (`fmt 29`) / `R16G16B16A16_UINT` + `sintTexcoords` on `!g_mvk`, also binding a `UINT` format to an `f32x4` input.
+- `[VERIFIED IN CODE]` Changes applied (`vertex_layout.cpp`):
+  1. Unconditionally set `t.format = plume::RenderFormat::R32_FLOAT` when `t.packedDec3 || t.packed111110` (matching the SPIR-V `f32x4` input + `OpBitcast u32(f32)` unpack).
+  2. On non-MVK Vulkan, map 16-bit integer `TexCoord` to `R16G16_SINT` / `R16G16B16A16_SINT` with `fix58` `scaled = 0x100` (`VK_FORMAT_R16G16_SSCALED` / `VK_FORMAT_R16G16B16A16_SSCALED`, matching `POSITION256` `fmt 14` already verified on Mali-G720) and `sintTexcoords` left `0`, so hardware delivers `SFLOAT` values with `.yxwz` swap via `swappedTexcoords`.
+- `[UNVERIFIED ON DEVICE]` Visual result on Spider-Man blue suit, Symbiotes, metal props, and rooftops pending next device APK test.
+
+### 11.4 Fix 3 — `0-copy` `resolve` Bandwidth (`clamp7e3`) & Vulkan Image Barrier Tightening (`resolve.cpp`, `plume_vulkan.cpp`)
+
+- `[OBSERVED]` `resolve.cpp` set `clamp7e3 = !depth_source && (surf->colorFormat == 3 || surf->colorFormat == 12)` unconditionally, blocking `0x82f70e08` (`cfmt 12` `RGBA16F`) from zero-copy `SurfaceTransferToMirror` or raw copy and forcing every resolve through `HelperBlit` (`blit_ps.hlsl`, `3.14–3.86 ms` @ `2400x1080` in `007.log`), while `rexgpu-xenos-vulkan` (`render_target_cache.cpp`) stores same-format `k_2_10_10_10_FLOAT[_AS_16_16_16_16]` resolves directly without clamping.
+- `[OBSERVED]` `ReplayResolveLocked` (`resolve.cpp`) opened `GpuTimingMark(s, s.command_list, kGpuCatResolve)` without closing it back to `kGpuCatOther` on no-op/handoff exits.
+- `[OBSERVED]` `VulkanCommandList::barriers` (`third_party/plume/plume_vulkan.cpp`) hardcoded `VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT` on every `VkImageMemoryBarrier` and always OR'd `VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT` into `dstStageMask`.
+- `[VERIFIED IN CODE]` Changes applied:
+  1. Gated `clamp7e3` behind `Settings::ResolveClamp7e3()` (`eot_resolve_clamp_7e3`, default `false` in `settings.h`/`settings.cpp`) so same-format `7e3` (`cfmt 3/12`) resolves can use zero-copy `SurfaceTransferToMirror`.
+  2. Added an RAII `ResolveTimingGuard` at entry of `ReplayResolveLocked` to restore `kGpuCatOther` on every exit path.
+  3. Replaced global `VK_ACCESS_MEMORY_READ|WRITE_BIT` on `VkImageMemoryBarrier` in `plume_vulkan.cpp` with per-`RenderTextureLayout` `toTextureSrcAccessFlags` / `toTextureDstAccessFlags` / `toTextureStageFlags`, avoiding `SHADER_READ` source-write flushes and `ALL_GRAPHICS` / `MEMORY_READ|WRITE` stalls across ~33 barriers / ~60 image transitions per frame.
+- `[UNVERIFIED ON DEVICE]` Measured `resolve` ms, `handed` count, barrier stalls, and overall FPS after these changes pending next device run.

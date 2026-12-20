@@ -3128,6 +3128,84 @@ namespace plume {
         activeRaytracingPipelineLayout = nullptr;
     }
 
+    static VkAccessFlags toTextureSrcAccessFlags(RenderTextureLayout layout) {
+        switch (layout) {
+        case RenderTextureLayout::GENERAL:
+            return VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                   VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        case RenderTextureLayout::COLOR_WRITE:
+            return VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        case RenderTextureLayout::DEPTH_WRITE:
+            return VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        case RenderTextureLayout::COPY_DEST:
+        case RenderTextureLayout::RESOLVE_DEST:
+            return VK_ACCESS_TRANSFER_WRITE_BIT;
+        default:
+            return 0;
+        }
+    }
+
+    static VkAccessFlags toTextureDstAccessFlags(RenderTextureLayout layout) {
+        switch (layout) {
+        case RenderTextureLayout::GENERAL:
+            return VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                   VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        case RenderTextureLayout::SHADER_READ:
+            return VK_ACCESS_SHADER_READ_BIT;
+        case RenderTextureLayout::COLOR_WRITE:
+            return VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        case RenderTextureLayout::DEPTH_WRITE:
+            return VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        case RenderTextureLayout::DEPTH_READ:
+            return VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+        case RenderTextureLayout::COPY_SOURCE:
+        case RenderTextureLayout::RESOLVE_SOURCE:
+            return VK_ACCESS_TRANSFER_READ_BIT;
+        case RenderTextureLayout::COPY_DEST:
+        case RenderTextureLayout::RESOLVE_DEST:
+            return VK_ACCESS_TRANSFER_WRITE_BIT;
+        case RenderTextureLayout::UNKNOWN:
+        case RenderTextureLayout::PRESENT:
+        default:
+            return 0;
+        }
+    }
+
+    static VkPipelineStageFlags toTextureStageFlags(RenderTextureLayout layout, RenderBarrierStages stages, bool geometryEnabled, bool rtEnabled) {
+        switch (layout) {
+        case RenderTextureLayout::UNKNOWN:
+            return VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+        case RenderTextureLayout::SHADER_READ: {
+            VkPipelineStageFlags shaderStages = 0;
+            if ((stages & RenderBarrierStage::GRAPHICS) || stages == RenderBarrierStage::NONE) {
+                shaderStages |= VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+                if (geometryEnabled) {
+                    shaderStages |= VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT;
+                }
+            }
+            if (stages & RenderBarrierStage::COMPUTE) {
+                shaderStages |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+            }
+            return shaderStages ? shaderStages : (VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+        }
+        case RenderTextureLayout::COLOR_WRITE:
+            return VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        case RenderTextureLayout::DEPTH_WRITE:
+        case RenderTextureLayout::DEPTH_READ:
+            return VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+        case RenderTextureLayout::COPY_SOURCE:
+        case RenderTextureLayout::COPY_DEST:
+        case RenderTextureLayout::RESOLVE_SOURCE:
+        case RenderTextureLayout::RESOLVE_DEST:
+            return VK_PIPELINE_STAGE_TRANSFER_BIT;
+        case RenderTextureLayout::PRESENT:
+            return VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+        case RenderTextureLayout::GENERAL:
+        default:
+            return toStageFlags(stages, geometryEnabled, rtEnabled) | VK_PIPELINE_STAGE_TRANSFER_BIT;
+        }
+    }
+
     void VulkanCommandList::barriers(RenderBarrierStages stages, const RenderBufferBarrier *bufferBarriers, uint32_t bufferBarriersCount, const RenderTextureBarrier *textureBarriers, uint32_t textureBarriersCount) {
         assert((bufferBarriersCount == 0) || (bufferBarriers != nullptr));
         assert((textureBarriersCount == 0) || (textureBarriers != nullptr));
@@ -3141,7 +3219,7 @@ namespace plume {
         const bool geometryEnabled = queue->device->capabilities.geometryShader;
         const bool rtEnabled = queue->device->capabilities.raytracing;
         VkPipelineStageFlags srcStageMask = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
-        VkPipelineStageFlags dstStageMask = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT | toStageFlags(stages, geometryEnabled, rtEnabled);
+        VkPipelineStageFlags dstStageMask = bufferBarriersCount > 0 ? toStageFlags(stages, geometryEnabled, rtEnabled) : 0;
         thread_local std::vector<VkBufferMemoryBarrier> bufferMemoryBarriers;
         thread_local std::vector<VkImageMemoryBarrier> imageMemoryBarriers;
         bufferMemoryBarriers.clear();
@@ -3169,22 +3247,29 @@ namespace plume {
             const RenderTextureBarrier &textureBarrier = textureBarriers[i];
             VulkanTexture *interfaceTexture = static_cast<VulkanTexture *>(textureBarrier.texture);
             if (interfaceTexture == nullptr || interfaceTexture->vk == VK_NULL_HANDLE) continue; // WoS port
+            const RenderTextureLayout oldLayout = interfaceTexture->textureLayout;
+            const RenderTextureLayout newLayout = textureBarrier.layout;
             VkImageMemoryBarrier imageMemoryBarrier = {};
             imageMemoryBarrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
             imageMemoryBarrier.image = interfaceTexture->vk;
-            imageMemoryBarrier.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT; // TODO
-            imageMemoryBarrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT; // TODO
+            imageMemoryBarrier.srcAccessMask = toTextureSrcAccessFlags(oldLayout);
+            imageMemoryBarrier.dstAccessMask = toTextureDstAccessFlags(newLayout);
             imageMemoryBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
             imageMemoryBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            imageMemoryBarrier.oldLayout = toImageLayout(interfaceTexture->textureLayout);
-            imageMemoryBarrier.newLayout = toImageLayout(textureBarrier.layout);
+            imageMemoryBarrier.oldLayout = toImageLayout(oldLayout);
+            imageMemoryBarrier.newLayout = toImageLayout(newLayout);
             imageMemoryBarrier.subresourceRange.levelCount = interfaceTexture->desc.mipLevels;
             imageMemoryBarrier.subresourceRange.layerCount = interfaceTexture->desc.arraySize;
             imageMemoryBarrier.subresourceRange.aspectMask = toAspectFlags(interfaceTexture->desc.format, interfaceTexture->desc.flags);
             imageMemoryBarriers.emplace_back(imageMemoryBarrier);
-            srcStageMask |= toStageFlags(interfaceTexture->barrierStages, geometryEnabled, rtEnabled);
-            interfaceTexture->textureLayout = textureBarrier.layout;
+            srcStageMask |= toTextureStageFlags(oldLayout, interfaceTexture->barrierStages, geometryEnabled, rtEnabled);
+            dstStageMask |= toTextureStageFlags(newLayout, stages, geometryEnabled, rtEnabled);
+            interfaceTexture->textureLayout = newLayout;
             interfaceTexture->barrierStages = stages;
+        }
+
+        if (dstStageMask == 0) {
+            dstStageMask = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
         }
         
         if (bufferMemoryBarriers.empty() && imageMemoryBarriers.empty()) {
