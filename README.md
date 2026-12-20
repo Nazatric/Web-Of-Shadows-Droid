@@ -109,6 +109,14 @@ The suite covers the touch model, runtime/hook logic, and direct BC1-BC5 + packe
 - `python3 tools/analyze_wos_log.py --compare old.log new.log` prints side-by-side steady-state gameplay averages (draws/frame >= 100; override with `--min-draws`).
 - `python3 tools/analyze_wos_log.py --self-test` runs synthetic parser checks without any log files.
 
+### Shader Cache Inspector
+
+`tools/inspect_shader.py` uses Python 3 stdlib only to inspect `assets/shaders/wos_shader_cache.cpp.gz` (ZSTD blob + SMOL-V modules):
+- `python3 tools/inspect_shader.py --list` summarizes VS/PS entries, per-variant module counts/sizes, and FP16 relaxed-precision modules.
+- `python3 tools/inspect_shader.py --hash <hex_hash>` prints exact per-variant metadata (stage, inputs/outputs, bindings, push/spec constants, `RelaxedPrecision`) and disassembly; add `--variant full|pos|vel|all` to choose variants (default `trimmed`).
+- `python3 tools/inspect_shader.py --search-op cube` finds shaders by opcode, decoration, or alias (e.g. `ImageSampleExplicitLod`, `RelaxedPrecision`, `ImageSample*`); falls back to a built-in scanner if `spirv-dis` is unavailable.
+- `python3 tools/inspect_shader.py --self-test` runs synthetic decoder/metadata/search checks without the cache.
+
 ## Credits & Disclaimer
 
 Built on open-source work in `third_party/` and related dependencies:
