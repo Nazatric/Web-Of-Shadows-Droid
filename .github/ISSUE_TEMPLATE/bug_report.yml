@@ -1,0 +1,103 @@
+name: Bug Report
+description: Report a reproducible bug, crash, visual defect, or input problem.
+title: "[Bug] "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Include the exact APK build and attach logs from `/storage/emulated/0/WOB/LOGS/`.
+        Do not attach copyrighted game files.
+
+  - type: input
+    id: apk-build
+    attributes:
+      label: APK Build Tag
+      description: Release tag, commit SHA, workflow run, or APK filename.
+      placeholder: "e.g. main@866fdde, v0.1.0, or workflow run 123456789"
+    validations:
+      required: true
+
+  - type: input
+    id: device-soc-gpu
+    attributes:
+      label: Device & SoC / GPU
+      description: Phone or tablet model, chipset, and GPU.
+      placeholder: "e.g. Poco X7 Pro, Dimensity 8400-Ultra, Mali-G720 MC7"
+    validations:
+      required: true
+
+  - type: input
+    id: android-version
+    attributes:
+      label: Android Version
+      placeholder: "e.g. Android 15 (API 35)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: renderer
+    attributes:
+      label: Renderer
+      options:
+        - Native Plume Vulkan
+        - Xenos Compat Vulkan
+        - Unsure
+    validations:
+      required: true
+
+  - type: dropdown
+    id: internal-resolution
+    attributes:
+      label: Internal Resolution
+      options:
+        - 0.5x (360p)
+        - 0.75x (540p)
+        - 1x (720p)
+        - 1.25x (900p)
+        - 1.5x (1080p)
+        - Native (panel)
+        - 2x (1440p)
+        - Other / Default
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction-steps
+    attributes:
+      label: Reproduction Steps
+      description: List the menu, screen, or gameplay sequence that triggers the issue.
+      placeholder: "1.\n2.\n3."
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected-actual
+    attributes:
+      label: Expected vs Actual Behavior
+      description: What should happen, and what happens instead?
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: logs-attached
+    attributes:
+      label: Logs Attachment Checklist
+      description: Logs are written under /storage/emulated/0/WOB/LOGS/ and settings to /storage/emulated/0/WOB/Spiderman Web Of Shadows.toml.
+      options:
+        - label: Game log attached (LOGS/Spiderman Web Of Shadows_*.log)
+        - label: Launcher and device logs attached (LOGS/launcher.log, LOGS/logcat.txt)
+        - label: Settings file attached (Spiderman Web Of Shadows.toml)
+        - label: Screenshot or screen recording attached
+        - label: Logs unavailable (explain why in Additional Context)
+    validations:
+      required: true
+
+  - type: textarea
+    id: additional-context
+    attributes:
+      label: Additional Context
+      description: Any workarounds, frequency, or extra notes.
+    validations:
+      required: false

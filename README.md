@@ -1,98 +1,94 @@
-# Spider-Man: Web of Shadows — Android Port (`Web-Of-Shadows-Droid`)
+# Spider-Man: Web of Shadows // Android
 
-[![Phase](https://img.shields.io/badge/Phase-2%20(Performance%20%26%20Native%20Lifting)-orange.svg)](#roadmap)
-[![Target](https://img.shields.io/badge/Target-Android%20ARM64%20%2F%20Vulkan-3DDC84.svg)](#building--testing)
-[![Build Status](https://github.com/Nazatric/Web-Of-Shadows-Droid/actions/workflows/build.yml/badge.svg)](https://github.com/Nazatric/Web-Of-Shadows-Droid/actions/workflows/build.yml)
-[![License](https://img.shields.io/badge/License-GPL--3.0-lightgrey.svg)](LICENSE)
+<p align="center">
+  <img src="docs/assets/banner.svg" alt="Spider-Man: Web of Shadows // Android - Static Xbox 360 Recompilation - Native Vulkan and Xenos Backends" width="100%">
+</p>
 
-Native **Android ARM64** static recompilation port of **Spider-Man: Web of Shadows** (`Title ID: 41560815`, Xbox 360 PowerPC) powered by **ReXGlue** (`Vulkan` / `Xenos` GPU, `SDL3`, and native `XAM` runtime).
+<p align="center">
+  <a href="BUILDING.md"><img src="https://img.shields.io/badge/PLATFORM-ANDROID%20ARM64-3DDC84?style=for-the-badge" alt="Platform: Android ARM64"></a>
+  <a href="docs/MALI_VISUAL_AND_PERF_AUDIT.md"><img src="https://img.shields.io/badge/GRAPHICS-VULKAN-D92332?style=for-the-badge" alt="Graphics: Vulkan"></a>
+  <a href="https://github.com/Nazatric/Web-Of-Shadows-Droid/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/Nazatric/Web-Of-Shadows-Droid/build.yml?branch=main&style=for-the-badge&label=CI" alt="CI Status"></a>
+  <img src="https://img.shields.io/badge/STATUS-ACTIVE%20WIP-E5E7EB?style=for-the-badge" alt="Status: Active WIP">
+</p>
 
-> [!NOTE]
-> **Transparent Work-in-Progress:** Booting to gameplay and Pause/Main menus is verified on hardware (`Poco X7 Pro / Mali-G720 MC7`). Phase 1 UI/controls are complete and Phase 2 mobile CPU/GPU performance optimization is actively underway—percentages below reflect verified code/device state without inflation.
+## Overview
 
----
+A static PowerPC-to-ARM64 recompilation of **Spider-Man: Web of Shadows** (Xbox 360, Title ID `41560815`) for Android, built on the ReXGlue SDK with SDL3 and dual Vulkan backends. The title's guest code is recompiled ahead of time; the APK runs natively on the device with no PC required at runtime. The project is an active work-in-progress focused on native renderer performance, visual parity, and clean mobile controls.
 
-## Subsystem Progress
+## Architecture
 
-| Subsystem | Progress | Status & Real Notes |
+```mermaid
+flowchart LR
+  Title["Recompiled PPC Title<br/>default.xex to ARM64 C++"]
+  Runtime["ReXGlue Runtime<br/>Kernel / Filesystem / XAM / APU"]
+  GPU["Dual GPU Backends<br/>Native Plume Vulkan<br/>Xenos Compat Vulkan"]
+  Surface["SDL3 Android Surface<br/>Native Touch Overlay<br/>In-Game Port Options"]
+
+  Title --> Runtime --> GPU --> Surface
+```
+
+The host shell lives in `src/` and `android/`. The native renderer (`src/gpu/native/eot/` + `third_party/plume`) translates the title's draws directly to Vulkan; the compatibility path uses the SDK's Xenos emulation layer. Both feed the same SDL3 Android surface, where the swapchain-resolution C++ overlay renders the touch controls and the port Options menu.
+
+## Renderer Comparison
+
+| | Native (Plume Vulkan) | Xenos (Compat) |
 | :--- | :--- | :--- |
-| **Core Runtime & Boot** | `█████████░` **90%** | Static PowerPC → ARM64 codegen (`14.5 MB` `default.xex`), local-register & 164-thunk manifest optimizations, bionic `ucontext` fibers (`0007`), and deferred pipeline preload (`0019`) yielding **4.27s verified boot** (`LOGS/Spiderman Web Of Shadows_015.log`). |
-| **Graphics & Vulkan** | `████████░░` **80%** | **Native Plume Vulkan Renderer** (`eot::gpu` + `plume` + CPU BC1–BC5 decode + `XENOS FALLBACK` toggle) is the active device path (CI-green, measured on Mali-G720 in `LOGS/Spiderman Web Of Shadows_010.log`). Xenos fallback boots FMVs, menus, and Prelude NYC (`0009`–`0022`). |
-| **Native UI Integration** | `█████████░` **90%** | Native swapchain-res C++/ImGui Options Hub (`Chakra Petch` vector TTF, 2x supersampled `GAME.XEPACK` art, finger swipe scroll, live apply + auto-save), `UIMainMenu` `OPTIONS` injection (`0x82637DC0`), and Pause Menu `PORT OPTIONS` (`0x825F9AB8` + `0x825CB81C` row-9 highlight fix). |
-| **Controls & Touch** | `████████░░` **85%** | Context-aware touch layout (`src/touch/state.cpp`): floating left stick + outer-rim auto-sprint, direct screen-drag camera look, visible `PRESS START` / menu-nav / cutscene-skip controls, strict `Visual == Hitbox` invariant, and SDL3 physical controller auto-hide. |
-| **Saves & Storage** | `████████░░` **80%** | `LauncherActivity` ISO extractor (`XDVDFS`), SHA-256 verification, and persistent guest saves under `/storage/emulated/0/WOB/user/`. |
-| **Audio** | `███████░░░` **70%** | `apu` gain, mute, surround mix, and stereo-force controls wired; Bink & in-game audio active on device. |
-| **Performance & Lifting** | `███████░░░` **65%** | Measured `36.6 ms/frame` on Poco X7 Pro / Mali-G720 (`_011.log`): scene `full 16f+z@1x 21.5 ms` (`1,450` draws), `resolve 6.1 ms`, `full 8@1x 2.1 ms`, `small 16f 2.0 ms`, `resolve-depth 1.8 ms`, `present 1.5 ms`. Shader cache repacked (`−25.1%` blob, 3,202/3,202 `spirv-val`) and now carries a fragment-only `RelaxedPrecision` pass; resolve copies are batched into one barrier; CPU draw already `8.5 ms`. 60 FPS work continues in [docs/MALI_VISUAL_AND_PERF_AUDIT.md](docs/MALI_VISUAL_AND_PERF_AUDIT.md). |
+| Role | Default Android path (`wos.renderer = native_vulkan`) | Restart-scoped fallback (`wos.renderer = xenos_fallback`) |
+| Pipeline | Host-native Vulkan path in `src/gpu/native/eot/` plus Plume | SDK Xenos-to-Vulkan emulation with Xenos tuning flags |
+| Visual status | Active development; direct BC1-BC5 decode, zero-copy resolve hand-offs, and per-pass GPU timing | Legacy/fallback path; keeps the classic Xenos pipeline toggles |
+| Live resolution | Internal resolution presets from `0.5x (360p)` to `2x (1440p)` or `NATIVE (PANEL)`, applied live | `1x / 2x / 3x` presets; changes apply after relaunch and may clamp on non-sparse GPUs |
+| Anti-aliasing | MSAA (`OFF / 2X / 4X`), post-process `OFF / FXAA`, anisotropic filtering `AUTO / OFF / 2X..16X`, all live | Native 2x MSAA, post-process `OFF / FXAA / FXAA+`, anisotropic override, 16-bit gamma target |
+| Best use case | Normal play and performance testing on Mali/Adreno | Comparing behavior or working around a Native renderer/driver artifact |
 
----
+Latest device log (`LOGS/Spiderman Web Of Shadows_007.log`, Mali-G720 MC7, 2400x1080 at 1.5x, 60 FPS cap): the resolve path reports `0 copies, 40 handed, 0 twin`, and sampled 600-frame windows range from roughly 10-31 ms GPU time depending on scene. Native renderer visual parity work continues; see [docs/MALI_VISUAL_AND_PERF_AUDIT.md](docs/MALI_VISUAL_AND_PERF_AUDIT.md).
 
-## Verified Working, In Progress & Known Issues
+## Setup Guide (BYOG)
 
-### Verified Working on Device & CI
-- **Android ARM64 Build & Tests:** CI builds `libmain.so` (title-linked APK), host `rexglue` codegen tool, and unit tests (`wos_touch_test`, `wos_runtime_test`, `wos_fiber_ucontext_test`).
-- **Fast Boot (4.27 s on Device):** `LOGS/Spiderman Web Of Shadows_015.log` confirmed `21.8 MB` driver pipeline cache restore + `591` deferred stored graphics pipelines reaching front-end in **4,266 ms** (down from ~50–62s stall). In `_010.log` the front end reaches its first frame at `1038 ms` (`wos: boot 1038 ms  guest front end first frame`); gameplay then streams/loads into the first frame.
-- **Menus, Touch Navigation & Native Options:** `PRESS START` tap pulse, `Visual == Hitbox` contextual menu controls, crisp `Chakra Petch` swapchain typography, and native Main Menu `OPTIONS` + In-Game Pause `PORT OPTIONS` confirmed working on device.
-- **Shader Cache Validation Gate (CI):** all 3,202 bundled SMOL-V modules are decoded with the runtime's own `third_party/smolv` codec and pass `spirv-val` on every push (`Shader cache (SPIR-V validation)` job). The cache was rebuilt offline with 191 orphaned modules dropped and `spirv-opt -O` on 2,864 modules (blob `67.6 → 50.7 MB`, ZSTD `11.7 → 8.4 MB`); the fragment-only `RelaxedPrecision` pass below adds its decorations back (1,431 modules, 312,583 ids → blob `54.7 MB`, ZSTD `11.0 MB`, still `−19.1%` / `−6.4%` against the original).
+**No copyrighted game files are included in this repository.** You must own and dump your own Xbox 360 copy of *Spider-Man: Web of Shadows* (Title ID `41560815`). The launcher verifies the extracted `default.xex` against the SHA-256 recorded by the build when one is present.
 
-### Implemented in Code (Pending Hardware Device Verification)
-- **Shader Cache Repack (`scripts/shaders/optimize_shader_cache.py`, `tools/smolv_codec.cpp`):** blob `−25.1%` (`−24.6` points orphan removal, `−0.57` points `spirv-opt -O`) before the relaxed-precision pass; 100% `spirv-val` before and after.
-- **Fragment-only `RelaxedPrecision` (`--relax-fragment`, `fix119`):** the optimiser now marks the fragment colour chain `RelaxedPrecision` so Mali can keep that ALU in 16-bit registers. Only `OpEntryPoint Fragment` is touched, only values on the path to an `Output` store are candidates, locals are resolved with a may-def analysis over the block graph, and a taint closure excludes anything feeding a sample coordinate, derivative, `InterpolateAt*`, F→I conversion, index or atomic. Every reassembled module passes `spirv-val`; a module that fails the round-trip keeps its original bytes. Vertex shaders are never modified. `B10G11R11` HDR stays **not** enabled (no shader alpha evidence yet, see audit doc §4.5).
-- **Mali command-pool lifetime (`fix112`), committed vertex spans (`fix113`), slot-3 cube fallback (`fix114`), batched resolves (`fix115`):** pool/buffer recreation every 64 resets with `RESET_RELEASE_RESOURCES_BIT` on `vendorID 0x13B5`; a vertex span that is past `D3DVertexBuffer.Size` but inside mapped guest RAM is uploaded instead of dropping the draw; character/prop shaders that bound the broken `Cube slot 3` fall back to the frame's sky cube with a one-time `[cube]` descriptor dump; resolve copies are queued and flushed as **one** `vkCmdPipelineBarrier` + N `vkCmdCopyImage`, with one-time `[resdump]`/`[small16f]` dumps at frame 1500.
-- **Resolve Hand-off Allocation (`textures.cpp` `fix102` + `resolve.cpp`):** colour resolve mirrors now use the same allocation shape as surface images (`committed`, no transient pool), removing two permanent hand-off gate mismatches for non-frame-sized targets; every raw copy now logs its blocker reason in the `[perf]` line (`[copies: depth/partial/mirror/meta/regret/other]`).
-- **Phase 2 CPU/Vulkan Pipeline Surge (`0021`, `0022`, `wos_manifest.toml`, `0x82AC4A10`):**
-  - `-O3` (including `RelWithDebInfo` APK builds), `-march=armv8.2-a`, `-flto=thin`, `-Wl,-Bsymbolic-functions`.
-  - Codegen register localization (`skip_lr`, `cr/ctr/xer/reserved/non_argument/non_volatile_as_local = true`) + 164 verified pointer-to-member thunks (`0x82431E80..0x824328B0`).
-  - `WoSUnlockPresentationInterval` (`0x82AC4A10`) overriding hardcoded `PresentationInterval = 2` (30 FPS cap) to 60/120 Hz or immediate present.
-  - Lock-free `SharedMemory::RequestRanges` & `TextureCache::FindOrCreateTexture`, `VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC` constant binding, texture descriptor cache, sampler hash cache, `PosixEvent::Pulse` / `KernelThread::Delay(0)` yield fixes, and Mali 16 px tight `renderArea` passes.
-- **Options UI Polish & Square App Icon:** Fixed row-9 `PORT OPTIONS` highlight (`0x825CB81C`), 2x supersampled banner art, natural finger-drag scrolling + 14 dp touch slop, live setting application + auto-save, and square adaptive launcher icon.
+On the device, everything lives under `/storage/emulated/0/WOB/`:
 
-### Known Issues
-- **Frame Time vs. 60 FPS on Mali-G720:** `LOGS/Spiderman Web Of Shadows_011.log` measures `36.6 ms/frame` in gameplay: `full 16f+z@1x` `21.52 ms` (`1,450` draws), `resolve` `6.12 ms`, `full 8@1x` `2.07 ms` (`1` draw), `small 16f` `1.98 ms` (`36` draws), `resolve-depth` `1.78 ms`, `present` `1.48 ms`. CPU draw is `8.5 ms` (GPU-bound). The 36 `partial` resolves and 36 `small 16f` draws are identical at `360p` and in the Pause Menu, so they are resolution-independent; the `[resdump]`/`[small16f]` frame-1500 dumps in `fix115` identify them on the next device run.
-- **HDR Format & Precision:** 16f and `2_10_10_10_FLOAT` targets still render as `RGBA16F`; switching to `B10G11R11` is parked until shader evidence proves the sampled targets are alpha-free.
-- **Xenos Fallback vs. Native Renderer:** The native renderer is the measured path; the legacy Xenos emulation path remains available as a toggle.
-- **CI Signing Key:** CI currently signs release APKs with a debug keystore unless `ANDROID_KEYSTORE_*` secrets are configured.
+```text
+/storage/emulated/0/WOB/
+  game/          Extracted game files (default.xex at the top level)
+  game-partial/  Staging folder during ISO extraction (renamed to game/ when complete)
+  LOGS/          Game log, launcher.log, logcat.txt
+  cache/         Vulkan pipeline / shader / PSO cache
+  user/          Guest save data
+  Spiderman Web Of Shadows.toml  Saved settings
+```
 
----
+1. Install the `Spiderman-Web-Of-Shadows-Android-ARM64.apk` build (or build it from source; see [BUILDING.md](BUILDING.md)).
+2. Open the app and grant **All files access** for `/storage/emulated/0/WOB/` when prompted (Android 8-10 ask for storage permissions instead).
+3. Tap the ISO button, pick your legally owned Xbox 360 ISO from Android's file picker, and wait for extraction into `game/` to finish. The image is read in place and nothing is uploaded.
+4. Tap **Play**. Later launches can start the game directly once `game/default.xex` is in place.
 
-## Roadmap
+## Port Features & In-Game Options
 
-- **Phase 1 — Native UI & Seamless Boot (Completed / Device-Verified Core):**
-  - [x] 4.27s boot via deferred pipeline preload (`0019`) & `21.8 MB` Vulkan cache persistence (`0018`)
-  - [x] Native `UIMainMenu` (`OPTIONS`) & Pause (`PORT OPTIONS` + row-9 highlight) integration
-  - [x] High-DPI swapchain-res Options Hub, swipe scrolling, live apply, square icon
-- **Phase 2 — 60–120 FPS Performance (In Progress):**
-  - [x] Per-frame `wos: perf` hardware telemetry (`_010.log`/`_015.log`)
-  - [x] Native-Res OOM guard, 60/120 Hz presentation unlock, `-O3` + ThinLTO + register-local codegen
-  - [x] Lock-free `RequestRanges`, dynamic UBOs, sampler/descriptor caches, Mali tight `renderArea`
-  - [x] Native Plume/`eot::gpu` Vulkan renderer on device; scaled zero-copy resolve hand-offs; FXAA LUT early-out
-  - [x] Offline shader cache repack (`−25.1%` blob) + 3,202/3,202 `spirv-val` CI gate
-  - [x] Colour resolve mirrors aligned with surface allocation + copy-blocker telemetry
-  - [x] Batched resolve copies (one barrier + N copies), uncapped barrier batching, Mali pool recreation, kept committed vertex spans
-  - [x] Fragment-only `RelaxedPrecision` shader pass (may-def checked, `spirv-val` on every module)
-  - [ ] Device run to read `[copies: …]` breakdown and convert remaining copies to hand-offs / eliminate dead resolves
-  - [ ] Cut `full 16f+z@1x` `1,683`-draw scene pass (guest pass/draw dedup RE) toward `≤15 ms`
-  - [ ] Evaluate `B10G11R11` HDR / selective FP16 with device A/B once shader alpha/precision evidence exists
-- **Phase 3 — Polish & Packaging:**
-  - [ ] Final release packaging & optional storage migration (only when explicitly instructed)
+The options hub is native C++/ImGui rendered at the swapchain resolution with the bundled Chakra Petch vector font, and is injected into both the original Main Menu (`OPTIONS`, `0x82637DC0`) and the In-Game Pause Menu (`PORT OPTIONS`, `0x825F9AB8`, row-9 highlight fix at `0x825CB81C`).
 
----
+| Group | Implemented in this repository |
+| :--- | :--- |
+| Renderer & Display | Native Plume / Xenos renderer switch (relaunch), performance presets (`FAST (MOBILE)`, `CONSOLE`, `HIGH`), live internal resolution (`360p` through `NATIVE (PANEL)` and `2x (1440P)`), title refresh rate, aspect mode (`ULTRAWIDE HOR+`, `16:9 CLASSIC`, `STRETCH FILL`), expand 16:9 cutscenes, on-screen FPS counter |
+| Graphics | Native MSAA `OFF/2X/4X`, post-process AA `OFF/FXAA`, anisotropic filtering `AUTO/OFF/2X..16X`, VSync, mailbox present (Xenos), FPS limit `MAX/30/45/60/90/120`, Xenos async shader compile, occlusion queries, page refresh, and swapchain dithering |
+| Touch & Controller | Context-aware on-screen controls with floating left stick, outer-rim auto-sprint, screen-drag camera, Kenney sprite icons, auto-hide in menus/cutscenes, visible layout editor (move, resize, show/hide, reset), and physical controller support through SDL3 over USB or Bluetooth |
+| Audio & Game | Mute all audio, mute when unfocused, surround mix, force stereo output (restart), controller vibration, in-game brightness, easy web swinging, auto-sprint on stick rim |
+| Saves & Mods | Save overview (autosave and save slots read from the game's data), mods folder listing, settings saved to the WOB config file |
+| Tweaks & Session | Xenos vblank rate, `DEVELOPER DIAGNOSTICS` toggle (default `OFF`; gates guest state and cache paths), restart application, close menu, quit to Android |
 
-## Android Folder Layout & Setup
+Touch controls follow the same state machine as the port: hidden (visuals and hitboxes) during boot curtains, loading, Bink movies, and while the Port Options menu is open. Controller navigation (`D-Pad`, `A`, `B`, `LB/RB`) works natively without Android view focus traversal.
 
-This repository does **not** ship copyrighted game files. On Android, the app uses **`/storage/emulated/0/WOB/`**:
+## Troubleshooting & Reporting Bugs
 
-- `/storage/emulated/0/WOB/game/` — Extracted Xbox 360 game files (`default.xex` + `game/packs/GAME.XEPACK`, etc.)
-- `/storage/emulated/0/WOB/user/` — Save data and configuration files
-- `/storage/emulated/0/WOB/cache/` — Persistent Vulkan pipeline & UI asset caches
-- `/storage/emulated/0/WOB/LOGS/` — Runtime logs (`Spiderman Web Of Shadows_*.log`, `launcher.log`, `logcat.txt`)
-
-You can import an Xbox 360 ISO directly from the in-app launcher or place extracted files in `/storage/emulated/0/WOB/game/`.
-
----
+- **Logs:** `/storage/emulated/0/WOB/LOGS/` contains the game log (`Spiderman Web Of Shadows_*.log`), `launcher.log`, and `logcat.txt`. The launcher copies the device log after the game exits, including crash backtraces.
+- **Artifacts or black frames on one backend:** switch `RENDERER` in `Graphics` between `NATIVE VULKAN (FAST)` and `XENOS (COMPAT)` and relaunch (the row is marked `*` because the change applies on next launch).
+- **Frame rate or thermals:** lower `INTERNAL RESOLUTION`, start from the `FAST (MOBILE)` preset, or adjust `FPS LIMIT` in `Graphics`.
+- **Settings:** saved to `/storage/emulated/0/WOB/Spiderman Web Of Shadows.toml`; the touch layout can be restored with `RESET DEFAULT TOUCH LAYOUT` under `CONTROLS`.
+- **Reporting:** open a [bug report](https://github.com/Nazatric/Web-Of-Shadows-Droid/issues/new?template=bug_report.yml) or [device report](https://github.com/Nazatric/Web-Of-Shadows-Droid/issues/new?template=device_report.yml) and attach the relevant `LOGS/` files. Device-specific reports should include SoC/GPU, renderer, resolution, and measured FPS.
 
 ## Building & Testing
 
-Run the standalone host unit tests (`wos_touch_test` and `wos_runtime_test`):
+Host unit tests (no game files or SDK needed when `REXSDK_DIR` is omitted):
 
 ```bash
 cmake -S . -B out/tests -G Ninja -DWOS_BUILD_TESTS=ON -DWOS_TOUCH_TESTS_ONLY=ON
@@ -100,25 +96,19 @@ cmake --build out/tests
 ctest --test-dir out/tests --output-on-failure
 ```
 
-To rebuild the touch sprite atlas after changing icons in `third_party/kenney-mobile-controls/`:
+The suite covers the touch model, runtime/hook logic, and direct BC1-BC5 + packed mip-tail decode (`wos_texture_bc_test`). The CI workflow (`.github/workflows/build.yml`) also runs the arm64 fiber switch test, validates all bundled SPIR-V shader modules, builds the host codegen tool, and packages the Android APK. See [BUILDING.md](BUILDING.md) for full toolchain requirements.
 
-```bash
-python3 scripts/touch/make_touch_atlas.py
-```
+## Credits & Disclaimer
 
-Shader cache verification (CI gate) and offline rebuild:
+Built on open-source work in `third_party/` and related dependencies:
 
-```bash
-# build the SMOL-V codec used by the runtime's smolv.cpp
-c++ -std=c++17 -O2 -I third_party/smolv tools/smolv_codec.cpp third_party/smolv/smolv.cpp -o out/smolv_codec
-# verify every bundled module decodes and passes spirv-val (needs spirv-tools + zstd)
-python3 scripts/shaders/optimize_shader_cache.py --verify --codec out/smolv_codec
-# rebuild with spirv-opt -O, orphan drop and repack (writes assets/shaders/wos_shader_cache.cpp.gz)
-python3 scripts/shaders/optimize_shader_cache.py --codec out/smolv_codec --write
-# same, plus the fragment-only RelaxedPrecision pass (the cache in the repository uses this)
-python3 scripts/shaders/optimize_shader_cache.py --codec out/smolv_codec --relax-fragment --write
-# independent taint audit of the relaxed modules (fails if a sample coordinate could be relaxed)
-python3 scripts/shaders/relax_audit.py assets/shaders/wos_shader_cache.cpp.gz
-```
+- **ReXGlue SDK** (`third_party/rexglue-sdk`, v0.12.0) and patches in `patches/rexglue-sdk/` - Xbox 360 static recompilation runtime.
+- **Plume** (`third_party/plume`, MIT, renderbag and contributors) - Vulkan abstractions.
+- **SMOL-V** (`third_party/smolv`, public domain, Aras Pranckevicius) - SPIR-V compression codec.
+- **Zstandard** (`third_party/zstd`, BSD/GPLv2, Meta Platforms) - module compression.
+- **RenderDoc API header** (`third_party/renderdoc`, MIT, Baldur Karlsson).
+- **Kenney Mobile Controls** (`third_party/kenney-mobile-controls`, CC0, Kenney) - touch sprite artwork.
+- **Chakra Petch** (`assets/fonts/ChakraPetch-Regular.ttf`, SIL Open Font License 1.1, Cadson Demak) - bundled UI font.
+- **SDL3** - windowing, input, and Android surface integration through the ReXGlue SDK.
 
-See [BUILDING.md](BUILDING.md), [PORT_PROGRESS.md](PORT_PROGRESS.md), and [MALI_VISUAL_AND_PERF_AUDIT.md](docs/MALI_VISUAL_AND_PERF_AUDIT.md) for cross-compile, SDK patch, Android APK, and current Mali-G720 GPU audit details.
+*Spider-Man: Web of Shadows* and all related characters, artwork, and game assets are the property of their respective rights holders. This is an unofficial, non-commercial community porting project, not affiliated with or endorsed by Marvel, Activision, or any console manufacturer.

@@ -1,0 +1,72 @@
+name: Device Compatibility Report
+description: Share performance and visual status for a specific Android device.
+title: "[Device] "
+labels:
+  - device-report
+body:
+  - type: input
+    id: device
+    attributes:
+      label: Device
+      placeholder: "e.g. Poco X7 Pro"
+    validations:
+      required: true
+
+  - type: input
+    id: soc-gpu
+    attributes:
+      label: SoC / GPU
+      placeholder: "e.g. MediaTek Dimensity 8400-Ultra / Mali-G720 MC7"
+    validations:
+      required: true
+
+  - type: input
+    id: resolution
+    attributes:
+      label: Resolution
+      description: Panel resolution and internal render resolution/scale, if known.
+      placeholder: "e.g. 2712x1220 panel, 2400x1080 internal (1.5x)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: renderer
+    attributes:
+      label: Renderer Tested
+      options:
+        - Native Plume Vulkan
+        - Xenos Compat Vulkan
+        - Both
+    validations:
+      required: true
+
+  - type: input
+    id: average-fps
+    attributes:
+      label: Average FPS
+      description: Note the scene and FPS limit if relevant.
+      placeholder: "e.g. 60 FPS limit, mostly 45-60 FPS in gameplay"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: visual-status
+    attributes:
+      label: Visual Status
+      options:
+        - Clean
+        - Minor artifacts
+        - Noticeable artifacts
+        - Severe artifacts
+        - Broken rendering
+    validations:
+      required: true
+
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes
+      description: Include settings, thermal behavior, audio/input observations, or log details.
+      placeholder: "Performance presets, resolution, renderer, and anything else notable."
+    validations:
+      required: false
