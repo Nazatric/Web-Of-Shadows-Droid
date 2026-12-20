@@ -25,6 +25,17 @@ class TouchSettings final : public rex::SettingOwner {
               rex::Range{0.40, 2.50});
   REX_SETTING(bool, auto_sprint, true,
               "Auto-sprint (hold LB) when pushing left stick to outer rim");
+  REX_SETTING(std::string, stick_mode, "auto",
+              "Left stick visibility: auto (invisible until touch), faint, or fixed");
+  REX_SETTING(bool, invert_camera_y, false, "Invert vertical camera swipe direction");
+  REX_SETTING(bool, hud_relocate, true,
+              "Relocate bottom HUD widgets out of thumb zones in Touch mode");
+  REX_SETTING(bool, idle_dimming, true,
+              "Gently dim secondary buttons during calm traversal");
+  REX_SETTING(bool, haptics, true,
+              "Short haptic pulse on suit switch, web strike, and QTE hits");
+  REX_SETTING(bool, left_handed, false, "Mirror gameplay touch layout for left-handed play");
+  REX_SETTING(bool, snap_grid, true, "Snap buttons to a light grid in the Customize Layout editor");
   REX_SETTING(bool, labels, true, "Draw the action icons on the touch controls");
   REX_SETTING(std::string, layout, "",
               "Touch control layout as JSON, empty for the default; the overlay's editor writes it");

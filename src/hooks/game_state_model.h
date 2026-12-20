@@ -106,6 +106,42 @@ inline constexpr uint32_t kFrontEndLoadFlagA = 0x82DBBD55u;    // u8 curtain/FE 
 inline constexpr uint32_t kFrontEndLoadFlagB = 0x82DBBD56u;    // u8 Curtain_Show / Curtain_Hide gate
 inline constexpr uint32_t kDistrictJobListHead = 0x82F4EFE8u;  // +0x04 head; node+0x10 == 1 busy
 
+// Verified player / suit / traversal / combat / summon / game-button addresses (from default.xex):
+inline constexpr uint32_t kHeroWorldPtr = 0x82F51288u;          // *(0x82F51288)+0x120 -> player_entity*
+inline constexpr uint32_t kHeroPlayerOffset = 0x120u;           // player_entity*
+inline constexpr uint32_t kEntityCompContainerOffset = 0x1Cu;   // sparse-bitset component table
+inline constexpr uint32_t kCompTableArrayOffset = 0x08u;        // Component** dense array
+inline constexpr uint32_t kCompTableMaskOffset = 0x28u;         // u32 present-component bitmask
+inline constexpr uint32_t kCompIdSpideyInterface = 11u;         // spiderman_rvb_player_interface
+inline constexpr uint32_t kCompIdComboCounter = 19u;            // combo counter component
+inline constexpr uint32_t kSpideyModeOffset = 0x244u;           // u32 mode (3 = swinging)
+inline constexpr uint32_t kSpideySwingingByteOffset = 0x251u;   // u8 swinging flag
+inline constexpr uint32_t kSpideySenseByteOffset = 0x410u;      // u8 spider_senses_on (+0x3FC + 0x14)
+inline constexpr uint32_t kSpideyBlackSuitByteOffset = 0x530u;  // u8 is_in_rvb_black_mode (0x8265cb78)
+inline constexpr uint32_t kSpideySuitLockedByteOffset = 0x532u; // u8 is_suit_mode_locked (0x8265d060)
+inline constexpr uint32_t kSpideyZLockEntityOffset = 0x71Cu;    // u32 zlock entity (0x828e5828)
+inline constexpr uint32_t kSpideyPropToThrowOffset = 0x750u;    // u32 prop handle (0x8265cff0)
+inline constexpr uint32_t kComboCounterOffset = 0x28u;          // i32 combo count (0x82795afc)
+inline constexpr uint32_t kSummonMgrPtr = 0x82F4F970u;          // *(0x82F4F970) (0x82790f88)
+inline constexpr uint32_t kSummonActiveOffset = 0x14u;          // u32 active summon actor
+inline constexpr uint32_t kSummonCanOffset = 0x48u;             // u8 can_summon flag
+inline constexpr uint32_t kFrontEndGameButtonsOffset = 0x124u;  // IGO3DFaceButtonSystem* (0x827bf8bc)
+inline constexpr uint32_t kGameButtonWidgetIdOffset = 0x154u;   // i32 ui_button_xe_* ID (0..11)
+
+// Exact 0..11 ui_button_xe_* IDs from boot initializer 0x82b9a784:
+inline constexpr int32_t kGameBtnA = 0;
+inline constexpr int32_t kGameBtnY = 1;
+inline constexpr int32_t kGameBtnX = 2;
+inline constexpr int32_t kGameBtnB = 3;
+inline constexpr int32_t kGameBtnLB = 4;
+inline constexpr int32_t kGameBtnRB = 5;
+inline constexpr int32_t kGameBtnLT = 6;
+inline constexpr int32_t kGameBtnRT = 7;
+inline constexpr int32_t kGameBtnLS = 8;
+inline constexpr int32_t kGameBtnRS = 9;
+inline constexpr int32_t kGameBtnDPad = 10;
+inline constexpr int32_t kGameBtnArrow = 11;
+
 }  // namespace guest_addrs
 
 struct GuestSnapshot {
@@ -149,6 +185,22 @@ struct GuestSnapshot {
   uint32_t world_busy_nodes = 0;
 
   bool is_widescreen = false;
+
+  // Verified live gameplay context fields (null-checked from player_entity / IGO3DFaceButtonSystem).
+  bool gameplay_state_valid = false;
+  bool is_black_suit = false;
+  bool is_suit_locked = false;
+  bool is_swinging = false;
+  uint32_t spidey_mode = 0;
+  bool spider_sense_active = false;
+  bool is_locked_on = false;
+  bool is_carrying_prop = false;
+  int32_t combo_count = 0;
+  bool can_summon = false;
+  bool ally_active = false;
+  bool qte_active = false;
+  int32_t qte_button_id = -1;  // 0..11 (kGameBtn*), -1 when none active
+  bool story_choice_active = false;
 };
 
 struct MenuTapAction {

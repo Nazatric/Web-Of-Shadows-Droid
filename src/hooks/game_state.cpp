@@ -533,6 +533,106 @@ GuestSnapshot SampleGuestSnapshot(const rex::kernel::GuestMemory& mem) noexcept 
         s.in_options_menu = true;
       }
     }
+
+    // Active game-button / QTE widget check on UIFrontEnd + 0x124 (IGO3DFaceButtonSystem*).
+    // Safely reads widget list head (+0x0C) if valid and extracts active ui_button_xe_* ID (+0x154).
+    if (const auto btn_sys = TryLoadU32(mem, fe_ptr + guest_addrs::kFrontEndGameButtonsOffset)) {
+      if (IsPlausibleGuestPtr(*btn_sys)) {
+        if (const auto active_widget = TryLoadU32(mem, *btn_sys + 0x0Cu)) {
+          if (IsPlausibleGuestPtr(*active_widget)) {
+            const auto wflags = TryLoadU32(mem, *active_widget + guest_addrs::kWidgetFlagsOffset);
+            const auto bid =
+                TryLoadI32(mem, *active_widget + guest_addrs::kGameButtonWidgetIdOffset);
+            if (wflags && (*wflags & 1u) != 0u && bid && *bid >= 0 && *bid <= 11) {
+              s.qte_active = true;
+              s.qte_button_id = *bid;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Verified sparse-bitset ECS component lookup (mirrors 0x822c65f0):
+  //   *(0x82F51288) -> +0x120 player_entity* -> +0x1C container*
+  //   bitmask = *(container + 0x28), dense_arr = *(container + 0x08)
+  //   idx = popcount(bitmask & ((1u << comp_id) - 1u))
+  auto lookup_comp = [&](uint32_t container, uint32_t comp_id) -> uint32_t {
+    if (!IsPlausibleGuestPtr(container) || comp_id >= 32u) {
+      return 0u;
+    }
+    const auto mask = TryLoadU32(mem, container + guest_addrs::kCompTableMaskOffset);
+    const uint32_t bit = 1u << comp_id;
+    if (!mask || (*mask & bit) == 0u) {
+      return 0u;
+    }
+    const auto arr = TryLoadU32(mem, container + guest_addrs::kCompTableArrayOffset);
+    if (!arr || !IsPlausibleGuestPtr(*arr)) {
+      return 0u;
+    }
+    const uint32_t idx = static_cast<uint32_t>(__builtin_popcount(*mask & (bit - 1u)));
+    const auto comp = TryLoadU32(mem, *arr + idx * 4u);
+    return (comp && IsPlausibleGuestPtr(*comp)) ? *comp : 0u;
+  };
+
+  if (const auto hero_world = TryLoadU32(mem, guest_addrs::kHeroWorldPtr)) {
+    if (IsPlausibleGuestPtr(*hero_world)) {
+      if (const auto player = TryLoadU32(mem, *hero_world + guest_addrs::kHeroPlayerOffset)) {
+        if (IsPlausibleGuestPtr(*player)) {
+          if (const auto container =
+                  TryLoadU32(mem, *player + guest_addrs::kEntityCompContainerOffset)) {
+            const uint32_t spidey = lookup_comp(*container, guest_addrs::kCompIdSpideyInterface);
+            if (spidey != 0u) {
+              s.gameplay_state_valid = true;
+              if (const auto mode = TryLoadU32(mem, spidey + guest_addrs::kSpideyModeOffset)) {
+                s.spidey_mode = *mode;
+              }
+              const auto swing_b =
+                  TryLoadU8(mem, spidey + guest_addrs::kSpideySwingingByteOffset);
+              s.is_swinging = (s.spidey_mode == 3u) || (swing_b && *swing_b != 0u);
+              if (const auto sense_b =
+                      TryLoadU8(mem, spidey + guest_addrs::kSpideySenseByteOffset)) {
+                s.spider_sense_active = (*sense_b != 0u);
+              }
+              if (const auto black_b =
+                      TryLoadU8(mem, spidey + guest_addrs::kSpideyBlackSuitByteOffset)) {
+                s.is_black_suit = (*black_b != 0u);
+              }
+              if (const auto lock_b =
+                      TryLoadU8(mem, spidey + guest_addrs::kSpideySuitLockedByteOffset)) {
+                s.is_suit_locked = (*lock_b != 0u);
+              }
+              if (const auto zlock =
+                      TryLoadU32(mem, spidey + guest_addrs::kSpideyZLockEntityOffset)) {
+                s.is_locked_on = (*zlock != 0u);
+              }
+              if (const auto prop =
+                      TryLoadU32(mem, spidey + guest_addrs::kSpideyPropToThrowOffset)) {
+                s.is_carrying_prop = (*prop != 0u);
+              }
+            }
+            const uint32_t combo_comp = lookup_comp(*container, guest_addrs::kCompIdComboCounter);
+            if (combo_comp != 0u) {
+              if (const auto c =
+                      TryLoadI32(mem, combo_comp + guest_addrs::kComboCounterOffset)) {
+                s.combo_count = (*c >= 0 && *c < 10000) ? *c : 0;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (const auto summon_mgr = TryLoadU32(mem, guest_addrs::kSummonMgrPtr)) {
+    if (IsPlausibleGuestPtr(*summon_mgr)) {
+      if (const auto can = TryLoadU8(mem, *summon_mgr + guest_addrs::kSummonCanOffset)) {
+        s.can_summon = (*can != 0u);
+      }
+      if (const auto act = TryLoadU32(mem, *summon_mgr + guest_addrs::kSummonActiveOffset)) {
+        s.ally_active = (*act != 0u);
+      }
+    }
   }
 
   return s;
