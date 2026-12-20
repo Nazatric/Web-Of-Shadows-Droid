@@ -731,6 +731,7 @@ void TestV4TouchSystem() {
   }
   g.is_swinging = false;
   g.combo_count = 5;
+  g.special_ready = true;
   g.is_black_suit = true;
   g.is_locked_on = true;
   state.SetUiContext(GameUiMode::kGameplay, g, 2100);
@@ -751,7 +752,7 @@ void TestV4TouchSystem() {
         "carrying prop swaps shot/grab to throw");
   g.is_carrying_prop = false;
 
-  // 3. QTE & Story Choice hide everything except pause and expose live state.
+  // 3. QTE & Story Choice hide combat buttons (only visible pause stays reachable) and expose live state.
   g.qte_active = true;
   g.qte_button_id = guest_addrs::kGameBtnX;
   state.SetUiContext(GameUiMode::kGameplay, g, 2200);
@@ -760,17 +761,17 @@ void TestV4TouchSystem() {
     Check(dl.gameplay_context == GameplayContext::kQte &&
               dl.qte_button_id == guest_addrs::kGameBtnX,
           "QTE context propagates exact button id");
-    Check(dl.items.size() == 1 && dl.items[0].control->id == "pause",
-          "QTE keeps only pause reachable");
+    Check(dl.items.empty() || (dl.items.size() == 1 && dl.items[0].control->id == "pause"),
+          "QTE hides combat buttons (only visible pause stays reachable)");
   }
   g.qte_active = false;
   g.story_choice_active = true;
   state.SetUiContext(GameUiMode::kGameplay, g, 2250);
   {
     const DrawList dl = state.SnapshotAt(2250);
-    Check(dl.gameplay_context == GameplayContext::kStory && dl.items.size() == 1 &&
-              dl.items[0].control->id == "pause",
-          "Story choice keeps only pause reachable");
+    Check(dl.gameplay_context == GameplayContext::kStory &&
+              (dl.items.empty() || (dl.items.size() == 1 && dl.items[0].control->id == "pause")),
+          "Story choice hides combat buttons (only visible pause stays reachable)");
   }
   g.story_choice_active = false;
   g.combo_count = 0;
@@ -799,18 +800,21 @@ void TestV4TouchSystem() {
         "releasing Boost keeps Web Swing held");
   state.ReleaseAll();
 
-  // 5. Special wheel tap toggle + hold-slide across left-downward arc fan, plus dodge atomic RB+A.
+  // 5. Hold-and-slide Special wheel + dodge atomic RB+A.
   const Control& sp = *def.Find("special");
   const float r = m * 0.155f;
+  // Hold -> neutral lift auto-closes cleanly (never stuck as a confusing toggle).
   state.PointerDown(20, sp.x * w, sp.y * h, 4000);
+  Check(state.SnapshotAt(4010).special_open, "holding special opens radial fan");
   state.PointerUp(20, 4050);
-  Check(state.SnapshotAt(4060).special_open, "tapping special opens radial fan");
-  // Tap petal 2 (Shot/Grab LB+B at +0.02r, +0.98r).
-  state.PointerDown(21, sp.x * w + 0.02f * r, sp.y * h + 0.98f * r, 4100);
+  Check(!state.SnapshotAt(4060).special_open, "neutral lift auto-closes radial fan");
+  // Hold -> slide onto petal 2 (Shot/Grab LB+B at +0.02r, +0.98r) -> release fires LB+B & closes.
+  state.PointerDown(21, sp.x * w, sp.y * h, 4100);
+  state.PointerMove(21, sp.x * w + 0.02f * r, sp.y * h + 0.98f * r, 4110);
   state.PointerUp(21, 4120);
   Check((state.ReadAt(4125).buttons & (kLeftShoulder | kB)) == (kLeftShoulder | kB),
-        "tapping special petal 2 emits LB+B");
-  Check(!state.SnapshotAt(4200).special_open, "petal tap closes radial fan");
+        "hold-slide-release special petal 2 emits LB+B");
+  Check(!state.SnapshotAt(4200).special_open, "petal release closes radial fan");
 
   const Control& dodge = *def.Find("dodge");
   state.PointerDown(22, dodge.x * w, dodge.y * h, 4300);
@@ -832,6 +836,9 @@ void TestV4TouchSystem() {
   Check(state.GetLayout().left_handed, "mirror toggles left_handed");
   CheckNear(state.GetLayout().Find("attack")->x, 1.0f - orig_x, 1e-4f, "mirror flips X");
   state.MirrorActiveLayout();
+  state.SetControlOpacity("attack", 0.0f);
+  CheckNear(state.GetLayout().Find("attack")->opacity, 0.20f, 1e-4f,
+            "per-button opacity clamps at >= 20%");
   state.SetControlOpacity("attack", 0.45f);
   CheckNear(state.GetLayout().Find("attack")->opacity, 0.45f, 1e-4f, "per-button opacity set");
   state.SetControlVisible("attack", false);
@@ -849,6 +856,66 @@ void TestV4TouchSystem() {
   state.PointerDown(30, suit.x * w, suit.y * h, 5000);
   state.PointerUp(30, 5020);
   Check(haptics > 0, "suit switch emits haptic pulse");
+
+  // 8. False-loading softlock regression (LOGS_014: fe_state=5, state=0, mission=4, world_ready=1,
+  //    busy_nodes=0, mask=0xA / 0x2 / 0x1) MUST classify as kGameplay and allow QTE Web-Zip [RT]!
+  GuestSnapshot webzip{};
+  webzip.memory_ready = true;
+  webzip.frontend_ptr = 0x00BD4FA0u;
+  webzip.frontend_state = 5;
+  webzip.game_ptr = 0x00916970u;
+  webzip.game_load_state = 0;
+  webzip.game_mission_state = 4;
+  webzip.world_ready_byte = 1;
+  webzip.world_busy_nodes = 0;
+  webzip.fe_load_flag_a = 0;
+  webzip.fe_load_mask = 0xAu;
+  webzip.qte_active = true;
+  webzip.qte_button_id = guest_addrs::kGameBtnRT;
+  Check(ClassifyGuestState(webzip) == GameUiMode::kGameplay,
+        "fe_state=5 mask=0xA world_ready=1 classifies as kGameplay (never loading softlock)");
+  state.SetUiContext(GameUiMode::kGameplay, webzip, 6000);
+  state.PointerDown(31, 0.82f * w, 0.65f * h, 6010);
+  Check(state.ReadAt(6015).right_trigger == 255, "tapping Web-Zip QTE prompt emits RT=255");
+  state.PointerUp(31, 6030);
+  // Also interactive cutscene with qte_banner_active stays kGameplay.
+  webzip.cutscene_active_byte = 1;
+  webzip.qte_active = false;
+  webzip.qte_banner_active = true;
+  Check(ClassifyGuestState(webzip) == GameUiMode::kGameplay,
+        "interactive cutscene with qte_banner_active stays kGameplay");
+
+  // 9. Minimap tap pauses (kStart), and default pause button starts hidden.
+  Check(!def.Find("pause")->visible, "standalone pause button defaults hidden (minimap pauses)");
+  webzip.cutscene_active_byte = 0;
+  webzip.qte_banner_active = false;
+  webzip.gameplay_state_valid = true;
+  webzip.map_unlocked = false;
+  webzip.can_summon = false;
+  webzip.ally_active = false;
+  webzip.special_ready = false;
+  webzip.is_suit_locked = true;
+  state.SetUiContext(GameUiMode::kGameplay, webzip, 6100);
+  {
+    const DrawList dl = state.SnapshotAt(6100);
+    Check(find_item(dl, "map") == nullptr && find_item(dl, "allies") == nullptr &&
+              find_item(dl, "special") == nullptr && find_item(dl, "suit") == nullptr,
+          "Prelude locked controls (map/allies/special/suit) auto-hide");
+  }
+  state.PointerDown(32, 0.138f * w, 0.812f * h, 6110);
+  state.PointerUp(32, 6140);
+  Check((state.ReadAt(6145).buttons & kStart) != 0, "quick tap on minimap emits Start (Pause)");
+
+  // 10. Deadzone-lifted fast camera swipe + 4.0x sensitivity ceiling.
+  state.SetCameraSensitivity(4.0f);
+  CheckNear(state.GetCameraSensitivity(), 4.0f, 1e-4f, "camera sensitivity supports up to 4.0x");
+  state.SetCameraSensitivity(1.0f);
+  state.PointerDown(33, 0.55f * w, 0.50f * h, 6200);
+  state.PointerMove(33, 0.55f * w + 3.0f, 0.50f * h, 6210);
+  Check(state.ReadAt(6215).thumb_rx >= 7800,
+        "small finger swipe lifts cleanly above Xbox 360 analog deadzone (~0.24)");
+  state.PointerUp(33, 6220);
+  Check(state.ReadAt(6225).thumb_rx == 0, "camera swipe stops dead on release");
 }
 
 void TestStateMatrixInvariants() {

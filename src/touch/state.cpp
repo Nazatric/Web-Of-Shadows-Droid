@@ -165,7 +165,8 @@ float ControlState::ComputeFlashLocked(std::string_view id, bool pressed, int64_
 
 void ControlState::PumpPulsesLocked(int64_t now_ms) const {
   while (!pulses_.empty() && now_ms >= pulse_end_ms_ &&
-         pulse_reads_ >= pulses_.front().min_reads) {
+         (pulse_reads_ >= pulses_.front().min_reads ||
+          (pulse_reads_ >= 1 && now_ms >= pulse_end_ms_ + 200))) {
     pulses_.pop_front();
     pulse_reads_ = 0;
     if (!pulses_.empty()) {

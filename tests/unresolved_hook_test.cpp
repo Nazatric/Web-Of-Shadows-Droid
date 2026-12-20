@@ -306,8 +306,8 @@ void TestGameStateClassificationAndMenuResolution() {
   Check(ClassifyGuestState(s) == GameUiMode::kGameplay,
         "settled world_ready=1 with zero load barrier classifies Prelude frontend_state=5 as kGameplay");
   s.fe_load_mask = 0x8u;
-  Check(ClassifyGuestState(s) == GameUiMode::kLoading,
-        "non-zero fe_load_mask classifies frontend_state=5 as kLoading");
+  Check(ClassifyGuestState(s) == GameUiMode::kGameplay,
+        "fe_load_mask=0x8 (UI widget bitmask 0x825be2c8) with world_ready=1 stays kGameplay");
   s.fe_load_mask = 0;
   s.world_ready_byte = 0;
   s.frontend_state = 0;
