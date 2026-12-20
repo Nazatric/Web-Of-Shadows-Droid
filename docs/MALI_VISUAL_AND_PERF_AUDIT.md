@@ -907,3 +907,57 @@ From `LOGS/Spiderman Web Of Shadows_007.log` via `tools/analyze_wos_log.py`:
   2. Added an RAII `ResolveTimingGuard` at entry of `ReplayResolveLocked` to restore `kGpuCatOther` on every exit path.
   3. Replaced global `VK_ACCESS_MEMORY_READ|WRITE_BIT` on `VkImageMemoryBarrier` in `plume_vulkan.cpp` with per-`RenderTextureLayout` `toTextureSrcAccessFlags` / `toTextureDstAccessFlags` / `toTextureStageFlags`, avoiding `SHADER_READ` source-write flushes and `ALL_GRAPHICS` / `MEMORY_READ|WRITE` stalls across ~33 barriers / ~60 image transitions per frame.
 - `[UNVERIFIED ON DEVICE]` Measured `resolve` ms, `handed` count, barrier stalls, and overall FPS after these changes pending next device run.
+
+---
+
+## Part 12 — `app main.49` (`db095ee`) Results, Mali `0x485e` Disassembly, Multi-Mirror Resolve `twin` Fix, Inverse-Aspect Icon Fix, and Minimap Verification
+
+### 12.1 On-Device Confirmation from `db095ee` (`app main.49`)
+
+- `[OBSERVED]` 3D visual parity confirmed fixed on Poco X7 Pro / Mali-G720 MC7 (`m49_45.png`, `m49_50.png`): Spider-Man red/blue suit, brick buildings, glowing windows, crosswalks, trees, lighting, and shadows render cleanly; combat black-screen flicker is gone.
+- `[OBSERVED]` `tools/analyze_wos_log.py --compare _007.log _008.log`: wall ms `22.95 -> 18.98` (`-17.3%`, `43.6 -> 52.7 FPS`), GPU ms `18.92 -> 14.92` (`-21.1%`), `resolve` `2.42 -> 1.80 ms` (`-25.6%`), `full 8@1x` `1.23 -> 0.67 ms` (`-45.0%`), `present` `1.72 -> 0.97 ms` (`-43.3%`).
+- `[OBSERVED]` `_010.log` (`2000x900` `1.250x`, `382` draws/frame): `resolve 0.12 (12; 0 copies, 11 handed, 0 noop, 1 dead, 0 refresh, 10 twin)` — reverting `SurfaceTakeBack` to `copyTextureRegion` brought back `10` twin take-backs/frame during gameplay transitions.
+
+### 12.2 Priority 1 — `0x485e` `SIGSEGV` Crash Disassembly (`libGLES_mali.so` + `libmain.so`)
+
+- `[OBSERVED]` Exact crash from `LOGS/logcat.txt` (`2026-12-20 22:06:20.665`, `pid 6387`, `tid 7310`, `reeot render`):
+  - `signal 11 (SIGSEGV), code 2 (SEGV_ACCERR), fault addr 0x0000006cb087d00c`
+  - `x0 = 0xb400006cb08106b8`, `x1 = 0x1`, `x2 = 0x485e`, `x10 = 0xb400006cb087cf88` (`x0 + 18526 * 24`), `x19 = x0`, `x21 = 0x485f`, `x22 = 0xb400006eed4a9570`, `x23 = 0x2`.
+- `[OBSERVED]` Symbolized/disassembled call chain against installed `libmain.so` (`BuildId: 3582177e83c1a9c64a7e5c2f954cd9624cdfcac6`) and `/vendor/lib64/egl/mt6899/libGLES_mali.so` (`BuildId: 90214b78e0ca250d`):
+  - `#08 libmain.so + 0x16b4038` -> `#07 + 0x16b1b10` -> `#06 + 0x168c88c` (`ReplayDrawLocked` -> `0x168c964`)
+  - `#05 libmain.so + 0x1694a80` -> `cmd->setViewports(&vp, 1)` (vtable `+0xb0`)
+  - `#04 libmain.so + 0x15c1998` -> `VulkanCommandList::setViewports` -> `vkCmdSetViewport(vk, 0, 1, &viewport)` (`w1 = 0, w2 = 1`)
+  - `#03 libGLES_mali.so + 0x914b34` (`0x914a70` `vkCmdSetViewport`/`vkCmdSetScissor`): reads `w9 = [boundPipeline + 0x6e0]` (`viewportState.viewportCount = 2` -> `x23 = 2`), calls `0x1c24440`
+  - `#02 libGLES_mali.so + 0x1c244c4`: `x2 = cmd + 0x378` (`0xb400006cb08106b8`), calls `0x1c85750`
+  - `#01 libGLES_mali.so + 0x1c859cc`: `0x1c85794` loads `w8 = [x19 + 0xa4]` (`[cmd + 0x41c]`, initialized to `1` at `0x1c1e344`, updated by `vkCmdBindPipeline` at `0x1c22930` and `vkCmdSetScissor` at `0x1c241f8`). When `w8 != 0 && w8 != 1`, `0x1c859b4..0x1c859e4` loops `w21 = 1..[x19 + 0xa4]`, passing `w2 = w21 - 1` into `0x1c85ad0`
+  - `#00 libGLES_mali.so + 0x1c85afc`: `ldr s3, [x10, #0x84]` (`x10 = x0 + w2 * 24`), walking off the end of the `0x6d000`-byte `VkCommandBuffer` allocation at `w2 = 0x485e` (`18526`).
+- `[OBSERVED]` Defect in `third_party/plume/plume_vulkan.cpp`: `viewportState.viewportCount = renderTargetCount; viewportState.scissorCount = renderTargetCount;` emitted `2..4` on MRT passes (matching `x23 = 2` when combat attack VFX binds MRT) and `0` on attachment-less pipelines, even though `eot` only ever calls `setViewports`/`setScissors` with `count = 1` (`VUID-vkCmdDraw-viewportCount-03417`).
+- `[VERIFIED IN CODE]` Changes applied:
+  1. `third_party/plume/plume_vulkan.cpp`: forced `viewportState.viewportCount = 1` and `viewportState.scissorCount = 1`, and clamped `setViewports`/`setScissors` submissions to `count = 1`.
+  2. `src/gpu/native/eot/src/gpu/draw.cpp`, `resolve.cpp`, `present.cpp`: emitted `setScissors` before `setViewports` so Mali's `[cmd + 0x41c]` scissorCount is updated to `1` prior to `vkCmdSetViewport`.
+- `[UNVERIFIED ON DEVICE]` Also note no static Mali instruction in `0x1c18000..0x1c90000` writes `>= 0x485f` into `cmd + 0x41c` (only `1` or `scissorCount` at `0x1c1e344`, `0x1c22930`, `0x1c241f8`), so hardware test must confirm eliminating `viewportCount = 2` prevents the `[cmd + 0x41c]` corruption/overflow loop on attack VFX.
+
+### 12.3 Priority 2 — Multi-Mirror `twin` Copy Elimination & Pipeline Cache v2
+
+- `[VERIFIED IN CODE]` `src/gpu/native/eot/src/gpu/resolve.cpp`: when a non-depth borrowed surface (`surf->content == Borrowed`) is resolved to a *different* mirror (`lender.get() != dest`) and `!alias_src`, peek directly at `lender->host` via `SurfaceContentPeek` instead of calling `SurfaceTakeBack`. Keeps `lender->host` untouched (zero black flicker) while eliminating unnecessary full-screen `twin` take-back copies in multi-mirror resolve chains.
+- `[VERIFIED IN CODE]` `src/gpu/native/eot/src/gpu/device.cpp`: bumped `plume_vk_pipeline_cache.bin` to `plume_vk_pipeline_cache_v2.bin` and removed the stale v1 file on boot so the new `fmt 35` / `fmt 31` / `viewportCount = 1` layouts warm cleanly instead of stalling mid-gameplay on `mali-compiler`.
+- Kept lossless `RGBA8` BC decoding (`bc_decode.h`) unchanged in this round to avoid mixing encoder risk with the Priority 1 crash verification.
+- `[UNVERIFIED ON DEVICE]` `twin`, `resolve-depth`, `resolve` ms, and mid-gameplay shader compile hitches pending next device log.
+
+### 12.4 Priority 3 — Misaligned Inline Button Icons Under `ULTRAWIDE HOR+`
+
+- `[OBSERVED]` Measured icon X offset drift relative to text start across three Ultrawide (`2.2230`) screenshots:
+  - `m49_38_tip.png` (`[p(BACK)ress   ]`): `230 / 285 = 0.807`
+  - `media_1797785321342_16f63ee9.jpg` (`[t(LT)p   ]`, `the(B)press   `): `~0.81` and `~0.79`
+  - `m49_50.png` (`Press(X)   to attack`): `75 / 94 = 0.798`
+  - Exact ratio: `1.7778 / 2.2230 = 0.7997` (`0.5625 * 2.2230 = 1.2504`, reciprocal `0.7997`).
+- `[OBSERVED]` Decoded `game/default.xex` (`scripts/decode_xex.py`) and found the stale inverse-aspect partner globals:
+  - `0x8206E73C` (`.rdata`, `16/9 = 1.777778f`): patched by `SyncGuestAspectRatio` to `aspect`.
+  - `0x8203B0BC` (`.rdata`, `9/16 = 0.562500f`): copied at boot (`0x8290b3ec -> 0x8290b3fc`) into `0x82CDB470` (`.data`), never updated!
+  - `0x82CDB470` (`.data`, live inverse aspect): read at `0x826c7290`, `0x828987a8`, `0x82898c14`, `0x82898f90`, `0x828991f0`, `0x8289cd68`, `0x8289ee24`.
+- `[VERIFIED IN CODE]` Added `kInvAspectRatio16x9Addr = 0x8203B0BCu` and `kInvAspectRatioLiveAddr = 0x82CDB470u` in `src/hooks/game_state_model.h` and updated `SyncGuestAspectRatio` in `src/hooks/game_state.cpp` to write `1.0f / aspect` to both in lockstep with `0x8206E73C = aspect`.
+- `[UNVERIFIED ON DEVICE]` Inline `LT`, `B`, `X`, and `BACK` prompt icon alignment on loading screens and gameplay prompts pending next device test.
+
+### 12.5 Priority 4 — Bottom-Left Circular Minimap
+
+- `[OBSERVED]` Side-by-side comparison of `m49_minimap.png` (from `Screenrecorder-2026-12-20-22-05-29-857.mp4` at `00:45`) against the real Xbox 360 capture `Gameplay screenshots/image_search_1797264226028.jpg` confirms the circular radar is structurally identical (top-down 3D perspective skyscraper silhouettes, black `+` avenues, blue player arrow, circular border). No code change made.

@@ -4427,15 +4427,17 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
 #endif
   static plume::RenderViewport last_vp;
   static plume::RenderRect last_sc;
-  if (dynamic_state_invalid || std::memcmp(&last_vp, &vp.vp, sizeof(last_vp)) != 0) {
-    cmd->setViewports(&vp.vp, 1);
-    last_vp = vp.vp;
-    s.perf.viewport_bind_calls++;
-  }
+  // WoS port: emit scissor before viewport so Mali's cmd+0x41c scissorCount is always 1
+  // before vkCmdSetViewport inspects it.
   if (dynamic_state_invalid || std::memcmp(&last_sc, &vp.scissor, sizeof(last_sc)) != 0) {
     cmd->setScissors(&vp.scissor, 1);
     last_sc = vp.scissor;
     s.perf.scissor_bind_calls++;
+  }
+  if (dynamic_state_invalid || std::memcmp(&last_vp, &vp.vp, sizeof(last_vp)) != 0) {
+    cmd->setViewports(&vp.vp, 1);
+    last_vp = vp.vp;
+    s.perf.viewport_bind_calls++;
   }
   const UploadAlloc *roots[2] = {&pk.vs_consts, &pk.ps_consts};
   auto bind_root_cbv = [&](u32 r, const UploadAlloc &alloc) {

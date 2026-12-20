@@ -754,14 +754,14 @@ void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
                                1.0f);
       plume::RenderRect sc(hx0, hy0, hx1, hy1);
       if (!resolve_dynamic_valid ||
-          std::memcmp(&last_resolve_vp, &vp, sizeof(last_resolve_vp)) != 0) {
-        cmd->setViewports(&vp, 1);
-        last_resolve_vp = vp;
-      }
-      if (!resolve_dynamic_valid ||
           std::memcmp(&last_resolve_sc, &sc, sizeof(last_resolve_sc)) != 0) {
         cmd->setScissors(&sc, 1);
         last_resolve_sc = sc;
+      }
+      if (!resolve_dynamic_valid ||
+          std::memcmp(&last_resolve_vp, &vp, sizeof(last_resolve_vp)) != 0) {
+        cmd->setViewports(&vp, 1);
+        last_resolve_vp = vp;
       }
       resolve_dynamic_valid = true;
       CopyPushConstants pc;
@@ -895,21 +895,36 @@ void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
       }
     }
     if (!depth_strip_skip) {
-      if (surf->content == GuestSurface::Content::Borrowed)
-        SurfaceTakeBack(s, *surf);
-      if (alias_src) {
-        if (depth_source && alias_src->content == GuestSurface::Content::Borrowed)
-          SurfaceTakeBack(s, *alias_src);
-        src_host = depth_source ? &alias_src->host : SurfaceContentPeek(s, *alias_src);
-        if (!src_host)
-          return;
-        u32 n;
-        if (DiagShouldLog(0x7400 ^ src_va, &n) && n == 0)
-          EOT_DEBUG("[resolve] {:#x}: {}x{} {}x-msaa alias -> sampling {}x{} 1x surface {:#x}", src_va,
-                   surf->width, surf->height, surf->msaaSamples, alias_src->width, alias_src->height,
-                   alias_src->va);
-      } else {
-        src_host = depth_source ? &surf->host : &SurfaceContentImage(*surf);
+      // WoS port: when a non-depth borrowed surface is resolved to a *different* mirror,
+      // peek directly at the live lender image instead of running a full-screen twin
+      // take-back copy. The lender stays intact (zero black flicker) and no copy is needed.
+      bool peeked_borrow = false;
+      if (!depth_source && !alias_src && surf->content == GuestSurface::Content::Borrowed) {
+        std::shared_ptr<GuestTexture> lender = surf->borrowed.lock();
+        if (lender && lender.get() != dest && lender->host.valid()) {
+          if (HostTexture *peek = SurfaceContentPeek(s, *surf)) {
+            src_host = peek;
+            peeked_borrow = true;
+          }
+        }
+      }
+      if (!peeked_borrow) {
+        if (surf->content == GuestSurface::Content::Borrowed)
+          SurfaceTakeBack(s, *surf);
+        if (alias_src) {
+          if (depth_source && alias_src->content == GuestSurface::Content::Borrowed)
+            SurfaceTakeBack(s, *alias_src);
+          src_host = depth_source ? &alias_src->host : SurfaceContentPeek(s, *alias_src);
+          if (!src_host)
+            return;
+          u32 n;
+          if (DiagShouldLog(0x7400 ^ src_va, &n) && n == 0)
+            EOT_DEBUG("[resolve] {:#x}: {}x{} {}x-msaa alias -> sampling {}x{} 1x surface {:#x}", src_va,
+                     surf->width, surf->height, surf->msaaSamples, alias_src->width, alias_src->height,
+                     alias_src->va);
+        } else {
+          src_host = depth_source ? &surf->host : &SurfaceContentImage(*surf);
+        }
       }
       if (src_host->sampleCount > 1) {
         GuestSurface &src_surf = alias_src ? *alias_src : *surf;

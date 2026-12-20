@@ -1570,15 +1570,14 @@ namespace plume {
             inputAssembly.primitiveRestartEnable = VK_TRUE;
         }
 
-        uint32_t renderTargetCount = desc.renderTargetCount;
-        if (renderTargetCount == 0 && desc.depthTargetFormat != RenderFormat::UNKNOWN) {
-            renderTargetCount = 1;
-        }
-
+        // WoS port: every pipeline and command buffer pass uses a single viewport and scissor.
+        // Setting viewportCount/scissorCount = renderTargetCount (2..4 on MRT draws, 0 on empty)
+        // violated VUID-vkCmdDraw-viewportCount-03417 and triggered the Mali-G720 (90214b78e0ca250d)
+        // vkCmdSetViewport crash (x23 = 2, walk past 0x6d000 cmd slab at x2 = 0x485e).
         VkPipelineViewportStateCreateInfo viewportState = {};
         viewportState.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
-        viewportState.viewportCount = renderTargetCount;
-        viewportState.scissorCount = renderTargetCount;
+        viewportState.viewportCount = 1;
+        viewportState.scissorCount = 1;
 
         VkPipelineRasterizationStateCreateInfo rasterization = {};
         rasterization.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
@@ -3451,26 +3450,12 @@ namespace plume {
     }
 
     void VulkanCommandList::setViewports(const RenderViewport *viewports, uint32_t count) {
-        if (count > 1) {
-            hasCachedViewport = false;
-            thread_local std::vector<VkViewport> viewportVector;
-            viewportVector.clear();
-
-            for (uint32_t i = 0; i < count; i++) {
-                float w = std::isfinite(viewports[i].width) ? std::max(1.0f, viewports[i].width) : 1.0f;
-                float h = std::isfinite(viewports[i].height) ? std::max(1.0f, viewports[i].height) : 1.0f;
-                float x = std::isfinite(viewports[i].x) ? viewports[i].x : 0.0f;
-                float y = std::isfinite(viewports[i].y) ? viewports[i].y : 0.0f;
-                float minD = std::isfinite(viewports[i].minDepth) ? viewports[i].minDepth : 0.0f;
-                float maxD = std::isfinite(viewports[i].maxDepth) ? viewports[i].maxDepth : 1.0f;
-                viewportVector.emplace_back(VkViewport{ x, y, w, h, minD, maxD });
-            }
-
-            if (!viewportVector.empty()) {
-                vkCmdSetViewport(vk, 0, uint32_t(viewportVector.size()), viewportVector.data());
-            }
+        // WoS port: pipelines declare viewportCount = 1; clamp multi-viewport submissions so
+        // Mali-G720 never enters its multi-viewport state path.
+        if (count > 1 && viewports != nullptr) {
+            count = 1;
         }
-        else if (count == 1 && viewports != nullptr) {
+        if (count == 1 && viewports != nullptr) {
             RenderViewport sanitized = viewports[0];
             if (!std::isfinite(sanitized.x)) sanitized.x = 0.0f;
             if (!std::isfinite(sanitized.y)) sanitized.y = 0.0f;
@@ -3497,24 +3482,11 @@ namespace plume {
     }
 
     void VulkanCommandList::setScissors(const RenderRect *scissorRects, uint32_t count) {
-        if (count > 1) {
-            hasCachedScissor = false;
-            thread_local std::vector<VkRect2D> scissorVector;
-            scissorVector.clear();
-
-            for (uint32_t i = 0; i < count; i++) {
-                const int32_t left = std::max(0, scissorRects[i].left);
-                const int32_t top = std::max(0, scissorRects[i].top);
-                const uint32_t w = scissorRects[i].right > left ? uint32_t(scissorRects[i].right - left) : 0u;
-                const uint32_t h = scissorRects[i].bottom > top ? uint32_t(scissorRects[i].bottom - top) : 0u;
-                scissorVector.emplace_back(VkRect2D{ VkOffset2D{ left, top }, VkExtent2D{ w, h } });
-            }
-
-            if (!scissorVector.empty()) {
-                vkCmdSetScissor(vk, 0, uint32_t(scissorVector.size()), scissorVector.data());
-            }
+        // WoS port: pipelines declare scissorCount = 1; clamp multi-scissor submissions to match.
+        if (count > 1 && scissorRects != nullptr) {
+            count = 1;
         }
-        else if (count == 1 && scissorRects != nullptr) {
+        if (count == 1 && scissorRects != nullptr) {
             RenderRect sanitized;
             sanitized.left = std::max(0, scissorRects[0].left);
             sanitized.top = std::max(0, scissorRects[0].top);

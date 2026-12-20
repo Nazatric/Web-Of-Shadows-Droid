@@ -703,14 +703,29 @@ void SyncGuestAspectRatio(float aspect) noexcept {
     return;
   }
   if (!g_aspect_protected) {
-    if (!mem->Protect(guest_addrs::kAspectRatio16x9Addr, 4, rex::kernel::GuestProtect::kReadWrite)) {
+    const bool ok_aspect = static_cast<bool>(
+        mem->Protect(guest_addrs::kAspectRatio16x9Addr, 4, rex::kernel::GuestProtect::kReadWrite));
+    const bool ok_inv_rdata = static_cast<bool>(
+        mem->Protect(guest_addrs::kInvAspectRatio16x9Addr, 4, rex::kernel::GuestProtect::kReadWrite));
+    const bool ok_inv_live = static_cast<bool>(
+        mem->Protect(guest_addrs::kInvAspectRatioLiveAddr, 4, rex::kernel::GuestProtect::kReadWrite));
+    if (!ok_aspect) {
       return;
     }
+    (void)ok_inv_rdata;
+    (void)ok_inv_live;
     g_aspect_protected = true;
   }
+  const float inv_aspect = 1.0f / aspect;
   if (mem->Store<rex::be_f32>(guest_addrs::kAspectRatio16x9Addr, rex::be_f32(aspect))) {
+    const auto st_rdata =
+        mem->Store<rex::be_f32>(guest_addrs::kInvAspectRatio16x9Addr, rex::be_f32(inv_aspect));
+    const auto st_live =
+        mem->Store<rex::be_f32>(guest_addrs::kInvAspectRatioLiveAddr, rex::be_f32(inv_aspect));
+    (void)st_rdata;
+    (void)st_live;
     if (std::fabs(aspect - g_last_aspect) >= 1e-3f) {
-      REXLOG_INFO("wos: synced guest 3D aspect ratio -> {:.4f}", aspect);
+      REXLOG_INFO("wos: synced guest 3D aspect ratio -> {:.4f} (inv {:.4f})", aspect, inv_aspect);
     }
     g_last_aspect = aspect;
   }

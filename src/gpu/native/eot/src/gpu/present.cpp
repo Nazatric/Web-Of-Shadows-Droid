@@ -982,8 +982,8 @@ void PresentLocked(VideoState &s, u32 front_buffer_texture_va) {
     plume::RenderRect sc(static_cast<i32>(fit_x), static_cast<i32>(fit_y),
                          static_cast<i32>(fit_x + fit_w),
                          static_cast<i32>(fit_y + fit_h));
-    cmd->setViewports(&vp, 1);
     cmd->setScissors(&sc, 1);
+    cmd->setViewports(&vp, 1);
     plume::RenderPipeline *pso = GetBlitPipeline(s, s.swap_chain->getFormat());
     cmd->setPipeline(pso);
     s.bound_pipeline = nullptr;
@@ -1019,8 +1019,8 @@ void PresentLocked(VideoState &s, u32 front_buffer_texture_va) {
     const plume::RenderViewport full(0.0f, 0.0f, static_cast<float>(out_w),
                                      static_cast<float>(out_h), 0.0f, 1.0f);
     const plume::RenderRect full_scissor(0, 0, static_cast<i32>(out_w), static_cast<i32>(out_h));
-    cmd->setViewports(&full, 1);
     cmd->setScissors(&full_scissor, 1);
+    cmd->setViewports(&full, 1);
     RunOverlayDrawHook(cmd, s.swap_framebuffers[image].get(), out_w, out_h);
     s.bound_pipeline = nullptr;
     s.bound_framebuffer = nullptr;

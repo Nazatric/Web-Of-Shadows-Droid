@@ -42,7 +42,9 @@ namespace guest_addrs {
 inline constexpr uint32_t kGuestMin = 0x00010000u;
 inline constexpr uint32_t kGuestMax = 0xFFFFFFFCu;
 
-inline constexpr uint32_t kAspectRatio16x9Addr = 0x8206E73Cu;  // be_f32 (cam projection & viewport)
+inline constexpr uint32_t kAspectRatio16x9Addr = 0x8206E73Cu;     // be_f32 (16/9, cam projection & viewport)
+inline constexpr uint32_t kInvAspectRatio16x9Addr = 0x8203B0BCu;  // be_f32 (9/16 .rdata, copied at boot)
+inline constexpr uint32_t kInvAspectRatioLiveAddr = 0x82CDB470u;  // be_f32 (9/16 .data live copy for UI/HUD)
 inline constexpr uint32_t kProfileGlobalsAddr = 0x82D587B4u;   // +0x1B8 -> OptionWrapper* (+0x04 Options)
 inline constexpr uint32_t kBinkStream = 0x82DBBDB4u;           // Active Bink audio/stream handle
 inline constexpr uint32_t kIGOSystemFrontEnd = 0x82DBBF34u;    // *(g_IGOSystem + 0x2C) -> UIFrontEnd*
