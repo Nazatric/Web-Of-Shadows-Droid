@@ -365,6 +365,14 @@ class ControlState {
   float cam_vel_y_ = 0.0f;
   int64_t cam_last_move_ms_ = 0;
 
+  // Minimap tap-to-pause tracker (bottom-left circular minimap -> kStart).
+  bool minimap_pending_ = false;
+  uint32_t minimap_pointer_id_ = UINT32_MAX;
+  float minimap_down_x_ = 0.0f;
+  float minimap_down_y_ = 0.0f;
+  int64_t minimap_down_ms_ = 0;
+  float minimap_max_travel_px_ = 0.0f;
+
   std::unordered_map<uint32_t, Active> active_;
   std::unordered_map<uint32_t, UiPointer> ui_active_;
   std::unordered_map<std::string, int> presses_;  // control/pill id -> pointers on it

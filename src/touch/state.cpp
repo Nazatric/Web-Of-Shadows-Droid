@@ -99,6 +99,9 @@ void ControlState::ClearActiveTouchesLocked() {
   special_hold_mode_ = false;
   special_hover_sector_ = -1;
   special_pointer_id_ = UINT32_MAX;
+  minimap_pending_ = false;
+  minimap_pointer_id_ = UINT32_MAX;
+  minimap_max_travel_px_ = 0.0f;
 }
 
 void ControlState::PruneUiLatchesLocked(int64_t now_ms) const {
@@ -291,7 +294,7 @@ float ControlState::GetStickDeadzone() const {
 
 void ControlState::SetCameraSensitivity(float sensitivity) {
   std::lock_guard lock(mutex_);
-  camera_sensitivity_ = std::clamp(sensitivity, 0.40f, 2.50f);
+  camera_sensitivity_ = std::clamp(sensitivity, 0.50f, 4.00f);
 }
 
 float ControlState::GetCameraSensitivity() const {
@@ -422,8 +425,25 @@ bool ControlState::IsControlVisibleInContextLocked(const Control& c, GameplayCon
     return false;
   }
   if (ctx == GameplayContext::kQte || ctx == GameplayContext::kStory) {
-    // Only Pause remains reachable during QTE / Story Choice prompts.
+    // Only Pause remains reachable during QTE / Story Choice prompts (plus the QTE prompt circle).
     return c.id == "pause";
+  }
+  const bool live = !preview_context_.has_value() && guest_snapshot_.gameplay_state_valid;
+  if (live) {
+    // Hide unavailable/story-locked controls dynamically in Prelude & restricted states.
+    if (c.id == "map" && !guest_snapshot_.map_unlocked) {
+      return false;
+    }
+    if (c.id == "allies" && !guest_snapshot_.can_summon && !guest_snapshot_.ally_active &&
+        !allies_open_) {
+      return false;
+    }
+    if (c.id == "special" && !guest_snapshot_.special_ready && !special_open_) {
+      return false;
+    }
+    if (c.id == "suit" && guest_snapshot_.is_suit_locked) {
+      return false;
+    }
   }
   if (c.id == "climb") {
     return ctx == GameplayContext::kAirborne;
@@ -916,6 +936,25 @@ void ControlState::PointerDown(uint32_t pointer_id, float x, float y, int64_t no
     }
   }
 
+  // Tap on bottom-left circular minimap pauses the game (kStart) without needing a standalone
+  // top-left Pause button. Measured from device captures: (0.140, 0.807) in 2.2222, (0.138, 0.818)
+  // in 16:9; never intercepts an already-active left-stick drag.
+  if (!minimap_pending_ && stick_by_control_.count("lstick") == 0) {
+    const float mm_cx = (layout_.left_handed ? (1.0f - 0.138f) : 0.138f) * width_;
+    const float mm_cy = 0.812f * height_;
+    const float mm_r = 0.115f * std::min(width_, height_);
+    if (Length(x - mm_cx, y - mm_cy) <= mm_r) {
+      minimap_pending_ = true;
+      minimap_pointer_id_ = pointer_id;
+      minimap_down_x_ = x;
+      minimap_down_y_ = y;
+      minimap_down_ms_ = now_ms;
+      minimap_max_travel_px_ = 0.0f;
+      LogPointer("down", ui_mode_, "minimap_pause", now_ms);
+      return;
+    }
+  }
+
   const Control* hit = HitTest(x, y);
   if (!hit) {
     // True native right-side camera swipe anywhere outside buttons and the left stick zone.
@@ -1040,6 +1079,13 @@ void ControlState::PointerMove(uint32_t pointer_id, float x, float y, int64_t no
     return;
   }
 
+  if (ui_mode_ == wos::hooks::GameUiMode::kGameplay && minimap_pending_ &&
+      pointer_id == minimap_pointer_id_) {
+    minimap_max_travel_px_ =
+        std::max(minimap_max_travel_px_, Length(x - minimap_down_x_, y - minimap_down_y_));
+    return;
+  }
+
   if (ui_mode_ == wos::hooks::GameUiMode::kGameplay && special_hold_mode_ &&
       pointer_id == special_pointer_id_) {
     special_last_x_ = x;
@@ -1072,19 +1118,23 @@ void ControlState::PointerMove(uint32_t pointer_id, float x, float y, int64_t no
       return;
     }
 
-    // True 1:1 proportional camera delta — stops dead when finger stops moving.
-    const float norm = std::max(10.0f, 0.055f * min_dim);
-    const float sens = std::clamp(camera_sensitivity_, 0.25f, 3.0f);
+    // Snappy 1:1 camera swipe calibrated above the Xbox 360 analog stick deadzone (~0.20) with
+    // subtle flick acceleration so a half-screen thumb swipe turns ~160-180 deg with zero lag,
+    // stopping dead the instant the finger halts.
+    const float norm = std::max(8.0f, 0.018f * min_dim);
+    const float sens = std::clamp(camera_sensitivity_, 0.50f, 4.00f);
     const float y_sign = invert_camera_y_ ? -1.0f : 1.0f;
-    float vx = (dx / norm) * sens;
-    float vy = (dy / norm) * sens * y_sign;
-    const float len = Length(vx, vy);
-    if (len > 1.0f) {
-      vx /= len;
-      vy /= len;
+    const float mag_px = Length(dx, dy);
+    if (mag_px < 0.5f) {
+      cam_vel_x_ = 0.0f;
+      cam_vel_y_ = 0.0f;
+      return;
     }
-    cam_vel_x_ = vx;
-    cam_vel_y_ = vy;
+    const float flick_boost = 1.0f + 0.35f * std::clamp(mag_px / norm, 0.0f, 1.0f);
+    const float raw_mag = (mag_px / norm) * sens * flick_boost;
+    const float lifted_mag = std::clamp(0.24f + raw_mag * 0.85f, 0.24f, 1.0f);
+    cam_vel_x_ = (dx / mag_px) * lifted_mag;
+    cam_vel_y_ = ((dy * y_sign) / mag_px) * lifted_mag;
     cam_last_move_ms_ = now_ms;
     return;
   }
@@ -1165,20 +1215,33 @@ void ControlState::PointerUp(uint32_t pointer_id, int64_t now_ms) {
     return;
   }
 
+  if (minimap_pending_ && pointer_id == minimap_pointer_id_) {
+    const int64_t held_ms = now_ms - minimap_down_ms_;
+    const float tap_tol = std::max(14.0f, 0.025f * std::min(width_, height_));
+    minimap_pending_ = false;
+    minimap_pointer_id_ = UINT32_MAX;
+    if (held_ms < 280 && minimap_max_travel_px_ <= tap_tol &&
+        ui_mode_ == wos::hooks::GameUiMode::kGameplay) {
+      QueuePulseLocked(kStart, 120, now_ms, 2);
+      EmitHapticLocked(14);
+      LogPointer("up", ui_mode_, "minimap_pause", now_ms);
+    }
+    return;
+  }
+
   if (special_hold_mode_ && pointer_id == special_pointer_id_) {
     const int sec = SpecialSectorAtLocked(special_last_x_, special_last_y_);
     const int chosen = special_hover_sector_ >= 0 ? special_hover_sector_ : sec;
     special_hold_mode_ = false;
     special_pointer_id_ = UINT32_MAX;
+    special_open_ = false;
+    special_hover_sector_ = -1;
     if (chosen >= 0) {
-      // Hold-slide-release over a sector fires LB + X/Y/B and closes the wheel.
+      // Smooth hold-and-slide radial: releasing on a sector fires LB + X/Y/B and auto-closes.
       const uint16_t face = (chosen == 0) ? kX : (chosen == 1 ? kY : kB);
       QueuePulseLocked(static_cast<uint16_t>(kLeftShoulder | face), 160, now_ms, 2);
       EmitHapticLocked(18);
-      special_open_ = false;
-      special_hover_sector_ = -1;
     }
-    // Neutral lift leaves the wheel open for tap selection!
     return;
   }
 
@@ -1598,7 +1661,7 @@ void ControlState::ScaleControl(std::string_view id, float radius) {
 void ControlState::SetControlOpacity(std::string_view id, float opacity) {
   std::lock_guard lock(mutex_);
   if (Control* c = layout_.Find(id)) {
-    c->opacity = std::clamp(opacity, 0.1f, 1.0f);
+    c->opacity = std::clamp(opacity, 0.20f, 1.0f);
   }
 }
 

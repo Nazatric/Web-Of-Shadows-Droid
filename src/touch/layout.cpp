@@ -116,10 +116,14 @@ Layout DefaultLayout() {
   stick.floating = true;
   stick.zone = Zone{0.0f, 0.22f, 0.45f, 0.96f};
 
+  Control pause_btn = MakeBtn("pause", "Pause", kStart, 0.050f, 0.090f, 0.050f, "icon_pause");
+  // Minimap tap pauses by default; standalone Pause button can be re-enabled in Customize Layout.
+  pause_btn.visible = false;
+
   layout.controls = {
       stick,
       // Top utility strip (kept clear of camera cutouts & relocated mobile HUD corners).
-      MakeBtn("pause", "Pause", kStart, 0.050f, 0.090f, 0.050f, "icon_pause"),
+      pause_btn,
       MakeBtn("allies", "Allies", 0, 0.124f, 0.090f, 0.050f, "icon_allies"),
       MakeBtn("map", "Map", kBack, 0.198f, 0.090f, 0.044f, "icon_map"),
       MakeBtn("suit", "Switch Suit", kLeftThumb, 0.876f, 0.090f, 0.052f, "icon_suit_red"),

@@ -21,8 +21,8 @@ class TouchSettings final : public rex::SettingOwner {
   REX_SETTING(rex::f64, opacity, 0.78, "Touch control opacity", rex::Range{0.05, 1.0});
   REX_SETTING(rex::f64, scale, 1.0, "Touch control size multiplier", rex::Range{0.5, 2.5});
   REX_SETTING(rex::f64, deadzone, 0.18, "Thumbstick center deadzone", rex::Range{0.05, 0.40});
-  REX_SETTING(rex::f64, camera_sensitivity, 1.0, "Right stick camera drag sensitivity",
-              rex::Range{0.40, 2.50});
+  REX_SETTING(rex::f64, camera_sensitivity, 1.0, "Touch camera swipe sensitivity",
+              rex::Range{0.50, 4.00});
   REX_SETTING(bool, auto_sprint, true,
               "Auto-sprint (hold LB) when pushing left stick to outer rim");
   REX_SETTING(std::string, stick_mode, "auto",
