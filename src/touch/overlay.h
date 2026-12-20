@@ -58,7 +58,7 @@ class TouchOverlay final : public rex::ui::DialogBase {
   void ApplyTouchSettings();
   void SyncAspectSettings(bool movie_playing);
   void DrawFpsHud(const ImGuiIO& io);
-  void DrawControls(ImGuiIO& io, const DrawList& list);
+  void DrawControls(ImGuiIO& io, const DrawList& list, bool behind_windows = false);
   void DrawContextUi(ImGuiIO& io, const DrawList& list);
   void DrawOptionsHub(ImGuiIO& io, bool in_options_menu);
   void CloseOptionsMenu();
@@ -81,6 +81,10 @@ class TouchOverlay final : public rex::ui::DialogBase {
   void DrawExitSection(int& row_cursor, int nav_delta_x, bool nav_confirm, bool is_focused);
   void DrawEditor(ImGuiIO& io, const DrawList& list);
   void DrawEditorBar(ImGuiIO& io);
+  void DrawSpecialWheel(ImDrawList& dl, const DrawList& list, float alpha);
+  void DrawQtePrompt(ImDrawList& dl, const DrawList& list, float alpha);
+  void DrawStoryChoice(ImDrawList& dl, const DrawList& list, float alpha);
+  void DrawAlliesDrawer(ImDrawList& dl, const DrawList& list, float alpha);
 
   struct NavInput {
     int delta_y = 0;
@@ -93,7 +97,8 @@ class TouchOverlay final : public rex::ui::DialogBase {
 
   rex::ui::IUISystem* ui_;
   wos::touch::ControlState& controls_ = wos::touch::Controls();
-  wos::touch::Atlas atlas_;  // the Kenney sprite texture, made on the first frame that draws
+  wos::touch::Atlas atlas_;      // Kenney sprite texture for untouched menu pills
+  wos::touch::Atlas wos_atlas_;  // High-DPI vector Spider-Man gameplay atlas
   std::string applied_layout_;
   bool layout_initialized_ = false;
   bool size_logged_ = false;  // the window size is logged once, the first frame it is known
@@ -131,6 +136,10 @@ class TouchOverlay final : public rex::ui::DialogBase {
   std::string dragging_;  // control being moved
   float drag_origin_x_ = 0.0f;
   float drag_origin_y_ = 0.0f;
+  bool editor_was_open_ = false;
+  bool editor_global_mode_ = false;
+  Layout editor_backup_{};
+  GameplayContext editor_preview_ctx_ = GameplayContext::kDefault;
 };
 
 }  // namespace wos::touch

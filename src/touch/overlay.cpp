@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <ctime>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -31,6 +32,7 @@
 #include "touch/settings.h"
 #include "wos/menu_font.h"
 #include "touch/sprites.h"
+#include "touch/wos_touch_sprites.h"
 #include "wos/loose_gamepad.h"
 #include "wos/paths.h"
 #include "wos/ui_assets.h"
@@ -524,15 +526,22 @@ void TouchOverlay::ApplyTouchSettings() {
   controls_.SetStickDeadzone(static_cast<float>(settings.deadzone.Get()));
   controls_.SetCameraSensitivity(static_cast<float>(settings.camera_sensitivity.Get()));
   controls_.SetAutoSprint(settings.auto_sprint.Get());
+  controls_.SetStickMode(ParseStickMode(settings.stick_mode.Get()));
+  controls_.SetInvertCameraY(settings.invert_camera_y.Get());
+  controls_.SetIdleDimming(settings.idle_dimming.Get());
+  controls_.SetHapticsEnabled(settings.haptics.Get());
+  controls_.SetSnapGrid(settings.snap_grid.Get());
 
   const Layout current_layout = controls_.GetLayout();
   if (std::fabs(settings.opacity.Get() - static_cast<double>(current_layout.opacity)) > 1e-4 ||
       std::fabs(settings.scale.Get() - static_cast<double>(current_layout.scale)) > 1e-4 ||
-      settings.labels.Get() != current_layout.labels) {
+      settings.labels.Get() != current_layout.labels ||
+      settings.left_handed.Get() != current_layout.left_handed) {
     Layout layout = current_layout;
     layout.opacity = static_cast<float>(settings.opacity.Get());
     layout.scale = static_cast<float>(settings.scale.Get());
     layout.labels = settings.labels.Get();
+    layout.left_handed = settings.left_handed.Get();
     controls_.SetLayout(layout);
   }
 }
@@ -696,20 +705,33 @@ bool TouchOverlay::Draw(ImGuiIO& io) {
   }
 
   if (edit_mode) {
+    if (!editor_was_open_) {
+      editor_was_open_ = true;
+      editor_backup_ = controls_.GetLayout();
+      editor_preview_ctx_ = GameplayContext::kDefault;
+      controls_.SetPreviewContext(editor_preview_ctx_);
+    }
     ReleaseGuestNav();
     DrawEditor(io, logical);
     DrawEditorBar(io);
   } else if (in_options) {
+    editor_was_open_ = false;
+    controls_.SetPreviewContext(std::nullopt);
     // Our menu owns the pad and the whole screen while it is up: no guest nav, no touch drops.
     controls_.SetOptionsNavActive(true, true);
     DrawOptionsHub(io, true);
     return true;
   } else if (logical.ui_mode == wos::hooks::GameUiMode::kGameplay && Settings().enabled.Get()) {
+    editor_was_open_ = false;
+    controls_.SetPreviewContext(std::nullopt);
     ReleaseGuestNav();
     if (!hide_fps) {
       DrawFpsHud(io);
     }
     return true;
+  } else {
+    editor_was_open_ = false;
+    controls_.SetPreviewContext(std::nullopt);
   }
   ReleaseGuestNav();
   controls_.SetUiBlockerRect(0.0f, 0.0f, 0.0f, 0.0f);
@@ -754,47 +776,215 @@ void TouchOverlay::DrawFpsHud(const ImGuiIO& io) {
   dl.AddText(font, font_sz, ImVec2(x0 + pad_x, y0 + pad_y), accent, buf);
 }
 
-void TouchOverlay::DrawControls(ImGuiIO& io, const DrawList& list) {
-  ImDrawList& dl = *ImGui::GetForegroundDrawList();
-  const float alpha = std::clamp(list.opacity, 0.05f, 1.0f);
+namespace {
+void BlitWosSprite(ImDrawList& dl, const Atlas& atlas, std::string_view name,
+                   ImVec2 center, float half_size, ImU32 tint) {
+  const sprites::Sprite* s = atlas.FindWos(name);
+  if (!s || wos_sprites::kAtlasWidth == 0 || wos_sprites::kAtlasHeight == 0) {
+    return;
+  }
+  const float inv_w = 1.0f / static_cast<float>(wos_sprites::kAtlasWidth);
+  const float inv_h = 1.0f / static_cast<float>(wos_sprites::kAtlasHeight);
+  const ImVec2 uv0(static_cast<float>(s->x) * inv_w, static_cast<float>(s->y) * inv_h);
+  const ImVec2 uv1(static_cast<float>(s->x + s->w) * inv_w,
+                   static_cast<float>(s->y + s->h) * inv_h);
+  dl.AddImage(atlas.texture(), ImVec2(center.x - half_size, center.y - half_size),
+              ImVec2(center.x + half_size, center.y + half_size), uv0, uv1, tint);
+}
+
+std::string_view QteIconForButtonId(int32_t bid) {
+  switch (bid) {
+    case wos::hooks::guest_addrs::kGameBtnA: return "icon_jump";
+    case wos::hooks::guest_addrs::kGameBtnY: return "icon_strike";
+    case wos::hooks::guest_addrs::kGameBtnX: return "icon_attack";
+    case wos::hooks::guest_addrs::kGameBtnB: return "icon_shot";
+    case wos::hooks::guest_addrs::kGameBtnLB: return "icon_sprint";
+    case wos::hooks::guest_addrs::kGameBtnRB: return "icon_shield";
+    case wos::hooks::guest_addrs::kGameBtnLT: return "icon_sense";
+    case wos::hooks::guest_addrs::kGameBtnRT: return "icon_swing";
+    case wos::hooks::guest_addrs::kGameBtnLS: return "icon_suit_red";
+    case wos::hooks::guest_addrs::kGameBtnRS: return "icon_camera";
+    case wos::hooks::guest_addrs::kGameBtnArrow: return "icon_swipe";
+    default: return "icon_repeat";
+  }
+}
+
+void DrawArcProgress(ImDrawList& dl, ImVec2 center, float radius, float frac, ImU32 col,
+                     float thickness) {
+  if (frac <= 0.005f) {
+    return;
+  }
+  constexpr float kPi = 3.14159265f;
+  const float a0 = -kPi * 0.5f;
+  const float a1 = a0 + std::clamp(frac, 0.0f, 1.0f) * 2.0f * kPi;
+  dl.PathClear();
+  dl.PathArcTo(center, radius, a0, a1, 32);
+  dl.PathStroke(col, 0, thickness);
+}
+}  // namespace
+
+void TouchOverlay::DrawSpecialWheel(ImDrawList& dl, const DrawList& list, float alpha) {
+  const Control* sp = nullptr;
+  for (const DrawItem& item : list.items) {
+    if (item.control && item.control->id == "special") {
+      sp = item.control;
+      break;
+    }
+  }
+  const float cx = (sp ? sp->x : 0.675f) * list.width;
+  const float cy = (sp ? sp->y : 0.245f) * list.height;
+  const float min_dim = std::min(list.width, list.height);
+  const float r = min_dim * 0.145f;
+  const ImU32 accent = list.is_black_suit ? IM_COL32(216, 220, 255, 255)
+                                          : IM_COL32(255, 57, 74, 255);
+  const char* icons[3] = {"icon_attack", "icon_strike",
+                          list.is_black_suit ? "icon_grab" : "icon_shot"};
+  const ImVec2 offsets[3] = {ImVec2(-r, 0.0f), ImVec2(0.0f, -r * 0.85f), ImVec2(r, 0.0f)};
+  for (int i = 0; i < 3; ++i) {
+    const ImVec2 pos(cx + offsets[i].x, cy + offsets[i].y);
+    const float br = min_dim * 0.056f;
+    const bool hover = (list.special_hover_sector == i);
+    const ImU32 plate_tint = WithAlpha(IM_COL32(255, 255, 255, 255), alpha);
+    const ImU32 icon_tint = hover ? WithAlpha(accent, alpha)
+                                  : WithAlpha(IM_COL32(255, 255, 255, 255), alpha);
+    BlitWosSprite(dl, wos_atlas_, hover ? "plate_primary" : "plate_default", pos, br, plate_tint);
+    if (hover) {
+      dl.AddCircle(pos, br * 0.98f, WithAlpha(accent, alpha), 36, std::max(2.5f, br * 0.06f));
+    }
+    BlitWosSprite(dl, wos_atlas_, icons[i], pos, br * 0.60f, icon_tint);
+  }
+}
+
+void TouchOverlay::DrawQtePrompt(ImDrawList& dl, const DrawList& list, float alpha) {
+  const float min_dim = std::min(list.width, list.height);
+  const ImVec2 center(list.width * 0.82f, list.height * 0.65f);
+  const float r = min_dim * 0.125f;
+  const float pulse = 0.5f + 0.5f * std::sin(static_cast<float>(ControlState::NowMs()) * 0.012f);
+  const ImU32 ring = WithAlpha(IM_COL32(255, 57, 74, 255), alpha * (0.65f + 0.35f * pulse));
+  dl.AddCircle(center, r * (1.06f + 0.06f * pulse), ring, 40, std::max(3.0f, r * 0.055f));
+  BlitWosSprite(dl, wos_atlas_, "plate_qte", center, r, WithAlpha(IM_COL32(255, 255, 255, 255), alpha));
+  BlitWosSprite(dl, wos_atlas_, QteIconForButtonId(list.qte_button_id), center, r * 0.62f,
+                WithAlpha(IM_COL32(255, 255, 255, 255), alpha));
+}
+
+void TouchOverlay::DrawStoryChoice(ImDrawList& dl, const DrawList& list, float alpha) {
+  const float min_dim = std::min(list.width, list.height);
+  const float r = min_dim * 0.105f;
+  const ImVec2 left(list.width * 0.325f, list.height * 0.68f);
+  const ImVec2 right(list.width * 0.675f, list.height * 0.68f);
+  const ImU32 white = IM_COL32(255, 255, 255, 255);
+  const ImU32 red_accent = IM_COL32(255, 57, 74, 255);
+  const ImU32 black_accent = IM_COL32(216, 220, 255, 255);
+  const float ring_w = std::max(3.0f, r * 0.055f);
+  BlitWosSprite(dl, wos_atlas_, "plate_primary", left, r, WithAlpha(white, alpha));
+  dl.AddCircle(left, r * 0.96f, WithAlpha(red_accent, alpha), 40, ring_w);
+  BlitWosSprite(dl, wos_atlas_, "icon_suit_red", left, r * 0.62f, WithAlpha(red_accent, alpha));
+  BlitWosSprite(dl, wos_atlas_, "plate_primary", right, r, WithAlpha(white, alpha));
+  dl.AddCircle(right, r * 0.96f, WithAlpha(black_accent, alpha), 40, ring_w);
+  BlitWosSprite(dl, wos_atlas_, "icon_suit_black", right, r * 0.62f,
+                WithAlpha(black_accent, alpha));
+}
+
+void TouchOverlay::DrawAlliesDrawer(ImDrawList& dl, const DrawList& list, float alpha) {
+  const float min_dim = std::min(list.width, list.height);
+  const float br = min_dim * 0.044f;
+  const float y = list.height * 0.21f;
+  const char* icons[4] = {"icon_previous", "icon_call", "icon_dismiss", "icon_next"};
+  for (int i = 0; i < 4; ++i) {
+    const ImVec2 p(list.width * (0.065f + 0.068f * static_cast<float>(i)), y);
+    BlitWosSprite(dl, wos_atlas_, "plate_default", p, br,
+                  WithAlpha(IM_COL32(255, 255, 255, 255), alpha));
+    BlitWosSprite(dl, wos_atlas_, icons[i], p, br * 0.58f,
+                  WithAlpha(IM_COL32(255, 255, 255, 255), alpha));
+  }
+}
+
+void TouchOverlay::DrawControls(ImGuiIO& io, const DrawList& list, bool behind_windows) {
+  ImDrawList& dl = behind_windows ? *ImGui::GetBackgroundDrawList()
+                                  : *ImGui::GetForegroundDrawList();
+  const float base_alpha = std::clamp(list.opacity * list.idle_dim, 0.05f, 1.0f);
   const float rim = std::max(2.0f, 3.0f * io.DisplayFramebufferScale.x);
-  const float font_size = ImGui::GetFontSize() * 1.05f;
-  const bool sprites = atlas_.Ensure();
+  const bool have_wos = wos_atlas_.EnsureWos();
   const bool auto_sprint = Settings().auto_sprint.Get();
+  const ImU32 accent = list.is_black_suit ? IM_COL32(216, 220, 255, 255)
+                                          : IM_COL32(255, 57, 74, 255);
+  const ImU32 white = IM_COL32(255, 255, 255, 255);
+  const ImU32 pressed_col = IM_COL32(255, 226, 228, 255);
+
   for (const DrawItem& item : list.items) {
     const Control& c = *item.control;
-    const ImVec2 center(item.x, item.y);
-    if (c.kind == ControlKind::kLeftStick && auto_sprint && item.pressed) {
-      const float travel = std::hypot(item.knob_dx, item.knob_dy);
-      if (item.radius > 1.0f && travel >= item.radius * 0.86f) {
-        dl.AddCircle(center, item.radius * 1.06f, WithAlpha(kSprintColor, alpha * 0.92f), 0,
-                     rim * 1.3f);
-      }
-    }
-    const ImU32 fill = item.pressed ? kPressedColor : kControlColor;
-    if (sprites && DrawSpriteControl(dl, atlas_, item, c, alpha, list.labels, font_size)) {
+    if (c.IsStick() && !item.stick_visible) {
       continue;
     }
-    if (c.IsStick()) {
-      dl.AddCircleFilled(center, item.radius, WithAlpha(kControlColor, alpha * 0.18f));
-      dl.AddCircle(center, item.radius, WithAlpha(kStickColor, alpha * 0.9f), 0, rim);
-      const ImVec2 knob(item.x + item.knob_dx, item.y + item.knob_dy);
-      dl.AddCircleFilled(knob, item.radius * 0.42f, WithAlpha(fill, alpha));
-      dl.AddCircle(knob, item.radius * 0.42f, WithAlpha(kStickColor, alpha), 0, rim * 0.6f);
-      if (list.labels) {
-        DrawLabel(dl, c.label.c_str(), knob, font_size, WithAlpha(IM_COL32(0, 0, 0, 255), alpha));
+    const float alpha = std::clamp(base_alpha * item.opacity, 0.05f, 1.0f);
+    const ImVec2 center(item.x, item.y);
+    const float flash = item.pressed ? 1.0f : std::clamp(item.press_flash, 0.0f, 1.0f);
+    const float scale_anim = c.IsStick() ? 1.0f : (1.0f - 0.06f * (item.pressed ? 1.0f : 0.0f));
+    const float r = item.radius * scale_anim;
+
+    if (have_wos) {
+      if (c.IsStick()) {
+        BlitWosSprite(dl, wos_atlas_, "stick_base", center, r, WithAlpha(white, alpha));
+        if (auto_sprint && item.pressed) {
+          const float travel = std::hypot(item.knob_dx, item.knob_dy);
+          if (item.radius > 1.0f && travel >= item.radius * 0.86f) {
+            dl.AddCircle(center, r * 1.05f, WithAlpha(accent, alpha * 0.92f), 40, rim * 1.25f);
+          }
+        }
+        const ImVec2 knob(item.x + item.knob_dx * 0.72f, item.y + item.knob_dy * 0.72f);
+        BlitWosSprite(dl, wos_atlas_, "stick_thumb", knob, r * 0.42f, WithAlpha(white, alpha));
+      } else {
+        const std::string_view plate = item.is_prompt
+                                           ? "plate_prompt"
+                                           : (item.is_primary ? "plate_primary" : "plate_default");
+        BlitWosSprite(dl, wos_atlas_, plate, center, r, WithAlpha(white, alpha));
+        if (item.is_primary) {
+          // Reactive crimson/silver-violet split accent arcs matching plate_primary geometry.
+          constexpr float kDeg = 3.14159265f / 180.0f;
+          dl.PathClear();
+          dl.PathArcTo(center, r * 0.955f, -66.0f * kDeg, 62.0f * kDeg, 24);
+          dl.PathStroke(WithAlpha(accent, alpha), 0, rim * 1.35f);
+          dl.PathClear();
+          dl.PathArcTo(center, r * 0.955f, 114.0f * kDeg, 242.0f * kDeg, 24);
+          dl.PathStroke(WithAlpha(accent, alpha), 0, rim * 1.35f);
+        } else if (item.active) {
+          dl.AddCircle(center, r * 0.95f, WithAlpha(accent, alpha * 0.95f), 40, rim * 1.2f);
+        }
+        if (item.hold_progress > 0.01f) {
+          DrawArcProgress(dl, center, r * 1.03f, item.hold_progress, WithAlpha(accent, alpha),
+                          rim * 1.5f);
+        }
+        const ImU32 icon_tint = (c.id == "suit" || item.active)
+                                    ? WithAlpha(accent, alpha)
+                                    : WithAlpha(flash > 0.1f ? pressed_col : white, alpha);
+        BlitWosSprite(dl, wos_atlas_, item.icon_name, center, r * 0.60f, icon_tint);
       }
-    } else {
-      const float flash = item.pressed ? 1.0f : std::clamp(item.press_flash, 0.0f, 1.0f);
-      const float r = item.radius * (1.0f + 0.10f * flash);
-      dl.AddCircleFilled(center, r,
-                         WithAlpha(flash > 0.01f ? kPressedColor : fill,
-                                   alpha * (0.45f + 0.45f * flash)));
-      dl.AddCircle(center, r, WithAlpha(kControlColor, alpha * (0.8f + 0.2f * flash)), 0, rim);
-      if (list.labels) {
-        DrawLabel(dl, c.label.c_str(), center, font_size, WithAlpha(IM_COL32(0, 0, 0, 255), alpha));
-      }
+      continue;
     }
+
+    // Minimal geometric fallback if PNG failed to decode.
+    if (c.IsStick()) {
+      dl.AddCircleFilled(center, r, WithAlpha(white, alpha * 0.18f));
+      dl.AddCircle(center, r, WithAlpha(white, alpha * 0.72f), 32, rim);
+      const ImVec2 knob(item.x + item.knob_dx * 0.72f, item.y + item.knob_dy * 0.72f);
+      dl.AddCircleFilled(knob, r * 0.42f, WithAlpha(white, alpha * 0.65f));
+    } else {
+      dl.AddCircleFilled(center, r, WithAlpha(IM_COL32(9, 14, 28, 255), alpha * 0.72f));
+      dl.AddCircle(center, r, WithAlpha(item.active ? accent : white, alpha * 0.85f), 32, rim);
+    }
+  }
+
+  if (have_wos && list.special_open) {
+    DrawSpecialWheel(dl, list, base_alpha);
+  }
+  if (have_wos && list.allies_open) {
+    DrawAlliesDrawer(dl, list, base_alpha);
+  }
+  if (have_wos && list.qte_active) {
+    DrawQtePrompt(dl, list, std::clamp(list.opacity, 0.25f, 1.0f));
+  }
+  if (have_wos && list.story_choice_active) {
+    DrawStoryChoice(dl, list, std::clamp(list.opacity, 0.25f, 1.0f));
   }
 }
 
@@ -2012,27 +2202,64 @@ void TouchOverlay::DrawAudioSection(int& row_cursor, int nav_delta_x, bool nav_c
 void TouchOverlay::DrawControlsSection(int& row_cursor, int nav_delta_x, bool nav_confirm,
                                        bool is_focused) {
   TouchSettings& settings = Settings();
-  DrawNativeSection("TOUCH OVERLAY");
+  DrawNativeSection("TOUCH CONTROLS");
   bool enabled = settings.enabled.Get();
   if (DrawNativeRow("##t_en", "ON-SCREEN TOUCH CONTROLS", enabled ? "ON" : "OFF", row_cursor,
                     selected_row_, nav_delta_x, nav_confirm, is_focused, false) != 0) {
     (void)settings.enabled.Set(!enabled);
   }
-  bool auto_hide = settings.auto_hide.Get();
-  if (DrawNativeRow("##t_hide", "AUTO-HIDE IN MENUS & CUTSCENES", auto_hide ? "ON" : "OFF",
-                    row_cursor, selected_row_, nav_delta_x, nav_confirm, is_focused, false) != 0) {
-    (void)settings.auto_hide.Set(!auto_hide);
+  if (DrawNativeRow("##t_edit", "CUSTOMIZE LAYOUT", "OPEN", row_cursor, selected_row_, nav_delta_x,
+                    nav_confirm, is_focused, false, true) != 0) {
+    (void)settings.enabled.Set(true);
+    (void)settings.edit_mode.Set(true);
   }
-  bool labels = settings.labels.Get();
-  if (DrawNativeRow("##t_labels", "SPIDER-MAN ACTION ICONS", labels ? "ON" : "OFF", row_cursor,
+  {
+    const StickMode cur_mode = ParseStickMode(settings.stick_mode.Get());
+    static const char* kModeLabels[3] = {"AUTO (ON TOUCH)", "ALWAYS FAINT", "FIXED"};
+    static const char* kModeValues[3] = {"auto", "faint", "fixed"};
+    int idx = static_cast<int>(cur_mode);
+    if (const int step = DrawNativeRow("##t_stickmode", "LEFT STICK VISIBILITY", kModeLabels[idx],
+                                       row_cursor, selected_row_, nav_delta_x, nav_confirm,
+                                       is_focused, false)) {
+      idx = WrapIndex(idx, step, 3);
+      (void)settings.stick_mode.Set(std::string(kModeValues[idx]));
+    }
+  }
+  {
+    const float sens = static_cast<float>(settings.camera_sensitivity.Get());
+    char buf[24];
+    std::snprintf(buf, sizeof(buf), "%.2fX", sens);
+    if (const int step = DrawNativeRow("##t_cam", "CAMERA SWIPE SENSITIVITY", buf, row_cursor,
+                                       selected_row_, nav_delta_x, nav_confirm, is_focused, false)) {
+      (void)settings.camera_sensitivity.Set(
+          std::clamp(sens + static_cast<float>(step) * 0.10f, 0.40f, 2.50f));
+    }
+  }
+  bool inv_y = settings.invert_camera_y.Get();
+  if (DrawNativeRow("##t_invy", "INVERT CAMERA Y", inv_y ? "ON" : "OFF", row_cursor,
                     selected_row_, nav_delta_x, nav_confirm, is_focused, false) != 0) {
-    (void)settings.labels.Set(!labels);
+    (void)settings.invert_camera_y.Set(!inv_y);
+  }
+  bool hud_reloc = settings.hud_relocate.Get();
+  if (DrawNativeRow("##t_hudreloc", "MOBILE HUD RELOCATION", hud_reloc ? "ON" : "OFF", row_cursor,
+                    selected_row_, nav_delta_x, nav_confirm, is_focused, false) != 0) {
+    (void)settings.hud_relocate.Set(!hud_reloc);
+  }
+  bool idle_dim = settings.idle_dimming.Get();
+  if (DrawNativeRow("##t_idledim", "SMART IDLE DIMMING", idle_dim ? "ON" : "OFF", row_cursor,
+                    selected_row_, nav_delta_x, nav_confirm, is_focused, false) != 0) {
+    (void)settings.idle_dimming.Set(!idle_dim);
+  }
+  bool haptics = settings.haptics.Get();
+  if (DrawNativeRow("##t_hapt", "HAPTICS", haptics ? "ON" : "OFF", row_cursor, selected_row_,
+                    nav_delta_x, nav_confirm, is_focused, false) != 0) {
+    (void)settings.haptics.Set(!haptics);
   }
   {
     const float opacity = static_cast<float>(settings.opacity.Get());
     char buf[24];
     std::snprintf(buf, sizeof(buf), "%.0f%%", opacity * 100.0f);
-    if (const int step = DrawNativeRow("##t_op", "BUTTON OPACITY", buf, row_cursor, selected_row_,
+    if (const int step = DrawNativeRow("##t_op", "GLOBAL OPACITY", buf, row_cursor, selected_row_,
                                        nav_delta_x, nav_confirm, is_focused, false)) {
       (void)settings.opacity.Set(std::clamp(opacity + static_cast<float>(step) * 0.05f, 0.15f, 1.0f));
     }
@@ -2055,16 +2282,6 @@ void TouchOverlay::DrawControlsSection(int& row_cursor, int nav_delta_x, bool na
       (void)settings.deadzone.Set(std::clamp(dz + static_cast<float>(step) * 0.02f, 0.05f, 0.40f));
     }
   }
-  {
-    const float sens = static_cast<float>(settings.camera_sensitivity.Get());
-    char buf[24];
-    std::snprintf(buf, sizeof(buf), "%.2fX", sens);
-    if (const int step = DrawNativeRow("##t_cam", "TOUCH CAMERA SENSITIVITY", buf, row_cursor,
-                                       selected_row_, nav_delta_x, nav_confirm, is_focused, false)) {
-      (void)settings.camera_sensitivity.Set(
-          std::clamp(sens + static_cast<float>(step) * 0.10f, 0.40f, 2.50f));
-    }
-  }
 
   DrawNativeSection("CONTROLLER");
   (void)DrawNumericSettingRow("##t_hid_l", "GUEST LEFT STICK DEADZONE",
@@ -2073,64 +2290,6 @@ void TouchOverlay::DrawControlsSection(int& row_cursor, int nav_delta_x, bool na
   (void)DrawNumericSettingRow("##t_hid_r", "GUEST RIGHT STICK DEADZONE",
                               "hid.right_stick_deadzone", "%.2f", 0.02, 0.0, 0.99, row_cursor,
                               selected_row_, nav_delta_x, nav_confirm, is_focused);
-
-  DrawNativeSection("BUTTON LAYOUT");
-  const Layout layout = controls_.GetLayout();
-  if (selected_.empty() || layout.Find(selected_) == nullptr) {
-    selected_ = layout.controls.empty() ? std::string{} : layout.controls.front().id;
-  }
-  if (!layout.controls.empty()) {
-    int sel_idx = 0;
-    for (size_t i = 0; i < layout.controls.size(); ++i) {
-      if (layout.controls[i].id == selected_) {
-        sel_idx = static_cast<int>(i);
-        break;
-      }
-    }
-    const Control& sel = layout.controls[static_cast<size_t>(sel_idx)];
-    const char* sel_name = sel.label.empty() ? sel.id.c_str() : sel.label.c_str();
-    if (const int step = DrawNativeRow("##t_sel", "SELECTED BUTTON", sel_name, row_cursor,
-                                       selected_row_, nav_delta_x, nav_confirm, is_focused, false)) {
-      sel_idx = WrapIndex(sel_idx, step, static_cast<int>(layout.controls.size()));
-      selected_ = layout.controls[static_cast<size_t>(sel_idx)].id;
-    }
-    if (const Control* c = layout.Find(selected_)) {
-      char rbuf[24];
-      std::snprintf(rbuf, sizeof(rbuf), "%.3f", c->radius);
-      if (const int step = DrawNativeRow("##t_rad", "SELECTED BUTTON SIZE", rbuf, row_cursor,
-                                         selected_row_, nav_delta_x, nav_confirm, is_focused,
-                                         false)) {
-        controls_.ScaleControl(selected_,
-                               std::clamp(c->radius + static_cast<float>(step) * 0.005f, 0.02f,
-                                          0.30f));
-      }
-      if (DrawNativeRow("##t_vis", "SHOW SELECTED BUTTON", c->visible ? "ON" : "OFF", row_cursor,
-                        selected_row_, nav_delta_x, nav_confirm, is_focused, false) != 0) {
-        Layout edited = controls_.GetLayout();
-        if (Control* target = edited.Find(selected_)) {
-          target->visible = !c->visible;
-        }
-        controls_.SetLayout(edited);
-      }
-    }
-  }
-
-  if (DrawNativeRow("##t_edit", "REPOSITION CONTROLS ON SCREEN", "OPEN", row_cursor, selected_row_,
-                    nav_delta_x, nav_confirm, is_focused, false, true) != 0) {
-    (void)settings.enabled.Set(true);
-    (void)settings.edit_mode.Set(true);
-  }
-  if (DrawNativeRow("##t_reset", "RESET DEFAULT TOUCH LAYOUT", "RESET", row_cursor, selected_row_,
-                    nav_delta_x, nav_confirm, is_focused, false, true) != 0) {
-    (void)settings.layout.Set(std::string{});
-    applied_layout_.clear();
-    layout_initialized_ = true;
-    Layout reset = DefaultLayout();
-    reset.opacity = static_cast<float>(settings.opacity.Get());
-    reset.scale = static_cast<float>(settings.scale.Get());
-    reset.labels = settings.labels.Get();
-    controls_.SetLayout(reset);
-  }
 }
 
 void TouchOverlay::DrawTweaksSection(int& row_cursor, int nav_delta_x, bool nav_confirm,
@@ -2616,46 +2775,111 @@ void TouchOverlay::DrawEditorBar(ImGuiIO& io) {
   const float w = io.DisplaySize.x;
   const float h = io.DisplaySize.y;
   PushNativeCardStyle(io);
-  const float bar_w = std::clamp(w * 0.72f, 340.0f, 700.0f);
+  const float bar_w = std::clamp(w * 0.80f, 380.0f, 880.0f);
   ImGui::SetNextWindowPos(ImVec2((w - bar_w) * 0.5f, std::max(8.0f, h * 0.02f)),
                           ImGuiCond_Always);
   ImGui::SetNextWindowSize(ImVec2(bar_w, 0.0f), ImGuiCond_Always);
   if (ImGui::Begin("##touch-editor-bar", nullptr, kPanelWindow | ImGuiWindowFlags_AlwaysAutoResize)) {
     const Layout layout = controls_.GetLayout();
     const Control* sel = layout.Find(selected_);
-    ImGui::Text("Drag buttons to move  |  Selected: %s",
-                sel ? (sel->label.empty() ? sel->id.c_str() : sel->label.c_str()) : "<tap one>");
-    if (sel) {
-      float radius = sel->radius;
+
+    // Context preview tabs: Default, Airborne, Combat, Wall, QTE, Story.
+    static constexpr GameplayContext kTabs[] = {
+        GameplayContext::kDefault, GameplayContext::kAirborne, GameplayContext::kCombat,
+        GameplayContext::kWall,    GameplayContext::kQte,      GameplayContext::kStory,
+    };
+    for (size_t i = 0; i < 6; ++i) {
+      if (i > 0) ImGui::SameLine();
+      const bool active = (editor_preview_ctx_ == kTabs[i]);
+      if (active) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.84f, 0.16f, 0.22f, 0.96f));
+      if (ImGui::SmallButton(GameplayContextName(kTabs[i]))) {
+        editor_preview_ctx_ = kTabs[i];
+        controls_.SetPreviewContext(editor_preview_ctx_);
+      }
+      if (active) ImGui::PopStyleColor();
+    }
+
+    ImGui::Separator();
+    ImGui::Checkbox("Global", &editor_global_mode_);
+    ImGui::SameLine();
+    bool snap = Settings().snap_grid.Get();
+    if (ImGui::Checkbox("Grid", &snap)) {
+      (void)Settings().snap_grid.Set(snap);
+      controls_.SetSnapGrid(snap);
+    }
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Mirror")) {
+      controls_.PushUndo();
+      controls_.MirrorActiveLayout();
+    }
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Undo")) {
+      (void)controls_.Undo();
+    }
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Reset Btn") && sel) {
+      controls_.PushUndo();
+      controls_.ResetControl(sel->id);
+    }
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Reset All")) {
+      controls_.PushUndo();
+      controls_.ResetAllControls();
+    }
+
+    if (editor_global_mode_) {
+      float gs = static_cast<float>(Settings().scale.Get());
+      float go = static_cast<float>(Settings().opacity.Get());
       ImGui::SetNextItemWidth(bar_w * 0.42f);
-      if (ImGui::SliderFloat("##ed_rad", &radius, 0.02f, 0.30f, "Size %.3f")) {
+      if (ImGui::SliderFloat("##ed_gs", &gs, 0.55f, 2.0f, "All Size %.2fx")) {
+        (void)Settings().scale.Set(gs);
+      }
+      ImGui::SameLine();
+      ImGui::SetNextItemWidth(bar_w * 0.42f);
+      if (ImGui::SliderFloat("##ed_go", &go, 0.15f, 1.0f, "All Alpha %.0f%%")) {
+        (void)Settings().opacity.Set(go);
+      }
+    } else if (sel) {
+      ImGui::Text("Selected: %s", sel->label.empty() ? sel->id.c_str() : sel->label.c_str());
+      float radius = sel->radius;
+      ImGui::SetNextItemWidth(bar_w * 0.34f);
+      if (ImGui::SliderFloat("##ed_rad", &radius, 0.02f, 0.25f, "Size %.3f")) {
         controls_.ScaleControl(sel->id, radius);
       }
       ImGui::SameLine();
-      bool vis = sel->visible;
-      if (ImGui::Checkbox("Visible", &vis)) {
-        Layout edited = controls_.GetLayout();
-        if (Control* target = edited.Find(sel->id)) {
-          target->visible = vis;
-        }
-        controls_.SetLayout(edited);
+      float op = sel->opacity;
+      ImGui::SetNextItemWidth(bar_w * 0.34f);
+      if (ImGui::SliderFloat("##ed_op", &op, 0.10f, 1.0f, "Alpha %.0f%%")) {
+        controls_.SetControlOpacity(sel->id, op);
       }
+      ImGui::SameLine();
+      bool vis = sel->visible;
+      if (ImGui::Checkbox("Show", &vis)) {
+        controls_.PushUndo();
+        controls_.SetControlVisible(sel->id, vis);
+      }
+    } else {
+      ImGui::TextUnformatted("Tap or drag any control to customize");
     }
+
     const float btn_h = std::max(28.0f, ImGui::GetFrameHeight() * 1.1f);
-    if (ImGui::Button("Reset", ImVec2(bar_w * 0.24f, btn_h))) {
-      (void)Settings().layout.Set(std::string{});
-      applied_layout_.clear();
-      controls_.SetLayout(DefaultLayout());
+    if (ImGui::Button("Cancel", ImVec2(bar_w * 0.30f, btn_h))) {
+      controls_.SetLayout(editor_backup_);
+      controls_.SetPreviewContext(std::nullopt);
+      (void)Settings().edit_mode.Set(false);
     }
     ImGui::SameLine();
-    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.80f, 0.14f, 0.20f, 0.96f));
-    if (ImGui::Button("SAVE & DONE", ImVec2(-1.0f, btn_h))) {
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.84f, 0.16f, 0.22f, 0.96f));
+    if (ImGui::Button("SAVE & EXIT", ImVec2(-1.0f, btn_h))) {
       Layout current = controls_.GetLayout();
       current.opacity = static_cast<float>(Settings().opacity.Get());
       current.scale = static_cast<float>(Settings().scale.Get());
       current.labels = Settings().labels.Get();
+      (void)Settings().left_handed.Set(current.left_handed);
       (void)Settings().layout.Set(LayoutToJson(current));
+      applied_layout_ = Settings().layout.Get();
       SaveAllSettingsToConfig();
+      controls_.SetPreviewContext(std::nullopt);
       (void)Settings().edit_mode.Set(false);
     }
     ImGui::PopStyleColor();
@@ -2672,19 +2896,34 @@ void TouchOverlay::DrawEditor(ImGuiIO& io, const DrawList& list) {
   ImGui::SetNextWindowSize(io.DisplaySize, ImGuiCond_Always);
   ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
   if (ImGui::Begin("##touch-editor", nullptr, kTransparentWindow)) {
+    ImDrawList& dl = *ImGui::GetBackgroundDrawList();
+    // Subtle dark scrim so controls stand out cleanly while editing.
+    dl.AddRectFilled(ImVec2(0, 0), io.DisplaySize, IM_COL32(5, 7, 12, 92));
+    if (Settings().snap_grid.Get()) {
+      const float step_x = io.DisplaySize.x * 0.05f;
+      const float step_y = io.DisplaySize.y * 0.05f;
+      for (float gx = step_x; gx < io.DisplaySize.x; gx += step_x) {
+        dl.AddLine(ImVec2(gx, 0), ImVec2(gx, io.DisplaySize.y), IM_COL32(255, 255, 255, 22));
+      }
+      for (float gy = step_y; gy < io.DisplaySize.y; gy += step_y) {
+        dl.AddLine(ImVec2(0, gy), ImVec2(io.DisplaySize.x, gy), IM_COL32(255, 255, 255, 22));
+      }
+    }
+    DrawControls(io, list, true);
     for (const DrawItem& item : list.items) {
       const std::string id = "##touch-" + item.control->id;
       const ImVec2 top_left(item.x - item.radius, item.y - item.radius);
       ImGui::SetCursorScreenPos(top_left);
-      ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(1, 1, 1, 0.12f));
-      ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(1, 1, 1, 0.25f));
-      ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.5f, 0.8f, 1.0f, 0.45f));
+      ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(1, 1, 1, 0.04f));
+      ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(1, 1, 1, 0.14f));
+      ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(1.0f, 0.22f, 0.29f, 0.28f));
       ImGui::InvisibleButton(id.c_str(), ImVec2(item.radius * 2.0f, item.radius * 2.0f));
       const bool active = ImGui::IsItemActive();
       if (active) {
         selected_ = item.control->id;
       }
       if (ImGui::IsItemActivated()) {
+        controls_.PushUndo();
         dragging_ = item.control->id;
         drag_origin_x_ = item.x;
         drag_origin_y_ = item.y;
@@ -2699,8 +2938,7 @@ void TouchOverlay::DrawEditor(ImGuiIO& io, const DrawList& list) {
         dragging_.clear();
       }
       if (selected_ == item.control->id) {
-        ImDrawList& dl = *ImGui::GetWindowDrawList();
-        dl.AddCircle(ImVec2(item.x, item.y), item.radius + 4.0f, IM_COL32(120, 200, 255, 255), 0,
+        dl.AddCircle(ImVec2(item.x, item.y), item.radius + 5.0f, IM_COL32(255, 57, 74, 255), 40,
                      3.0f);
       }
       ImGui::PopStyleColor(3);
