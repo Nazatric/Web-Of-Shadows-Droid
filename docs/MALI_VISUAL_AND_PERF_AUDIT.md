@@ -700,3 +700,163 @@ provenance gate. `[UNVERIFIED ON DEVICE]`.
   `decode: 3202 ok, 0 failed`, `spirv-val: 3202/3202 modules valid` (cache untouched).
 - All code changes in Commit 2 (`textures.cpp`, `draw.cpp`) and Commit 3 (`resolve.cpp`,
   `surfaces.cpp`) are diagnostics/audit only; device verification is pending.
+
+## Part 9: 2026-12-19/20 Commit 1 — direct BC decode, packed cube-tail validation (visual parity)
+
+This is the first **fix** commit after the two diagnostic-only commits (`d1aa20b`, `f81dee3`).
+It changes runtime behaviour; it is not another telemetry round.
+
+### 9.1 BC1/2/3/4/5 decode is no longer replaced by ASTC/EAC (`[OBSERVED]` + `[VERIFIED IN CODE]`)
+
+- `bc_decode.h:128-211` already contained a complete CPU decoder for BC1, BC2, BC3, BC4 and BC5
+  (including sRGB aliases, explicit BC2/BC3 alpha, the BC4 `a0 > a1` / `a0 <= a1` modes, odd
+  width/height clipping and destination pitch). The problem was the selection function:
+  `bc_decode.h:216-240` (HEAD) returned `ASTC_4X4_UNORM(_SRGB)` whenever
+  `caps.astcCompression`, and `ETC2_EAC_R11(_G11)` whenever `caps.etc2Compression`, so on Mali
+  the decoder was bypassed by a lossy/limited encoder path.
+- Commit 1 makes `TranscodeTargetFormat` (`bc_decode.h:220-225`) always return
+  `UncompressedTargetFormat(f)`; `DecodeLinearSlice` is now the only path. The header is also
+  self-contained (`bc_decode.h:8-14` local `u8/u16/u32/u64` aliases instead of `rex/types.h`).
+- `tests/texture_bc_test.cpp` is an independent test: BC1 opaque/punch-through/sRGB, BC2
+  nibble alpha, BC3 interpolated alpha, BC4 both endpoint modes, BC5 RG, odd `7x5` BC1 and
+  `5x3` BC4 clipping/padding, and packed-tail placement. It is wired as `wos_texture_bc_test`
+  (`CMakeLists.txt:55-85`, `:101`, `:462`) and built by CI
+  (`.github/workflows/build.yml:58`).
+- The packed-tail test compares the SDK's `GetPackedMipOffset` against an independent
+  implementation for the two real cases in the device logs: `1024x2048` DXT1 (`fmt 18`) levels
+  `6..10`, and the `128x128` DXT4_5 cube (`fmt 20`) levels `3..7`; it then decodes every packed
+  cube level from its offset inside one shared 32x32-block tile
+  (`tests/texture_bc_test.cpp:341-449`). Local ctest with `REXSDK_DIR` set passed, so the
+  SDK-compared branches were compiled and matched.
+
+### 9.2 Cube mip clamp/bias removed (`[VERIFIED IN CODE]`, `[UNVERIFIED ON DEVICE]`)
+
+- HEAD forced `wos_cube_tail_clamp() == true` (`native_renderer.cpp:380`) and
+  `textures.cpp:1777-1812` clamped every packed cube map's sampler to `packed_level - 1`; an
+  optional `wos_debug_cube_lod_bias()` added whole mip levels. That was a diagnostic workaround
+  for the old tail upload/decode path.
+- Commit 1 removes the two `extern "C"` declarations (`textures.cpp:39-42`), the clamp/bias
+  block (`textures.cpp:1776` onward) and both hook definitions (`native_renderer.cpp:377-386`).
+  Cube maps now sample all levels. The unit test above proves the packed placement/decode the
+  clamp was hiding; it does not prove the on-device shimmer is gone. **Device A/B is still
+  required** before claiming the glass/reflection shimmer is fixed.
+
+### 9.3 Deliberately not changed without device evidence (`[OBSERVED]`)
+
+- `fix67` depth precision, `fix83` streaming/slice hash invalidation, `COLOR0` BGRA vs RGBA,
+  `kGamma`/`k_8_8_8_8_GAMMA`, `cfmt 12` FP16 and cube face sign/swizzle remain as documented in
+  Parts 7/8. No code change was made for them in this commit: the logs and shader dumps bound the
+  behaviour, but there is no device A/B proving a change would improve it rather than shift it.
+- No shader cache file was modified, so the earlier `3202/3202` `spirv-val` result remains valid.
+
+### 9.4 Verification (local, this round)
+
+- `bash /data/user/0/com.oc.ide/files/usr/tmp/ccheck.sh` on `bc_decode.h` consumers and
+  `native_renderer.cpp`: clean.
+- `ctest --test-dir .../oc-build-tests --output-on-failure`: `wos_touch_test`,
+  `wos_runtime_test`, `wos_texture_bc_test` all passed (`100% tests passed out of 3`).
+- `git diff --check`: clean.
+- Status: `[VERIFIED IN CODE + UNIT TEST]` for decode/placement; `[UNVERIFIED ON DEVICE]` for
+  the visual result (cube tails, reflections, textures).
+
+## Part 10: 2026-12-19/20 Commit 2 — zero-copy take-back, depth hand-off, copy elimination
+
+### 10.1 Baseline copied work (`[OBSERVED]` in `LOGS/Spiderman Web Of Shadows_006.log`)
+
+- Steady frame `_006.log:639` / `:676`: `28 copies, 11 handed, ... 11 twin` and
+  `[copies: depth 3 partial 0 mirror 0 meta 0 regret 25 other 0]`.
+- `_006.log:1143` (19:42:29): `gpu 30.48 ms/frame: full 16f+z@1x 16.80 (2212 draws)
+  resolve 3.77 ... full 8@1x 1.75 (1 draws)`; `resolve` line still `28 copies, 11 handed,
+  11 twin`.
+- Camera-drag hitch `_006.log:1123-1124`: frames 8324/8325 at `45.69/45.83 ms` GPU, with
+  `full 8@1x 8.86/8.93` and `resolve 6.66/6.51`.
+- Depth copies `_006.log:338,340,431,432`: `1024x1024 fmt34`
+  `0xbf79f8->0xbf79c4` and `0xc20038->0xc20004`; strip promotion at `_006.log:399-401`
+  (`0x82f70d80 -> 0x82f70d4c`, 3 strips) still copied the whole `2400x1080` surface.
+
+### 10.2 Take-back is now a `HostTexture` swap, not a copy (`[VERIFIED IN CODE]`)
+
+- HEAD `surfaces.cpp:899-927`: `SurfaceTakeBack` transitioned both images to
+  `COPY_SOURCE`/`COPY_DEST`, recorded `copyTextureRegion`, incremented
+  `surf.perfTransfers`/`s.perf.surface_transfers` (the `twin` column) and called
+  `NoteHandoffRegret`.
+- Commit 2 `surfaces.cpp:871-913`: the same function flushes queued resolve copies and
+  deferred transitions, then `std::swap(lender->host, dst)`; the drawn image returns to the
+  surface and the mirror receives the old image with `needsClear=true`. The mirror's
+  `contentSerial`/`bindingGeneration` are bumped, no GPU copy is recorded, and
+  `surface_transfers` is no longer incremented. `SurfaceTransferToMirror`
+  (`surfaces.cpp:782-810`) flushes both queues before its own swap and sets
+  `host_keeps=false` for depth.
+- Every bind/clear path that can meet a Borrowed surface now takes the image back first:
+  `SelectTargetImages` (`draw.cpp:368-373`), `ReplayClearLocked`
+  (`draw.cpp:5571-5590`), `ClearSource` (`resolve.cpp:110-116`), the resolve redirect
+  (`resolve.cpp:407-419`), the deferred source prep (`resolve.cpp:895-926`),
+  `SurfaceImageForDraw` (`surfaces.cpp:972-987`) and `SurfaceDepthSingle`
+  (`surfaces.cpp:1010-1027`).
+- Result in code: the 11 take-back copies disappear and the `twin` counter has no remaining
+  increment in this path. Target: `twin 0`. Redirect-region copies (`SurfaceRedirectEnd`) still
+  count in that column if the redirect path is used; the baseline logs show none in gameplay.
+
+### 10.3 Regret bookkeeping removed (`[VERIFIED IN CODE]`)
+
+- `resources.h:120-125` and `:170-173` (HEAD) held `resolveOrdinal`, `handoffRegretMask`,
+  `handoffFrame`, `handoffMirror`, `handoffMirrorOrdinal`; `surfaces.cpp:664-669` set a regret
+  bit in `NoteHandoffRegret`. Commit 2 removes those fields and the function.
+- `resolve.cpp:519-521` now uses `const bool regretted = pk.refresh;` and the hand-off gate
+  (`:600-617`) no longer excludes a second hand-off by ordinal. The copy-provenance counter
+  (`resolve.cpp:635-670`) no longer increments `copy_reason_regret`; the column stays in the
+  `[copies:]` line as a zero-valued diagnostic rather than being silently repurposed.
+- Result in code: no path can produce a "regret" copy. Target: `regret 0`; actual device
+  numbers are pending.
+
+### 10.4 Depth hand-off and exact mirror descriptors (`[VERIFIED IN CODE]`)
+
+- `EnsureResolveMirror` (`textures.cpp:1441-1513`) now validates every descriptor field the
+  hand-off gate compares: renderable, exact width/height, `depth=1`, `arraySize=1`, single mip
+  for depth (`want_mips=1`), `sampleCount=1`, `TEXTURE_2D`, `isDepth`, desc dimension/format/
+  flags, `COUNT_1`, `committed = w*h >= 256*256`, and no transient pool. It allocates with the
+  same `committed` rule and `nullptr` pool as `CreateSurfaceImage` (`surfaces.cpp:147-174`).
+  This is what lets a depth surface and a depth mirror pass the hand-off gate instead of
+  falling back to a full copy.
+- `SameTextureShape` now compares `committed` (`frame_ring.cpp:36-40`), so a recycled host
+  image cannot silently change allocation policy.
+- The depth hand-off gate no longer has the `!depth_source` exclusion (`resolve.cpp:600-617`),
+  and `SurfaceTransferToMirror` lets depth borrow the single image (`surfaces.cpp:786-791`).
+  The deferred source prep (`resolve.cpp:371-375`, `:895-926`) keeps a handed-off whole-surface
+  depth resolve in the mirror for the remaining strips of the same frame; the promoted-strip
+  skip now also requires the exact destination texture (`stripPromotedTexture`,
+  `resources.h:204-210`, `resolve.cpp:828-840`, `:943-954`), so a take-back or mirror rebuild
+  cannot turn later strips into blank no-ops.
+- Target: `depth 0` copies. `[UNVERIFIED ON DEVICE]`.
+
+### 10.5 `full 8@1x` / `full 16f+z+add@1x` / `full 16f+z@1x` spikes (`[OBSERVED]` + pending profiling)
+
+- The full8 spike is not an extra host copy: `_006.log:1119-1122` shows four full-frame RGBA8
+  draws with `ps ab7c930ca8025eb0` into `rt0 0x1428738/0x10cdd88/0x1037a28/0x1102a68`, and
+  `_006.log:1211` a fifth at `ps 195fa714edc41a84`. The decoded SPIR-V dump
+  (`/data/user/0/com.oc.ide/files/usr/tmp/opencode/shaders/ab7c930ca8025eb0.spvasm`) has eight
+  `OpImageSampleImplicitLod`, 127 `OpSelect`, 84 `OpBranch` and 57
+  `OpSelectionMerge`/`OpBranchConditional`, with runtime descriptor arrays and no debug names.
+  `539fc9f00bfb0b9c` (3 samples) and `195fa714edc41a84` (2 samples) are smaller but similar.
+- The full16 spike `_006.log:360-393` is `cfmt 12`/`host_fmt 10` at `rt0 0x82f70e08`, 2212
+  draws in the steady `full 16f+z@1x` bucket (`_006.log:1143`) and 37/36 draws in
+  `full 16f+z+add@1x`/`small 16f`. The hitch frames `_006.log:1123-1124` coincide with the touch
+  camera drag recorded at `_006.log:1115` (`touch: pointer down in gameplay -> camera`), and the
+  four extra full-screen RGBA8 passes account for the `full 8@1x 8.86-8.93 ms` component.
+- No host-side change is proven to remove these spikes without changing the guest's visual
+  output. `clamp7e3` remains; RGBA16F remains (Part 8.2). The next step is on-device Mali
+  counters/GPU trace and a frame capture of the touch-drag window, not another speculative
+  host-side shortcut. `[UNVERIFIED ON DEVICE]`.
+
+### 10.6 Verification (local, this round)
+
+- `bash /data/user/0/com.oc.ide/files/usr/tmp/ccheck.sh` on `resolve.cpp`, `surfaces.cpp`,
+  `textures.cpp`, `frame_ring.cpp`, `draw.cpp`, `native_renderer.cpp`: all `OK`.
+- `ctest --test-dir .../oc-build-tests --output-on-failure`: `3/3` passed
+  (`wos_touch_test`, `wos_runtime_test`, `wos_texture_bc_test`).
+- `git diff --check`: clean.
+- Shader cache untouched; the earlier `decode: 3202 ok, 0 failed` /
+  `spirv-val: 3202/3202 modules valid` result still applies.
+- Status: `[VERIFIED IN CODE]` for the copy paths removed and the descriptor/hand-off
+  invariants; `[UNVERIFIED ON DEVICE]` for `regret 0`, `twin 0`, `depth 0`, `handed 36+` and
+  for the full8/full16 milliseconds. No post-fix device log exists in this workspace yet.

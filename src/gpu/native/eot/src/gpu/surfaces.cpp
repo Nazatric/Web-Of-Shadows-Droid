@@ -24,6 +24,7 @@
 #include "gpu/backend.h"
 #include "gpu/d3d.h"
 #include "gpu/device.h"
+#include "gpu/draw.h"
 #include "gpu/format.h"
 #include "gpu/gpu_timing.h"
 #include "gpu/memory_report.h"
@@ -661,18 +662,10 @@ void LogTransfer(VideoState &s, const GuestSurface &surf, const char *what) {
   }
 }
 
-void NoteHandoffRegret(const VideoState &s, GuestSurface &surf) {
-  if (surf.handoffFrame != s.guest_frames || surf.handoffMirrorOrdinal >= 32)
-    return;
-  if (std::shared_ptr<GuestTexture> m = surf.handoffMirror.lock())
-    m->handoffRegretMask |= 1u << surf.handoffMirrorOrdinal;
-}
-
 bool ResolveHostToSingle(VideoState &s, GuestSurface &surf) {
   auto *cmd = s.command_list;
   GpuTimingMark(s, cmd, kGpuCatResolveHw);
   LogTransfer(s, surf, "resolve host->single");
-  NoteHandoffRegret(s, surf);
   surf.perfTransfers++;
   s.perf.surface_transfers++;
   surf.resolvedSinceDraw = true;
@@ -789,9 +782,13 @@ void DropBorrow(GuestSurface &surf) {
 void SurfaceTransferToMirror(VideoState &s, GuestSurface &surf, HostTexture &src,
                              GuestTexture &target, const std::shared_ptr<GuestTexture> &target_ref) {
   FlushPendingResolveCopies(s);
+  FlushPendingTransitions(s);
   const bool from_single = &src == &surf.single;
-  const bool host_keeps = from_single && surf.host.sampleCount > 1 && surf.host.valid() &&
-                          (!surf.contentInSingle || surf.imagesAgree);
+  // Depth content is only tracked through singleDirty/singleSerial, not contentInSingle, so
+  // always let the mirror borrow a depth single image: the surface takes it back (zero-copy
+  // swap) before its next draw and propagates single->host for a multisampled pass.
+  const bool host_keeps = !surf.isDepth && from_single && surf.host.sampleCount > 1 &&
+                          surf.host.valid() && (!surf.contentInSingle || surf.imagesAgree);
   TextureReleaseBorrower(s, target);
   std::swap(target.host, src);
   target.bindingGeneration++;
@@ -799,8 +796,6 @@ void SurfaceTransferToMirror(VideoState &s, GuestSurface &surf, HostTexture &src
   src.needsClear = true;
   surf.contentInSingle = false;
   surf.imagesAgree = false;
-  surf.handoffFrame = s.guest_frames;
-  surf.handoffMirror = target_ref;
   DropBorrow(surf);
   if (host_keeps) {
     LogTransfer(s, surf, "hand twin to mirror");
@@ -896,35 +891,24 @@ bool SurfaceTakeBack(VideoState &s, GuestSurface &surf) {
       EOT_DEBUG("[surfaces] {:#x}: borrowed content gone before the surface was drawn again", surf.va);
     return false;
   }
-  GpuTimingMark(s, s.command_list, kGpuCatResolve);
   LogTransfer(s, surf, "take back from mirror");
-  {
-    static u32 takeback_logged = 0;
-    if (takeback_logged < 16) {
-      ++takeback_logged;
-      EOT_INFO("[twin] take back {:#x} from mirror {:#x} {}x{} fmt {}->{} serial {} borrowed {}",
-               surf.va, lender->va, dst.width, dst.height, static_cast<u32>(lender->host.format),
-               static_cast<u32>(dst.format), lender->contentSerial, surf.borrowedSerial);
-    }
-  }
-  NoteHandoffRegret(s, surf);
-  const HostTextureTransition transitions[] = {
-      {&lender->host, plume::RenderTextureLayout::COPY_SOURCE},
-      {&dst, plume::RenderTextureLayout::COPY_DEST}};
-  TransitionManyLocked(s, transitions, 2);
-  {
-    EOT_GPU_ZONE("take back twin");
-    s.command_list->copyTextureRegion(
-        plume::RenderTextureCopyLocation::Subresource(dst.texture.get(), 0, 0),
-        plume::RenderTextureCopyLocation::Subresource(lender->host.texture.get(), 0, 0), 0, 0, 0,
-        nullptr);
-  }
+  // WoS port (fix125): take the image back by swapping the whole HostTexture instead of copying
+  // it. The hand-off moved the drawn image into the mirror's host; the mirror's old host came
+  // here. Swapping the two values restores the drawn image (and its descriptor, SRV, views and
+  // layout) without a GPU copy, and hands the mirror's old image back so its next resolve clears
+  // and reuses it. The mirror's caches are invalidated below.
+  // Queued transitions/copies hold HostTexture* and texture pointers: record them against the
+  // current images before the swap moves those images to the other HostTexture.
+  FlushPendingResolveCopies(s);
+  FlushPendingTransitions(s);
+  std::swap(lender->host, dst);
+  lender->host.needsClear = true;
+  lender->contentSerial++;
+  lender->bindingGeneration++;
   dst.needsClear = false;
   surf.content = GuestSurface::Content::Drawn;
   surf.contentInSingle = &dst == &surf.single;
   surf.imagesAgree = false;
-  surf.perfTransfers++;
-  s.perf.surface_transfers++;
   return true;
 }
 
@@ -992,13 +976,15 @@ HostTexture *SurfaceImageForDraw(VideoState &s, GuestSurface &surf, u32 samples,
   const bool want_single = samples == 1 && surf.host.sampleCount > 1;
   if (!want_single && !surf.host.valid() && !SurfaceMakeMultisampled(s, surf))
     return nullptr;
+  // WoS port: a borrowed depth surface (handed to a resolve mirror) must get its image back
+  // before either a direct host bind or the single-sample path below uses it.
+  if (surf.content == GuestSurface::Content::Borrowed)
+    SurfaceTakeBack(s, surf);
   if (!writes_color) {
     if (!want_single)
       return &surf.host;
     return EnsureSurfaceSingle(s, surf) ? &surf.single : nullptr;
   }
-  if (surf.content == GuestSurface::Content::Borrowed)
-    SurfaceTakeBack(s, surf);
   if (!want_single) {
     if (surf.contentInSingle && surf.single.valid() && !surf.imagesAgree &&
         surf.content == GuestSurface::Content::Drawn) {
@@ -1024,6 +1010,8 @@ HostTexture *SurfaceImageForDraw(VideoState &s, GuestSurface &surf, u32 samples,
 HostTexture *SurfaceDepthSingle(VideoState &s, GuestSurface &surf, bool refresh) {
   if (!surf.isDepth || !SurfaceHasImage(surf))
     return nullptr;
+  if (surf.content == GuestSurface::Content::Borrowed)
+    SurfaceTakeBack(s, surf);
   if (surf.host.sampleCount == 1)
     return &surf.host;
   if (!surf.host.valid())
@@ -1105,8 +1093,6 @@ void NoteSurfaceClearedColor(GuestSurface &surf, const HostTexture &image, const
   surf.serial++;
   if (whole) {
     surf.wholeClearSerial = surf.serial;
-    surf.handoffFrame = ~0ull;
-    surf.handoffMirror.reset();
     DropBorrow(surf);
     surf.content = GuestSurface::Content::Cleared;
     surf.resolvedSinceDraw = false;

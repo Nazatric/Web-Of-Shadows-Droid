@@ -120,10 +120,6 @@ struct GuestTexture {
   i32 resolvedRect[6] = {0, 0, 0, 0, 0, 0};
   u32 resolvedMipMask = 0;
   VelocityHandle velocity;
-  u32 resolveOrdinal = 0;
-  u64 resolveOrdinalFrame = ~0ull;
-  u32 handoffRegretMask = 0;
-  u64 handoffRegretResetFrame = 0;
   u64 lastUseFrame = 0;
   u64 lastSampledFrame = 0;
   u64 lastResolvedFrame = 0;
@@ -174,9 +170,6 @@ struct GuestSurface {
   u64 uid = 0;
   u64 serial = 1;
   u64 wholeClearSerial = 0;
-  u64 handoffFrame = ~0ull;
-  std::weak_ptr<GuestTexture> handoffMirror;
-  u32 handoffMirrorOrdinal = 0;
   struct RedirectPrediction {
     std::weak_ptr<GuestTexture> mirror;
     const void *texture = nullptr;
@@ -211,6 +204,10 @@ struct GuestSurface {
   u64 stripPromotedSerial = 0;
   u32 stripPromotedDest = 0;
   u32 stripPromotedLevel = 0;
+  // WoS port (fix125): the exact destination host image that received the promoted whole
+  // depth resolve. A later strip only skips while the mirror still holds this image; taking
+  // it back (or recreating the mirror) clears the match so the surface is resolved again.
+  const void *stripPromotedTexture = nullptr;
   bool singleDirty = false;
   bool drawn = false;
   u64 lastUseFrame = 0;

@@ -1439,15 +1439,38 @@ bool EnsureResolveMirror(VideoState &s, GuestTexture &t, bool depth_source, floa
     if (want == plume::RenderFormat::UNKNOWN)
       return false;
     const u32 want_w = ScaleDimBy(InfoWidth(info), kx), want_h = ScaleDimBy(InfoHeight(info), ky);
-    const bool host_fits = t.host.texture && t.host.format == want && t.host.width == want_w &&
-                           t.host.height == want_h;
+    u32 max_levels = 1;
+    for (u32 w = want_w, h = want_h; (w > 1 || h > 1) && max_levels < 14; ++max_levels) {
+      w = std::max(1u, w >> 1);
+      h = std::max(1u, h >> 1);
+    }
+    // WoS port (fix125): depth images are now handed off to resolve mirrors like colour ones,
+    // so their mirror descriptors must match CreateSurfaceImage exactly (single mip, dedicated
+    // over 256x256, no transient pool) and every descriptor field the hand-off gate compares is
+    // validated here. Without this an old depth mirror kept its transient-pool/committed
+    // mismatch forever and every depth resolve stayed a full copy.
+    const plume::RenderTextureFlag::Bits want_flag =
+        depth_source ? plume::RenderTextureFlag::DEPTH_TARGET : plume::RenderTextureFlag::RENDER_TARGET;
+    const bool want_committed = u64(want_w) * want_h >= 256ull * 256ull;
+    const u32 want_mips = depth_source ? 1u : std::min(info.mip_max_level + 1u, max_levels);
+    const bool host_fits =
+        t.host.texture && t.host.renderable && t.host.format == want && t.host.width == want_w &&
+        t.host.height == want_h && t.host.depth == 1 && t.host.arraySize == 1 &&
+        t.host.mipLevels == want_mips && t.host.sampleCount == 1 &&
+        t.host.viewDimension == plume::RenderTextureViewDimension::TEXTURE_2D &&
+        t.host.isDepth == depth_source && t.host.desc.dimension == plume::RenderTextureDimension::TEXTURE_2D &&
+        t.host.desc.width == want_w && t.host.desc.height == want_h && t.host.desc.depth == 1 &&
+        t.host.desc.arraySize == 1 && t.host.desc.mipLevels == want_mips &&
+        t.host.desc.format == ImageResourceFormat(want) &&
+        t.host.desc.flags == static_cast<plume::RenderTextureFlags>(want_flag) &&
+        t.host.desc.multisampling.sampleCount == plume::RenderSampleCount::COUNT_1 &&
+        t.host.desc.committed == want_committed && !t.host.transientPool;
     if (!host_fits) {
       if (ky != RenderScaleFactor() && (t.host.width != want_w || t.host.height != want_h))
         EOT_DEBUG("[textures] {:#x}: resolve mirror at x{:.2f}/{:.2f}: {}x{}", t.va, kx, ky, want_w, want_h);
       EOT_DEBUG("[textures] {:#x}: switching mirror to resolve format {} {}x{} (was {} {}x{})",
                 t.va, static_cast<u32>(want), want_w, want_h, static_cast<u32>(t.host.format),
                 t.host.width, t.host.height);
-      const bool replacing_host = t.host.texture != nullptr;
       TextureReleaseBorrower(s, t);
       FlushAliasDependents(s, t);
       ParkHostTexture(s, t.host);
@@ -1463,36 +1486,16 @@ bool EnsureResolveMirror(VideoState &s, GuestTexture &t, bool depth_source, floa
       desc.height = want_h;
       desc.depth = 1;
       desc.arraySize = 1;
-      u32 max_levels = 1;
-      for (u32 w = desc.width, h = desc.height; (w > 1 || h > 1) && max_levels < 14;
-           ++max_levels) {
-        w = std::max(1u, w >> 1);
-        h = std::max(1u, h >> 1);
-      }
-      desc.mipLevels = is_depth && replacing_host
-                           ? 1u
-                           : std::min(info.mip_max_level + 1u, max_levels);
+      desc.mipLevels = want_mips;
       desc.format = ImageResourceFormat(want);
       desc.flags = is_depth ? plume::RenderTextureFlag::DEPTH_TARGET
                             : plume::RenderTextureFlag::RENDER_TARGET;
-      const u32 gw = InfoWidth(info), gh = InfoHeight(info);
-      bool frame_shape = gw >= 2048 && gh >= 2048;
-      bool near_frame = false;
-      for (u32 k = 0; k < 4; ++k) {
-        const i32 fw = static_cast<i32>(kGuestRenderWidth >> k), fh = static_cast<i32>(kGuestRenderHeight >> k);
-        frame_shape |= gw == static_cast<u32>(fw) && gh == static_cast<u32>(fh);
-        near_frame |= std::abs(static_cast<i32>(gw) - fw) <= 2 && std::abs(static_cast<i32>(gh) - fh) <= 2;
-      }
-      // WoS port (fix102): a colour mirror that a resolve could hand off must be allocated the
-      // same way as the surface image it replaces (CreateSurfaceImage: no pool, dedicated when
-      // >= 256x256). The hand-off gate in resolve.cpp compares committed/pool, so a mirror that
-      // differed fell back to a full copy every frame. The transient pool stays for depth
-      // mirrors, which are never handed off (!depth_source) and are re-created most often.
-      const u64 pixels = u64(desc.width) * desc.height;
-      desc.committed = is_depth ? (frame_shape && pixels >= 256ull * 256ull) : pixels >= 256ull * 256ull;
-      plume::RenderPool *pool = is_depth && !frame_shape && !near_frame && gw > 256 && gh > 256
-                                    ? s.transient_mirror_pool.get()
-                                    : nullptr;
+      desc.multisampling.sampleCount = plume::RenderSampleCount::COUNT_1;
+      // WoS port (fix102/fix125): a mirror that a resolve can hand off (colour or depth) must
+      // be allocated the same way as the surface image it replaces (CreateSurfaceImage: no
+      // pool, dedicated when >= 256x256). The hand-off gate in resolve.cpp compares
+      // committed/pool/flags, so any difference fell back to a full copy every frame.
+      desc.committed = want_committed;
       t.host.format = want;
       t.host.viewDimension = plume::RenderTextureViewDimension::TEXTURE_2D;
       t.host.width = desc.width;
@@ -1500,8 +1503,9 @@ bool EnsureResolveMirror(VideoState &s, GuestTexture &t, bool depth_source, floa
       t.host.depth = 1;
       t.host.mipLevels = desc.mipLevels;
       t.host.arraySize = 1;
+      t.host.sampleCount = 1;
       t.host.isDepth = is_depth;
-      CreateOrRecycleHostTexture(s, t.host, desc, "resolve-mirror", pool);
+      CreateOrRecycleHostTexture(s, t.host, desc, "resolve-mirror", nullptr);
       t.host.renderable = t.host.texture != nullptr;
       t.uploaded = false;
       if (!t.host.texture)

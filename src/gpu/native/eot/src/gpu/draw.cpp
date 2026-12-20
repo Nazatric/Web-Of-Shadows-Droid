@@ -366,6 +366,10 @@ bool SelectTargetImages(VideoState &s, Targets &t, const DrawClass &c) {
   }
   if (t.depth) {
     if (samples == t.depth->host.sampleCount) {
+      // WoS port: a depth surface handed to a resolve mirror must get its image back before
+      // this direct host bind (the single-sample SurfaceDepthSingle path takes it back too).
+      if (t.depth->content == GuestSurface::Content::Borrowed)
+        SurfaceTakeBack(s, *t.depth);
       if (samples > 1 && t.depth->singleDirty && !SurfacePropagateDepthSingle(s, *t.depth))
         return false;
       t.depthImage = &t.depth->host;
@@ -5564,6 +5568,10 @@ void ReplayClearLocked(VideoState &s, const ClearPacket &pk) {
     if (!(flags & (1u << i)))
       continue;
     GuestSurface &surf = *targets.color[i];
+    // WoS port (fix125): clear the surface's own images; a resolve mirror may hold the
+    // drawn image while the host/single fields carry the mirror's old image.
+    if (surf.content == GuestSurface::Content::Borrowed)
+      SurfaceTakeBack(s, surf);
     HostTexture &owner = SurfaceContentImage(surf);
     const bool both = SurfaceHasSingle(surf) &&
                       (whole || surf.imagesAgree || surf.content != GuestSurface::Content::Drawn);
@@ -5578,6 +5586,8 @@ void ReplayClearLocked(VideoState &s, const ClearPacket &pk) {
   }
   if (targets.depth && (flags & 0x30)) {
     GuestSurface &surf = *targets.depth;
+    if (surf.content == GuestSurface::Content::Borrowed)
+      SurfaceTakeBack(s, surf);
     if (whole && !targets.colorCount && clear_depth)
       SurfaceRedirectBegin(s, surf);
     if (surf.redirectMirror && surf.redirectMirror->host.valid()) {

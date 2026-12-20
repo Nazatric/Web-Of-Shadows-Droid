@@ -110,6 +110,10 @@ u32 ResolveStoreSwizzle(u32 fetch3) {
 
 void ClearSource(VideoState &s, GuestSurface &surf, const float *clear_rgba, float clear_z) {
   FlushPendingResolveCopies(s);
+  // WoS port (fix125): clear the surface's own images, not the mirror's old image left in
+  // surf.host/single while the drawn image is handed to a resolve mirror.
+  if (surf.content == GuestSurface::Content::Borrowed)
+    SurfaceTakeBack(s, surf);
   surf.redirectMirror.reset();
   float rgba[4] = {0.0f, 0.0f, 0.0f, 0.0f};
   if (!surf.isDepth && clear_rgba) {
@@ -359,36 +363,16 @@ void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
   }
   surf->perfResolves++;
 
-  if (!depth_source && surf->content == GuestSurface::Content::Borrowed)
-    SurfaceTakeBack(s, *surf);
-  HostTexture *src_host = depth_source ? &surf->host : &SurfaceContentImage(*surf);
   GuestSurface *alias_src = nullptr;
   {
     PerfScope msaa_scope(s.perf.msaa_scan_ms);
     alias_src = FindMultisampleAliasSource(s, *surf);
   }
-  if (alias_src) {
-    src_host = depth_source ? &alias_src->host : SurfaceContentPeek(s, *alias_src);
-    if (!src_host)
-      return;
-    u32 n;
-    if (DiagShouldLog(0x7400 ^ src_va, &n) && n == 0)
-      EOT_DEBUG("[resolve] {:#x}: {}x{} {}x-msaa alias -> sampling {}x{} 1x surface {:#x}", src_va,
-               surf->width, surf->height, surf->msaaSamples, alias_src->width, alias_src->height,
-               alias_src->va);
-  }
-  if (src_host->sampleCount > 1) {
-    GuestSurface &src_surf = alias_src ? *alias_src : *surf;
-    if (HostTexture *single = SurfaceColorSingle(s, src_surf))
-      src_host = single;
-  }
-  if (!src_host->valid()) {
-    u32 n;
-    if (DiagShouldLog(0x7B00 ^ src_va, &n))
-      EOT_WARN("[resolve] {:#x}: no image to read (the {}x image not made, no twin)", src_va,
-               surf->host.sampleCount);
-    return;
-  }
+  // Source preparation (taking a depth image back from a mirror, resolving to the single
+  // sample twin) is deferred until after the promoted-depth-strip no-op decision below, so a
+  // handed-off whole-surface depth resolve leaves its image in the destination mirror for the
+  // remaining strips of the same frame.
+  HostTexture *src_host = nullptr;
 
   GuestTexture *dest = nullptr;
   {
@@ -423,11 +407,12 @@ void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
                          rh == static_cast<i32>(surf->height);
   bool redirect_hit = false;
   if (depth_source && surf->redirectMirror) {
+    if (surf->content == GuestSurface::Content::Borrowed)
+      SurfaceTakeBack(s, *surf);
     const i32 hx = ScalePxBy(dx, surf->scaleX), hy = ScalePxBy(dy, surf->scale);
     if (dest == surf->redirectMirror.get() && whole_src && dest_level == 0 &&
         hx == surf->redirectX && hy == surf->redirectY) {
       redirect_hit = true;
-      src_host = &surf->redirectMirror->host;
     } else if (!SurfaceRedirectEnd(s, *surf)) {
       return;
     }
@@ -531,18 +516,9 @@ void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
       const bool ms_src = src_host->sampleCount > 1;
       const GuestSurface &content_surf = alias_src ? *alias_src : *surf;
       const i32 rect_now[6] = {vx, vy, vw, vh, sx0, sy0};
-      if (s.guest_frames - target.handoffRegretResetFrame >= 128) {
-        target.handoffRegretResetFrame = s.guest_frames;
-        target.handoffRegretMask = 0;
-      }
-      if (target.resolveOrdinalFrame != s.guest_frames) {
-        target.resolveOrdinalFrame = s.guest_frames;
-        target.resolveOrdinal = 0;
-      }
-      const u32 ordinal = std::min(target.resolveOrdinal, 31u);
-      const bool regretted = pk.refresh || ((target.handoffRegretMask >> ordinal) & 1u);
-      if (!pk.refresh)
-        target.resolveOrdinal++;
+      // WoS port: mirrors are swapped back on take-back now (no regret/take-back copy), so
+      // only a diagnostic refresh still prefers the copy path over an image hand-off.
+      const bool regretted = pk.refresh;
       if (target.resolvedSurfaceUid == content_surf.uid &&
           target.resolvedSurfaceSerial == content_surf.serial &&
           target.resolvedOwnSerial == target.contentSerial && target.resolvedLevel == level &&
@@ -611,17 +587,17 @@ void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
       const bool own_image = src_host == &surf->single || src_host == &surf->host;
       if (Settings::DiagFrame() > 0 && s.guest_frames + 1 == static_cast<u64>(Settings::DiagFrame()) &&
           !depth_source && own_image)
-        EOT_INFO("[diag] resolve {:#x} -> {:#x} hand-off gate: ordinal {} regretted {} (mask {:#x}) dest {} "
+        EOT_INFO("[diag] resolve {:#x} -> {:#x} hand-off gate: regretted {} dest {} "
                  "ms {} alias {} fmt {} scale {} level {} whole_host {} covers {} array {} depth {} "
                  "samples {} flags {}/{} dim {}/{} committed {}/{}",
-                 src_va, dest_texture_va, ordinal, regretted, target.handoffRegretMask, &target == dest && dest_ref,
+                 src_va, dest_texture_va, regretted, &target == dest && dest_ref,
                  ms_src, alias_src != nullptr, same_format, scale, level, whole_host, covers_image,
                  target.host.arraySize,
                  target.host.depth, target.host.sampleCount, static_cast<u32>(target.host.desc.flags),
                  static_cast<u32>(src_host->desc.flags), static_cast<u32>(target.host.desc.dimension),
                  static_cast<u32>(src_host->desc.dimension), target.host.desc.committed,
                  src_host->desc.committed);
-      if (!clamp7e3 && !clampFixed && !regretted && &target == dest && dest_ref && !depth_source &&
+      if (!clamp7e3 && !clampFixed && !regretted && &target == dest && dest_ref &&
           !ms_src && !alias_src && own_image && same_format && level == 0 &&
           at_k && whole_host && covers_image && target.host.arraySize == 1 && target.host.depth == 1 &&
           target.host.sampleCount == 1 &&
@@ -634,7 +610,6 @@ void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
           target.bindingGeneration++;
         }
         target.host.needsClear = false;
-        surf->handoffMirrorOrdinal = ordinal;
         FlushPendingResolveCopies(s);
         SurfaceTransferToMirror(s, *surf, *src_host, target, dest_ref);
         src_host = &target.host;
@@ -655,7 +630,7 @@ void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
           dump_resolve(target, level, vx, vy, vw, vh, "copy");
         {
           // WoS port: bounded copy provenance for the per-frame [copies: ...] line. Depth
-          // copies and regret copies are logged separately so a device log names each source,
+          // copies and refresh copies are logged separately so a device log names each source,
           // destination, geometry and the hand-off condition that kept it a copy.
           const bool want = depth_source || regretted;
           static u32 copy_logged[2] = {0, 0};
@@ -664,13 +639,12 @@ void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
             ++logged;
             EOT_INFO("[copyreason] {} src {:#x} host {}x{} fmt {} -> dst {:#x} host {}x{} fmt {} "
                      "level {} rect {},{},{},{} dstrect {},{} scale {:.3f}/{:.3f} surf {}x{} "
-                     "ordinal {} mask {:#x} regret {} own {} dstref {} whole_host {} "
+                     "regret {} own {} dstref {} whole_host {} "
                      "covers {} at_k {} ms {} alias {} fmt_same {}",
                      depth_source ? "depth" : "regret", src_va, src_host->width, src_host->height,
                      static_cast<u32>(src_host->format), dest_texture_va, target.host.width,
                      target.host.height, static_cast<u32>(target.host.format), level, vx, vy, vw,
-                     vh, hx0, hy0, kx_surf, ky, surf->width, surf->height, ordinal,
-                     target.handoffRegretMask, regretted ? 1 : 0,
+                     vh, hx0, hy0, kx_surf, ky, surf->width, surf->height, regretted ? 1 : 0,
                      own_image ? 1 : 0, (&target == dest && dest_ref) ? 1 : 0, whole_host ? 1 : 0,
                      covers_image ? 1 : 0, at_k ? 1 : 0, ms_src ? 1 : 0, alias_src ? 1 : 0,
                      same_format ? 1 : 0);
@@ -692,8 +666,6 @@ void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
                      target.host.desc.committed == src_host->desc.committed &&
                      target.host.transientPool == src_host->transientPool)) {
           s.perf.copy_reason_meta++;
-        } else if (regretted) {
-          s.perf.copy_reason_regret++;
         } else {
           s.perf.copy_reason_other++;
         }
@@ -856,13 +828,15 @@ void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
         surf->stripFullLearn = false;
         surf->stripFrame = ~0ull;
         surf->stripPromotedFrame = ~0ull;
+        surf->stripPromotedTexture = nullptr;
         surf->stripBottom = 0;
         surf->stripCount = 0;
         surf->stripCovered = true;
       } else if (surf->stripPromotedFrame == frame &&
                  surf->stripPromotedSerial == surf->writeSerial &&
                  surf->stripPromotedDest == dest_texture_va &&
-                 surf->stripPromotedLevel == dest_level) {
+                 surf->stripPromotedLevel == dest_level &&
+                 surf->stripPromotedTexture == dest->host.texture.get()) {
         depth_strip_skip = true;
       } else {
         const bool same_set = surf->stripFrame == frame &&
@@ -902,6 +876,7 @@ void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
             surf->stripPromotedSerial = surf->writeSerial;
             surf->stripPromotedDest = dest_texture_va;
             surf->stripPromotedLevel = dest_level;
+            surf->stripPromotedTexture = nullptr;
             u32 n;
             if (DiagShouldLog(0x7B122, &n) && n < 4)
               EOT_INFO("[strip122] promote depth t{} {:#x} {}x{} -> {:#x} (whole-surface copy)",
@@ -916,6 +891,38 @@ void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
           surf->stripCount++;
         }
       }
+    }
+    if (!depth_strip_skip) {
+      if (surf->content == GuestSurface::Content::Borrowed)
+        SurfaceTakeBack(s, *surf);
+      if (alias_src) {
+        if (depth_source && alias_src->content == GuestSurface::Content::Borrowed)
+          SurfaceTakeBack(s, *alias_src);
+        src_host = depth_source ? &alias_src->host : SurfaceContentPeek(s, *alias_src);
+        if (!src_host)
+          return;
+        u32 n;
+        if (DiagShouldLog(0x7400 ^ src_va, &n) && n == 0)
+          EOT_DEBUG("[resolve] {:#x}: {}x{} {}x-msaa alias -> sampling {}x{} 1x surface {:#x}", src_va,
+                   surf->width, surf->height, surf->msaaSamples, alias_src->width, alias_src->height,
+                   alias_src->va);
+      } else {
+        src_host = depth_source ? &surf->host : &SurfaceContentImage(*surf);
+      }
+      if (src_host->sampleCount > 1) {
+        GuestSurface &src_surf = alias_src ? *alias_src : *surf;
+        if (HostTexture *single = SurfaceColorSingle(s, src_surf))
+          src_host = single;
+      }
+      if (!src_host->valid()) {
+        u32 n;
+        if (DiagShouldLog(0x7B00 ^ src_va, &n))
+          EOT_WARN("[resolve] {:#x}: no image to read (the {}x image not made, no twin)", src_va,
+                   surf->host.sampleCount);
+        return;
+      }
+      if (redirect_hit)
+        src_host = &surf->redirectMirror->host;
     }
     if (vw > 0 && vh > 0 && redirect_hit) {
       dest->contentSerial++;
@@ -934,11 +941,14 @@ void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
       // same serial) and has not been redrawn since: nothing left to copy for this strip.
       s.perf.resolve_noops++;
     } else if (vw > 0 && vh > 0 && depth_strip_promote) {
-      if (!blit(*dest, dest_level, 0, 0, static_cast<i32>(surf->width),
+      if (blit(*dest, dest_level, 0, 0, static_cast<i32>(surf->width),
                 static_cast<i32>(surf->height), 0, 0)) {
+        surf->stripPromotedTexture = dest->host.texture.get();
+      } else {
         // Never let a failed whole-surface resolve turn later strips into blank no-ops.
         surf->stripPromotedFrame = ~0ull;
         surf->stripPromotedSerial = 0;
+        surf->stripPromotedTexture = nullptr;
         surf->stripFullLearn = false;
         blit(*dest, dest_level, vx, vy, vw, vh, x0, y0);
       }
