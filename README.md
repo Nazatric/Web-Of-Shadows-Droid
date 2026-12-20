@@ -102,6 +102,13 @@ ctest --test-dir out/tests --output-on-failure
 
 The suite covers the touch model, runtime/hook logic, and direct BC1-BC5 + packed mip-tail decode (`wos_texture_bc_test`). The CI workflow (`.github/workflows/build.yml`) also runs the arm64 fiber switch test, validates all bundled SPIR-V shader modules, builds the host codegen tool, and packages the Android APK. See [BUILDING.md](BUILDING.md) for full toolchain requirements.
 
+### Log Analyzer
+
+`tools/analyze_wos_log.py` uses Python 3 stdlib only to summarize the newest `LOGS/` file or a given log:
+- `python3 tools/analyze_wos_log.py [log]` prints the renderer session header, 600-frame `[perf]` table, and worst 10 `[hitch-gpu]` spikes.
+- `python3 tools/analyze_wos_log.py --compare old.log new.log` prints side-by-side steady-state gameplay averages (draws/frame >= 100; override with `--min-draws`).
+- `python3 tools/analyze_wos_log.py --self-test` runs synthetic parser checks without any log files.
+
 ## Credits & Disclaimer
 
 Built on open-source work in `third_party/` and related dependencies:
