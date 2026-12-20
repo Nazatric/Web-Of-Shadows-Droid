@@ -28,6 +28,11 @@ constexpr int64_t kRetapGapMs = 50;
 constexpr int64_t kMenuStepHoldMs = 70;
 constexpr int64_t kMenuStepGapMs = 45;
 constexpr int64_t kMenuConfirmHoldMs = 160;
+constexpr int64_t kSwingHoldThresholdMs = 180;
+constexpr int64_t kSenseHoldThresholdMs = 250;
+constexpr int64_t kIdleDimDelayMs = 4500;
+constexpr int64_t kCamTapRecenterMs = 180;
+constexpr size_t kMaxUndoDepth = 20;
 constexpr size_t kMaxQueuedPulses = 24;
 
 int StickIndex(const Control& c) {
@@ -90,6 +95,10 @@ void ControlState::ClearActiveTouchesLocked() {
   cam_pointer_id_ = UINT32_MAX;
   cam_vel_x_ = 0.0f;
   cam_vel_y_ = 0.0f;
+  cam_cycle_accum_x_ = 0.0f;
+  special_hold_mode_ = false;
+  special_hover_sector_ = -1;
+  special_pointer_id_ = UINT32_MAX;
 }
 
 void ControlState::PruneUiLatchesLocked(int64_t now_ms) const {
@@ -300,6 +309,195 @@ bool ControlState::GetAutoSprint() const {
   return auto_sprint_;
 }
 
+void ControlState::SetStickMode(StickMode mode) {
+  std::lock_guard lock(mutex_);
+  stick_mode_ = mode;
+}
+
+StickMode ControlState::GetStickMode() const {
+  std::lock_guard lock(mutex_);
+  return stick_mode_;
+}
+
+void ControlState::SetInvertCameraY(bool invert) {
+  std::lock_guard lock(mutex_);
+  invert_camera_y_ = invert;
+}
+
+bool ControlState::GetInvertCameraY() const {
+  std::lock_guard lock(mutex_);
+  return invert_camera_y_;
+}
+
+void ControlState::SetIdleDimming(bool enabled) {
+  std::lock_guard lock(mutex_);
+  idle_dimming_ = enabled;
+}
+
+void ControlState::SetHapticsEnabled(bool enabled) {
+  std::lock_guard lock(mutex_);
+  haptics_enabled_ = enabled;
+}
+
+void ControlState::SetHapticCallback(std::function<void(int)> cb) {
+  std::lock_guard lock(mutex_);
+  haptic_cb_ = std::move(cb);
+}
+
+void ControlState::SetPreviewContext(std::optional<GameplayContext> ctx) {
+  std::lock_guard lock(mutex_);
+  preview_context_ = ctx;
+}
+
+std::optional<GameplayContext> ControlState::GetPreviewContext() const {
+  std::lock_guard lock(mutex_);
+  return preview_context_;
+}
+
+void ControlState::SetSpecialWheelOpen(bool open) {
+  std::lock_guard lock(mutex_);
+  special_open_ = open;
+  if (!open) {
+    special_hover_sector_ = -1;
+    special_hold_mode_ = false;
+    special_pointer_id_ = UINT32_MAX;
+  }
+}
+
+void ControlState::SetAlliesOpen(bool open) {
+  std::lock_guard lock(mutex_);
+  allies_open_ = open;
+}
+
+void ControlState::SetContextSuitOverride(std::optional<bool> black_suit) {
+  std::lock_guard lock(mutex_);
+  suit_override_ = black_suit;
+}
+
+void ControlState::SetSnapGrid(bool snap) {
+  std::lock_guard lock(mutex_);
+  snap_grid_ = snap;
+}
+
+bool ControlState::GetSnapGrid() const {
+  std::lock_guard lock(mutex_);
+  return snap_grid_;
+}
+
+void ControlState::EmitHapticLocked(int ms) const {
+  if (haptics_enabled_ && haptic_cb_ && ms > 0) {
+    haptic_cb_(ms);
+  }
+}
+
+GameplayContext ControlState::ActiveGameplayContextLocked() const {
+  if (preview_context_.has_value()) {
+    return *preview_context_;
+  }
+  if (guest_snapshot_.qte_active) {
+    return GameplayContext::kQte;
+  }
+  if (guest_snapshot_.story_choice_active) {
+    return GameplayContext::kStory;
+  }
+  if (allies_open_) {
+    return GameplayContext::kAllies;
+  }
+  if (guest_snapshot_.is_swinging) {
+    return GameplayContext::kAirborne;
+  }
+  if (guest_snapshot_.combo_count > 0 || guest_snapshot_.is_locked_on) {
+    return GameplayContext::kCombat;
+  }
+  return GameplayContext::kDefault;
+}
+
+GameplayContext ControlState::ActiveGameplayContext() const {
+  std::lock_guard lock(mutex_);
+  return ActiveGameplayContextLocked();
+}
+
+bool ControlState::IsControlVisibleInContextLocked(const Control& c, GameplayContext ctx) const {
+  if (!c.visible) {
+    return false;
+  }
+  if (ctx == GameplayContext::kQte || ctx == GameplayContext::kStory) {
+    // Only Pause remains reachable during QTE / Story Choice prompts.
+    return c.id == "pause";
+  }
+  if (c.id == "climb") {
+    return ctx == GameplayContext::kAirborne;
+  }
+  if (c.id == "shield" || c.id == "dodge" || c.id == "special") {
+    return ctx == GameplayContext::kCombat || ctx == GameplayContext::kWallCombat ||
+           ctx == GameplayContext::kDefault;
+  }
+  if (c.id == "wall" || c.id == "sprint") {
+    return ctx == GameplayContext::kWall || ctx == GameplayContext::kWallCombat;
+  }
+  if (c.id == "talk") {
+    return ctx == GameplayContext::kInteraction;
+  }
+  return true;
+}
+
+bool ControlState::IsControlActiveInContext(std::string_view id, GameplayContext ctx) const {
+  std::lock_guard lock(mutex_);
+  const Control* c = layout_.Find(id);
+  return c != nullptr && IsControlVisibleInContextLocked(*c, ctx);
+}
+
+std::string_view ControlState::DynamicIconForControlLocked(const Control& c,
+                                                           GameplayContext ctx) const {
+  const bool black = suit_override_.has_value() ? *suit_override_ : guest_snapshot_.is_black_suit;
+  if (c.id == "suit") {
+    return black ? "icon_suit_black" : "icon_suit_red";
+  }
+  if (c.id == "shot") {
+    if (guest_snapshot_.is_carrying_prop) {
+      return "icon_throw";
+    }
+    return black ? "icon_grab" : "icon_shot";
+  }
+  if (c.id == "boost") {
+    return (ctx == GameplayContext::kAirborne || guest_snapshot_.is_swinging) ? "icon_boost"
+                                                                             : "icon_jump";
+  }
+  if (c.id == "swing") {
+    return (ctx == GameplayContext::kAirborne || guest_snapshot_.is_swinging) ? "icon_swing"
+                                                                             : "icon_swing";
+  }
+  if (c.id == "sense") {
+    return guest_snapshot_.is_locked_on ? "icon_lock" : "icon_sense";
+  }
+  return c.sprite;
+}
+
+int ControlState::SpecialSectorAtLocked(float x, float y) const {
+  const Control* sp = layout_.Find("special");
+  if (!sp || width_ <= 0.0f || height_ <= 0.0f) {
+    return -1;
+  }
+  const float cx = sp->x * width_;
+  const float cy = sp->y * height_;
+  const float dx = x - cx;
+  const float dy = y - cy;
+  const float r_min = HitRadius(*sp) * 0.75f;
+  const float r_max = std::min(width_, height_) * 0.30f;
+  const float dist = Length(dx, dy);
+  if (dist < r_min || dist > r_max) {
+    return -1;
+  }
+  // 3 sectors around Special (left=Attack LB+X, center=Strike LB+Y, right=Shot/Grab LB+B).
+  if (dx < -r_min * 0.45f) {
+    return 0;
+  }
+  if (dx > r_min * 0.45f) {
+    return 2;
+  }
+  return 1;
+}
+
 void ControlState::SetUiContext(wos::hooks::GameUiMode mode,
                                 const wos::hooks::GuestSnapshot& snapshot, int64_t now_ms) {
   std::lock_guard lock(mutex_);
@@ -494,9 +692,10 @@ float ControlState::HitRadius(const Control& c) const {
 }
 
 const Control* ControlState::HitTest(float x, float y) const {
+  const GameplayContext ctx = ActiveGameplayContextLocked();
   // Later controls win, so a small control drawn over a large one takes the touch.
   for (auto it = layout_.controls.rbegin(); it != layout_.controls.rend(); ++it) {
-    if (!it->visible) {
+    if (!IsControlVisibleInContextLocked(*it, ctx)) {
       continue;
     }
     const float cx = it->x * width_;
@@ -510,7 +709,8 @@ const Control* ControlState::HitTest(float x, float y) const {
   }
   // Second pass: the zones of floating sticks. Circles went first, so a button inside a zone wins.
   for (auto it = layout_.controls.rbegin(); it != layout_.controls.rend(); ++it) {
-    if (!it->visible || !it->floating || !it->IsStick() || it->zone.Empty()) {
+    if (!IsControlVisibleInContextLocked(*it, ctx) || !it->floating || !it->IsStick() ||
+        it->zone.Empty()) {
       continue;
     }
     if (it->zone.Contains(x / width_, y / height_)) {
@@ -651,14 +851,84 @@ void ControlState::PointerDown(uint32_t pointer_id, float x, float y, int64_t no
   }
 
   active_.erase(pointer_id);
+  last_gameplay_action_ms_ = now_ms;
+  const GameplayContext ctx = ActiveGameplayContextLocked();
+
+  // If the radial Special Wheel is open in tap-mode, picking a sector fires LB + X/Y/B cleanly.
+  if (special_open_ && !special_hold_mode_) {
+    const int sec = SpecialSectorAtLocked(x, y);
+    special_open_ = false;
+    special_hover_sector_ = -1;
+    if (sec >= 0) {
+      const uint16_t face = (sec == 0) ? kX : (sec == 1 ? kY : kB);
+      QueuePulseLocked(static_cast<uint16_t>(kLeftShoulder | face), 160, now_ms, 2);
+      EmitHapticLocked(18);
+      LogPointer("down", ui_mode_, sec == 0 ? "special_x" : (sec == 1 ? "special_y" : "special_b"),
+                 now_ms);
+      return;
+    }
+  }
+
+  // QTE prompt mode: large action-matched button at right-center (0.82, 0.65).
+  if (ctx == GameplayContext::kQte && guest_snapshot_.qte_active) {
+    const float qx = 0.82f * width_;
+    const float qy = 0.65f * height_;
+    const float qr = 0.145f * std::min(width_, height_);
+    const float dx = x - qx;
+    const float dy = y - qy;
+    if (dx * dx + dy * dy <= qr * qr) {
+      uint16_t btn = kX;
+      uint8_t lt = 0, rt = 0;
+      switch (guest_snapshot_.qte_button_id) {
+        case wos::hooks::guest_addrs::kGameBtnA: btn = kA; break;
+        case wos::hooks::guest_addrs::kGameBtnY: btn = kY; break;
+        case wos::hooks::guest_addrs::kGameBtnX: btn = kX; break;
+        case wos::hooks::guest_addrs::kGameBtnB: btn = kB; break;
+        case wos::hooks::guest_addrs::kGameBtnLB: btn = kLeftShoulder; break;
+        case wos::hooks::guest_addrs::kGameBtnRB: btn = kRightShoulder; break;
+        case wos::hooks::guest_addrs::kGameBtnLT: btn = 0; lt = 255; break;
+        case wos::hooks::guest_addrs::kGameBtnRT: btn = 0; rt = 255; break;
+        case wos::hooks::guest_addrs::kGameBtnLS: btn = kLeftThumb; break;
+        case wos::hooks::guest_addrs::kGameBtnRS: btn = kRightThumb; break;
+        default: btn = kX; break;
+      }
+      QueuePulseLocked(btn, 120, now_ms, 1, lt, rt);
+      EmitHapticLocked(20);
+      last_press_ms_["qte_prompt"] = now_ms;
+      LogPointer("down", ui_mode_, "qte_prompt", now_ms);
+      return;
+    }
+  }
+
+  // Story Choice mode: Red (left) vs Black (right) moral fork buttons.
+  if (ctx == GameplayContext::kStory && guest_snapshot_.story_choice_active) {
+    const float ry = 0.68f * height_;
+    const float sr = 0.125f * std::min(width_, height_);
+    if (Length(x - 0.325f * width_, y - ry) <= sr) {
+      QueuePulseLocked(kA, 150, now_ms, 1);
+      EmitHapticLocked(22);
+      return;
+    }
+    if (Length(x - 0.675f * width_, y - ry) <= sr) {
+      QueuePulseLocked(kX, 150, now_ms, 1);
+      EmitHapticLocked(22);
+      return;
+    }
+  }
+
   const Control* hit = HitTest(x, y);
   if (!hit) {
-    // Direct screen-drag camera look anywhere outside buttons and the left stick zone.
+    // True native right-side camera swipe anywhere outside buttons and the left stick zone.
     if (!cam_active_ && x >= width_ * 0.35f) {
       cam_active_ = true;
       cam_pointer_id_ = pointer_id;
+      cam_down_x_ = x;
+      cam_down_y_ = y;
+      cam_down_ms_ = now_ms;
+      cam_max_travel_px_ = 0.0f;
       cam_prev_x_ = x;
       cam_prev_y_ = y;
+      cam_cycle_accum_x_ = 0.0f;
       cam_vel_x_ = 0.0f;
       cam_vel_y_ = 0.0f;
       cam_last_move_ms_ = now_ms;
@@ -673,6 +943,34 @@ void ControlState::PointerDown(uint32_t pointer_id, float x, float y, int64_t no
     LogPointer("down", ui_mode_, hit->id, now_ms);
     return;
   }
+  if (hit->id == "special") {
+    special_open_ = true;
+    special_hold_mode_ = true;
+    special_pointer_id_ = pointer_id;
+    special_last_x_ = x;
+    special_last_y_ = y;
+    special_hover_sector_ = -1;
+    last_press_ms_["special"] = now_ms;
+    LogPointer("down", ui_mode_, "special", now_ms);
+    return;
+  }
+  if (hit->id == "allies") {
+    allies_open_ = !allies_open_;
+    last_press_ms_["allies"] = now_ms;
+    LogPointer("down", ui_mode_, "allies", now_ms);
+    return;
+  }
+  if (hit->id == "dodge") {
+    // Atomic Evade: RB (block) + current left stick direction + A (jump).
+    QueuePulseLocked(static_cast<uint16_t>(kRightShoulder | kA), 140, now_ms, 2);
+    EmitHapticLocked(14);
+    last_press_ms_["dodge"] = now_ms;
+    LogPointer("down", ui_mode_, "dodge", now_ms);
+    return;
+  }
+  if (hit->id == "suit" || hit->id == "strike") {
+    EmitHapticLocked(hit->id == "suit" ? 20 : 14);
+  }
   Active a;
   a.control = hit->id;
   a.stick = hit->IsStick();
@@ -683,7 +981,7 @@ void ControlState::PointerDown(uint32_t pointer_id, float x, float y, int64_t no
   a.down_y = y;
   a.down_ms = now_ms;
   a.max_travel_px = 0.0f;
-  if (hit->floating && hit->IsStick()) {
+  if (hit->floating && hit->IsStick() && stick_mode_ != StickMode::kFixed) {
     // The pad appears under the finger, kept a radius inside the zone.
     a.center_x = ClampedToZone(x, hit->zone.x0 * width_ + a.radius, hit->zone.x1 * width_ - a.radius,
                                hit->x * width_);
@@ -736,17 +1034,44 @@ void ControlState::PointerMove(uint32_t pointer_id, float x, float y, int64_t no
     return;
   }
 
+  if (ui_mode_ == wos::hooks::GameUiMode::kGameplay && special_hold_mode_ &&
+      pointer_id == special_pointer_id_) {
+    special_last_x_ = x;
+    special_last_y_ = y;
+    special_hover_sector_ = SpecialSectorAtLocked(x, y);
+    last_gameplay_action_ms_ = now_ms;
+    return;
+  }
+
   if (ui_mode_ == wos::hooks::GameUiMode::kGameplay && cam_active_ &&
       pointer_id == cam_pointer_id_) {
     const float dx = x - cam_prev_x_;
     const float dy = y - cam_prev_y_;
     cam_prev_x_ = x;
     cam_prev_y_ = y;
+    cam_max_travel_px_ = std::max(cam_max_travel_px_, Length(x - cam_down_x_, y - cam_down_y_));
+    last_gameplay_action_ms_ = now_ms;
+
+    // While Target-Locked, horizontal drag switches targets cleanly (1 step per ~32dp / ~5% min_dim).
     const float min_dim = std::max(1.0f, std::min(width_, height_));
-    const float norm = std::max(12.0f, 0.075f * min_dim);
+    if (guest_snapshot_.is_locked_on) {
+      cam_cycle_accum_x_ += dx;
+      const float step_px = std::max(36.0f, 0.065f * min_dim);
+      if (std::fabs(cam_cycle_accum_x_) >= step_px) {
+        cam_vel_x_ = cam_cycle_accum_x_ > 0.0f ? 1.0f : -1.0f;
+        cam_vel_y_ = 0.0f;
+        cam_cycle_accum_x_ = 0.0f;
+        cam_last_move_ms_ = now_ms;
+      }
+      return;
+    }
+
+    // True 1:1 proportional camera delta — stops dead when finger stops moving.
+    const float norm = std::max(10.0f, 0.055f * min_dim);
     const float sens = std::clamp(camera_sensitivity_, 0.25f, 3.0f);
+    const float y_sign = invert_camera_y_ ? -1.0f : 1.0f;
     float vx = (dx / norm) * sens;
-    float vy = (dy / norm) * sens;
+    float vy = (dy / norm) * sens * y_sign;
     const float len = Length(vx, vy);
     if (len > 1.0f) {
       vx /= len;
@@ -834,12 +1159,39 @@ void ControlState::PointerUp(uint32_t pointer_id, int64_t now_ms) {
     return;
   }
 
+  if (special_hold_mode_ && pointer_id == special_pointer_id_) {
+    const int sec = SpecialSectorAtLocked(special_last_x_, special_last_y_);
+    const int chosen = special_hover_sector_ >= 0 ? special_hover_sector_ : sec;
+    special_hold_mode_ = false;
+    special_pointer_id_ = UINT32_MAX;
+    if (chosen >= 0) {
+      // Hold-slide-release over a sector fires LB + X/Y/B and closes the wheel.
+      const uint16_t face = (chosen == 0) ? kX : (chosen == 1 ? kY : kB);
+      QueuePulseLocked(static_cast<uint16_t>(kLeftShoulder | face), 160, now_ms, 2);
+      EmitHapticLocked(18);
+      special_open_ = false;
+      special_hover_sector_ = -1;
+    }
+    // Neutral lift leaves the wheel open for tap selection!
+    return;
+  }
+
   if (cam_active_ && pointer_id == cam_pointer_id_) {
+    const int64_t held_ms = now_ms - cam_down_ms_;
+    const float tap_tol = std::max(10.0f, 0.018f * std::min(width_, height_));
+    const bool is_recenter_tap = (held_ms < kCamTapRecenterMs && cam_max_travel_px_ < tap_tol);
     cam_active_ = false;
     cam_pointer_id_ = UINT32_MAX;
     cam_vel_x_ = 0.0f;
     cam_vel_y_ = 0.0f;
-    LogPointer("up", ui_mode_, "camera", now_ms);
+    cam_cycle_accum_x_ = 0.0f;
+    if (is_recenter_tap && ui_mode_ == wos::hooks::GameUiMode::kGameplay) {
+      // Quick tap on open right screen area cleanly recenters camera (R3).
+      QueuePulseLocked(kRightThumb, 100, now_ms, 1);
+      LogPointer("up", ui_mode_, "camera_recenter", now_ms);
+    } else {
+      LogPointer("up", ui_mode_, "camera", now_ms);
+    }
     return;
   }
 
@@ -1016,10 +1368,10 @@ PadState ControlState::ReadAt(int64_t now_ms) const {
   out.thumb_ly = axis(-sticks_[kLeftStick].dy);  // Screen y grows downward; the pad's grows upward.
   if (cam_active_) {
     const int64_t age_ms = std::max<int64_t>(0, now_ms - cam_last_move_ms_);
-    if (age_ms < 65) {
-      const float decay = 1.0f - static_cast<float>(age_ms) / 65.0f;
-      const float rx = std::clamp(cam_vel_x_ * decay, -1.0f, 1.0f);
-      const float ry = std::clamp(-cam_vel_y_ * decay, -1.0f, 1.0f);
+    // Stops dead the instant finger stops moving (tight 28ms cutoff prevents spring/float drift).
+    if (age_ms < 28) {
+      const float rx = std::clamp(cam_vel_x_, -1.0f, 1.0f);
+      const float ry = std::clamp(-cam_vel_y_, -1.0f, 1.0f);
       auto cam_axis = [](float v) {
         if (std::abs(v) < 0.02f) {
           return static_cast<int16_t>(0);
@@ -1044,12 +1396,42 @@ DrawList ControlState::SnapshotAt(int64_t now_ms) const {
   std::lock_guard lock(mutex_);
   DrawList list;
   list.ui_mode = ui_mode_;
+  const GameplayContext ctx = ActiveGameplayContextLocked();
+  list.gameplay_context = ctx;
   list.modality = modality_;
+  list.stick_mode = stick_mode_;
+  list.is_black_suit =
+      suit_override_.has_value() ? *suit_override_ : guest_snapshot_.is_black_suit;
+  list.is_carrying_prop = guest_snapshot_.is_carrying_prop;
+  list.is_locked_on = guest_snapshot_.is_locked_on;
+  list.is_swinging = guest_snapshot_.is_swinging || (ctx == GameplayContext::kAirborne);
+  list.spider_sense_active = guest_snapshot_.spider_sense_active;
+  list.special_open = special_open_;
+  list.special_hover_sector = special_hover_sector_;
+  list.allies_open = allies_open_;
+  list.can_summon = guest_snapshot_.can_summon;
+  list.ally_active = guest_snapshot_.ally_active;
+  list.qte_active = guest_snapshot_.qte_active || (ctx == GameplayContext::kQte);
+  list.qte_button_id =
+      guest_snapshot_.qte_button_id >= 0 ? guest_snapshot_.qte_button_id : wos::hooks::guest_addrs::kGameBtnX;
+  list.story_choice_active =
+      guest_snapshot_.story_choice_active || (ctx == GameplayContext::kStory);
   list.width = width_;
   list.height = height_;
   list.opacity = layout_.opacity;
   list.labels = layout_.labels;
   list.scale = layout_.scale;
+
+  // Smart idle dimming during calm traversal (wakes instantly on touch, combat, or editor).
+  if (idle_dimming_ && !editing_layout_ && ctx == GameplayContext::kDefault &&
+      active_.empty() && presses_.empty() &&
+      now_ms - last_gameplay_action_ms_ > kIdleDimDelayMs) {
+    const float t = std::min(1.0f, static_cast<float>(now_ms - last_gameplay_action_ms_ - kIdleDimDelayMs) / 900.0f);
+    list.idle_dim = 1.0f - 0.35f * t;
+  } else {
+    list.idle_dim = 1.0f;
+  }
+
   PruneUiLatchesLocked(now_ms);
   const bool pills_active = PillsActiveLocked();
   list.ui_pills = pills_active ? BuildUiPillsLocked(now_ms) : std::vector<UiPill>{};
@@ -1076,8 +1458,11 @@ DrawList ControlState::SnapshotAt(int64_t now_ms) const {
   }
   if (GameplayItemsActiveLocked()) {
     for (const Control& c : layout_.controls) {
-      if (!c.visible) {
+      if (!editing_layout_ && !IsControlVisibleInContextLocked(c, ctx)) {
         continue;
+      }
+      if (editing_layout_ && !IsControlVisibleInContextLocked(c, ctx) && !c.visible) {
+        // Still include hidden controls faintly in Customize Layout editor so user can un-hide them!
       }
       DrawItem item;
       item.control = &c;
@@ -1085,6 +1470,11 @@ DrawList ControlState::SnapshotAt(int64_t now_ms) const {
       item.y = c.y * height_;
       item.radius = HitRadius(c);
       item.pressed = presses_.count(c.id) != 0;
+      item.opacity = c.opacity * (c.visible ? 1.0f : 0.28f);
+      item.is_primary =
+          (ctx == GameplayContext::kAirborne ? c.id == "swing" : c.id == "attack");
+      item.is_prompt = (c.id == "talk");
+      item.icon_name = DynamicIconForControlLocked(c, ctx);
       if (!item.pressed) {
         for (const GameplayLatch& l : gameplay_latches_) {
           if (l.id == c.id && l.remaining_reads > 0) {
@@ -1093,12 +1483,40 @@ DrawList ControlState::SnapshotAt(int64_t now_ms) const {
           }
         }
       }
+      if (c.id == "swing" || c.id == "sense") {
+        const int64_t threshold = (c.id == "swing") ? kSwingHoldThresholdMs : kSenseHoldThresholdMs;
+        for (const auto& [pid, a] : active_) {
+          (void)pid;
+          if (a.control == c.id) {
+            const int64_t held = std::max<int64_t>(0, now_ms - a.down_ms);
+            item.hold_progress = std::clamp(static_cast<float>(held) / static_cast<float>(threshold), 0.0f, 1.0f);
+            item.active = held >= threshold;
+            break;
+          }
+        }
+      }
+      if (c.id == "special" && special_open_) {
+        item.active = true;
+      }
+      if (c.id == "allies" && (allies_open_ || guest_snapshot_.ally_active)) {
+        item.active = true;
+      }
+      if (c.id == "sense" && (guest_snapshot_.is_locked_on || guest_snapshot_.spider_sense_active)) {
+        item.active = true;
+      }
+      if (c.id == "swing" && guest_snapshot_.is_swinging) {
+        item.active = true;
+      }
       if (c.IsStick()) {
         const StickValue v = sticks_[static_cast<size_t>(StickIndex(c))];
         item.knob_dx = v.dx * item.radius;
         item.knob_dy = v.dy * item.radius;
         item.pressed = stick_by_control_.count(c.id) != 0;
-        item.floating = c.floating;
+        item.floating = c.floating && stick_mode_ != StickMode::kFixed;
+        item.stick_visible = editing_layout_ || item.pressed || stick_mode_ != StickMode::kAuto;
+        if (stick_mode_ == StickMode::kFaint && !item.pressed && !editing_layout_) {
+          item.opacity *= 0.42f;
+        }
         if (const auto active = stick_by_control_.find(c.id); active != stick_by_control_.end()) {
           if (const auto finger = active_.find(static_cast<uint32_t>(active->second));
               finger != active_.end()) {
@@ -1131,19 +1549,78 @@ bool ControlState::HasActiveAnimation(int64_t now_ms) const {
   return false;
 }
 
+void ControlState::PushUndo() {
+  std::lock_guard lock(mutex_);
+  if (undo_stack_.size() >= kMaxUndoDepth) {
+    undo_stack_.erase(undo_stack_.begin());
+  }
+  undo_stack_.push_back(layout_);
+}
+
+bool ControlState::Undo() {
+  std::lock_guard lock(mutex_);
+  if (undo_stack_.empty()) {
+    return false;
+  }
+  layout_ = std::move(undo_stack_.back());
+  undo_stack_.pop_back();
+  return true;
+}
+
+bool ControlState::CanUndo() const {
+  std::lock_guard lock(mutex_);
+  return !undo_stack_.empty();
+}
+
 void ControlState::MoveControl(std::string_view id, float x, float y) {
   std::lock_guard lock(mutex_);
   if (Control* c = layout_.Find(id)) {
-    c->x = std::clamp(x, 0.0f, 1.0f);
-    c->y = std::clamp(y, 0.0f, 1.0f);
+    const float nx = snap_grid_ ? SnapCoord(x, 0.015f) : x;
+    const float ny = snap_grid_ ? SnapCoord(y, 0.020f) : y;
+    c->x = std::clamp(nx, 0.03f, 0.97f);
+    c->y = std::clamp(ny, 0.05f, 0.95f);
   }
 }
 
 void ControlState::ScaleControl(std::string_view id, float radius) {
   std::lock_guard lock(mutex_);
   if (Control* c = layout_.Find(id)) {
-    c->radius = std::clamp(radius, 0.01f, 0.5f);
+    c->radius = std::clamp(radius, 0.02f, 0.35f);
   }
+}
+
+void ControlState::SetControlOpacity(std::string_view id, float opacity) {
+  std::lock_guard lock(mutex_);
+  if (Control* c = layout_.Find(id)) {
+    c->opacity = std::clamp(opacity, 0.1f, 1.0f);
+  }
+}
+
+void ControlState::SetControlVisible(std::string_view id, bool visible) {
+  std::lock_guard lock(mutex_);
+  if (Control* c = layout_.Find(id)) {
+    c->visible = visible;
+  }
+}
+
+void ControlState::ResetControl(std::string_view id) {
+  std::lock_guard lock(mutex_);
+  const Layout fresh = DefaultLayout();
+  if (const Control* src = fresh.Find(id)) {
+    if (Control* dst = layout_.Find(id)) {
+      *dst = *src;
+    }
+  }
+}
+
+void ControlState::ResetAllControls() {
+  std::lock_guard lock(mutex_);
+  layout_ = DefaultLayout();
+}
+
+void ControlState::MirrorActiveLayout() {
+  std::lock_guard lock(mutex_);
+  MirrorLayout(layout_);
 }
 
 ControlState& Controls() {

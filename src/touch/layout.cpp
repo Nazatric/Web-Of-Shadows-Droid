@@ -1,59 +1,13 @@
 #include "touch/layout.h"
 
 #include <algorithm>
+#include <cmath>
 
 #include "touch/json.h"
 
 namespace wos::touch {
 
 namespace {
-
-// Kenney sprite names (third_party/kenney-mobile-controls Style G translucent glass). The overlay
-// adds the "_highlight" twin for the pressed state and an action icon for the label; the layout
-// JSON may name any other sprite.
-constexpr const char* kCircle = "button_circle";
-constexpr const char* kPill = "button_circle_wide";
-constexpr const char* kBean = "button_bean";
-constexpr const char* kHex = "button_hexagon";
-constexpr const char* kStickPad = "joystick_circle_pad_d";
-
-Control Button(const char* id, const char* label, uint16_t button, float x, float y, float radius,
-               const char* sprite = kCircle) {
-  Control c;
-  c.id = id;
-  c.label = label;
-  c.kind = ControlKind::kButton;
-  c.button = button;
-  c.x = x;
-  c.y = y;
-  c.radius = radius;
-  c.sprite = sprite;
-  return c;
-}
-
-Control Trigger(const char* id, const char* label, ControlKind kind, float x, float y, float radius) {
-  Control c = Button(id, label, 0, x, y, radius, kPill);
-  c.kind = kind;
-  return c;
-}
-
-Control Stick(const char* id, const char* label, ControlKind kind, float x, float y, float radius,
-              const char* sprite) {
-  Control c;
-  c.id = id;
-  c.label = label;
-  c.kind = kind;
-  c.x = x;
-  c.y = y;
-  c.radius = radius;
-  c.sprite = sprite;
-  return c;
-}
-
-constexpr float kShoulder = 0.040f;  // shoulders & triggers
-constexpr float kSystem = 0.032f;    // cam / map / pause pills
-constexpr float kStick = 0.100f;     // movement stick
-constexpr float kDPad = 0.028f;      // D-pad elements
 
 template <typename T>
 T Clamp(T value, T lo, T hi) {
@@ -65,6 +19,22 @@ float ClampedUnit(const json::Value& v, float fallback) {
     return fallback;
   }
   return Clamp(static_cast<float>(v.AsNumber()), 0.0f, 1.0f);
+}
+
+Control MakeBtn(const char* id, const char* label, uint16_t button, float x, float y, float radius,
+                const char* icon, ControlKind kind = ControlKind::kButton) {
+  Control c;
+  c.id = id;
+  c.label = label;
+  c.kind = kind;
+  c.button = button;
+  c.x = x;
+  c.y = y;
+  c.radius = radius;
+  c.opacity = 1.0f;
+  c.visible = true;
+  c.sprite = icon;
+  return c;
 }
 
 }  // namespace
@@ -79,52 +49,121 @@ Control* Layout::Find(std::string_view id) {
   return it == controls.end() ? nullptr : &*it;
 }
 
-// Spider-Man: Web of Shadows on Xbox 360, as the game's manual maps it: the left stick moves and
-// clicking it switches suits, the right stick is the camera and clicking it re-centres it, A jumps,
-// X attacks, Y is the web strike, B is the web shot (red suit) or the grab (black suit), holding RT
-// swings and tapping it zips, holding LT is the spider-sense and tapping it locks on, LB is the
-// wall sprint and web climb, RB blocks, D-pad down summons an ally and D-pad up dismisses it.
-//
-// Positions are for a phone held in landscape: the movement stick low on the left, the face
-// buttons low on the right with the swing pill above them, the three secondary buttons in a column
-// the thumb rocks left to, system buttons along the top edge, the D-pad above the stick.
-// AAA Mobile Touch Layout for Spider-Man: Web of Shadows (v3):
-// - Left floating virtual stick ONLY (no right joystick; camera look is direct touch-drag anywhere
-//   outside buttons and the left stick zone).
-// - Lower-right ergonomic thumb arc for Jump (A), Attack (X), Web Shot/Grab (B), Web Strike (Y),
-//   and Dodge (RB).
-// - Upper-right traversal & suit cluster for Web-Swing/Zip (RT), Wall Sprint (LB), Spider-Sense
-//   (LT), and Suit Switch (L3).
-// - Compact top-left Ally D-Pad (clear of the minimap and left stick zone) and slim top utility
-//   strip (CAM / MAP / PAUSE).
+StickMode ParseStickMode(std::string_view text) {
+  if (text == "faint" || text == "always_faint") {
+    return StickMode::kFaint;
+  }
+  if (text == "fixed") {
+    return StickMode::kFixed;
+  }
+  return StickMode::kAuto;
+}
+
+const char* StickModeName(StickMode mode) {
+  switch (mode) {
+    case StickMode::kFaint:
+      return "faint";
+    case StickMode::kFixed:
+      return "fixed";
+    case StickMode::kAuto:
+    default:
+      return "auto";
+  }
+}
+
+const char* GameplayContextName(GameplayContext ctx) {
+  switch (ctx) {
+    case GameplayContext::kAirborne:
+      return "Airborne";
+    case GameplayContext::kCombat:
+      return "Combat";
+    case GameplayContext::kWall:
+      return "Wall";
+    case GameplayContext::kWallCombat:
+      return "Wall Combat";
+    case GameplayContext::kInteraction:
+      return "Interaction";
+    case GameplayContext::kAllies:
+      return "Allies";
+    case GameplayContext::kQte:
+      return "QTE";
+    case GameplayContext::kStory:
+      return "Story";
+    case GameplayContext::kDefault:
+    default:
+      return "Default";
+  }
+}
+
+// Official v4 layout derived directly from the 1536x864 reference coordinates in the design kit.
+// All radii are diameter / (2 * 864) so buttons scale proportionally across 16:9 and 20:9 displays.
 Layout DefaultLayout() {
   Layout layout;
-  Control move_stick = Stick("lstick", "L", ControlKind::kLeftStick, 0.145f, 0.580f, kStick, kStickPad);
-  // Left thumbstick floats wherever the player lands in the left movement zone (clear of the
-  // top-left D-pad and right-side combat/camera area).
-  move_stick.floating = true;
-  move_stick.zone = Zone{0.0f, 0.32f, 0.40f, 0.90f};
+  layout.version = kCurrentLayoutVersion;
+  layout.opacity = 0.85f;
+  layout.scale = 1.0f;
+  layout.labels = false;
+  layout.left_handed = false;
+
+  Control stick;
+  stick.id = "lstick";
+  stick.label = "Move";
+  stick.kind = ControlKind::kLeftStick;
+  stick.x = 0.128f;
+  stick.y = 0.560f;
+  stick.radius = 0.142f;  // 246 / (2 * 864)
+  stick.sprite = "stick_base";
+  stick.floating = true;
+  stick.zone = Zone{0.0f, 0.22f, 0.45f, 0.96f};
 
   layout.controls = {
-      move_stick,
-      Button("l3", "SUIT", kLeftThumb, 0.680f, 0.765f, 0.040f, kHex),
-      Button("dpup", "UP", kDPadUp, 0.088f, 0.165f, kDPad, "dpad_element_north"),
-      Button("dpdown", "DOWN", kDPadDown, 0.088f, 0.265f, kDPad, "dpad_element_south"),
-      Button("dpleft", "LEFT", kDPadLeft, 0.044f, 0.215f, kDPad, "dpad_element_west"),
-      Button("dpright", "RIGHT", kDPadRight, 0.132f, 0.215f, kDPad, "dpad_element_east"),
-      Trigger("rt", "SWING", ControlKind::kRightTrigger, 0.925f, 0.395f, 0.048f),
-      Trigger("lt", "SENSE", ControlKind::kLeftTrigger, 0.715f, 0.415f, 0.040f),
-      Button("lb", "SPRINT", kLeftShoulder, 0.820f, 0.390f, kShoulder),
-      Button("rb", "DODGE", kRightShoulder, 0.710f, 0.595f, 0.042f),
-      Button("y", "STRIKE", kY, 0.840f, 0.545f, 0.048f),
-      Button("x", "ATTACK", kX, 0.790f, 0.710f, 0.052f),
-      Button("b", "WEB", kB, 0.935f, 0.595f, 0.048f),
-      Button("a", "JUMP", kA, 0.910f, 0.775f, 0.052f),
-      Button("r3", "CAM", kRightThumb, 0.765f, 0.072f, kSystem, kBean),
-      Button("back", "MAP", kBack, 0.848f, 0.072f, kSystem, kBean),
-      Button("start", "PAUSE", kStart, 0.930f, 0.072f, kSystem, kBean),
+      stick,
+      // Top utility strip (kept clear of camera cutouts & relocated mobile HUD corners).
+      MakeBtn("pause", "Pause", kStart, 0.050f, 0.090f, 0.050f, "icon_pause"),
+      MakeBtn("allies", "Allies", 0, 0.124f, 0.090f, 0.050f, "icon_allies"),
+      MakeBtn("map", "Map", kBack, 0.198f, 0.090f, 0.044f, "icon_map"),
+      MakeBtn("suit", "Switch Suit", kLeftThumb, 0.876f, 0.090f, 0.052f, "icon_suit_red"),
+      MakeBtn("sense", "Spider-Sense", 0, 0.949f, 0.090f, 0.052f, "icon_sense",
+              ControlKind::kLeftTrigger),
+
+      // Primary right-hand ergonomic action cluster (core anchors stay rock-steady across contexts).
+      MakeBtn("attack", "Attack", kX, 0.785f, 0.495f, 0.088f, "icon_attack"),
+      MakeBtn("swing", "Web Swing", 0, 0.911f, 0.552f, 0.086f, "icon_swing",
+              ControlKind::kRightTrigger),
+      MakeBtn("boost", "Jump / Boost", kA, 0.796f, 0.715f, 0.078f, "icon_jump"),
+      MakeBtn("strike", "Web Strike", kY, 0.899f, 0.335f, 0.062f, "icon_strike"),
+      MakeBtn("shot", "Web Shot / Grab", kB, 0.686f, 0.635f, 0.062f, "icon_shot"),
+
+      // Contextual controls (shown/morphed cleanly per live gameplay state).
+      MakeBtn("climb", "Web Climb", kLeftShoulder, 0.675f, 0.428f, 0.057f, "icon_climb"),
+      MakeBtn("shield", "Block", kRightShoulder, 0.785f, 0.285f, 0.055f, "icon_shield"),
+      MakeBtn("dodge", "Evade", 0, 0.935f, 0.735f, 0.055f, "icon_dodge"),
+      MakeBtn("special", "Specials", 0, 0.675f, 0.245f, 0.056f, "icon_special"),
+      MakeBtn("wall", "Wall Crawl", kRightShoulder, 0.245f, 0.335f, 0.055f, "icon_wall"),
+      MakeBtn("sprint", "Wall Sprint", kLeftShoulder, 0.130f, 0.285f, 0.055f, "icon_sprint"),
+      MakeBtn("talk", "Interact", kY, 0.588f, 0.695f, 0.064f, "icon_talk"),
   };
   return layout;
+}
+
+void MirrorLayout(Layout& layout) {
+  layout.left_handed = !layout.left_handed;
+  for (Control& c : layout.controls) {
+    c.x = Clamp(1.0f - c.x, 0.04f, 0.96f);
+    if (!c.zone.Empty()) {
+      const float nx0 = Clamp(1.0f - c.zone.x1, 0.0f, 1.0f);
+      const float nx1 = Clamp(1.0f - c.zone.x0, 0.0f, 1.0f);
+      c.zone.x0 = nx0;
+      c.zone.x1 = nx1;
+    }
+  }
+}
+
+float SnapCoord(float value, float step) {
+  if (step <= 0.0f) {
+    return value;
+  }
+  return Clamp(std::round(value / step) * step, 0.0f, 1.0f);
 }
 
 std::string LayoutToJson(const Layout& layout) {
@@ -133,6 +172,7 @@ std::string LayoutToJson(const Layout& layout) {
   root.emplace_back("opacity", static_cast<double>(layout.opacity));
   root.emplace_back("scale", static_cast<double>(layout.scale));
   root.emplace_back("labels", layout.labels);
+  root.emplace_back("left_handed", layout.left_handed);
   json::Array controls;
   for (const Control& c : layout.controls) {
     json::Object o;
@@ -143,6 +183,7 @@ std::string LayoutToJson(const Layout& layout) {
     o.emplace_back("x", static_cast<double>(c.x));
     o.emplace_back("y", static_cast<double>(c.y));
     o.emplace_back("r", static_cast<double>(c.radius));
+    o.emplace_back("opacity", static_cast<double>(c.opacity));
     o.emplace_back("visible", c.visible);
     if (!c.sprite.empty()) {
       o.emplace_back("sprite", c.sprite);
@@ -177,16 +218,32 @@ std::optional<Layout> LayoutFromJson(std::string_view text) {
     layout.opacity = Clamp(static_cast<float>(v.AsNumber()), 0.05f, 1.0f);
   }
   if (const json::Value& v = root["scale"]; v.IsNumber()) {
-    layout.scale = Clamp(static_cast<float>(v.AsNumber()), 0.5f, 2.5f);
+    layout.scale = Clamp(static_cast<float>(v.AsNumber()), 0.5f, 2.0f);
   }
-  layout.labels = root["labels"].IsBool() ? root["labels"].AsBool() : layout.labels;
+  if (const json::Value& v = root["labels"]; v.IsBool()) {
+    layout.labels = v.AsBool();
+  }
+  if (const json::Value& v = root["left_handed"]; v.IsBool()) {
+    layout.left_handed = v.AsBool();
+  }
+
+  // Upgrading from v0..v3 migrates cleanly to the official v4 control set while keeping global
+  // opacity, scale, and labels preferences.
+  if (saved_version < kCurrentLayoutVersion) {
+    if (layout.left_handed) {
+      MirrorLayout(layout);
+    }
+    layout.version = kCurrentLayoutVersion;
+    return layout;
+  }
+
   const json::Array& control_items = root["controls"].AsArray();
   for (const json::Value& item : control_items) {
     if (!item.IsObject()) {
       continue;
     }
     const std::string id = item["id"].AsString();
-    if (id.empty()) {
+    if (id.empty() || id == "rstick") {
       continue;
     }
     Control* existing = layout.Find(id);
@@ -212,7 +269,10 @@ std::optional<Layout> LayoutFromJson(std::string_view text) {
     existing->x = ClampedUnit(item["x"], existing->x);
     existing->y = ClampedUnit(item["y"], existing->y);
     if (const json::Value& v = item["r"]; v.IsNumber()) {
-      existing->radius = Clamp(static_cast<float>(v.AsNumber()), 0.01f, 0.5f);
+      existing->radius = Clamp(static_cast<float>(v.AsNumber()), 0.02f, 0.35f);
+    }
+    if (const json::Value& v = item["opacity"]; v.IsNumber()) {
+      existing->opacity = Clamp(static_cast<float>(v.AsNumber()), 0.1f, 1.0f);
     }
     if (const json::Value& v = item["visible"]; v.IsBool()) {
       existing->visible = v.AsBool();
@@ -231,26 +291,9 @@ std::optional<Layout> LayoutFromJson(std::string_view text) {
       }
     }
   }
-  // Strip any legacy right joystick ("rstick" / kRightStick); camera look is direct touch-drag.
   std::erase_if(layout.controls, [](const Control& c) {
     return c.id == "rstick" || c.kind == ControlKind::kRightStick;
   });
-  if (saved_version < kCurrentLayoutVersion && control_items.size() >= 14) {
-    // Upgrade legacy saved v0/v1/v2 layouts to clean v3 AAA spacing while preserving opacity,
-    // scale, and labels.
-    Control* dpl = layout.Find("dpleft");
-    Control* dpr = layout.Find("dpright");
-    if (saved_version < 2 && dpl && dpr && (dpr->x - dpl->x) < 0.065f) {
-      const Layout fresh = DefaultLayout();
-      for (const char* id : {"lstick", "dpup", "dpdown", "dpleft", "dpright"}) {
-        if (const Control* src = fresh.Find(id)) {
-          if (Control* dst = layout.Find(id)) {
-            *dst = *src;
-          }
-        }
-      }
-    }
-  }
   layout.version = kCurrentLayoutVersion;
   return layout;
 }

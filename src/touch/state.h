@@ -7,6 +7,7 @@
 #include <array>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -59,23 +60,46 @@ struct DrawItem {
   float y = 0.0f;
   float radius = 0.0f;
   bool pressed = false;
-  float press_flash = 0.0f;  // 0..1 active glow & bounce decay after press/release
-  float knob_dx = 0.0f;  /**< Stick: knob offset from the center, in pixels. */
+  bool active = false;        /**< Latched/sustained state (Web Swing attached, Sense active, etc.). */
+  float press_flash = 0.0f;   // 0..1 active glow & bounce decay after press/release
+  float hold_progress = 0.0f; /**< 0..1 ring progress for timed holds (swing/sense/ally). */
+  float opacity = 1.0f;       /**< Effective opacity multiplier (per-button * context/idle). */
+  float knob_dx = 0.0f;       /**< Stick: knob offset from the center, in pixels. */
   float knob_dy = 0.0f;
-  bool floating = false; /**< Stick: x and y are where the finger landed, not the layout position. */
+  bool floating = false;      /**< Stick: x and y are where the finger landed. */
+  bool stick_visible = true;  /**< Respects StickMode::kAuto (hidden until touched). */
+  bool is_primary = false;    /**< Draws crimson/symbiote accent arc plate. */
+  bool is_prompt = false;     /**< Draws warm amber contextual prompt plate. */
+  std::string_view icon_name; /**< Dynamic context/suit icon name in wos_touch_atlas. */
 };
 
 struct DrawList {
   std::vector<DrawItem> items;
   std::vector<UiPill> ui_pills;
   wos::hooks::GameUiMode ui_mode = wos::hooks::GameUiMode::kGameplay;
+  GameplayContext gameplay_context = GameplayContext::kDefault;
   InputModality modality = InputModality::kTouch;
+  StickMode stick_mode = StickMode::kAuto;
+  bool is_black_suit = false;
+  bool is_carrying_prop = false;
+  bool is_locked_on = false;
+  bool is_swinging = false;
+  bool spider_sense_active = false;
+  bool special_open = false;
+  int special_hover_sector = -1;  // 0 = Attack (LB+X), 1 = Strike (LB+Y), 2 = Shot/Grab (LB+B)
+  bool allies_open = false;
+  bool can_summon = false;
+  bool ally_active = false;
+  bool qte_active = false;
+  int32_t qte_button_id = -1;
+  bool story_choice_active = false;
+  float idle_dim = 1.0f;
   bool cutscene_hud_visible = false;
   float cutscene_hud_alpha = 0.0f;
   float width = 0.0f;   /**< The window size the items are in. */
   float height = 0.0f;
-  float opacity = 0.55f;
-  bool labels = true;
+  float opacity = 0.85f;
+  bool labels = false;
   float scale = 1.0f;
 };
 
@@ -131,6 +155,42 @@ class ControlState {
   void SetAutoSprint(bool enabled);
   bool GetAutoSprint() const;
 
+  void SetStickMode(StickMode mode);
+  StickMode GetStickMode() const;
+
+  void SetInvertCameraY(bool invert);
+  bool GetInvertCameraY() const;
+
+  void SetIdleDimming(bool enabled);
+  void SetHapticsEnabled(bool enabled);
+  void SetHapticCallback(std::function<void(int)> cb);
+
+  void SetPreviewContext(std::optional<GameplayContext> ctx);
+  std::optional<GameplayContext> GetPreviewContext() const;
+
+  /** Trigger or inspect expanded radial special wheel / allies drawer (also callable by tests). */
+  void SetSpecialWheelOpen(bool open);
+  void SetAlliesOpen(bool open);
+  void SetContextSuitOverride(std::optional<bool> black_suit);
+  void SetSnapGrid(bool snap);
+  bool GetSnapGrid() const;
+
+  /** Returns active GameplayContext derived from live GuestSnapshot (or editor preview override). */
+  GameplayContext ActiveGameplayContext() const;
+  bool IsControlActiveInContext(std::string_view id, GameplayContext ctx) const;
+
+  /** Moves/scales/configures controls from the Customize Layout editor with Undo support. */
+  void PushUndo();
+  bool Undo();
+  bool CanUndo() const;
+  void MoveControl(std::string_view id, float x, float y);
+  void ScaleControl(std::string_view id, float radius);
+  void SetControlOpacity(std::string_view id, float opacity);
+  void SetControlVisible(std::string_view id, bool visible);
+  void ResetControl(std::string_view id);
+  void ResetAllControls();
+  void MirrorActiveLayout();
+
   /** Updates active UI mode & guest UI snapshot from guest-memory observer. */
   void SetUiContext(wos::hooks::GameUiMode mode, const wos::hooks::GuestSnapshot& snapshot,
                     int64_t now_ms = NowMs());
@@ -168,9 +228,7 @@ class ControlState {
   DrawList SnapshotAt(int64_t now_ms) const;
   bool HasActiveAnimation(int64_t now_ms = NowMs()) const;
 
-  /** Moves a control to a new center (normalized), from the layout editor. */
-  void MoveControl(std::string_view id, float x, float y);
-  void ScaleControl(std::string_view id, float radius);
+  /** Controls editor mutation moved above. */
 
  private:
   struct Active {
@@ -244,11 +302,17 @@ class ControlState {
   std::vector<UiPill> BuildUiPillsLocked(int64_t now_ms) const;
   bool PillsActiveLocked() const;
   bool GameplayItemsActiveLocked() const;
+  GameplayContext ActiveGameplayContextLocked() const;
+  bool IsControlVisibleInContextLocked(const Control& c, GameplayContext ctx) const;
+  std::string_view DynamicIconForControlLocked(const Control& c, GameplayContext ctx) const;
+  void EmitHapticLocked(int ms) const;
   float HitRadius(const Control& c) const;
   const Control* HitTest(float x, float y) const;
+  int SpecialSectorAtLocked(float x, float y) const;
 
   mutable std::mutex mutex_;
   Layout layout_ = DefaultLayout();
+  std::vector<Layout> undo_stack_;
   float width_ = 0.0f;
   float height_ = 0.0f;
   bool enabled_ = true;
@@ -260,6 +324,22 @@ class ControlState {
   bool options_nav_active_ = false;
   bool options_consume_guest_nav_ = false;
   bool auto_sprint_ = false;
+  StickMode stick_mode_ = StickMode::kAuto;
+  bool invert_camera_y_ = false;
+  bool idle_dimming_ = true;
+  bool haptics_enabled_ = true;
+  bool snap_grid_ = true;
+  std::function<void(int)> haptic_cb_;
+  std::optional<GameplayContext> preview_context_;
+  std::optional<bool> suit_override_;
+  bool special_open_ = false;
+  bool special_hold_mode_ = false;
+  int special_hover_sector_ = -1;
+  uint32_t special_pointer_id_ = UINT32_MAX;
+  float special_last_x_ = 0.0f;
+  float special_last_y_ = 0.0f;
+  bool allies_open_ = false;
+  int64_t last_gameplay_action_ms_ = 0;
   float stick_deadzone_ = kStickDeadzone;
   float camera_sensitivity_ = 1.0f;
   Zone ui_blocker_{};
@@ -271,11 +351,16 @@ class ControlState {
   int64_t cutscene_controls_until_ms_ = 0;
   int64_t last_cam_tap_ms_ = 0;
 
-  // Direct screen-drag camera look (replaces virtual right joystick).
+  // Direct native screen-drag camera look (replaces virtual right joystick).
   bool cam_active_ = false;
   uint32_t cam_pointer_id_ = UINT32_MAX;
+  float cam_down_x_ = 0.0f;
+  float cam_down_y_ = 0.0f;
+  int64_t cam_down_ms_ = 0;
+  float cam_max_travel_px_ = 0.0f;
   float cam_prev_x_ = 0.0f;
   float cam_prev_y_ = 0.0f;
+  float cam_cycle_accum_x_ = 0.0f;
   float cam_vel_x_ = 0.0f;
   float cam_vel_y_ = 0.0f;
   int64_t cam_last_move_ms_ = 0;

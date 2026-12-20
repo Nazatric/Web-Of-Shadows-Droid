@@ -1,9 +1,8 @@
-// Touch control layout for the virtual Xbox 360 pad.
+// Touch control layout for Web of Shadows Android gameplay controls.
 //
 // Coordinates are normalized: x and y in [0, 1] of the window, radii in fractions of min(width,
-// height). ControlState turns them into pixels for hit testing and the overlay turns them into
-// ImGui draw calls. The layout round-trips through JSON (json.h) into the touch.layout setting,
-// which is how a player's customizations persist.
+// height). ControlState turns them into pixels for hit testing and the overlay draws them using
+// the high-DPI wos_touch_atlas.png sprites.
 
 #pragma once
 
@@ -36,8 +35,27 @@ enum class ControlKind : uint8_t {
   kButton,       /**< Digital: pressed or not. */
   kLeftTrigger,  /**< Analog button, reports 255 on the left trigger while held. */
   kRightTrigger, /**< Analog button, reports 255 on the right trigger while held. */
-  kLeftStick,    /**< A thumb stick: the pointer's offset from the center is the axis value. */
-  kRightStick,
+  kLeftStick,    /**< Floating/fixed movement stick. */
+  kRightStick,   /**< Legacy only; stripped on load (camera is native swipe). */
+  kCount,
+};
+
+enum class StickMode : uint8_t {
+  kAuto = 0,   /**< Invisible until touched; appears right under the thumb. */
+  kFaint = 1,  /**< Always visible faintly in the left zone. */
+  kFixed = 2,  /**< Always visible at its layout anchor position. */
+};
+
+enum class GameplayContext : uint8_t {
+  kDefault = 0,
+  kAirborne,
+  kCombat,
+  kWall,
+  kWallCombat,
+  kInteraction,
+  kAllies,
+  kQte,
+  kStory,
   kCount,
 };
 
@@ -53,45 +71,56 @@ struct Zone {
 };
 
 struct Control {
-  std::string id;       /**< Stable name, the key the layout JSON uses. */
-  std::string label;    /**< Text or glyph drawn on the control. */
+  std::string id;        /**< Stable name, key in layout JSON. */
+  std::string label;     /**< Human name (editor / diagnostics only; no button captions). */
   ControlKind kind = ControlKind::kButton;
-  uint16_t button = 0;  /**< PadButton bits, for kButton. */
-  float x = 0.5f;       /**< Center, fraction of the window width. */
-  float y = 0.5f;       /**< Center, fraction of the window height. */
-  float radius = 0.05f; /**< Fraction of min(width, height). */
+  uint16_t button = 0;   /**< PadButton bits, for kButton. */
+  float x = 0.5f;        /**< Center, fraction of window width. */
+  float y = 0.5f;        /**< Center, fraction of window height. */
+  float radius = 0.06f;  /**< Fraction of min(width, height). */
+  float opacity = 1.0f;  /**< Per-button opacity multiplier [0.1, 1.0]. */
   bool visible = true;
-  std::string sprite;   /**< Shape drawn for it, by name in the sprite atlas; empty picks one by kind. */
-  bool floating = false; /**< Sticks: the pad appears where the finger lands inside the zone. */
-  Zone zone;            /**< Where a floating stick accepts touches; empty: the circle of radius. */
+  std::string sprite;    /**< Default icon sprite name in wos_touch_atlas. */
+  bool floating = false; /**< Sticks: appears where the finger lands inside zone. */
+  Zone zone;             /**< Touch zone for floating sticks. */
 
   bool IsStick() const { return kind == ControlKind::kLeftStick || kind == ControlKind::kRightStick; }
 };
 
-inline constexpr int kCurrentLayoutVersion = 3;
+inline constexpr int kCurrentLayoutVersion = 4;
 
 struct Layout {
   int version = kCurrentLayoutVersion;
   std::vector<Control> controls;
-  float opacity = 0.78f;  /**< 0 to 1. */
-  float scale = 1.0f;     /**< Multiplies every radius. */
-  bool labels = true;     /**< Draw the labels. */
+  float opacity = 0.85f;  /**< Global opacity [0.05, 1.0]. */
+  float scale = 1.0f;     /**< Global radius multiplier [0.5, 2.0]. */
+  bool labels = false;    /**< No text captions under gameplay buttons by default. */
+  bool left_handed = false;
 
   const Control* Find(std::string_view id) const;
   Control* Find(std::string_view id);
 };
 
-/** The layout tuned for a phone held in landscape: sticks low, buttons at the thumbs' reach. */
+/** Official Web of Shadows v4 layout (reference 1536x864 ergonomics, no right stick). */
 Layout DefaultLayout();
+
+/** Mirrors all interactive control centers and floating stick zones horizontally (x -> 1 - x). */
+void MirrorLayout(Layout& layout);
+
+/** Snaps a normalized coordinate to the nearest grid increment when step > 0. */
+float SnapCoord(float value, float step = 0.02f);
+
+/** Parses StickMode string ("auto", "faint", "fixed"). */
+StickMode ParseStickMode(std::string_view text);
+const char* StickModeName(StickMode mode);
+const char* GameplayContextName(GameplayContext ctx);
 
 /** Compact JSON, one control per line. */
 std::string LayoutToJson(const Layout& layout);
 
 /**
- * Parses the JSON LayoutToJson writes. Missing controls come from DefaultLayout, ids it does not
- * know are kept as they are written, so a layout saved by another build still loads.
- *
- * @return The layout, or nullopt when the text is not a JSON object.
+ * Parses the JSON LayoutToJson writes. Migrates v0..v3 cleanly to v4 while preserving global
+ * opacity/scale and removing any legacy right stick.
  */
 std::optional<Layout> LayoutFromJson(std::string_view text);
 

@@ -1,8 +1,12 @@
 package io.github.nazatric.wos;
 
+import android.content.Context;
 import android.content.pm.ActivityInfo;
+import android.graphics.Rect;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
 import android.view.InputDevice;
 import android.view.InputEvent;
 import android.view.KeyEvent;
@@ -17,6 +21,7 @@ import org.libsdl.app.SDLActivity;
 import org.libsdl.app.SDLControllerManager;
 
 import java.io.File;
+import java.util.Arrays;
 
 /**
  * The SDL activity: the game itself, in its own process (the manifest's android:process) so that
@@ -48,10 +53,15 @@ public class MainActivity extends SDLActivity {
         super.onCreate(savedInstanceState);
         setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_USER_LANDSCAPE);
         enterImmersiveMode();
+        updateGestureExclusion();
         if (Build.VERSION.SDK_INT >= 26) {
             for (View v : new View[] {mSurface, mLayout}) {
                 if (v != null) {
                     v.setOnCapturedPointerListener(MainActivity::onCapturedPointer);
+                    if (Build.VERSION.SDK_INT >= 29) {
+                        v.addOnLayoutChangeListener((view, l, t, r, b, ol, ot, or, ob) ->
+                                updateGestureExclusion());
+                    }
                 }
             }
         }
@@ -68,6 +78,7 @@ public class MainActivity extends SDLActivity {
         super.onWindowFocusChanged(hasFocus);
         if (hasFocus) {
             enterImmersiveMode();
+            updateGestureExclusion();
         } else {
             releaseLooseGamepad();
         }
@@ -216,6 +227,49 @@ public class MainActivity extends SDLActivity {
      * from an edge only shows the bars for a moment (the system then needs a second swipe to act,
      * so an accidental swipe does not leave the game).
      */
+    /**
+     * Excludes left/right gameplay edge bands from Android's system Back swipe gesture (API 29+)
+     * so rapid web-swinging and camera drags near screen edges never exit gameplay.
+     */
+    private void updateGestureExclusion() {
+        if (Build.VERSION.SDK_INT < 29) {
+            return;
+        }
+        View target = (mSurface != null) ? mSurface : getWindow().getDecorView();
+        if (target == null) {
+            return;
+        }
+        int w = target.getWidth();
+        int h = target.getHeight();
+        if (w <= 0 || h <= 0) {
+            return;
+        }
+        float density = getResources().getDisplayMetrics().density;
+        int edgeW = Math.round(36 * density);
+        int maxH = Math.min(h, Math.round(200 * density));
+        int top = Math.max(0, (h - maxH) / 2);
+        Rect left = new Rect(0, top, Math.min(edgeW, w), top + maxH);
+        Rect right = new Rect(Math.max(0, w - edgeW), top, w, top + maxH);
+        target.setSystemGestureExclusionRects(Arrays.asList(left, right));
+    }
+
+    /** Crisp short micro-haptic pulse for suit switch, web strike, and QTE hits. */
+    public void triggerHapticPulse(int durationMs) {
+        if (durationMs <= 0) {
+            return;
+        }
+        Vibrator v = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
+        if (v == null || !v.hasVibrator()) {
+            return;
+        }
+        int clamped = Math.min(durationMs, 60);
+        if (Build.VERSION.SDK_INT >= 26) {
+            v.vibrate(VibrationEffect.createOneShot(clamped, VibrationEffect.DEFAULT_AMPLITUDE));
+        } else {
+            v.vibrate(clamped);
+        }
+    }
+
     private void enterImmersiveMode() {
         Window window = getWindow();
         if (window == null) {
