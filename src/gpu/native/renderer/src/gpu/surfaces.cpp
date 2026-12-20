@@ -789,7 +789,10 @@ void SurfaceTransferToMirror(VideoState &s, GuestSurface &surf, HostTexture &src
   // swap) before its next draw and propagates single->host for a multisampled pass.
   const bool host_keeps = !surf.isDepth && from_single && surf.host.sampleCount > 1 &&
                           surf.host.valid() && (!surf.contentInSingle || surf.imagesAgree);
-  TextureReleaseBorrower(s, target);
+  if (target.borrower == &surf)
+    DropBorrow(surf);
+  else
+    TextureReleaseBorrower(s, target, /*target_overwritten=*/true);
   std::swap(target.host, src);
   target.bindingGeneration++;
   target.contentSerial++;
@@ -868,7 +871,7 @@ void SurfacesReleaseMirror(VideoState &s, const GuestTexture &t) {
   }
 }
 
-bool SurfaceTakeBack(VideoState &s, GuestSurface &surf) {
+bool SurfaceTakeBack(VideoState &s, GuestSurface &surf, bool lender_overwritten) {
   if (surf.content != GuestSurface::Content::Borrowed)
     return true;
   std::shared_ptr<GuestTexture> lender = surf.borrowed.lock();
@@ -891,12 +894,33 @@ bool SurfaceTakeBack(VideoState &s, GuestSurface &surf) {
       EOT_DEBUG("[surfaces] {:#x}: borrowed content gone before the surface was drawn again", surf.va);
     return false;
   }
+  if (lender_overwritten && lender->host.sampleCount == dst.sampleCount &&
+      lender->host.desc.flags == dst.desc.flags &&
+      lender->host.desc.dimension == dst.desc.dimension &&
+      lender->host.desc.committed == dst.desc.committed &&
+      lender->host.transientPool == dst.transientPool &&
+      lender->host.mipLevels == dst.mipLevels &&
+      lender->host.arraySize == dst.arraySize) {
+    // Caller guarantees lender->host is immediately overwritten/swapped out on the next
+    // instruction, so zero-copy swapping gives surf its exact drawn pixels back with zero
+    // copyTextureRegion and zero barriers while leaving no live mirror cleared.
+    FlushPendingResolveCopies(s);
+    FlushPendingTransitions(s);
+    std::swap(lender->host, dst);
+    lender->bindingGeneration++;
+    lender->host.needsClear = true;
+    s.bound_draw_targets_valid = false;
+    dst.needsClear = false;
+    surf.content = GuestSurface::Content::Drawn;
+    surf.contentInSingle = &dst == &surf.single;
+    surf.imagesAgree = false;
+    LogTransfer(s, surf, "take back twin (zero-copy swap)");
+    return true;
+  }
   GpuTimingMark(s, s.command_list, kGpuCatResolve);
   LogTransfer(s, surf, "take back from mirror");
-  // WoS port: copy pixels back from the mirror without stealing lender->host.
-  // Swapping lender->host out and marking it needsClear destroys a live resolved mirror
-  // whenever another consumer (combat post-fx, tonemap, pause blur) still samples it,
-  // producing full-screen pitch-black frames on Mali.
+  // WoS port: when lender->host remains live for other consumers (combat post-fx, tonemap,
+  // pause blur), copy pixels back without stealing lender->host.
   FlushPendingResolveCopies(s);
   const HostTextureTransition transitions[] = {
       {&lender->host, plume::RenderTextureLayout::COPY_SOURCE},
@@ -919,12 +943,12 @@ bool SurfaceTakeBack(VideoState &s, GuestSurface &surf) {
   return true;
 }
 
-void TextureReleaseBorrower(VideoState &s, GuestTexture &t) {
+void TextureReleaseBorrower(VideoState &s, GuestTexture &t, bool target_overwritten) {
   GuestSurface *surf = t.borrower;
   if (!surf)
     return;
   if (surf->content == GuestSurface::Content::Borrowed && surf->borrowed.lock().get() == &t)
-    SurfaceTakeBack(s, *surf);
+    SurfaceTakeBack(s, *surf, target_overwritten);
   t.borrower = nullptr;
 }
 

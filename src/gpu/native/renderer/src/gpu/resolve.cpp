@@ -539,7 +539,10 @@ void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
                  target.resolvedRect[1], target.resolvedRect[2], target.resolvedRect[3],
                  target.resolvedRect[4], target.resolvedRect[5], vx, vy, vw, vh, sx0, sy0,
                  target.host.needsClear, reorder, target.storeSwapRB);
-      TextureReleaseBorrower(s, target);
+      const bool target_overwritten = covers_image && src_host != &target.host &&
+                                      target.borrower != surf &&
+                                      (!alias_src || target.borrower != alias_src) && !depth_source;
+      TextureReleaseBorrower(s, target, target_overwritten);
       if (target.aliasPending) {
         if (covers_image) {
           target.aliasPending = false;

@@ -52,11 +52,11 @@ void DestroySurfaceImages(VideoState &s, GuestSurface &surf);
 
 void SurfaceTransferToMirror(VideoState &s, GuestSurface &surf, HostTexture &src,
                              GuestTexture &target, const std::shared_ptr<GuestTexture> &target_ref);
-bool SurfaceTakeBack(VideoState &s, GuestSurface &surf);
+bool SurfaceTakeBack(VideoState &s, GuestSurface &surf, bool lender_overwritten = false);
 void SurfaceRedirectBegin(VideoState &s, GuestSurface &surf);
 bool SurfaceRedirectEnd(VideoState &s, GuestSurface &surf);
 void SurfacesReleaseMirror(VideoState &s, const GuestTexture &t);
-void TextureReleaseBorrower(VideoState &s, GuestTexture &t);
+void TextureReleaseBorrower(VideoState &s, GuestTexture &t, bool target_overwritten = false);
 
 bool FlushAliasCopy(VideoState &s, GuestTexture &t);
 
