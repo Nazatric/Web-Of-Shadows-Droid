@@ -1,4 +1,5 @@
 #include "touch/atlas.h"
+#include "touch/wos_touch_sprites.h"
 
 #include <cstring>
 
@@ -24,23 +25,23 @@ Atlas::~Atlas() {
   }
 }
 
-bool Atlas::Ensure() {
+bool Atlas::EnsureFromPng(std::span<const unsigned char> png, uint32_t expected_w,
+                          uint32_t expected_h, const char* label) {
   if (texture_ != nullptr) {
     return true;
   }
   if (failed_ || !ImGui::GetCurrentContext()) {
     return false;
   }
-  const std::span<const unsigned char> png = sprites::AtlasPng();
   int width = 0;
   int height = 0;
   int channels = 0;
   stbi_uc* pixels = stbi_load_from_memory(png.data(), static_cast<int>(png.size()), &width, &height,
                                           &channels, 4);
-  if (pixels == nullptr || width != static_cast<int>(sprites::kAtlasWidth) ||
-      height != static_cast<int>(sprites::kAtlasHeight)) {
-    REXLOG_ERROR("touch: the sprite atlas did not decode ({}x{} expected {}x{})", width, height,
-                 sprites::kAtlasWidth, sprites::kAtlasHeight);
+  if (pixels == nullptr || width != static_cast<int>(expected_w) ||
+      height != static_cast<int>(expected_h)) {
+    REXLOG_ERROR("touch: {} atlas did not decode ({}x{} expected {}x{})", label, width, height,
+                 expected_w, expected_h);
     if (pixels != nullptr) {
       stbi_image_free(pixels);
     }
@@ -49,19 +50,33 @@ bool Atlas::Ensure() {
   }
   ImTextureData* texture = IM_NEW(ImTextureData);
   texture->Create(ImTextureFormat_RGBA32, width, height);
-  std::memcpy(texture->GetPixels(), pixels, static_cast<size_t>(width) * static_cast<size_t>(height) * 4);
+  std::memcpy(texture->GetPixels(), pixels,
+              static_cast<size_t>(width) * static_cast<size_t>(height) * 4);
   texture->UseColors = true;
   texture->SetStatus(ImTextureStatus_WantCreate);
   stbi_image_free(pixels);
   ImGui::RegisterUserTexture(texture);
   texture_ = texture;
   ref_ = texture->GetTexRef();
-  REXLOG_INFO("touch: sprite atlas {}x{} registered", width, height);
+  REXLOG_INFO("touch: {} atlas {}x{} registered", label, width, height);
   return true;
+}
+
+bool Atlas::Ensure() {
+  return EnsureFromPng(sprites::AtlasPng(), sprites::kAtlasWidth, sprites::kAtlasHeight, "kenney");
+}
+
+bool Atlas::EnsureWos() {
+  return EnsureFromPng(wos_sprites::AtlasPng(), wos_sprites::kAtlasWidth,
+                       wos_sprites::kAtlasHeight, "wos-gameplay");
 }
 
 const sprites::Sprite* Atlas::Find(std::string_view name) const {
   return texture_ != nullptr ? sprites::Find(name) : nullptr;
+}
+
+const sprites::Sprite* Atlas::FindWos(std::string_view name) const {
+  return texture_ != nullptr ? wos_sprites::Find(name) : nullptr;
 }
 
 }  // namespace wos::touch

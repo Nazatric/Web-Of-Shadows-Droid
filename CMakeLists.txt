@@ -182,6 +182,7 @@ add_library(
   src/startup_selftest.cpp
   src/touch/sprites.cpp
   src/touch/kenney_sprites.cpp
+  src/touch/wos_touch_sprites.cpp
   src/touch/atlas.cpp
 )
 
@@ -194,6 +195,11 @@ string(REGEX REPLACE "(..)" "0x\\1, " WOS_ATLAS_BYTES "${WOS_ATLAS_HEX}")
 string(STRIP "${WOS_ATLAS_BYTES}" WOS_ATLAS_BYTES)
 set(WOS_GENERATED_DIR ${CMAKE_CURRENT_BINARY_DIR}/wos_generated)
 configure_file(src/touch/kenney_atlas_png.cpp.in ${WOS_GENERATED_DIR}/kenney_atlas_png.cpp @ONLY)
+
+file(READ ${CMAKE_CURRENT_SOURCE_DIR}/src/touch/wos_touch_atlas.png WOS_TOUCH_ATLAS_PNG_HEX HEX)
+string(REGEX REPLACE "(..)" "0x\\1, " WOS_TOUCH_ATLAS_PNG_BYTES "${WOS_TOUCH_ATLAS_PNG_HEX}")
+string(STRIP "${WOS_TOUCH_ATLAS_PNG_BYTES}" WOS_TOUCH_ATLAS_PNG_BYTES)
+configure_file(src/touch/wos_touch_atlas_png.cpp.in ${WOS_GENERATED_DIR}/wos_touch_atlas_png.cpp @ONLY)
 
 # The menu's typeface (assets/fonts, SIL Open Font License) is embedded the same way, so the host,
 # the APK and the tests all draw with the same vector face and no system font can change the look.
@@ -215,10 +221,14 @@ else ()
 endif ()
 
 target_sources(wos_common PRIVATE ${WOS_GENERATED_DIR}/kenney_atlas_png.cpp
+                                  ${WOS_GENERATED_DIR}/wos_touch_atlas_png.cpp
                                   ${WOS_GENERATED_DIR}/menu_font_ttf.cpp)
 # atlas.cpp compiles the SDK's stb_image.h privately (PNG only); third-party code, so not -Werror.
 set_source_files_properties(src/touch/atlas.cpp src/touch/kenney_sprites.cpp
-                            ${WOS_GENERATED_DIR}/kenney_atlas_png.cpp PROPERTIES COMPILE_OPTIONS -w)
+                            src/touch/wos_touch_sprites.cpp
+                            ${WOS_GENERATED_DIR}/kenney_atlas_png.cpp
+                            ${WOS_GENERATED_DIR}/wos_touch_atlas_png.cpp
+                            PROPERTIES COMPILE_OPTIONS -w)
 if (NOT EXISTS "${REXSDK_DIR}/thirdparty/stb/stb_image.h")
   message(FATAL_ERROR "wos: ${REXSDK_DIR}/thirdparty/stb/stb_image.h is missing; the touch overlay decodes its sprite atlas with it")
 endif ()

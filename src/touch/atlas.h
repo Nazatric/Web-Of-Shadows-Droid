@@ -1,5 +1,6 @@
 #pragma once
 
+#include <span>
 #include <string_view>
 
 #include <imgui.h>
@@ -26,14 +27,18 @@ class Atlas {
   // failure is reported once through the rex log, is not retried, and leaves the overlay drawing
   // shapes without sprites.
   bool Ensure();
+  bool EnsureWos();
 
   bool ready() const { return texture_ != nullptr; }
   const ImTextureRef& texture() const { return ref_; }
 
   // The sprite by name once ready, else null.
   const sprites::Sprite* Find(std::string_view name) const;
+  const sprites::Sprite* FindWos(std::string_view name) const;
 
  private:
+  bool EnsureFromPng(std::span<const unsigned char> png, uint32_t expected_w, uint32_t expected_h,
+                     const char* label);
   ImTextureData* texture_ = nullptr;
   ImTextureRef ref_;
   bool failed_ = false;
