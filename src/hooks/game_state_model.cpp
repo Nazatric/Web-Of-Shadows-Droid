@@ -33,8 +33,12 @@ GameUiMode ClassifyGuestState(const GuestSnapshot& s) noexcept {
     return GameUiMode::kLoading;
   }
 
+  // Mirror the game's canonical IsCutscenePlaying() (0x82825B60): ONLY checks
+  // cutscene_debug_off == 0 && *(0x82F4E3E8) + 0x0C != 0. Do NOT check cutscene_active_byte
+  // (0x82F4E3F0) — main.66 log (20:32:13.041 / 20:33:05.468 / 20:33:09.001) proved 0x82F4E3F0
+  // stays stuck at 1 after cutscenes end, permanently locking live street gameplay behind
+  // Skip/Pause once the objective banner fades out.
   const bool cutscene_playing =
-      s.cutscene_active_byte != 0 ||
       (s.cutscene_debug_off == 0 && s.cutscene_mgr_ptr != 0 && s.cutscene_mgr_playing != 0);
   if (cutscene_playing) {
     // Interactive QTE / slow-mo prompt (e.g. QTE #3 "Quickly press [B] to save civilians" where
@@ -72,14 +76,8 @@ GameUiMode ClassifyGuestState(const GuestSnapshot& s) noexcept {
       if (load_barrier_active) {
         return GameUiMode::kLoading;
       }
-      // ANTI-HIJACK SAFETY GUARD (proven by main.64 logs 14:59:40-15:01:22):
-      // Disassembly of IGO3DHeroPortraitWidget[2] (0x825D7CC8) short-circuits to portrait=1 when
-      // health >= 0, so *(0x82F4FFD8)->sub4c+0x144 is 0 by default in normal live gameplay!
-      // NEVER let hud_vis==0 hijack kGameplay -> kCutscene unless hud_vis has ALREADY been
-      // observed true (1) at least once in this session.
-      if (!s.qte_active && s.hud_mgr_valid && s.hud_vis_ever_observed_true && !s.hud_visible) {
-        return GameUiMode::kCutscene;
-      }
+      // hud_vis (r144/r50) is NOT a reliable cutscene signal (main.64 proved r144==0 in normal
+      // gameplay). Removed completely as a kCutscene override; kept diagnostic-only in wos: ctx.
       return GameUiMode::kGameplay;
     }
     return GameUiMode::kMenu;

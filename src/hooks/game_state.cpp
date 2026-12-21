@@ -687,8 +687,8 @@ GuestSnapshot SampleGuestSnapshot(const rex::kernel::GuestMemory& mem) noexcept 
   // Live ~button QTE & loading-tip detector hooked at REAL ParseTildeToken entry (0x825B6CC8).
   // Overrides IGO3DFaceButtonSystem AND overrides cs=1/1 during interactive QTEs like
   // "Quickly press [B] to save civilians".
+  // Mirror canonical IsCutscenePlaying() (0x82825B60): never trust stuck 0x82F4E3F0 byte.
   const bool cutscene_playing =
-      s.cutscene_active_byte != 0 ||
       (s.cutscene_debug_off == 0 && s.cutscene_mgr_ptr != 0 && s.cutscene_mgr_playing != 0);
   {
     const int64_t now_ms =
@@ -753,13 +753,15 @@ void RefreshProcessGameState() noexcept {
     }
     REXLOG_INFO(
         "wos: ui mode {} -> {} (fe=0x{:08X} state={} start={} legal={} menu={} pause={} "
-        "tab={} opt={} map={} dialog={} movie={}/0x{:X} cs={}/{})",
+        "tab={} opt={} map={} dialog={} movie={}/0x{:X} cs={}/{} qte={}/{} banner={} mode={})",
         GameUiModeName(prev_mode), GameUiModeName(next_mode), next.frontend_ptr, next.frontend_state,
         next.start_screen_visible ? 1 : 0, next.legal_screen_visible ? 1 : 0,
         next.main_menu_visible ? 1 : 0, next.pause_widget_visible ? 1 : 0, next.pause_active_tab,
         next.in_options_menu ? 1 : 0, next.map_or_upgrade_visible ? 1 : 0,
         next.dialog_visible ? 1 : 0, next.movie_state, next.bink_stream_handle,
-        next.cutscene_active_byte, next.cutscene_mgr_playing);
+        next.cutscene_active_byte, next.cutscene_mgr_playing,
+        next.qte_active ? 1 : 0, next.qte_button_id, next.qte_banner_active ? 1 : 0,
+        next.spidey_mode);
   }
   if (next.qte_active != prev_snapshot.qte_active ||
       next.qte_button_id != prev_snapshot.qte_button_id ||

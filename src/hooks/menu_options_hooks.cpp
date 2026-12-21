@@ -731,37 +731,60 @@ REX_MIDASM_AT(WoSOnParseTildeToken, 0x825B6CC8, before, ctx);
 
 // Inline prompt icon alignment fix at 0x826111C8 (THE only vt[93] IGO3DText::DrawGlyph call inside
 // the text engine, 0x82610C00..0x82611280).
-// Measured across 4 device screenshots: inline icons land at ~0.80x of (gap_center - text_start)
-// in BOTH bc47e7f and pre-41d8f64 builds! Instruction 0x826111B0 computes `f3 = f31 * *(0x82DBE838)`
-// (cached from *(0x82DBBF44) at 0x82611190). Log actual runtime values and undo any <0.99 shrink.
+// Proven by main.66 disassembly & screenshots:
+//   - glyph_advance (0x825D2F70 @ 0x825D3000) & DrawString (0x825D38BC) use g3c = *(0x82DBBF44)
+//     which is hardcoded to 1.333333 (16:9 / 4:3).
+//   - At 0x826111B0, DrawGlyph receives f3 = cursor_x * g3c (still calibrated to 16:9!).
+//   - Under ultrawide Hor+ (e.g. 2712x1220 = 2.2230), DrawString X spans 2.2230 / 1.7778 = 1.2504x
+//     wider than DrawGlyph's 16:9 off_x, shifting inline icons left to ~0.7997x of (gap - start)
+//     on BOTH short ("Quickly pres[B]") and long ("Use [LS]" in f_swing.png) sentences.
+// Scale ONLY ctx.f3.f64 by (aspect / (16/9)) right before vt[93] — never mutates global g3c!
 REX_MIDASM_HOOK(WoSInlineGlyphOffsetFix, (PPCContext& ctx)) {
   rex::kernel::ThreadState* thread = rex::kernel::ThreadState::Get();
   if (!thread || !thread->GetAddressSpace()) {
     return;
   }
   const rex::kernel::MemoryView view(*thread->GetAddressSpace());
-  float g3c = 0.0f;
-  float gcached = 0.0f;
-  float tscale = 0.0f;
-  const bool have_3c = TryReadGuestF32(view, 0x82DBBF44u, &g3c);
-  const bool have_cached = TryReadGuestF32(view, 0x82DBE838u, &gcached);
-  (void)TryReadGuestF32(view, ctx.r3.u32 + 28u, &tscale);
-  const auto f86ce = view.TryLoad<rex::u8>(0x82C186CEu);
-  const auto ch = (ctx.r5.u32 >= 0x00010000u) ? view.TryLoad<rex::u8>(ctx.r5.u32) : std::nullopt;
   const float f3_in = static_cast<float>(ctx.f3.f64);
-  const float eff_scale = (have_cached && gcached > 0.01f) ? gcached : (have_3c ? g3c : 1.0f);
+  if (!(std::fabs(f3_in) > 0.01f)) {
+    return;  // Ignore Main Menu legend glyphs with off_x == 0.00.
+  }
+  const float aspect = g_camera_aspect_override.load(std::memory_order_relaxed);
+  constexpr double kBase16x9 = 16.0 / 9.0;
   bool adjusted = false;
-  if (eff_scale >= 0.50f && eff_scale < 0.99f) {
-    ctx.f3.f64 = ctx.f3.f64 / static_cast<double>(eff_scale);
+  if (aspect > static_cast<float>(kBase16x9) + 0.01f && aspect < 5.0f) {
+    ctx.f3.f64 = ctx.f3.f64 * (static_cast<double>(aspect) / kBase16x9);
     adjusted = true;
   }
+  const auto ch = (ctx.r5.u32 >= 0x00010000u) ? view.TryLoad<rex::u8>(ctx.r5.u32) : std::nullopt;
+  const uint32_t q_off = static_cast<uint32_t>(std::max(0L, std::lround(std::fabs(f3_in) * 2.0f)));
+  const uint32_t key = (static_cast<uint32_t>(ch.value_or(0u)) << 24) ^ q_off;
+  static std::array<std::atomic<uint32_t>, 8> s_seen_glyphs{};
   static std::atomic<int> s_glyph_logs{0};
-  if (s_glyph_logs.fetch_add(1, std::memory_order_relaxed) < 16) {
+  bool is_new = false;
+  for (auto& slot : s_seen_glyphs) {
+    const uint32_t v = slot.load(std::memory_order_relaxed);
+    if (v == key) {
+      break;
+    }
+    if (v == 0u) {
+      uint32_t expected = 0u;
+      if (slot.compare_exchange_strong(expected, key, std::memory_order_relaxed)) {
+        is_new = true;
+        break;
+      }
+    }
+  }
+  if (is_new && s_glyph_logs.fetch_add(1, std::memory_order_relaxed) < 8) {
+    float g3c = 0.0f;
+    float tscale = 0.0f;
+    (void)TryReadGuestF32(view, 0x82DBBF44u, &g3c);
+    (void)TryReadGuestF32(view, ctx.r3.u32 + 28u, &tscale);
     REXLOG_INFO(
-        "wos: inline glyph ch=0x{:02X} base=({:.2f},{:.2f}) off_x={:.2f}->{:.2f} g3c={:.4f} "
-        "gcached={:.4f} tscale={:.4f} f86ce={} adj={}",
-        ch.value_or(0u), ctx.f1.f64, ctx.f2.f64, f3_in, ctx.f3.f64, g3c, gcached, tscale,
-        f86ce.value_or(0u), adjusted ? 1 : 0);
+        "wos: inline glyph ch=0x{:02X} base=({:.2f},{:.2f}) off_x={:.2f}->{:.2f} aspect={:.4f} "
+        "g3c={:.4f} tscale={:.4f} adj={}",
+        ch.value_or(0u), ctx.f1.f64, ctx.f2.f64, f3_in, ctx.f3.f64, aspect, g3c, tscale,
+        adjusted ? 1 : 0);
   }
 }
 REX_MIDASM_AT(WoSInlineGlyphOffsetFix, 0x826111C8, before, ctx);
@@ -786,6 +809,31 @@ static void LogCameraAspectApplied(std::atomic<float>& site_logged, const char* 
 
 static bool IsWidescreenAspectValue(double v) noexcept {
   return std::isfinite(v) && v >= 1.60 && v <= 2.55;
+}
+
+// Record each unique quantized aspect ratio (1/100 step) at most once per site (max 4 entries).
+// Eliminates per-frame log spam when 1.0000 shadow/cube cameras alternate with 2.2230 gameplay.
+static bool RememberUniqueRatio(std::array<std::atomic<uint32_t>, 4>& seen, double ratio) noexcept {
+  if (!std::isfinite(ratio) || ratio <= 0.0) {
+    return false;
+  }
+  const uint32_t q = static_cast<uint32_t>(std::max(1L, std::lround(ratio * 100.0)));
+  for (auto& slot : seen) {
+    const uint32_t v = slot.load(std::memory_order_relaxed);
+    if (v == q) {
+      return false;
+    }
+    if (v == 0u) {
+      uint32_t expected = 0u;
+      if (slot.compare_exchange_strong(expected, q, std::memory_order_relaxed)) {
+        return true;
+      }
+      if (expected == q) {
+        return false;
+      }
+    }
+  }
+  return false;
 }
 
 REX_MIDASM_HOOK(WoSCameraAspectStoreF0_16x9, (PPCContext& ctx)) {
@@ -845,17 +893,13 @@ REX_MIDASM_HOOK(WoSCameraPerspMatrixEnforce, (PPCContext& ctx)) {
     enforced = true;
   }
   const double after_ratio = f2 / ctx.f1.f64;
-  static std::atomic<float> s_last_logged{0.0f};
-  const float prev = s_last_logged.load(std::memory_order_relaxed);
-  if (prev == 0.0f || std::fabs(static_cast<float>(after_ratio) - prev) > 0.01f || enforced) {
-    if (std::fabs(static_cast<float>(after_ratio) - prev) > 0.01f || prev == 0.0f) {
-      s_last_logged.store(static_cast<float>(after_ratio), std::memory_order_relaxed);
-      REXLOG_INFO(
-          "wos: 3D persp matrix (0x8291442C) m[1][1]/m[0][0] {:.4f} -> {:.4f} (target={:.4f} "
-          "enf={} f1={:.4f} f2={:.4f} near={:.3f} far={:.1f})",
-          before_ratio, after_ratio, target, enforced ? 1 : 0, ctx.f1.f64, f2, ctx.f3.f64,
-          ctx.f4.f64);
-    }
+  static std::array<std::atomic<uint32_t>, 4> s_seen_persp{};
+  if (RememberUniqueRatio(s_seen_persp, after_ratio)) {
+    REXLOG_INFO(
+        "wos: 3D persp matrix (0x8291442C) m[1][1]/m[0][0] {:.4f} -> {:.4f} (target={:.4f} "
+        "enf={} f1={:.4f} f2={:.4f} near={:.3f} far={:.1f})",
+        before_ratio, after_ratio, target, enforced ? 1 : 0, ctx.f1.f64, f2, ctx.f3.f64,
+        ctx.f4.f64);
   }
 }
 REX_MIDASM_AT(WoSCameraPerspMatrixEnforce, 0x8291442C, before, ctx);
@@ -876,10 +920,8 @@ REX_MIDASM_HOOK(WoSCameraOrthoMatrixLog, (PPCContext& ctx)) {
     return;
   }
   const double ratio = ctx.f2.f64 / ctx.f1.f64;
-  static std::atomic<float> s_last_logged{0.0f};
-  const float prev = s_last_logged.load(std::memory_order_relaxed);
-  if (prev == 0.0f || std::fabs(static_cast<float>(ratio) - prev) > 0.01f) {
-    s_last_logged.store(static_cast<float>(ratio), std::memory_order_relaxed);
+  static std::array<std::atomic<uint32_t>, 4> s_seen_ortho{};
+  if (RememberUniqueRatio(s_seen_ortho, ratio)) {
     REXLOG_INFO("wos: ortho matrix (0x829145B4) m[1][1]/m[0][0]={:.4f} (f1={:.4f} f2={:.4f})",
                 ratio, ctx.f1.f64, ctx.f2.f64);
   }
