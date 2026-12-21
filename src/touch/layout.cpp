@@ -166,6 +166,7 @@ void MirrorLayout(Layout& layout) {
   layout.hud_minimap.x = Clamp(1.0f - layout.hud_minimap.x, 0.05f, 0.95f);
   layout.hud_health.x = Clamp(1.0f - layout.hud_health.x, 0.05f, 0.95f);
   layout.hud_boss_bar.x = Clamp(1.0f - layout.hud_boss_bar.x, 0.05f, 0.95f);
+  layout.hud_fps.x = Clamp(1.0f - layout.hud_fps.x, 0.05f, 0.95f);
 }
 
 float SnapCoord(float value, float step) {
@@ -222,6 +223,7 @@ std::string LayoutToJson(const Layout& layout) {
   hud.emplace_back("minimap", encode_hud(layout.hud_minimap));
   hud.emplace_back("health", encode_hud(layout.hud_health));
   hud.emplace_back("boss_bar", encode_hud(layout.hud_boss_bar));
+  hud.emplace_back("fps", encode_hud(layout.hud_fps));
   root.emplace_back("hud_widgets", std::move(hud));
   return json::Write(json::Value(std::move(root)));
 }
@@ -333,6 +335,7 @@ std::optional<Layout> LayoutFromJson(std::string_view text) {
     decode_hud(hud["minimap"], layout.hud_minimap);
     decode_hud(hud["health"], layout.hud_health);
     decode_hud(hud["boss_bar"], layout.hud_boss_bar);
+    decode_hud(hud["fps"], layout.hud_fps);
   }
   layout.version = kCurrentLayoutVersion;
   return layout;

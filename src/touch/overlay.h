@@ -139,6 +139,11 @@ class TouchOverlay final : public rex::ui::DialogBase {
   float drag_origin_y_ = 0.0f;
   bool editor_was_open_ = false;
   bool editor_global_mode_ = false;
+  float editor_bar_x_ = -1.0f;  // Normalized center X; < 0 initializes to bottom-center.
+  float editor_bar_y_ = -1.0f;  // Normalized top Y; < 0 initializes to bottom-center.
+  bool editor_bar_dragging_ = false;
+  float editor_bar_drag_ox_ = 0.0f;
+  float editor_bar_drag_oy_ = 0.0f;
   Layout editor_backup_{};
   GameplayContext editor_preview_ctx_ = GameplayContext::kDefault;
 };

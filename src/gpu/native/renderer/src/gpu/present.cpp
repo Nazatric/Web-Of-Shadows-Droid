@@ -862,6 +862,8 @@ void PresentLocked(VideoState &s, u32 front_buffer_texture_va) {
   if (s.surface_suspended.load(std::memory_order_acquire) || !s.swap_chain) {
     SubmitOpenListLocked(s);
     AdvanceAndWaitReused(s);
+    // Avoid busy-spinning the render thread while the Android surface is suspended.
+    std::this_thread::sleep_for(std::chrono::milliseconds(16));
     return;
   }
   DrainShaderGraveyardLocked(s);
@@ -914,10 +916,17 @@ void PresentLocked(VideoState &s, u32 front_buffer_texture_va) {
   if (!acquired) {
     u32 n;
     if (DiagShouldLog(0x8001, &n))
-      EOT_WARN("[present] acquireTexture failed (minimised?)");
+      EOT_WARN("[present] acquireTexture failed (surface lost / backgrounded); backing off");
+    // On Android, surfaceDestroyed() can arrive before SDL_EVENT_DID_ENTER_BACKGROUND.
+    // Suspend retries cleanly instead of spamming BufferQueue errors on an abandoned surface.
+#if defined(__ANDROID__)
+    s.surface_suspended.store(true, std::memory_order_release);
+#else
     s.resize_requested.store(true, std::memory_order_release);
+#endif
     SubmitOpenListLocked(s);
     AdvanceAndWaitReused(s);
+    std::this_thread::sleep_for(std::chrono::milliseconds(16));
     return;
   }
 

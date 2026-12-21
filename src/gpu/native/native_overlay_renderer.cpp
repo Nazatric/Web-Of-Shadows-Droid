@@ -5,6 +5,7 @@
 #include <vector>
 
 #include <imgui.h>
+#include <imgui_internal.h>
 
 #include "gpu/imgui_overlay.h"
 
@@ -140,6 +141,26 @@ void NativeOverlayRenderer::RenderOverlays(ImDrawData& draw_data) {
 
 void NativeOverlayRenderer::ReleaseTextures() {
   eot::gpu::OverlayVideoLockScope lock_scope;
+  // Reset every ImGui texture back to WantCreate so the very next frame after surface resume
+  // cleanly re-uploads the font atlas, gameplay/menu atlases, and all UI skin textures instead of
+  // rendering freed dangling OverlayTexture* pointers as solid black.
+  if (ImGui::GetCurrentContext() != nullptr) {
+    ImGuiPlatformIO& pio = ImGui::GetPlatformIO();
+    for (ImTextureData* texture : pio.Textures) {
+      if (texture != nullptr && texture->Status != ImTextureStatus_Destroyed &&
+          texture->Status != ImTextureStatus_WantDestroy) {
+        texture->SetTexID(ImTextureID_Invalid);
+        texture->SetStatus(ImTextureStatus_WantCreate);
+      }
+    }
+  }
+  for (auto& [texture, _] : textures_) {
+    if (texture != nullptr && texture->Status != ImTextureStatus_Destroyed &&
+        texture->Status != ImTextureStatus_WantDestroy) {
+      texture->SetTexID(ImTextureID_Invalid);
+      texture->SetStatus(ImTextureStatus_WantCreate);
+    }
+  }
   textures_.clear();
   retired_.clear();
 }

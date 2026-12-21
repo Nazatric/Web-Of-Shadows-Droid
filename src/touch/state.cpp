@@ -1978,6 +1978,7 @@ HudWidgetLayout* FindHudWidgetMutable(Layout& layout, std::string_view id) noexc
   if (id == "hud_minimap") return &layout.hud_minimap;
   if (id == "hud_health") return &layout.hud_health;
   if (id == "hud_boss_bar") return &layout.hud_boss_bar;
+  if (id == "hud_fps") return &layout.hud_fps;
   return nullptr;
 }
 }  // namespace
@@ -2008,6 +2009,8 @@ void ControlState::ResetHudWidget(std::string_view id) {
     layout_.hud_health = fresh.hud_health;
   } else if (id == "hud_boss_bar") {
     layout_.hud_boss_bar = fresh.hud_boss_bar;
+  } else if (id == "hud_fps") {
+    layout_.hud_fps = fresh.hud_fps;
   }
 }
 

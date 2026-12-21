@@ -134,13 +134,17 @@ bool SdlLifecycleWatch(void* /*userdata*/, SDL_Event* event) {
   switch (event->type) {
     case SDL_EVENT_WILL_ENTER_BACKGROUND:
     case SDL_EVENT_DID_ENTER_BACKGROUND:
+    case SDL_EVENT_WINDOW_MINIMIZED:
+    case SDL_EVENT_WINDOW_HIDDEN:
+    case SDL_EVENT_WINDOW_OCCLUDED:
     case SDL_EVENT_WINDOW_FOCUS_LOST:
       wos::touch::Controls().ReleaseAll();
       wos::hid_bridge::LooseGamepad().ReleaseAll();
       if (wos::touch::Controls().UiMode() == wos::hooks::GameUiMode::kGameplay) {
         wos::touch::Controls().PulseButton(wos::touch::kStart, 120);
       }
-      if (event->type != SDL_EVENT_WINDOW_FOCUS_LOST) {
+      if (event->type != SDL_EVENT_WINDOW_FOCUS_LOST &&
+          event->type != SDL_EVENT_WINDOW_OCCLUDED) {
         SuspendNativeSurface();
       }
       break;
@@ -152,7 +156,9 @@ bool SdlLifecycleWatch(void* /*userdata*/, SDL_Event* event) {
       break;
     case SDL_EVENT_DID_ENTER_FOREGROUND:
     case SDL_EVENT_WINDOW_RESTORED:
-      if (g_registered_ui && g_surface_suspended.load(std::memory_order_acquire)) {
+    case SDL_EVENT_WINDOW_SHOWN:
+      if (g_registered_ui && (g_surface_suspended.load(std::memory_order_acquire) ||
+                              eot::gpu::state().surface_suspended.load(std::memory_order_acquire))) {
         ResumeNativeSurface(*g_registered_ui, 0, 0);
       }
       break;

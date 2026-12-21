@@ -1452,6 +1452,18 @@ void TestPolishAndQol() {
         "Minimap defaults to Top-Left (clear of left thumb/stick)");
   Check(def.hud_boss_bar.x > 0.35f && def.hud_boss_bar.x < 0.65f && def.hud_boss_bar.y < 0.20f,
         "Boss Bar defaults to Top-Center (clear of Minimap & FPS counter)");
+  Check(def.hud_fps.x > 0.80f && def.hud_fps.y > 0.24f && def.hud_fps.y < 0.34f,
+        "FPS Meter defaults cleanly below Back/Skip/Banner and above Suit");
+  state.MoveHudWidget("hud_fps", 0.15f, 0.90f);
+  state.ScaleHudWidget("hud_fps", 1.25f);
+  const Layout fps_moved = state.GetLayout();
+  const auto fps_parsed = LayoutFromJson(LayoutToJson(fps_moved));
+  Check(fps_parsed.has_value() && std::fabs(fps_parsed->hud_fps.x - fps_moved.hud_fps.x) < 1e-3f &&
+            std::fabs(fps_parsed->hud_fps.scale - 1.25f) < 1e-3f,
+        "hud_fps round-trips cleanly through layout JSON");
+  state.ResetHudWidget("hud_fps");
+  CheckNear(state.GetLayout().hud_fps.x, def.hud_fps.x, 1e-4f,
+            "ResetHudWidget restores hud_fps default");
   state.MoveHudWidget("hud_minimap", 0.85f, 0.25f);
   state.ScaleHudWidget("hud_minimap", 2.5f);  // must clamp to 1.50
   const Layout moved = state.GetLayout();
