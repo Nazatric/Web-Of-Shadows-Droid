@@ -549,6 +549,7 @@ GuestSnapshot SampleGuestSnapshot(const rex::kernel::GuestMemory& mem) noexcept 
           const auto wflags = TryLoadU32(mem, *active_widget + guest_addrs::kWidgetFlagsOffset);
           const auto bid =
               TryLoadI32(mem, *active_widget + guest_addrs::kGameButtonWidgetIdOffset);
+          s.qte_widget_flags = wflags.value_or(0u);
           if (wflags && (*wflags & 1u) != 0u && bid && *bid >= 0 && *bid <= 11) {
             s.qte_active = true;
             s.qte_button_id = *bid;
@@ -594,7 +595,18 @@ GuestSnapshot SampleGuestSnapshot(const rex::kernel::GuestMemory& mem) noexcept 
               }
               const auto swing_b =
                   TryLoadU8(mem, spidey + guest_addrs::kSpideySwingingByteOffset);
+              const auto f250 = TryLoadU8(mem, spidey + guest_addrs::kSpideyFlag250Offset);
+              const auto f252 = TryLoadU8(mem, spidey + guest_addrs::kSpideyFlag252Offset);
+              const auto f253 = TryLoadU8(mem, spidey + guest_addrs::kSpideyFlag253Offset);
+              s.spidey_flag_250 = f250.value_or(0u);
+              s.spidey_flag_252 = f252.value_or(0u);
+              s.spidey_flag_253 = f253.value_or(0u);
               s.is_swinging = (s.spidey_mode == 3u) || (swing_b && *swing_b != 0u);
+              // Mode predicates in spiderman_rvb_player_interface (0x826613a8..0x826614cc):
+              // mode 3 = swinging; modes 5/6/7/17 are traversal sub-states (wall/crawl/perch).
+              s.is_wall_crawling = (s.spidey_mode == 5u || s.spidey_mode == 6u ||
+                                    s.spidey_mode == 7u || s.spidey_mode == 17u) &&
+                                   !s.is_swinging;
               if (const auto sense_b =
                       TryLoadU8(mem, spidey + guest_addrs::kSpideySenseByteOffset)) {
                 s.spider_sense_active = (*sense_b != 0u);
@@ -656,9 +668,10 @@ void RefreshProcessGameState() noexcept {
   const GuestSnapshot next = SampleGuestSnapshot(*mem);
   GameUiMode next_mode = ClassifyGuestState(next);
   if (next_mode == GameUiMode::kGameplay &&
-      (next.game_ptr == 0 || next.world_ready_byte == 0)) {
-    // Without an instantiated game singleton and ready world, there is no active 3D gameplay to
-    // draw over; treat transitional blank frames as kLoading so the combat HUD never flashes.
+      (next.game_ptr == 0 || next.world_ready_byte == 0 ||
+       (next.game_mission_state < 4u && !next.qte_active))) {
+    // Without an instantiated game singleton, ready world, and active mission (>= 4), treat
+    // transitional frames as kLoading so the combat HUD never flashes on LOADING screens.
     next_mode = GameUiMode::kLoading;
   }
   const GameUiMode prev_mode = g_mode.exchange(next_mode, std::memory_order_acq_rel);
@@ -688,6 +701,17 @@ void RefreshProcessGameState() noexcept {
         next.in_options_menu ? 1 : 0, next.map_or_upgrade_visible ? 1 : 0,
         next.dialog_visible ? 1 : 0, next.movie_state, next.bink_stream_handle,
         next.cutscene_active_byte, next.cutscene_mgr_playing);
+  }
+  if (next.qte_active != prev_snapshot.qte_active ||
+      next.qte_button_id != prev_snapshot.qte_button_id ||
+      next.spidey_mode != prev_snapshot.spidey_mode ||
+      next.is_wall_crawling != prev_snapshot.is_wall_crawling) {
+    REXLOG_INFO(
+        "wos: ctx qte={}/{} wflags=0x{:X} banner={} spidey_mode={} swing={} wall={} f250..253={}/{}/{}/{}",
+        next.qte_active ? 1 : 0, next.qte_button_id, next.qte_widget_flags,
+        next.qte_banner_active ? 1 : 0, next.spidey_mode, next.is_swinging ? 1 : 0,
+        next.is_wall_crawling ? 1 : 0, next.spidey_flag_250, next.is_swinging ? 1 : 0,
+        next.spidey_flag_252, next.spidey_flag_253);
   }
   const bool load_gate_changed =
       next.game_ptr != prev_snapshot.game_ptr ||
@@ -806,8 +830,13 @@ void SyncGuestAspectRatio(float aspect) noexcept {
   if (!mem) {
     return;
   }
+  // Keep kAspectRatio16x9Addr at native 16:9 during kLoading so loading-screen inline glyphs
+  // (~l2, ~circle) align directly in their text gaps instead of shifting left by 16:9 / aspect.
+  const GameUiMode ui_mode = CurrentGameUiMode();
+  const float effective_aspect =
+      (ui_mode == GameUiMode::kLoading) ? (16.0f / 9.0f) : aspect;
   std::lock_guard lock(g_aspect_mutex);
-  if (std::fabs(aspect - g_last_aspect) < 1e-4f && g_aspect_protected) {
+  if (std::fabs(effective_aspect - g_last_aspect) < 1e-4f && g_aspect_protected) {
     return;
   }
   if (!g_aspect_protected) {
@@ -821,12 +850,12 @@ void SyncGuestAspectRatio(float aspect) noexcept {
   // Keep kInvAspectRatio16x9Addr (0x8203B0BC) and kInvAspectRatioLiveAddr (0x82CDB470) at native
   // 9/16 (0.5625f): overwriting them with 1/2.2230 shifted inline prompt button quads 1.25x away
   // from screen center relative to text gaps ("Tap [RT]  once to Web-Zip", "Press[X]  to attack").
-  if (mem->Store<rex::be_f32>(guest_addrs::kAspectRatio16x9Addr, rex::be_f32(aspect))) {
-    if (std::fabs(aspect - g_last_aspect) >= 1e-3f) {
-      REXLOG_INFO("wos: synced guest 3D aspect ratio -> {:.4f} (2D inv_aspect kept native 9/16)",
-                  aspect);
+  if (mem->Store<rex::be_f32>(guest_addrs::kAspectRatio16x9Addr, rex::be_f32(effective_aspect))) {
+    if (std::fabs(effective_aspect - g_last_aspect) >= 1e-3f) {
+      REXLOG_INFO("wos: synced guest 3D aspect ratio -> {:.4f} (mode={}, 2D inv_aspect 9/16)",
+                  effective_aspect, GameUiModeName(ui_mode));
     }
-    g_last_aspect = aspect;
+    g_last_aspect = effective_aspect;
   }
 }
 

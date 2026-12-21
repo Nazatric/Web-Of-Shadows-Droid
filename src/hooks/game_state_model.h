@@ -49,7 +49,7 @@ inline constexpr uint32_t kProfileGlobalsAddr = 0x82D587B4u;   // +0x1B8 -> Opti
 inline constexpr uint32_t kBinkStream = 0x82DBBDB4u;           // Active Bink audio/stream handle
 inline constexpr uint32_t kIGOSystemFrontEnd = 0x82DBBF34u;    // *(g_IGOSystem + 0x2C) -> UIFrontEnd*
 inline constexpr uint32_t kMoviePlayerPtr = 0x82DBE214u;       // MoviePlayer*, +0x04 == 1 while playing
-inline constexpr uint32_t kCutsceneDebugOff = 0x82E06B5Fu;     // u8, non-zero disables cutscene check
+inline constexpr uint32_t kCutsceneDebugOff = 0x82006B5Fu;     // u8 .rdata (0x00), non-zero disables cutscene check (0x8282af60)
 inline constexpr uint32_t kCutsceneMgrPtr = 0x82F4E3E8u;       // CutsceneMgr*, +0x0C is playing flag
 inline constexpr uint32_t kCutsceneActiveByte = 0x82F4E3F0u;   // u8 set on cutscene_start / cleared on stop
 inline constexpr uint32_t kVideoGlobalsAddr = 0x82F6CB10u;     // +0x0A u8 IsWidescreen
@@ -114,8 +114,11 @@ inline constexpr uint32_t kCompTableArrayOffset = 0x08u;        // Component** d
 inline constexpr uint32_t kCompTableMaskOffset = 0x28u;         // u32 present-component bitmask
 inline constexpr uint32_t kCompIdSpideyInterface = 11u;         // spiderman_rvb_player_interface
 inline constexpr uint32_t kCompIdComboCounter = 19u;            // combo counter component
-inline constexpr uint32_t kSpideyModeOffset = 0x244u;           // u32 mode (3 = swinging)
+inline constexpr uint32_t kSpideyModeOffset = 0x244u;           // u32 mode (3 = swinging; 0x826613a8..0x826614cc)
+inline constexpr uint32_t kSpideyFlag250Offset = 0x250u;        // u8 flag cleared w/ +0x251..+0x253 at 0x82660788
 inline constexpr uint32_t kSpideySwingingByteOffset = 0x251u;   // u8 swinging flag
+inline constexpr uint32_t kSpideyFlag252Offset = 0x252u;        // u8 flag cleared w/ +0x251..+0x253 at 0x82660788
+inline constexpr uint32_t kSpideyFlag253Offset = 0x253u;        // u8 flag read/written at 0x826608d8/0x82660900
 inline constexpr uint32_t kSpideySenseByteOffset = 0x410u;      // u8 spider_senses_on (+0x3FC + 0x14)
 inline constexpr uint32_t kSpideyBlackSuitByteOffset = 0x530u;  // u8 is_in_rvb_black_mode (0x8265cb78)
 inline constexpr uint32_t kSpideySuitLockedByteOffset = 0x532u; // u8 is_suit_mode_locked (0x8265d060)
@@ -191,7 +194,11 @@ struct GuestSnapshot {
   bool is_black_suit = false;
   bool is_suit_locked = false;
   bool is_swinging = false;
+  bool is_wall_crawling = false;
   uint32_t spidey_mode = 0;
+  uint8_t spidey_flag_250 = 0;
+  uint8_t spidey_flag_252 = 0;
+  uint8_t spidey_flag_253 = 0;
   bool spider_sense_active = false;
   bool is_locked_on = false;
   bool is_carrying_prop = false;
@@ -201,6 +208,7 @@ struct GuestSnapshot {
   bool qte_active = false;
   bool qte_banner_active = false;  // Active fe+0x130 overlay/tutorial/QTE banner (fe_load_mask bit 0x08).
   int32_t qte_button_id = -1;      // 0..11 (kGameBtn*), -1 when none active
+  uint32_t qte_widget_flags = 0;   // Raw flags from active IGO3DFaceButtonSystem widget for diagnostics.
   bool story_choice_active = false;
   bool map_unlocked = true;        // False during loading/pre-mission-4 restricted states.
   bool special_ready = false;      // True when combo/special meter can trigger a Special move.
