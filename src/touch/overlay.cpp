@@ -930,20 +930,37 @@ void TouchOverlay::DrawSpecialWheel(ImDrawList& dl, const DrawList& list, float 
 void TouchOverlay::DrawQtePrompt(ImDrawList& dl, const DrawList& list, float alpha) {
   const float min_dim = std::min(list.width, list.height);
   const ImVec2 center(list.width * 0.82f, list.height * 0.65f);
-  const float r = min_dim * 0.125f;
-  const float pulse = 0.5f + 0.5f * std::sin(static_cast<float>(ControlState::NowMs()) * 0.012f);
-  const ImU32 ring = WithAlpha(IM_COL32(255, 57, 74, 255), alpha * (0.65f + 0.35f * pulse));
-  dl.AddCircle(center, r * (1.06f + 0.05f * pulse), ring, 40, std::clamp(r * 0.045f, 2.2f, 4.0f));
+  const float base_r = min_dim * 0.125f;
+  const float pulse = 0.5f + 0.5f * std::sin(static_cast<float>(ControlState::NowMs()) * 0.011f);
+  const float r = base_r * (1.00f + 0.08f * pulse);
+  const ImU32 crimson = IM_COL32(255, 57, 74, 255);
+  const ImU32 warm_gold = IM_COL32(255, 224, 150, 255);
+  dl.AddCircleFilled(center, r * 1.18f, WithAlpha(crimson, alpha * (0.14f + 0.10f * pulse)), 48);
+  dl.AddCircle(center, r * (1.14f + 0.10f * pulse),
+               WithAlpha(crimson, alpha * (0.35f + 0.30f * pulse)), 48, 4.2f);
+  dl.AddCircle(center, r * (1.04f + 0.05f * pulse),
+               WithAlpha(warm_gold, alpha * (0.72f + 0.28f * pulse)), 48, 2.8f);
   BlitWosSprite(dl, wos_atlas_, "plate_qte", center, r, WithAlpha(IM_COL32(255, 255, 255, 255), alpha));
+  dl.AddCircleFilled(center, r * 0.92f, WithAlpha(crimson, alpha * (0.16f + 0.10f * pulse)), 40);
   BlitWosSprite(dl, wos_atlas_, QteIconForButtonId(list.qte_button_id), center, r * 0.62f,
                 WithAlpha(IM_COL32(255, 255, 255, 255), alpha));
-  const char* label_ptr = wos::hooks::CurrentGuestSnapshot().qte_label;
   const std::string_view label =
-      (label_ptr && label_ptr[0] != '\0') ? std::string_view(label_ptr)
-                                          : QteLabelForButtonId(list.qte_button_id);
+      !list.qte_label.empty() ? list.qte_label : QteLabelForButtonId(list.qte_button_id);
   const float fsz = std::max(13.0f, min_dim * 0.026f);
-  MenuText(dl, ImVec2(center.x, center.y + r * 1.18f), label.data(), fsz,
-           WithAlpha(IM_COL32(255, 240, 240, 255), alpha), wos::ui::TextAlign::kCenter);
+  const std::string label_str(label);
+  const float tw = MenuTextWidth(label_str.c_str(), fsz);
+  const float th = MenuLineHeight(fsz);
+  const ImVec2 badge_c(center.x, center.y + r * 1.24f);
+  const float pad_x = 10.0f;
+  const float pad_y = 3.0f;
+  dl.AddRectFilled(ImVec2(badge_c.x - tw * 0.5f - pad_x, badge_c.y - th * 0.5f - pad_y),
+                   ImVec2(badge_c.x + tw * 0.5f + pad_x, badge_c.y + th * 0.5f + pad_y),
+                   WithAlpha(IM_COL32(18, 12, 16, 225), alpha), 6.0f);
+  dl.AddRect(ImVec2(badge_c.x - tw * 0.5f - pad_x, badge_c.y - th * 0.5f - pad_y),
+             ImVec2(badge_c.x + tw * 0.5f + pad_x, badge_c.y + th * 0.5f + pad_y),
+             WithAlpha(warm_gold, alpha * 0.85f), 6.0f, 0, 1.4f);
+  MenuText(dl, ImVec2(badge_c.x, badge_c.y - th * 0.5f), label_str.c_str(), fsz,
+           WithAlpha(IM_COL32(255, 246, 220, 255), alpha), wos::ui::TextAlign::kCenter);
 }
 
 void TouchOverlay::DrawStoryChoice(ImDrawList& dl, const DrawList& list, float alpha) {
@@ -992,58 +1009,119 @@ void TouchOverlay::DrawControls(ImGuiIO& io, const DrawList& list, bool behind_w
                                           : IM_COL32(255, 57, 74, 255);
   const ImU32 white = IM_COL32(255, 255, 255, 255);
   const ImU32 pressed_col = IM_COL32(255, 232, 234, 255);
+  const ImU32 warm_gold = IM_COL32(255, 224, 150, 255);
+  const float qte_pulse =
+      list.qte_active
+          ? (0.5f + 0.5f * std::sin(static_cast<float>(ControlState::NowMs()) * 0.011f))
+          : 0.0f;
 
-  for (const DrawItem& item : list.items) {
-    const Control& c = *item.control;
-    if (c.IsStick() && !item.stick_visible) {
-      continue;
-    }
-    const float alpha = std::clamp(base_alpha * item.opacity, 0.20f, 1.0f);
-    const ImVec2 center(item.x, item.y);
-    const float flash = item.pressed ? 1.0f : std::clamp(item.press_flash, 0.0f, 1.0f);
-    const float scale_anim = c.IsStick() ? 1.0f : (item.pressed ? 0.94f : 1.0f);
-    const float r = item.radius * scale_anim;
+  // Render illuminated QTE target LAST so its glow halo and action badge never sit behind neighbors.
+  for (int pass = 0; pass < 2; ++pass) {
+    for (const DrawItem& item : list.items) {
+      if ((pass == 1) != item.is_qte_target) {
+        continue;
+      }
+      const Control& c = *item.control;
+      if (c.IsStick() && !item.stick_visible) {
+        continue;
+      }
+      const float alpha = item.is_qte_target
+                              ? 1.0f
+                              : std::clamp(base_alpha * item.opacity, 0.20f, 1.0f);
+      const ImVec2 center(item.x, item.y);
+      const float flash = item.pressed ? 1.0f : std::clamp(item.press_flash, 0.0f, 1.0f);
+      const float scale_anim =
+          c.IsStick() ? 1.0f
+                      : (item.pressed ? 0.94f
+                                      : (item.is_qte_target ? (1.00f + 0.08f * qte_pulse) : 1.0f));
+      const float r = item.radius * scale_anim;
 
-    if (have_wos) {
-      if (c.IsStick()) {
-        BlitWosSprite(dl, wos_atlas_, "stick_base", center, r, WithAlpha(white, alpha));
-        if (auto_sprint && item.pressed) {
-          const float travel = std::hypot(item.knob_dx, item.knob_dy);
-          if (item.radius > 1.0f && travel >= item.radius * 0.86f) {
-            dl.AddCircle(center, r * 1.03f, WithAlpha(accent, alpha * 0.88f), 40, kThinRim);
+      if (have_wos) {
+        if (c.IsStick()) {
+          BlitWosSprite(dl, wos_atlas_, "stick_base", center, r, WithAlpha(white, alpha));
+          if (auto_sprint && item.pressed) {
+            const float travel = std::hypot(item.knob_dx, item.knob_dy);
+            if (item.radius > 1.0f && travel >= item.radius * 0.86f) {
+              dl.AddCircle(center, r * 1.03f, WithAlpha(accent, alpha * 0.88f), 40, kThinRim);
+            }
+          }
+          const ImVec2 knob(item.x + item.knob_dx * 0.72f, item.y + item.knob_dy * 0.72f);
+          BlitWosSprite(dl, wos_atlas_, "stick_thumb", knob, r * 0.42f, WithAlpha(white, alpha));
+        } else {
+          if (item.is_qte_target) {
+            dl.AddCircleFilled(center, r * 1.24f,
+                               WithAlpha(accent, 0.14f + 0.10f * qte_pulse), 44);
+            dl.AddCircle(center, r * (1.14f + 0.10f * qte_pulse),
+                         WithAlpha(accent, 0.36f + 0.28f * qte_pulse), 44, 4.0f);
+            dl.AddCircle(center, r * (1.04f + 0.05f * qte_pulse),
+                         WithAlpha(warm_gold, 0.75f + 0.25f * qte_pulse), 44, 2.8f);
+          }
+          // Uniform clean obsidian glass plate at rest — NO permanent thick red ring on attack/swing!
+          const std::string_view plate =
+              item.is_qte_target ? "plate_qte"
+                                 : (item.is_prompt ? "plate_prompt" : "plate_default");
+          BlitWosSprite(dl, wos_atlas_, plate, center, r, WithAlpha(white, alpha));
+          if (item.pressed || item.active || item.is_qte_target) {
+            const float fill_a =
+                item.is_qte_target ? (0.16f + 0.12f * qte_pulse) : (alpha * 0.16f);
+            dl.AddCircleFilled(center, r * 0.92f, WithAlpha(accent, fill_a), 36);
+            if (!item.is_qte_target) {
+              dl.AddCircle(center, r * 0.97f, WithAlpha(accent, alpha * 0.95f), 40, kThinRim);
+            }
+          }
+          if (item.hold_progress > 0.01f) {
+            DrawArcProgress(dl, center, r * 1.03f, item.hold_progress,
+                            WithAlpha(accent, alpha * 0.95f), kThinRim + 0.3f);
+          }
+          const ImU32 icon_tint =
+              item.is_qte_target
+                  ? white
+                  : ((item.pressed || item.active)
+                         ? WithAlpha(accent, alpha)
+                         : WithAlpha(flash > 0.1f ? pressed_col : white, alpha));
+          BlitWosSprite(dl, wos_atlas_, item.icon_name, center, r * 0.60f, icon_tint);
+          if (item.is_qte_target && !item.qte_label.empty()) {
+            const float min_dim = std::min(list.width, list.height);
+            const float fsz = std::max(11.5f, min_dim * 0.021f);
+            const std::string badge_str(item.qte_label);
+            const float tw = MenuTextWidth(badge_str.c_str(), fsz);
+            const float th = MenuLineHeight(fsz);
+            const float badge_y = (center.y - r * 1.48f > 18.0f) ? (center.y - r * 1.38f)
+                                                                  : (center.y + r * 1.38f);
+            const ImVec2 badge_c(center.x, badge_y);
+            const float pad_x = 8.0f;
+            const float pad_y = 2.5f;
+            dl.AddRectFilled(
+                ImVec2(badge_c.x - tw * 0.5f - pad_x, badge_c.y - th * 0.5f - pad_y),
+                ImVec2(badge_c.x + tw * 0.5f + pad_x, badge_c.y + th * 0.5f + pad_y),
+                IM_COL32(18, 12, 16, 232), 5.0f);
+            dl.AddRect(
+                ImVec2(badge_c.x - tw * 0.5f - pad_x, badge_c.y - th * 0.5f - pad_y),
+                ImVec2(badge_c.x + tw * 0.5f + pad_x, badge_c.y + th * 0.5f + pad_y),
+                WithAlpha(warm_gold, 0.90f), 5.0f, 0, 1.3f);
+            MenuText(dl, ImVec2(badge_c.x, badge_c.y - th * 0.5f), badge_str.c_str(), fsz,
+                     IM_COL32(255, 246, 220, 255), wos::ui::TextAlign::kCenter);
           }
         }
-        const ImVec2 knob(item.x + item.knob_dx * 0.72f, item.y + item.knob_dy * 0.72f);
-        BlitWosSprite(dl, wos_atlas_, "stick_thumb", knob, r * 0.42f, WithAlpha(white, alpha));
-      } else {
-        // Uniform clean obsidian glass plate at rest — NO permanent thick red ring on attack/swing!
-        const std::string_view plate = item.is_prompt ? "plate_prompt" : "plate_default";
-        BlitWosSprite(dl, wos_atlas_, plate, center, r, WithAlpha(white, alpha));
-        if (item.pressed || item.active) {
-          dl.AddCircleFilled(center, r * 0.92f, WithAlpha(accent, alpha * 0.16f), 36);
-          dl.AddCircle(center, r * 0.97f, WithAlpha(accent, alpha * 0.95f), 40, kThinRim);
-        }
-        if (item.hold_progress > 0.01f) {
-          DrawArcProgress(dl, center, r * 1.03f, item.hold_progress, WithAlpha(accent, alpha * 0.95f),
-                          kThinRim + 0.3f);
-        }
-        const ImU32 icon_tint = (item.pressed || item.active)
-                                    ? WithAlpha(accent, alpha)
-                                    : WithAlpha(flash > 0.1f ? pressed_col : white, alpha);
-        BlitWosSprite(dl, wos_atlas_, item.icon_name, center, r * 0.60f, icon_tint);
+        continue;
       }
-      continue;
-    }
 
-    // Minimal geometric fallback if PNG failed to decode.
-    if (c.IsStick()) {
-      dl.AddCircleFilled(center, r, WithAlpha(white, alpha * 0.18f));
-      dl.AddCircle(center, r, WithAlpha(white, alpha * 0.72f), 32, kThinRim);
-      const ImVec2 knob(item.x + item.knob_dx * 0.72f, item.y + item.knob_dy * 0.72f);
-      dl.AddCircleFilled(knob, r * 0.42f, WithAlpha(white, alpha * 0.65f));
-    } else {
-      dl.AddCircleFilled(center, r, WithAlpha(IM_COL32(9, 14, 28, 255), alpha * 0.72f));
-      dl.AddCircle(center, r, WithAlpha(item.active ? accent : white, alpha * 0.80f), 32, kThinRim);
+      // Minimal geometric fallback if PNG failed to decode.
+      if (c.IsStick()) {
+        dl.AddCircleFilled(center, r, WithAlpha(white, alpha * 0.18f));
+        dl.AddCircle(center, r, WithAlpha(white, alpha * 0.72f), 32, kThinRim);
+        const ImVec2 knob(item.x + item.knob_dx * 0.72f, item.y + item.knob_dy * 0.72f);
+        dl.AddCircleFilled(knob, r * 0.42f, WithAlpha(white, alpha * 0.65f));
+      } else {
+        if (item.is_qte_target) {
+          dl.AddCircle(center, r * (1.12f + 0.08f * qte_pulse), WithAlpha(warm_gold, 0.90f), 36,
+                       3.0f);
+        }
+        dl.AddCircleFilled(center, r, WithAlpha(IM_COL32(9, 14, 28, 255), alpha * 0.72f));
+        dl.AddCircle(center, r, WithAlpha(item.active || item.is_qte_target ? accent : white,
+                                          alpha * 0.80f),
+                     32, kThinRim);
+      }
     }
   }
 
@@ -1053,7 +1131,7 @@ void TouchOverlay::DrawControls(ImGuiIO& io, const DrawList& list, bool behind_w
   if (have_wos && list.allies_open) {
     DrawAlliesDrawer(dl, list, base_alpha);
   }
-  if (have_wos && list.qte_active) {
+  if (have_wos && list.qte_active && list.qte_in_cutscene) {
     DrawQtePrompt(dl, list, std::clamp(list.opacity, 0.25f, 1.0f));
   }
   if (have_wos && list.story_choice_active) {

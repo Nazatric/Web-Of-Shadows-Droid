@@ -70,6 +70,8 @@ struct DrawItem {
   bool stick_visible = true;  /**< Respects StickMode::kAuto (hidden until touched). */
   bool is_primary = false;    /**< Draws crimson/symbiote accent arc plate. */
   bool is_prompt = false;     /**< Draws warm amber contextual prompt plate. */
+  bool is_qte_target = false; /**< Live gameplay QTE spotlight: full opacity, pulsing halo & badge. */
+  std::string_view qte_label; /**< Action badge shown on is_qte_target (e.g. "WEB-ZIP", "WEB SHOT"). */
   std::string_view icon_name; /**< Dynamic context/suit icon name in wos_touch_atlas. */
 };
 
@@ -91,7 +93,9 @@ struct DrawList {
   bool can_summon = false;
   bool ally_active = false;
   bool qte_active = false;
+  bool qte_in_cutscene = false;  // True when an interactive QTE overrides cs=1/1 (e.g. save civilians).
   int32_t qte_button_id = -1;
+  std::string_view qte_label;
   bool story_choice_active = false;
   float idle_dim = 1.0f;
   bool cutscene_hud_visible = false;

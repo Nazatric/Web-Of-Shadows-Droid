@@ -412,6 +412,38 @@ void ControlState::EmitHapticLocked(int ms) const {
   }
 }
 
+namespace {
+
+std::string_view QteControlIdForButtonId(int32_t bid) noexcept {
+  switch (bid) {
+    case wos::hooks::guest_addrs::kGameBtnRT: return "swing";
+    case wos::hooks::guest_addrs::kGameBtnLT: return "sense";
+    case wos::hooks::guest_addrs::kGameBtnB:  return "shot";
+    case wos::hooks::guest_addrs::kGameBtnX:  return "attack";
+    case wos::hooks::guest_addrs::kGameBtnY:  return "strike";
+    case wos::hooks::guest_addrs::kGameBtnA:  return "boost";
+    case wos::hooks::guest_addrs::kGameBtnLB: return "climb";
+    case wos::hooks::guest_addrs::kGameBtnRB: return "shield";
+    default: return {};
+  }
+}
+
+std::string_view QteDefaultLabelForButtonId(int32_t bid) noexcept {
+  switch (bid) {
+    case wos::hooks::guest_addrs::kGameBtnRT: return "WEB-ZIP";
+    case wos::hooks::guest_addrs::kGameBtnLT: return "LOCK";
+    case wos::hooks::guest_addrs::kGameBtnA:  return "JUMP";
+    case wos::hooks::guest_addrs::kGameBtnB:  return "WEB SHOT";
+    case wos::hooks::guest_addrs::kGameBtnY:  return "STRIKE";
+    case wos::hooks::guest_addrs::kGameBtnX:  return "MASH";
+    case wos::hooks::guest_addrs::kGameBtnLB: return "SPRINT";
+    case wos::hooks::guest_addrs::kGameBtnRB: return "CLIMB";
+    default: return "TAP";
+  }
+}
+
+}  // namespace
+
 GameplayContext ControlState::ActiveGameplayContextLocked() const {
   if (preview_context_.has_value()) {
     return *preview_context_;
@@ -448,12 +480,34 @@ bool ControlState::IsControlVisibleInContextLocked(const Control& c, GameplayCon
   if (!c.visible) {
     return false;
   }
+  GameplayContext eff_ctx = ctx;
   if (ctx == GameplayContext::kQte) {
-    // True single-button QTE isolation: hide every gameplay control (including lstick & pause)
-    // so only the single large tappable/mashable QTE prompt circle appears.
-    return false;
+    const std::string_view qte_target = QteControlIdForButtonId(guest_snapshot_.qte_button_id);
+    const bool isolated =
+        preview_context_.has_value() || guest_snapshot_.qte_in_cutscene || qte_target.empty();
+    if (isolated) {
+      // Cutscene QTE (cs=1/1) or unmapped button: hide gameplay controls and Skip/Pause so only
+      // the single large pulsing thumb-ready QTE button appears.
+      return false;
+    }
+    // Live gameplay QTE (!in_cutscene): keep normal v7 controls visible (dimmed) and ALWAYS keep
+    // the target button visible so it can be illuminated cleanly in place!
+    if (c.id == qte_target) {
+      return true;
+    }
+    if (guest_snapshot_.is_wall_crawling) {
+      eff_ctx = (guest_snapshot_.combo_count > 0 || guest_snapshot_.is_locked_on)
+                    ? GameplayContext::kWallCombat
+                    : GameplayContext::kWall;
+    } else if (guest_snapshot_.is_swinging) {
+      eff_ctx = GameplayContext::kAirborne;
+    } else if (guest_snapshot_.combo_count > 0 || guest_snapshot_.is_locked_on) {
+      eff_ctx = GameplayContext::kCombat;
+    } else {
+      eff_ctx = GameplayContext::kDefault;
+    }
   }
-  if (ctx == GameplayContext::kStory) {
+  if (eff_ctx == GameplayContext::kStory) {
     // Only Pause remains reachable during Story Choice prompts (plus the two choice circles).
     return c.id == "pause";
   }
@@ -477,18 +531,18 @@ bool ControlState::IsControlVisibleInContextLocked(const Control& c, GameplayCon
   if (c.id == "climb") {
     // Climb Web (LB) during active webline swinging (spidey_mode 3), OR Wall Sprint (LB) during
     // active wall-crawling / wall-sprinting (spidey_mode 2 || 7). NEVER during free-fall (mode 5)!
-    return ctx == GameplayContext::kAirborne || ctx == GameplayContext::kWall ||
-           ctx == GameplayContext::kWallCombat;
+    return eff_ctx == GameplayContext::kAirborne || eff_ctx == GameplayContext::kWall ||
+           eff_ctx == GameplayContext::kWallCombat;
   }
   if (c.id == "shield") {
-    return ctx == GameplayContext::kCombat || ctx == GameplayContext::kDefault;
+    return eff_ctx == GameplayContext::kCombat || eff_ctx == GameplayContext::kDefault;
   }
   if (c.id == "dodge" || c.id == "special") {
-    return ctx == GameplayContext::kCombat || ctx == GameplayContext::kWallCombat ||
-           ctx == GameplayContext::kDefault;
+    return eff_ctx == GameplayContext::kCombat || eff_ctx == GameplayContext::kWallCombat ||
+           eff_ctx == GameplayContext::kDefault;
   }
   if (c.id == "talk") {
-    return ctx == GameplayContext::kInteraction;
+    return eff_ctx == GameplayContext::kInteraction;
   }
   return true;
 }
@@ -929,8 +983,13 @@ void ControlState::PointerDown(uint32_t pointer_id, float x, float y, int64_t no
     }
   }
 
-  // QTE prompt mode: large action-matched button at right-center (0.82, 0.65).
-  if (ctx == GameplayContext::kQte && guest_snapshot_.qte_active) {
+  // Isolated QTE prompt mode (cutscene cs=1/1 or unmapped button): large thumb-ready button at
+  // (0.82, 0.65). Gameplay QTEs hit the illuminated v7 button directly via HitTest below.
+  const bool qte_isolated =
+      ctx == GameplayContext::kQte && guest_snapshot_.qte_active &&
+      (guest_snapshot_.qte_in_cutscene ||
+       QteControlIdForButtonId(guest_snapshot_.qte_button_id).empty());
+  if (qte_isolated) {
     const float qx = 0.82f * width_;
     const float qy = 0.65f * height_;
     const float qr = 0.145f * std::min(width_, height_);
@@ -1578,6 +1637,14 @@ DrawList ControlState::SnapshotAt(int64_t now_ms) const {
   list.qte_active = guest_snapshot_.qte_active || (ctx == GameplayContext::kQte);
   list.qte_button_id =
       guest_snapshot_.qte_button_id >= 0 ? guest_snapshot_.qte_button_id : wos::hooks::guest_addrs::kGameBtnX;
+  const std::string_view qte_target_id = QteControlIdForButtonId(list.qte_button_id);
+  list.qte_in_cutscene =
+      guest_snapshot_.qte_in_cutscene ||
+      (preview_context_.has_value() && *preview_context_ == GameplayContext::kQte) ||
+      (list.qte_active && qte_target_id.empty());
+  list.qte_label = (guest_snapshot_.qte_label && guest_snapshot_.qte_label[0] != '\0')
+                       ? std::string_view(guest_snapshot_.qte_label)
+                       : QteDefaultLabelForButtonId(list.qte_button_id);
   list.story_choice_active =
       guest_snapshot_.story_choice_active || (ctx == GameplayContext::kStory);
   list.width = width_;
@@ -1634,6 +1701,15 @@ DrawList ControlState::SnapshotAt(int64_t now_ms) const {
       item.radius = HitRadius(c);
       item.pressed = presses_.count(c.id) != 0;
       item.opacity = c.opacity * (c.visible ? 1.0f : 0.28f);
+      if (list.qte_active && !list.qte_in_cutscene) {
+        if (!qte_target_id.empty() && c.id == qte_target_id) {
+          item.is_qte_target = true;
+          item.qte_label = list.qte_label;
+          item.opacity = 1.0f;
+        } else {
+          item.opacity *= 0.45f;
+        }
+      }
       item.is_primary =
           (ctx == GameplayContext::kAirborne ? c.id == "swing" : c.id == "attack");
       item.is_prompt = (c.id == "talk");

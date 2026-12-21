@@ -778,19 +778,37 @@ void TestV4TouchSystem() {
         "carrying prop swaps shot/grab to throw");
   g.is_carrying_prop = false;
 
-  // 3. QTE & Story Choice hide combat buttons (only visible pause stays reachable) and expose live state.
+  // 3. Gameplay QTE spotlights the matching v7 button while dimming non-target buttons (~0.45x);
+  //    Cutscene QTE (cs=1/1, qte_in_cutscene=true) isolates the single large pulsing target button.
   g.qte_active = true;
+  g.qte_in_cutscene = false;
   g.qte_button_id = guest_addrs::kGameBtnX;
   state.SetUiContext(GameUiMode::kGameplay, g, 2200);
   {
     const DrawList dl = state.SnapshotAt(2200);
     Check(dl.gameplay_context == GameplayContext::kQte &&
-              dl.qte_button_id == guest_addrs::kGameBtnX,
-          "QTE context propagates exact button id");
-    Check(dl.items.empty(),
-          "QTE isolates single button (hides all gameplay controls including lstick & pause)");
+              dl.qte_button_id == guest_addrs::kGameBtnX && !dl.qte_in_cutscene,
+          "gameplay QTE context propagates exact button id");
+    const DrawItem* atk = find_item(dl, "attack");
+    const DrawItem* sht = find_item(dl, "shot");
+    Check(atk != nullptr && atk->is_qte_target && atk->opacity == 1.0f &&
+              !atk->qte_label.empty(),
+          "gameplay QTE illuminates target v7 button at full opacity with badge");
+    Check(sht != nullptr && !sht->is_qte_target && sht->opacity > 0.30f && sht->opacity < 0.60f,
+          "gameplay QTE keeps non-target v7 buttons visible and subtly dimmed (~0.45x)");
+  }
+  g.qte_in_cutscene = true;
+  g.qte_button_id = guest_addrs::kGameBtnB;
+  g.qte_label = "SAVE";
+  state.SetUiContext(GameUiMode::kGameplay, g, 2220);
+  {
+    const DrawList dl = state.SnapshotAt(2220);
+    Check(dl.qte_in_cutscene && dl.qte_label == "SAVE" && dl.items.empty() && dl.ui_pills.empty(),
+          "cutscene QTE hides v7 controls & Skip/Pause to isolate single SAVE button");
   }
   g.qte_active = false;
+  g.qte_in_cutscene = false;
+  g.qte_label = nullptr;
   g.story_choice_active = true;
   state.SetUiContext(GameUiMode::kGameplay, g, 2250);
   {
@@ -884,7 +902,7 @@ void TestV4TouchSystem() {
   Check(haptics > 0, "suit switch emits haptic pulse");
 
   // 8. False-loading softlock regression (LOGS_014: fe_state=5, state=0, mission=4, world_ready=1,
-  //    busy_nodes=0, mask=0xA / 0x2 / 0x1) MUST classify as kGameplay and allow QTE Web-Zip [RT]!
+  //    busy_nodes=0, mask=0xA / 0x2 / 0x1) MUST classify as kGameplay and spotlight QTE Web-Zip [RT]!
   GuestSnapshot webzip{};
   webzip.memory_ready = true;
   webzip.frontend_ptr = 0x00BD4FA0u;
@@ -897,16 +915,41 @@ void TestV4TouchSystem() {
   webzip.fe_load_flag_a = 0;
   webzip.fe_load_mask = 0xAu;
   webzip.qte_active = true;
+  webzip.qte_in_cutscene = false;
   webzip.qte_button_id = guest_addrs::kGameBtnRT;
+  webzip.qte_label = "WEB-ZIP";
   Check(ClassifyGuestState(webzip) == GameUiMode::kGameplay,
         "fe_state=5 mask=0xA world_ready=1 classifies as kGameplay (never loading softlock)");
   state.SetUiContext(GameUiMode::kGameplay, webzip, 6000);
-  state.PointerDown(31, 0.82f * w, 0.65f * h, 6010);
-  Check(state.ReadAt(6015).right_trigger == 255, "tapping Web-Zip QTE prompt emits RT=255");
-  state.PointerUp(31, 6030);
-  // Also interactive cutscene with qte_banner_active stays kGameplay.
+  {
+    const DrawList dl = state.SnapshotAt(6000);
+    const DrawItem* sw = find_item(dl, "swing");
+    Check(sw != nullptr && sw->is_qte_target && sw->qte_label == "WEB-ZIP",
+          "gameplay Web-Zip QTE spotlights the v7 swing button");
+    state.PointerDown(31, sw->x, sw->y, 6010);
+    Check(state.ReadAt(6015).right_trigger == 255, "tapping illuminated Web-Zip emits RT=255");
+    state.PointerUp(31, 6030);
+  }
+  // Cutscene QTE (cs=1/1, "Quickly press [B] to save civilians") overrides kCutscene -> kGameplay,
+  // hides Skip/Pause, isolates (0.82, 0.65) SAVE button, and emits kB when tapped.
   webzip.cutscene_active_byte = 1;
+  webzip.qte_active = true;
+  webzip.qte_in_cutscene = true;
+  webzip.qte_button_id = guest_addrs::kGameBtnB;
+  webzip.qte_label = "SAVE";
+  Check(ClassifyGuestState(webzip) == GameUiMode::kGameplay,
+        "cs=1/1 save civilians QTE overrides kCutscene -> kGameplay");
+  state.SetUiContext(GameUiMode::kGameplay, webzip, 6040);
+  state.PointerDown(32, 0.82f * w, 0.65f * h, 6045);
+  Check((state.ReadAt(6050).buttons & kB) != 0,
+        "tapping isolated cutscene SAVE QTE prompt emits kB");
+  state.PointerUp(32, 6060);
+  // Drain the 120ms SAVE kB pulse before testing minimap kStart pulse.
+  (void)state.ReadAt(6200);
+  // Also interactive cutscene with qte_banner_active stays kGameplay.
   webzip.qte_active = false;
+  webzip.qte_in_cutscene = false;
+  webzip.qte_label = nullptr;
   webzip.qte_banner_active = true;
   Check(ClassifyGuestState(webzip) == GameUiMode::kGameplay,
         "interactive cutscene with qte_banner_active stays kGameplay");
@@ -1013,6 +1056,7 @@ void TestV4TouchSystem() {
   qte_cs.cutscene_mgr_ptr = 0x40001000u;
   qte_cs.cutscene_mgr_playing = 1;
   qte_cs.qte_active = true;
+  qte_cs.qte_in_cutscene = true;
   qte_cs.qte_button_id = guest_addrs::kGameBtnB;
   qte_cs.qte_label = "SAVE";
   Check(ClassifyGuestState(qte_cs) == GameUiMode::kGameplay,
