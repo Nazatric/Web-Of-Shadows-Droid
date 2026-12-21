@@ -53,8 +53,8 @@ void TestJson() {
 void TestLayout() {
   using namespace wos::touch;
   const Layout layout = DefaultLayout();
-  Check(layout.version == kCurrentLayoutVersion && layout.version == 5, "default layout is v5");
-  Check(layout.controls.size() == 18, "default v4 layout has 18 controls (no rstick)");
+  Check(layout.version == kCurrentLayoutVersion && layout.version == 6, "default layout is v6");
+  Check(layout.controls.size() == 16, "default v6 layout has 16 non-duplicate controls (no rstick/wall/sprint dupes)");
   Check(layout.Find("boost") != nullptr && layout.Find("boost")->button == kA, "Jump/Boost = A");
   Check(layout.Find("lstick")->IsStick() && layout.Find("rstick") == nullptr,
         "only left stick exists; camera is direct touch-drag");
@@ -65,9 +65,9 @@ void TestLayout() {
   Check(layout.Find("swing")->kind == ControlKind::kRightTrigger, "Web Swing = analog RT");
   Check(layout.Find("climb")->button == kLeftShoulder &&
             layout.Find("shield")->button == kRightShoulder &&
-            layout.Find("wall")->button == kRightShoulder &&
-            layout.Find("sprint")->button == kLeftShoulder,
-        "shoulders mapped");
+            layout.Find("wall") == nullptr &&
+            layout.Find("sprint") == nullptr,
+        "shoulders mapped (no duplicate wall/sprint buttons)");
   Check(layout.Find("suit")->button == kLeftThumb, "Suit switch = L3");
   Check(layout.Find("pause")->button == kStart && layout.Find("map")->button == kBack,
         "system buttons");
@@ -106,7 +106,7 @@ void TestLayout() {
   const std::string text = LayoutToJson(modified);
   const auto back = LayoutFromJson(text);
   Check(back.has_value(), "layout json parses");
-  Check(back->version == 5 && back->left_handed, "v5 version and left_handed survive");
+  Check(back->version == 6 && back->left_handed, "v6 version and left_handed survive");
   Check(back->controls.size() == layout.controls.size(), "layout round trip keeps the controls");
   CheckNear(back->Find("attack")->opacity, 0.55f, 1e-4f, "per-button opacity survives");
   Check(!back->Find("map")->visible, "per-button visible survives");
@@ -127,7 +127,7 @@ void TestLayout() {
   }
 
   // A partial v4 document keeps the defaults for what it does not say.
-  const auto partial = LayoutFromJson(R"({"version":5,"controls":[{"id":"boost","x":0.5,"y":0.5,"opacity":0.4}]})");
+  const auto partial = LayoutFromJson(R"({"version":6,"controls":[{"id":"boost","x":0.5,"y":0.5,"opacity":0.4}]})");
   Check(partial.has_value(), "partial v4 layout parses");
   Check(partial->controls.size() == layout.controls.size(), "partial layout fills the defaults");
   CheckNear(partial->Find("boost")->x, 0.5f, 1e-6, "partial layout applies its values");
@@ -524,7 +524,8 @@ void TestResponsiveTapsAndMenuHub() {
   // Tap once to reveal the Skip / Pause buttons first.
   state.PointerDown(9, 0.50f * w, 0.50f * h, 10000);
   state.PointerUp(9, 10002);
-  const UiPill* skip_pill = find_pill(state.SnapshotAt(10005).ui_pills, "ui_cutscene_skip");
+  const DrawList cs_dl = state.SnapshotAt(10005);
+  const UiPill* skip_pill = find_pill(cs_dl.ui_pills, "ui_cutscene_skip");
   Check(skip_pill != nullptr, "cutscene skip pill available after reveal for slow-poll test");
   if (skip_pill) {
     state.PointerDown(10, skip_pill->nx * w, skip_pill->ny * h, 10010);
@@ -612,7 +613,7 @@ void TestResponsiveTapsAndMenuHub() {
   // 6. Default-constructed ControlState starts with DefaultLayout() active immediately.
   ControlState fresh;
   fresh.SetWindowSize(w, h);
-  Check(fresh.GetLayout().controls.size() == 18,
+  Check(fresh.GetLayout().controls.size() == 16,
         "fresh ControlState initializes DefaultLayout v4 without waiting for first UI draw");
   Check(!fresh.HasActiveAnimation(14000), "idle fresh ControlState has no active animation");
   const Control* fresh_x = def.Find("attack");
@@ -664,24 +665,25 @@ void TestResponsiveTapsAndMenuHub() {
       R"({"id":"start","x":0.93,"y":0.082}]})";
   const auto migrated = LayoutFromJson(legacy_json);
   Check(migrated.has_value() && migrated->version == kCurrentLayoutVersion &&
-            migrated->version == 5,
-        "legacy saved layout migrates cleanly to v5");
+            migrated->version == 6,
+        "legacy saved layout migrates cleanly to v6");
   if (migrated) {
     CheckNear(migrated->opacity, 0.65f, 1e-4, "migration preserves custom opacity");
     CheckNear(migrated->scale, 1.15f, 1e-4, "migration preserves custom scale");
     Check(migrated->Find("rstick") == nullptr, "migration strips legacy rstick");
-    Check(migrated->controls.size() == 18 && migrated->Find("swing") != nullptr &&
-              migrated->Find("attack") != nullptr,
-          "migration adopts v5 gameplay controls cleanly");
+    Check(migrated->controls.size() == 16 && migrated->Find("swing") != nullptr &&
+              migrated->Find("attack") != nullptr && migrated->Find("wall") == nullptr &&
+              migrated->Find("sprint") == nullptr,
+          "migration adopts v6 ergonomic controls with zero duplicate wall/sprint buttons");
   }
-  // v4 saved config with pause.visible=true and old boost y=0.74 migrates cleanly to v5.
-  const char* v4_json =
-      R"({"version":4,"opacity":0.85,"controls":[{"id":"pause","visible":true},{"id":"boost","x":0.795,"y":0.74,"r":0.078}]})";
-  const auto from_v4 = LayoutFromJson(v4_json);
-  Check(from_v4.has_value() && from_v4->version == 5 && !from_v4->Find("pause")->visible &&
-            from_v4->Find("suit")->y >= 0.34f &&
-            (from_v4->Find("boost")->y + from_v4->Find("boost")->radius) < 0.77f,
-        "v4 -> v5 migration hides pause, clears top HUD y>=0.34, and clears portrait");
+  // v5 saved config migrates cleanly to v6.
+  const char* v5_json =
+      R"({"version":5,"opacity":0.85,"controls":[{"id":"pause","visible":true},{"id":"boost","x":0.798,"y":0.70,"r":0.066}]})";
+  const auto from_v5 = LayoutFromJson(v5_json);
+  Check(from_v5.has_value() && from_v5->version == 6 && !from_v5->Find("pause")->visible &&
+            from_v5->Find("suit")->y >= 0.28f &&
+            (from_v5->Find("boost")->y + from_v5->Find("boost")->radius) < 0.77f,
+        "v5 -> v6 migration hides pause, clears top HUD y>=0.28, and clears portrait");
 }
 
 void TestV4TouchSystem() {
@@ -711,12 +713,14 @@ void TestV4TouchSystem() {
   state.PointerUp(1, 1020);
   state.SetStickMode(StickMode::kFaint);
   {
-    const DrawItem* st = find_item(state.SnapshotAt(1030), "lstick");
+    const DrawList dl = state.SnapshotAt(1030);
+    const DrawItem* st = find_item(dl, "lstick");
     Check(st && st->stick_visible && st->opacity < 0.6f, "kFaint shows faint stick at rest");
   }
   state.SetStickMode(StickMode::kFixed);
   {
-    const DrawItem* st = find_item(state.SnapshotAt(1040), "lstick");
+    const DrawList dl = state.SnapshotAt(1040);
+    const DrawItem* st = find_item(dl, "lstick");
     Check(st && st->stick_visible && !st->floating, "kFixed anchors stick visibly");
   }
   state.SetStickMode(StickMode::kAuto);
@@ -733,10 +737,23 @@ void TestV4TouchSystem() {
   {
     const DrawList dl = state.SnapshotAt(2000);
     Check(dl.gameplay_context == GameplayContext::kAirborne, "swinging enters kAirborne");
-    Check(find_item(dl, "climb") == nullptr, "kAirborne hides climb in open air");
+    Check(find_item(dl, "climb") != nullptr &&
+              find_item(dl, "climb")->icon_name == "icon_climb",
+          "kAirborne (swinging, mode 3) shows Climb Web button");
     Check(find_item(dl, "swing")->is_primary, "kAirborne promotes swing to primary");
     Check(find_item(dl, "boost")->icon_name == "icon_boost", "kAirborne swaps jump to boost");
   }
+  // Free-fall airborne (mode 5, NOT swinging, NOT wall-crawling) MUST hide climb!
+  g.is_swinging = false;
+  g.is_wall_crawling = false;
+  g.is_airborne = true;
+  g.spidey_mode = 5;
+  state.SetUiContext(GameUiMode::kGameplay, g, 2050);
+  {
+    const DrawList dl = state.SnapshotAt(2050);
+    Check(find_item(dl, "climb") == nullptr, "free-fall mode 5 hides climb (no false wall popup)");
+  }
+  g.is_airborne = false;
   g.is_swinging = false;
   g.combo_count = 5;
   g.special_ready = true;
@@ -937,17 +954,58 @@ void TestV4TouchSystem() {
   Check(ClassifyGuestState(load_m0) == GameUiMode::kLoading,
         "mission=0 loading screen stays kLoading (never leaks gameplay buttons)");
 
-  // 12. Wall context shows climb and hides ground-only shield.
+  // 12. Wall context (spidey_mode 2) shows climb as icon_sprint and hides ground-only shield.
   GuestSnapshot wall_snap = webzip;
   wall_snap.qte_active = false;
   wall_snap.is_wall_crawling = true;
   wall_snap.is_swinging = false;
+  wall_snap.spidey_mode = 2;
   state.SetUiContext(GameUiMode::kGameplay, wall_snap, 6500);
   {
     const DrawList wdl = state.SnapshotAt(6500);
-    Check(find_item(wdl, "climb") != nullptr && find_item(wdl, "shield") == nullptr,
-          "kWall shows climb and hides ground-only shield");
+    Check(find_item(wdl, "climb") != nullptr &&
+              find_item(wdl, "climb")->icon_name == "icon_sprint" &&
+              find_item(wdl, "shield") == nullptr,
+          "kWall (mode 2) shows Wall Sprint (icon_sprint) and hides ground-only shield");
   }
+  // 13. Hard-softlock regression: cs=1/1 + active QTE ("Quickly press [B] to save civilians")
+  //     MUST override cutscene to kGameplay and isolate ONLY the single QTE button!
+  GuestSnapshot qte_cs = webzip;
+  qte_cs.cutscene_active_byte = 1;
+  qte_cs.cutscene_mgr_ptr = 0x40001000u;
+  qte_cs.cutscene_mgr_playing = 1;
+  qte_cs.qte_active = true;
+  qte_cs.qte_button_id = guest_addrs::kGameBtnB;
+  qte_cs.qte_label = "SAVE";
+  Check(ClassifyGuestState(qte_cs) == GameUiMode::kGameplay,
+        "QTE #3 over cs=1/1 overrides cutscene (eliminates Skip/Pause softlock)");
+  state.SetUiContext(GameUiMode::kGameplay, qte_cs, 6510);
+  {
+    const DrawList qdl = state.SnapshotAt(6510);
+    Check(qdl.gameplay_context == GameplayContext::kQte && qdl.items.empty() &&
+              qdl.qte_button_id == guest_addrs::kGameBtnB,
+          "QTE #3 isolates ONLY single B button");
+  }
+  // 14. Active loading tip ("Target-Lock...") keeps kLoading even when mission==4.
+  GuestSnapshot load_tip = webzip;
+  load_tip.qte_active = false;
+  load_tip.loading_tip_active = true;
+  Check(ClassifyGuestState(load_tip) == GameUiMode::kLoading,
+        "loading_tip_active forces kLoading even when mission==4 & world_ready==1");
+  // 15. Editor preview tab isolation (Default hides climb/talk; QTE hides all buttons).
+  state.SetEditingLayout(true);
+  state.SetPreviewContext(GameplayContext::kDefault);
+  {
+    const DrawList ed_def = state.SnapshotAt(6520);
+    Check(find_item(ed_def, "climb") == nullptr && find_item(ed_def, "talk") == nullptr &&
+              find_item(ed_def, "attack") != nullptr,
+          "editor Default preview tab hides Airborne/Wall/Talk controls");
+  }
+  state.SetPreviewContext(GameplayContext::kQte);
+  Check(state.SnapshotAt(6525).items.empty(),
+        "editor QTE preview tab isolates ONLY the single QTE button");
+  state.SetPreviewContext(std::nullopt);
+  state.SetEditingLayout(false);
 
   // 13. Minimap drag > 10px hands off seamlessly to lstick without pausing.
   state.SetUiContext(GameUiMode::kGameplay, webzip, 6550);
