@@ -596,19 +596,25 @@ void TouchOverlay::SyncAspectSettings(bool movie_playing) {
 bool TouchOverlay::Draw(ImGuiIO& io) {
   ApplyTouchSettings();
 
+  wos::hooks::RefreshProcessGameState();
+  const wos::hooks::GuestSnapshot snapshot = wos::hooks::CurrentGuestSnapshot();
+
 #if defined(WOS_ENABLE_NATIVE_RENDERER)
   if (native_renderer::Enabled()) {
     static int s_last_touch_prompt = -1;
-    const int want_touch = (controls_.Modality() == InputModality::kTouch) ? 1 : 0;
+    const wos::hooks::GameUiMode cur_mode = wos::hooks::CurrentGameUiMode();
+    // NEVER swap gameplay icons on Start Screen or Menus (Main Menu legend must keep clean
+    // D-Pad / A / Y prompts, NEVER Jump Up-Arrow for SELECT!).
+    const bool in_menu_ui = (cur_mode == wos::hooks::GameUiMode::kStartScreen ||
+                             cur_mode == wos::hooks::GameUiMode::kMenu);
+    const int want_touch =
+        (controls_.Modality() == InputModality::kTouch && !in_menu_ui) ? 1 : 0;
     if (want_touch != s_last_touch_prompt) {
       s_last_touch_prompt = want_touch;
       native_renderer::SetTouchPrompts(want_touch != 0);
     }
   }
 #endif
-
-  wos::hooks::RefreshProcessGameState();
-  const wos::hooks::GuestSnapshot snapshot = wos::hooks::CurrentGuestSnapshot();
   const bool main_menu_options = wos::hooks::IsMainMenuOptionsOpen();
   const bool pause_options = wos::hooks::IsPauseOptionsOpen();
   const bool pause_visible = snapshot.pause_visible_byte != 0;
@@ -893,7 +899,10 @@ void TouchOverlay::DrawQtePrompt(ImDrawList& dl, const DrawList& list, float alp
   BlitWosSprite(dl, wos_atlas_, "plate_qte", center, r, WithAlpha(IM_COL32(255, 255, 255, 255), alpha));
   BlitWosSprite(dl, wos_atlas_, QteIconForButtonId(list.qte_button_id), center, r * 0.62f,
                 WithAlpha(IM_COL32(255, 255, 255, 255), alpha));
-  const std::string_view label = QteLabelForButtonId(list.qte_button_id);
+  const char* label_ptr = wos::hooks::CurrentGuestSnapshot().qte_label;
+  const std::string_view label =
+      (label_ptr && label_ptr[0] != '\0') ? std::string_view(label_ptr)
+                                          : QteLabelForButtonId(list.qte_button_id);
   const float fsz = std::max(13.0f, min_dim * 0.026f);
   MenuText(dl, ImVec2(center.x, center.y + r * 1.18f), label.data(), fsz,
            WithAlpha(IM_COL32(255, 240, 240, 255), alpha), wos::ui::TextAlign::kCenter);
@@ -2796,8 +2805,10 @@ void TouchOverlay::DrawEditorBar(ImGuiIO& io) {
   const float w = io.DisplaySize.x;
   const float h = io.DisplaySize.y;
   PushNativeCardStyle(io);
-  const float bar_w = std::clamp(w * 0.68f, 480.0f, 780.0f);
-  ImGui::SetNextWindowPos(ImVec2((w - bar_w) * 0.5f, std::max(8.0f, h * 0.018f)),
+  ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6.0f, 3.0f));
+  ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(5.0f, 4.0f));
+  const float bar_w = std::clamp(w * 0.90f, 540.0f, 810.0f);
+  ImGui::SetNextWindowPos(ImVec2((w - bar_w) * 0.5f, std::max(6.0f, h * 0.014f)),
                           ImGuiCond_Always);
   ImGui::SetNextWindowSize(ImVec2(bar_w, 0.0f), ImGuiCond_Always);
   if (ImGui::Begin("##touch-editor-bar", nullptr, kPanelWindow | ImGuiWindowFlags_AlwaysAutoResize)) {
@@ -2809,12 +2820,12 @@ void TouchOverlay::DrawEditorBar(ImGuiIO& io) {
         GameplayContext::kDefault, GameplayContext::kAirborne, GameplayContext::kCombat,
         GameplayContext::kWall,    GameplayContext::kQte,      GameplayContext::kStory,
     };
-    const float tab_w = (bar_w - 48.0f) / 6.0f;
+    const float tab_w = (bar_w - 46.0f) / 6.0f;
     for (size_t i = 0; i < 6; ++i) {
       if (i > 0) ImGui::SameLine(0.0f, 4.0f);
       const bool active = (editor_preview_ctx_ == kTabs[i]);
       if (active) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.84f, 0.16f, 0.22f, 0.96f));
-      if (ImGui::Button(GameplayContextName(kTabs[i]), ImVec2(tab_w, 26.0f))) {
+      if (ImGui::Button(GameplayContextName(kTabs[i]), ImVec2(tab_w, 25.0f))) {
         editor_preview_ctx_ = kTabs[i];
         controls_.SetPreviewContext(editor_preview_ctx_);
       }
@@ -2823,39 +2834,39 @@ void TouchOverlay::DrawEditorBar(ImGuiIO& io) {
 
     ImGui::Separator();
 
-    // Row 2: Selected control / Global sliders with labels cleanly outside fill bars.
+    // Row 2: Selected control / Global sliders (display Opacity in true 20..100%, NEVER 1%!).
     if (editor_global_mode_) {
       float gs = static_cast<float>(Settings().scale.Get());
-      float go = static_cast<float>(Settings().opacity.Get());
+      float go_pct = std::clamp(static_cast<float>(Settings().opacity.Get()) * 100.0f, 20.0f, 100.0f);
       ImGui::TextUnformatted("ALL  Size:");
       ImGui::SameLine();
-      ImGui::SetNextItemWidth(bar_w * 0.24f);
+      ImGui::SetNextItemWidth(bar_w * 0.22f);
       if (ImGui::SliderFloat("##ed_gs", &gs, 0.60f, 1.60f, "%.2fx")) {
         (void)Settings().scale.Set(gs);
       }
       ImGui::SameLine();
       ImGui::TextUnformatted("Opacity:");
       ImGui::SameLine();
-      ImGui::SetNextItemWidth(bar_w * 0.24f);
-      if (ImGui::SliderFloat("##ed_go", &go, 0.20f, 1.00f, "%.0f%%")) {
-        (void)Settings().opacity.Set(go);
+      ImGui::SetNextItemWidth(bar_w * 0.22f);
+      if (ImGui::SliderFloat("##ed_go", &go_pct, 20.0f, 100.0f, "%.0f%%")) {
+        (void)Settings().opacity.Set(std::clamp(go_pct * 0.01f, 0.20f, 1.0f));
       }
     } else if (sel) {
       const char* nm = sel->label.empty() ? sel->id.c_str() : sel->label.c_str();
       ImGui::Text("%s  Size:", nm);
       ImGui::SameLine();
       float size_mul = std::clamp(sel->radius / 0.072f, 0.60f, 1.60f);
-      ImGui::SetNextItemWidth(bar_w * 0.20f);
+      ImGui::SetNextItemWidth(bar_w * 0.18f);
       if (ImGui::SliderFloat("##ed_rad", &size_mul, 0.60f, 1.60f, "%.2fx")) {
         controls_.ScaleControl(sel->id, size_mul * 0.072f);
       }
       ImGui::SameLine();
       ImGui::TextUnformatted("Opacity:");
       ImGui::SameLine();
-      float op = std::clamp(sel->opacity, 0.20f, 1.00f);
+      float op_pct = std::clamp(sel->opacity * 100.0f, 20.0f, 100.0f);
       ImGui::SetNextItemWidth(bar_w * 0.18f);
-      if (ImGui::SliderFloat("##ed_op", &op, 0.20f, 1.00f, "%.0f%%")) {
-        controls_.SetControlOpacity(sel->id, op);
+      if (ImGui::SliderFloat("##ed_op", &op_pct, 20.0f, 100.0f, "%.0f%%")) {
+        controls_.SetControlOpacity(sel->id, std::clamp(op_pct * 0.01f, 0.20f, 1.0f));
       }
       ImGui::SameLine();
       bool vis = sel->visible;
@@ -2869,7 +2880,7 @@ void TouchOverlay::DrawEditorBar(ImGuiIO& io) {
 
     ImGui::Separator();
 
-    // Row 3: Actions in one clean bar (Cancel + SAVE & EXIT right-aligned).
+    // Row 3: Concise buttons sized evenly so SAVE ALWAYS fits inside bar_w with zero clipping.
     if (ImGui::SmallButton(editor_global_mode_ ? "Per-Btn" : "Global")) {
       editor_global_mode_ = !editor_global_mode_;
     }
@@ -2889,12 +2900,12 @@ void TouchOverlay::DrawEditorBar(ImGuiIO& io) {
       (void)controls_.Undo();
     }
     ImGui::SameLine();
-    if (ImGui::SmallButton("Reset Btn") && sel) {
+    if (ImGui::SmallButton("Reset") && sel) {
       controls_.PushUndo();
       controls_.ResetControl(sel->id);
     }
     ImGui::SameLine();
-    if (ImGui::SmallButton("Reset All")) {
+    if (ImGui::SmallButton("Defaults")) {
       controls_.PushUndo();
       controls_.ResetAllControls();
     }
@@ -2906,7 +2917,7 @@ void TouchOverlay::DrawEditorBar(ImGuiIO& io) {
     }
     ImGui::SameLine();
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.84f, 0.16f, 0.22f, 0.96f));
-    if (ImGui::SmallButton("SAVE & EXIT")) {
+    if (ImGui::SmallButton("SAVE")) {
       Layout current = controls_.GetLayout();
       current.opacity = std::clamp(static_cast<float>(Settings().opacity.Get()), 0.20f, 1.0f);
       current.scale = static_cast<float>(Settings().scale.Get());
@@ -2924,6 +2935,7 @@ void TouchOverlay::DrawEditorBar(ImGuiIO& io) {
     controls_.SetUiBlockerRect(wp.x / w, wp.y / h, (wp.x + ws.x) / w, (wp.y + ws.y) / h);
   }
   ImGui::End();
+  ImGui::PopStyleVar(2);
   PopNativeCardStyle();
 }
 
@@ -2933,32 +2945,40 @@ void TouchOverlay::DrawEditor(ImGuiIO& io, const DrawList& list, bool show_demo_
   ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
   if (ImGui::Begin("##touch-editor", nullptr, kTransparentWindow)) {
     ImDrawList& dl = *ImGui::GetBackgroundDrawList();
+    const float w = io.DisplaySize.x;
+    const float h = io.DisplaySize.y;
+    const float md = std::min(w, h);
     if (show_demo_backdrop) {
-      // Real Web of Shadows art from the player's own GAME.XEPACK instead of the dark Main Menu.
+      // Crisp tactical dark viewport (NO stretched low-res pixelated backdrop!).
       dl.AddRectFilled(ImVec2(0, 0), io.DisplaySize, IM_COL32(10, 12, 18, 255));
-      wos::ui::Skin& skin = wos::ui::Global();
-      if (skin.ready()) {
-        skin.Image(dl, wos::ui::kWebBackdrop, ImVec2(0, 0), io.DisplaySize,
-                   IM_COL32(255, 255, 255, 210));
-        const ImVec2 art_p0(io.DisplaySize.x * 0.25f, io.DisplaySize.y * 0.14f);
-        const ImVec2 art_p1(io.DisplaySize.x * 0.75f, io.DisplaySize.y * 0.88f);
-        skin.Image(dl, wos::ui::kTitleArt, art_p0, art_p1, IM_COL32(255, 255, 255, 235));
-      }
-      dl.AddRectFilled(ImVec2(0, 0), io.DisplaySize, IM_COL32(6, 8, 14, 130));
     } else {
-      // Subtle dark scrim over live paused gameplay frame.
-      dl.AddRectFilled(ImVec2(0, 0), io.DisplaySize, IM_COL32(5, 7, 12, 92));
+      dl.AddRectFilled(ImVec2(0, 0), io.DisplaySize, IM_COL32(5, 7, 12, 110));
     }
     if (Settings().snap_grid.Get()) {
-      const float step_x = io.DisplaySize.x * 0.05f;
-      const float step_y = io.DisplaySize.y * 0.05f;
-      for (float gx = step_x; gx < io.DisplaySize.x; gx += step_x) {
-        dl.AddLine(ImVec2(gx, 0), ImVec2(gx, io.DisplaySize.y), IM_COL32(255, 255, 255, 22));
+      const float step_x = w * 0.05f;
+      const float step_y = h * 0.05f;
+      for (float gx = step_x; gx < w; gx += step_x) {
+        dl.AddLine(ImVec2(gx, 0), ImVec2(gx, h), IM_COL32(255, 255, 255, 18));
       }
-      for (float gy = step_y; gy < io.DisplaySize.y; gy += step_y) {
-        dl.AddLine(ImVec2(0, gy), ImVec2(io.DisplaySize.x, gy), IM_COL32(255, 255, 255, 22));
+      for (float gy = step_y; gy < h; gy += step_y) {
+        dl.AddLine(ImVec2(0, gy), ImVec2(w, gy), IM_COL32(255, 255, 255, 18));
       }
     }
+    // HUD safe-zone outlines so players can align buttons around real game HUD elements.
+    const ImU32 safe_fill = IM_COL32(255, 255, 255, 14);
+    const ImU32 safe_edge = IM_COL32(120, 180, 255, 90);
+    // Minimap (bottom-left)
+    dl.AddCircleFilled(ImVec2(0.133f * w, 0.818f * h), 0.105f * md, safe_fill, 40);
+    dl.AddCircle(ImVec2(0.133f * w, 0.818f * h), 0.105f * md, safe_edge, 40, 1.5f);
+    // Portrait / Health (bottom-right)
+    dl.AddRectFilled(ImVec2(0.73f * w, 0.80f * h), ImVec2(0.86f * w, 0.94f * h), safe_fill, 4.0f);
+    dl.AddRect(ImVec2(0.73f * w, 0.80f * h), ImVec2(0.86f * w, 0.94f * h), safe_edge, 4.0f, 0, 1.5f);
+    // Top Tutorial Bar zone
+    dl.AddRectFilled(ImVec2(0.0f, 0.16f * h), ImVec2(w, 0.24f * h), safe_fill);
+    dl.AddRect(ImVec2(0.0f, 0.16f * h), ImVec2(w, 0.24f * h), safe_edge, 0.0f, 0, 1.0f);
+    // Top-right Combo / Red-Blue Meter zone
+    dl.AddRectFilled(ImVec2(0.65f * w, 0.08f * h), ImVec2(0.95f * w, 0.24f * h), safe_fill, 3.0f);
+    dl.AddRect(ImVec2(0.65f * w, 0.08f * h), ImVec2(0.95f * w, 0.24f * h), safe_edge, 3.0f, 0, 1.0f);
     DrawControls(io, list, true);
     for (const DrawItem& item : list.items) {
       const std::string id = "##touch-" + item.control->id;

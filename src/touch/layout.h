@@ -87,7 +87,7 @@ struct Control {
   bool IsStick() const { return kind == ControlKind::kLeftStick || kind == ControlKind::kRightStick; }
 };
 
-inline constexpr int kCurrentLayoutVersion = 5;
+inline constexpr int kCurrentLayoutVersion = 6;
 
 struct Layout {
   int version = kCurrentLayoutVersion;
@@ -101,7 +101,7 @@ struct Layout {
   Control* Find(std::string_view id);
 };
 
-/** Official Web of Shadows v5 layout (clears top HUD band y<0.28 and bottom-right portrait). */
+/** Official Web of Shadows v6 ergonomic layout (restored v4-scale arc, zero dupes, clear HUD). */
 Layout DefaultLayout();
 
 /** Mirrors all interactive control centers and floating stick zones horizontally (x -> 1 - x). */
@@ -119,7 +119,7 @@ const char* GameplayContextName(GameplayContext ctx);
 std::string LayoutToJson(const Layout& layout);
 
 /**
- * Parses the JSON LayoutToJson writes. Migrates v0..v4 cleanly to v5 while preserving global
+ * Parses the JSON LayoutToJson writes. Migrates v0..v5 cleanly to v6 while preserving global
  * opacity/scale and removing any legacy right stick.
  */
 std::optional<Layout> LayoutFromJson(std::string_view text);

@@ -459,8 +459,10 @@ bool ControlState::IsControlVisibleInContextLocked(const Control& c, GameplayCon
     }
   }
   if (c.id == "climb") {
-    // Never pop up Web Climb in open-air swinging — only when actively on/near a wall.
-    return ctx == GameplayContext::kWall || ctx == GameplayContext::kWallCombat;
+    // Climb Web (LB) during active webline swinging (spidey_mode 3), OR Wall Sprint (LB) during
+    // active wall-crawling (spidey_mode 2). NEVER during open-air free-fall (spidey_mode 5)!
+    return ctx == GameplayContext::kAirborne || ctx == GameplayContext::kWall ||
+           ctx == GameplayContext::kWallCombat;
   }
   if (c.id == "shield") {
     return ctx == GameplayContext::kCombat || ctx == GameplayContext::kDefault;
@@ -468,9 +470,6 @@ bool ControlState::IsControlVisibleInContextLocked(const Control& c, GameplayCon
   if (c.id == "dodge" || c.id == "special") {
     return ctx == GameplayContext::kCombat || ctx == GameplayContext::kWallCombat ||
            ctx == GameplayContext::kDefault;
-  }
-  if (c.id == "wall" || c.id == "sprint") {
-    return ctx == GameplayContext::kWall || ctx == GameplayContext::kWallCombat;
   }
   if (c.id == "talk") {
     return ctx == GameplayContext::kInteraction;
@@ -499,6 +498,10 @@ std::string_view ControlState::DynamicIconForControlLocked(const Control& c,
   if (c.id == "boost") {
     return (ctx == GameplayContext::kAirborne || guest_snapshot_.is_swinging) ? "icon_boost"
                                                                              : "icon_jump";
+  }
+  if (c.id == "climb") {
+    return (ctx == GameplayContext::kWall || ctx == GameplayContext::kWallCombat) ? "icon_sprint"
+                                                                                  : "icon_climb";
   }
   if (c.id == "swing") {
     return (ctx == GameplayContext::kAirborne || guest_snapshot_.is_swinging) ? "icon_swing"
@@ -1500,11 +1503,11 @@ PadState ControlState::ReadAt(int64_t now_ms) const {
       const float mag = Length(pdx, pdy);
       if (mag > 0.5f) {
         // Drain up to ~1 full-rate step per game poll so every pixel swiped is delivered reliably
-        // across 30-45ms frames, lifted cleanly above the Xbox 360 stick deadzone (~0.20).
-        const float full_step = std::max(8.0f, 0.022f * min_dim);
+        // across 30-45ms frames, lifted aggressively above deadzone to hit max console turn rate fast.
+        const float full_step = std::max(6.0f, 0.015f * min_dim);
         const float take = std::min(mag, full_step);
         const float frac = std::clamp(take / full_step, 0.0f, 1.0f);
-        const float lifted = std::clamp(0.28f + frac * 0.72f, 0.28f, 1.0f);
+        const float lifted = std::clamp(0.36f + frac * 0.64f, 0.36f, 1.0f);
         const float rx = (pdx / mag) * lifted;
         const float ry = -(pdy / mag) * lifted;
         out.thumb_rx = static_cast<int16_t>(std::clamp(rx * 32767.0f, -32767.0f, 32767.0f));
@@ -1596,11 +1599,10 @@ DrawList ControlState::SnapshotAt(int64_t now_ms) const {
   }
   if (GameplayItemsActiveLocked()) {
     for (const Control& c : layout_.controls) {
-      if (!editing_layout_ && !IsControlVisibleInContextLocked(c, ctx)) {
+      if (!IsControlVisibleInContextLocked(c, ctx)) {
+        // Editor preview tabs (Default / Airborne / Wall / QTE / Story) MUST match exact live
+        // context visibility — never dump hidden/other-context controls on top of Default or QTE!
         continue;
-      }
-      if (editing_layout_ && !IsControlVisibleInContextLocked(c, ctx) && !c.visible) {
-        // Still include hidden controls faintly in Customize Layout editor so user can un-hide them!
       }
       DrawItem item;
       item.control = &c;
