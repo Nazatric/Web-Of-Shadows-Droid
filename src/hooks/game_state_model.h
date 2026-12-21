@@ -214,6 +214,7 @@ struct GuestSnapshot {
   bool can_summon = false;
   bool ally_active = false;
   bool qte_active = false;
+  bool qte_in_cutscene = false;    // True when an interactive QTE overrides cs=1/1 (e.g. save civilians).
   bool qte_banner_active = false;  // Active fe+0x130 overlay/tutorial/QTE banner (fe_load_mask bit 0x08).
   bool loading_tip_active = false; // Live loading-screen tip detected via WoSOnParseTildeToken.
   bool hud_mgr_valid = false;      // True when *(0x82F4FFD8) & +0x4C resolved cleanly.

@@ -35,7 +35,7 @@ bool QueryLiveTildeQte(int64_t now_ms, int32_t* out_button_id,
 /** True while a loading tip containing "Target-Lock"/"LOADING" was just rendered. */
 bool IsLiveLoadingTipVisible(int64_t now_ms) noexcept;
 
-/** Updates the Hor+ 3D camera aspect ratio applied at 0x82915FC4/0x82915FF8/0x829152B0/0x82914598. */
+/** Updates the Hor+ 3D camera aspect ratio applied at 0x8291439C/0x8291442C/0x82915FC4/0x82915FF8/0x829152B0/0x82914598/0x828A1D5C/0x8290B3FC. */
 void SetCameraAspectOverride(float aspect) noexcept;
 float GetCameraAspectOverride() noexcept;
 

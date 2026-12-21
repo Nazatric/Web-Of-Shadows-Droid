@@ -684,9 +684,12 @@ GuestSnapshot SampleGuestSnapshot(const rex::kernel::GuestMemory& mem) noexcept 
   }
   s.hud_vis_ever_observed_true = g_hud_vis_ever_true.load(std::memory_order_acquire);
 
-  // Live ~button QTE & loading-tip detector hooked at REAL ParseTildeToken (0x825B6CC8).
+  // Live ~button QTE & loading-tip detector hooked at REAL ParseTildeToken entry (0x825B6CC8).
   // Overrides IGO3DFaceButtonSystem AND overrides cs=1/1 during interactive QTEs like
   // "Quickly press [B] to save civilians".
+  const bool cutscene_playing =
+      s.cutscene_active_byte != 0 ||
+      (s.cutscene_debug_off == 0 && s.cutscene_mgr_ptr != 0 && s.cutscene_mgr_playing != 0);
   {
     const int64_t now_ms =
         std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -703,6 +706,7 @@ GuestSnapshot SampleGuestSnapshot(const rex::kernel::GuestMemory& mem) noexcept 
       s.loading_tip_active = true;
     }
   }
+  s.qte_in_cutscene = cutscene_playing && s.qte_active;
 
   // City Map is locked during Prelude (verified mission == 4 in run 017). Keep hidden until
   // progression unlocks it (no dead clickable map button in Prelude).
@@ -885,9 +889,9 @@ void SyncGuestAspectRatio(float aspect) noexcept {
   if (!(aspect > 0.5f && aspect < 5.0f)) {
     return;
   }
-  // Feed Hor+ 3D aspect ratio exclusively into REAL camera+0x4B8 hooks (0x82915FC4 / 0x82915FF8 /
-  // 0x829152B0 / 0x82914598) while leaving kAspectRatio16x9Addr (0x8206E73C) at native 16:9 so
-  // inline prompt glyphs (~l2, ~circle, ~swing) align inside their text gaps on ultrawide screens.
+  // Feed Hor+ 3D aspect ratio into REAL perspective & ortho camera hooks (0x8291439C / 0x8291442C /
+  // 0x82915FC4 / 0x82915FF8 / 0x829152B0 / 0x82914598) plus 2D viewport aspect (0x828A1D5C /
+  // 0x82CDB470) so 3D geometry is true unstretched Hor+ and circular HUD elements stay round.
   SetCameraAspectOverride(aspect);
   rex::kernel::GuestMemory* mem = REX_GUEST_MEMORY();
   if (!mem) {
@@ -903,10 +907,15 @@ void SyncGuestAspectRatio(float aspect) noexcept {
     g_aspect_protected = true;
     (void)mem->Store<rex::be_f32>(guest_addrs::kAspectRatio16x9Addr, rex::be_f32(kNative16x9));
   }
+  // Keep .data live inverse aspect (0x82CDB470, initialized to 9/16 at 0x8290B3FC) synced to
+  // 1.0f / aspect for 2D HUD / radar / aspect calculations (never touches 0x82DBBF44 font scale).
+  const float inv_aspect = 1.0f / aspect;
+  (void)mem->Store<rex::be_f32>(guest_addrs::kInvAspectRatioLiveAddr, rex::be_f32(inv_aspect));
   if (std::fabs(aspect - g_last_aspect) >= 1e-3f) {
     REXLOG_INFO(
-        "wos: synced 3D Hor+ aspect -> {:.4f} (0x82914598/0x82915FC4/0x829152B0; 2D kept 16:9)",
-        aspect);
+        "wos: synced Hor+ aspect -> {:.4f} (inv=0x82CDB470->{:.4f}; persp=0x8291439C/0x8291442C, "
+        "vp=0x828A1D5C)",
+        aspect, inv_aspect);
     g_last_aspect = aspect;
   }
 }

@@ -12,8 +12,10 @@
 #include "hooks/menu_options_hooks.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -484,22 +486,95 @@ int64_t SteadyNowMs() noexcept {
       .count();
 }
 
-bool ContainsAscii(const char* haystack, const char* needle) noexcept {
-  return haystack && needle && std::strstr(haystack, needle) != nullptr;
+bool ContainsAsciiCaseInsensitive(const char* haystack, const char* needle) noexcept {
+  if (!haystack || !needle || needle[0] == '\0') {
+    return false;
+  }
+  const size_t nlen = std::strlen(needle);
+  for (const char* p = haystack; *p != '\0'; ++p) {
+    size_t i = 0;
+    while (i < nlen && p[i] != '\0') {
+      char a = p[i];
+      char b = needle[i];
+      if (a >= 'A' && a <= 'Z') a = static_cast<char>(a + 32);
+      if (b >= 'A' && b <= 'Z') b = static_cast<char>(b + 32);
+      if (a != b) break;
+      ++i;
+    }
+    if (i == nlen) {
+      return true;
+    }
+  }
+  return false;
 }
 
-bool StartsWithAscii(const char* s, const char* prefix) noexcept {
-  return s && prefix && std::strncmp(s, prefix, std::strlen(prefix)) == 0;
+bool StartsWithAsciiCaseInsensitive(const char* s, const char* prefix) noexcept {
+  if (!s || !prefix) {
+    return false;
+  }
+  for (size_t i = 0; prefix[i] != '\0'; ++i) {
+    char a = s[i];
+    char b = prefix[i];
+    if (a >= 'A' && a <= 'Z') a = static_cast<char>(a + 32);
+    if (b >= 'A' && b <= 'Z') b = static_cast<char>(b + 32);
+    if (a != b) return false;
+  }
+  return true;
 }
 
-bool ReadGuestAsciiWindow(const rex::kernel::GuestMemory& mem, uint32_t ptr, char* out,
-                          size_t cap) noexcept {
+uint32_t HashAscii(const char* s) noexcept {
+  uint32_t h = 2166136261u;
+  if (!s) return h;
+  for (const char* p = s; *p != '\0'; ++p) {
+    h ^= static_cast<uint8_t>(*p);
+    h *= 16777619u;
+  }
+  return h;
+}
+
+bool RememberUniqueDiagHash(uint32_t h) noexcept {
+  static std::array<std::atomic<uint32_t>, 48> s_hashes{};
+  static std::atomic<uint32_t> s_count{0};
+  const uint32_t cur = std::min<uint32_t>(s_count.load(std::memory_order_relaxed), s_hashes.size());
+  for (uint32_t i = 0; i < cur; ++i) {
+    if (s_hashes[i].load(std::memory_order_relaxed) == h) {
+      return false;
+    }
+  }
+  const uint32_t slot = s_count.fetch_add(1, std::memory_order_relaxed);
+  if (slot >= s_hashes.size()) {
+    return false;
+  }
+  s_hashes[slot].store(h, std::memory_order_relaxed);
+  return true;
+}
+
+bool TryReadGuestF32(const rex::kernel::MemoryView& view, uint32_t va, float* out) noexcept {
+  if (!out || va < 0x00010000u || va > 0xFFFFFFFCu) {
+    return false;
+  }
+  const auto bits = view.TryLoad<rex::u32>(va);
+  if (!bits) {
+    return false;
+  }
+  float f = 0.0f;
+  const uint32_t raw = *bits;
+  std::memcpy(&f, &raw, sizeof(f));
+  if (!std::isfinite(f)) {
+    return false;
+  }
+  *out = f;
+  return true;
+}
+
+bool ReadGuestAsciiWindowView(const rex::kernel::MemoryView& view, uint32_t ptr, char* out,
+                              size_t cap) noexcept {
   if (!out || cap < 16 || ptr < 0x00010000u || ptr > 0xFFFFFF80u) {
     return false;
   }
   uint32_t start = ptr;
-  for (int i = 0; i < 48 && start > 0x00010000u; ++i) {
-    auto ch = mem.Load<rex::u8>(start - 1u);
+  for (int i = 0; i < 64 && start > 0x00010000u; ++i) {
+    const auto ch = view.TryLoad<rex::u8>(start - 1u);
     if (!ch || *ch < 32u || *ch >= 127u) {
       break;
     }
@@ -507,7 +582,7 @@ bool ReadGuestAsciiWindow(const rex::kernel::GuestMemory& mem, uint32_t ptr, cha
   }
   size_t len = 0;
   for (uint32_t addr = start; len + 1 < cap && addr < 0xFFFFFFFCu; ++addr) {
-    auto ch = mem.Load<rex::u8>(addr);
+    const auto ch = view.TryLoad<rex::u8>(addr);
     if (!ch || *ch == 0u || *ch < 32u || *ch >= 127u) {
       break;
     }
@@ -517,37 +592,51 @@ bool ReadGuestAsciiWindow(const rex::kernel::GuestMemory& mem, uint32_t ptr, cha
   return len > 0;
 }
 
+// Exact token list extracted directly from default.xex ParseTildeToken (0x825B6CC8..0x825B73F0).
 int32_t ParseTildeButtonId(const char* tok, const char** out_label) noexcept {
   using namespace wos::hooks::guest_addrs;
-  if (StartsWithAscii(tok, "~circle")) {
+  if (StartsWithAsciiCaseInsensitive(tok, "~circle") ||
+      StartsWithAsciiCaseInsensitive(tok, "~web") ||
+      StartsWithAsciiCaseInsensitive(tok, "~cancel")) {
     if (out_label) *out_label = "WEB SHOT";
     return kGameBtnB;
   }
-  if (StartsWithAscii(tok, "~swing") || StartsWithAscii(tok, "~r2")) {
+  if (StartsWithAsciiCaseInsensitive(tok, "~swing") ||
+      StartsWithAsciiCaseInsensitive(tok, "~r2")) {
     if (out_label) *out_label = "WEB-ZIP";
     return kGameBtnRT;
   }
-  if (StartsWithAscii(tok, "~l2") || StartsWithAscii(tok, "~senses")) {
+  if (StartsWithAsciiCaseInsensitive(tok, "~l2") ||
+      StartsWithAsciiCaseInsensitive(tok, "~senses")) {
     if (out_label) *out_label = "SENSE";
     return kGameBtnLT;
   }
-  if (StartsWithAscii(tok, "~square") || StartsWithAscii(tok, "~attack")) {
+  if (StartsWithAsciiCaseInsensitive(tok, "~square") ||
+      StartsWithAsciiCaseInsensitive(tok, "~attack") ||
+      StartsWithAsciiCaseInsensitive(tok, "~light_attack") ||
+      StartsWithAsciiCaseInsensitive(tok, "~heavy_attack")) {
     if (out_label) *out_label = "MASH";
     return kGameBtnX;
   }
-  if (StartsWithAscii(tok, "~triangle") || StartsWithAscii(tok, "~counter")) {
+  if (StartsWithAsciiCaseInsensitive(tok, "~triangle") ||
+      StartsWithAsciiCaseInsensitive(tok, "~counter")) {
     if (out_label) *out_label = "STRIKE";
     return kGameBtnY;
   }
-  if (StartsWithAscii(tok, "~jump") || StartsWithAscii(tok, "~cross")) {
+  if (StartsWithAsciiCaseInsensitive(tok, "~jump") ||
+      StartsWithAsciiCaseInsensitive(tok, "~cross") ||
+      StartsWithAsciiCaseInsensitive(tok, "~confirm")) {
     if (out_label) *out_label = "JUMP";
     return kGameBtnA;
   }
-  if (StartsWithAscii(tok, "~l1")) {
+  if (StartsWithAsciiCaseInsensitive(tok, "~l1") ||
+      StartsWithAsciiCaseInsensitive(tok, "~sprint")) {
     if (out_label) *out_label = "SPRINT";
     return kGameBtnLB;
   }
-  if (StartsWithAscii(tok, "~r1")) {
+  if (StartsWithAsciiCaseInsensitive(tok, "~r1") ||
+      StartsWithAsciiCaseInsensitive(tok, "~interactweb") ||
+      StartsWithAsciiCaseInsensitive(tok, "~interact")) {
     if (out_label) *out_label = "CLIMB";
     return kGameBtnRB;
   }
@@ -555,50 +644,51 @@ int32_t ParseTildeButtonId(const char* tok, const char** out_label) noexcept {
 }
 }  // namespace
 
-// Live ~button token observer at REAL ParseTildeToken (0x825B6CC8, 9 callers including font draw
-// loops 0x825bb90c, 0x8260f768, 0x826110f0; previously mis-hooked at 0x825BC0C8!).
-// Detects scripted QTE prompts ("Quickly press ~circle to save civilians", "Quickly press ~circle
-// to shoot Webs", "Tap ~swing once to Web-Zip") even when cs=1/1 or IGO3DFaceButtonSystem stays
-// idle, AND detects active loading tips ("Target-Lock ... civilians, then press").
+// Live ~button token observer at REAL ParseTildeToken ENTRY (0x825B6CC8, BEFORE __savegprlr_22).
+// Previously hooked at 0x825B6CDC reading ctx.r31 — broken because wos_manifest.toml sets
+// non_volatile_as_local=true, leaving ctx.r31 stale (0x7010F160 garbage in run 011!).
+// At entry 0x825B6CC8, ctx.r3 is guaranteed to hold the exact input token pointer via MemoryView.
 REX_MIDASM_HOOK(WoSOnParseTildeToken, (PPCContext& ctx)) {
-  rex::kernel::GuestMemory* mem = REX_GUEST_MEMORY();
-  if (!mem) {
+  rex::kernel::ThreadState* thread = rex::kernel::ThreadState::Get();
+  if (!thread || !thread->GetAddressSpace()) {
     return;
   }
-  const uint32_t tok_va = ctx.r31.u32;
-  char tok[24] = {};
+  const rex::kernel::MemoryView view(*thread->GetAddressSpace());
+  const uint32_t tok_va = ctx.r3.u32;
+  if (tok_va < 0x00010000u || tok_va > 0xFFFFFF80u) {
+    return;
+  }
+  const auto first_ch = view.TryLoad<rex::u8>(tok_va);
+  if (!first_ch || *first_ch != '~') {
+    return;
+  }
+  char tok[28] = {};
   for (size_t i = 0; i + 1 < sizeof(tok); ++i) {
-    auto ch = mem->Load<rex::u8>(tok_va + static_cast<uint32_t>(i));
-    if (!ch || *ch == 0u || *ch == ' ') {
+    const auto ch = view.TryLoad<rex::u8>(tok_va + static_cast<uint32_t>(i));
+    if (!ch || *ch == 0u || *ch == ' ' || *ch == ',' || *ch == ')' || *ch == ']' || *ch == '.') {
       break;
     }
     tok[i] = static_cast<char>(*ch);
   }
-  static std::atomic<int> s_diag_calls{0};
-  if (s_diag_calls.fetch_add(1, std::memory_order_relaxed) < 8) {
-    char snippet[48] = {};
-    for (size_t i = 0; i + 1 < sizeof(snippet); ++i) {
-      auto ch = mem->Load<rex::u8>(tok_va + static_cast<uint32_t>(i));
-      if (!ch || *ch == 0u) break;
-      snippet[i] = (*ch >= 32u && *ch < 127u) ? static_cast<char>(*ch) : '.';
-    }
-    REXLOG_INFO("wos: tilde hook fired va=0x{:08X} tok='{}' snip='{}'", tok_va, tok, snippet);
-  }
-  if (tok[0] != '~') {
+  char sentence[192] = {};
+  if (!ReadGuestAsciiWindowView(view, tok_va, sentence, sizeof(sentence))) {
     return;
   }
-  char sentence[160] = {};
-  if (!ReadGuestAsciiWindow(*mem, tok_va, sentence, sizeof(sentence))) {
-    return;
+  if (RememberUniqueDiagHash(HashAscii(sentence))) {
+    REXLOG_INFO("wos: tilde seen tok='{}' txt='{}'", tok, sentence);
   }
-  // Ignore Main Menu legend strings and passive swing tutorial completely.
-  if (ContainsAscii(sentence, "NAVIGATE") || ContainsAscii(sentence, "STORAGE DEVICE") ||
-      ContainsAscii(sentence, "swing farther")) {
+  // Ignore Main Menu legend strings and passive tutorials (do NOT illuminate QTE for passive tips).
+  if (ContainsAsciiCaseInsensitive(sentence, "NAVIGATE") ||
+      ContainsAsciiCaseInsensitive(sentence, "STORAGE DEVICE") ||
+      ContainsAsciiCaseInsensitive(sentence, "swing farther") ||
+      ContainsAsciiCaseInsensitive(sentence, "Pulling and holding") ||
+      ContainsAsciiCaseInsensitive(sentence, "Spider-Sense")) {
     return;
   }
   const int64_t now_ms = SteadyNowMs();
-  if (ContainsAscii(sentence, "Target-Lock") || ContainsAscii(sentence, "LOADING") ||
-      ContainsAscii(sentence, "civilians, then press")) {
+  if (ContainsAsciiCaseInsensitive(sentence, "Target-Lock") ||
+      ContainsAsciiCaseInsensitive(sentence, "LOADING") ||
+      ContainsAsciiCaseInsensitive(sentence, "civilians, then press")) {
     g_loading_tip_seen_ms.store(now_ms, std::memory_order_release);
     static int64_t s_last_load_log = 0;
     if (now_ms - s_last_load_log > 2000) {
@@ -608,18 +698,25 @@ REX_MIDASM_HOOK(WoSOnParseTildeToken, (PPCContext& ctx)) {
     return;
   }
   const bool is_qte_phrase =
-      ContainsAscii(sentence, "Quickly ") || ContainsAscii(sentence, "Rapidly ") ||
-      ContainsAscii(sentence, "to save civilians") || ContainsAscii(sentence, "to shoot Webs") ||
-      ContainsAscii(sentence, "to Web-Zip") || ContainsAscii(sentence, "Tap ~swing") ||
-      ContainsAscii(sentence, "Tap ~r2");
+      ContainsAsciiCaseInsensitive(sentence, "Quickly ") ||
+      ContainsAsciiCaseInsensitive(sentence, "Rapidly ") ||
+      ContainsAsciiCaseInsensitive(sentence, "Mash ") ||
+      ContainsAsciiCaseInsensitive(sentence, "to save civilians") ||
+      ContainsAsciiCaseInsensitive(sentence, "to shoot Webs") ||
+      ContainsAsciiCaseInsensitive(sentence, "to Web-Zip") ||
+      ContainsAsciiCaseInsensitive(sentence, "Tap ~swing") ||
+      ContainsAsciiCaseInsensitive(sentence, "Tap ~r2");
   if (!is_qte_phrase) {
     return;
   }
   const char* label = nullptr;
   const int32_t bid = ParseTildeButtonId(tok, &label);
   if (bid >= 0) {
-    if (ContainsAscii(sentence, "save civilians")) {
+    if (ContainsAsciiCaseInsensitive(sentence, "save civilians")) {
       label = "SAVE";
+    } else if (ContainsAsciiCaseInsensitive(sentence, "Rapidly") ||
+               ContainsAsciiCaseInsensitive(sentence, "Mash")) {
+      label = "MASH";
     }
     const int32_t prev_bid = g_tilde_qte_btn_id.exchange(bid, std::memory_order_release);
     g_tilde_qte_label.store(label, std::memory_order_release);
@@ -630,14 +727,54 @@ REX_MIDASM_HOOK(WoSOnParseTildeToken, (PPCContext& ctx)) {
     }
   }
 }
-REX_MIDASM_AT(WoSOnParseTildeToken, 0x825B6CDC, before, ctx);
+REX_MIDASM_AT(WoSOnParseTildeToken, 0x825B6CC8, before, ctx);
 
-// True Hor+ 3D camera projection aspect override (previously mis-hooked at 0x8291B3C4!).
-// Disassembly of default.xex proves camera+0x4B8 (1208) is written at 0x82915FC4 (16:9),
-// 0x82915FF8 (4:3), and 0x829152B0 (SetCameraAspect), and consumed by the perspective projection
-// matrix builder at 0x82914598 (`lfs f13, 1208(r31)` -> `fmuls f12, f0, f13` -> `fdivs f1, 1, f12`
-// -> `bl 0x82912b70`). Overriding ALL 4 sites keeps 3D Hor+ mathematically exact (m[1][1]/m[0][0]
-// == panel_w/panel_h) while leaving 0x8206E73C at native 16:9 so inline glyphs never shift left.
+// Inline prompt icon alignment fix at 0x826111C8 (THE only vt[93] IGO3DText::DrawGlyph call inside
+// the text engine, 0x82610C00..0x82611280).
+// Measured across 4 device screenshots: inline icons land at ~0.80x of (gap_center - text_start)
+// in BOTH bc47e7f and pre-41d8f64 builds! Instruction 0x826111B0 computes `f3 = f31 * *(0x82DBE838)`
+// (cached from *(0x82DBBF44) at 0x82611190). Log actual runtime values and undo any <0.99 shrink.
+REX_MIDASM_HOOK(WoSInlineGlyphOffsetFix, (PPCContext& ctx)) {
+  rex::kernel::ThreadState* thread = rex::kernel::ThreadState::Get();
+  if (!thread || !thread->GetAddressSpace()) {
+    return;
+  }
+  const rex::kernel::MemoryView view(*thread->GetAddressSpace());
+  float g3c = 0.0f;
+  float gcached = 0.0f;
+  float tscale = 0.0f;
+  const bool have_3c = TryReadGuestF32(view, 0x82DBBF44u, &g3c);
+  const bool have_cached = TryReadGuestF32(view, 0x82DBE838u, &gcached);
+  (void)TryReadGuestF32(view, ctx.r3.u32 + 28u, &tscale);
+  const auto f86ce = view.TryLoad<rex::u8>(0x82C186CEu);
+  const auto ch = (ctx.r5.u32 >= 0x00010000u) ? view.TryLoad<rex::u8>(ctx.r5.u32) : std::nullopt;
+  const float f3_in = static_cast<float>(ctx.f3.f64);
+  const float eff_scale = (have_cached && gcached > 0.01f) ? gcached : (have_3c ? g3c : 1.0f);
+  bool adjusted = false;
+  if (eff_scale >= 0.50f && eff_scale < 0.99f) {
+    ctx.f3.f64 = ctx.f3.f64 / static_cast<double>(eff_scale);
+    adjusted = true;
+  }
+  static std::atomic<int> s_glyph_logs{0};
+  if (s_glyph_logs.fetch_add(1, std::memory_order_relaxed) < 16) {
+    REXLOG_INFO(
+        "wos: inline glyph ch=0x{:02X} base=({:.2f},{:.2f}) off_x={:.2f}->{:.2f} g3c={:.4f} "
+        "gcached={:.4f} tscale={:.4f} f86ce={} adj={}",
+        ch.value_or(0u), ctx.f1.f64, ctx.f2.f64, f3_in, ctx.f3.f64, g3c, gcached, tscale,
+        f86ce.value_or(0u), adjusted ? 1 : 0);
+  }
+}
+REX_MIDASM_AT(WoSInlineGlyphOffsetFix, 0x826111C8, before, ctx);
+
+// True Hor+ 3D camera projection aspect override.
+// Disassembly of 0x82914230 proves TWO distinct branches:
+//   - Perspective (cam+0x3E0 == 1): reads cam+0x4B8 at 0x8291439C (`lfs f10, 1208(r31)`),
+//     builds frustum planes, then calls 0x82912AD0 at 0x8291442C with f1=1/half_w, f2=1/half_h!
+//   - Ortho (cam+0x3E0 != 1): reads cam+0x4B8 at 0x82914598 (`lfs f13, 1208(r31)`),
+//     then calls 0x82912B70 at 0x829145B4 with f1=1/half_w, f2=1/half_h!
+// Overriding BOTH the read sites AND enforcing f1 = f2 / aspect right before 0x82912AD0 guarantees
+// m[1][1]/m[0][0] == panel_w/panel_h on every widescreen camera (ignoring 1:1 shadow/cube cams)
+// even with wos_manifest.toml's non_argument_as_local=true.
 static void LogCameraAspectApplied(std::atomic<float>& site_logged, const char* site,
                                    float aspect) noexcept {
   const float prev = site_logged.load(std::memory_order_relaxed);
@@ -645,6 +782,10 @@ static void LogCameraAspectApplied(std::atomic<float>& site_logged, const char* 
     site_logged.store(aspect, std::memory_order_relaxed);
     REXLOG_INFO("wos: 3D proj aspect applied ({}) -> {:.4f} (m[1][1]/m[0][0] Hor+)", site, aspect);
   }
+}
+
+static bool IsWidescreenAspectValue(double v) noexcept {
+  return std::isfinite(v) && v >= 1.60 && v <= 2.55;
 }
 
 REX_MIDASM_HOOK(WoSCameraAspectStoreF0_16x9, (PPCContext& ctx)) {
@@ -669,7 +810,7 @@ REX_MIDASM_AT(WoSCameraAspectStoreF0_4x3, 0x82915FF8, before, ctx);
 
 REX_MIDASM_HOOK(WoSCameraAspectStoreF1, (PPCContext& ctx)) {
   const float aspect = g_camera_aspect_override.load(std::memory_order_relaxed);
-  if (aspect > 0.5f && aspect < 5.0f) {
+  if (aspect > 0.5f && aspect < 5.0f && IsWidescreenAspectValue(ctx.f1.f64)) {
     static std::atomic<float> s_logged{0.0f};
     ctx.f1.f64 = static_cast<double>(aspect);
     LogCameraAspectApplied(s_logged, "0x829152B0", aspect);
@@ -677,21 +818,114 @@ REX_MIDASM_HOOK(WoSCameraAspectStoreF1, (PPCContext& ctx)) {
 }
 REX_MIDASM_AT(WoSCameraAspectStoreF1, 0x829152B0, before, ctx);
 
+// REAL 3D perspective camera aspect read (cam+0x3E0 == 1) before frustum plane computation.
+REX_MIDASM_HOOK(WoSCameraPerspAspectReadF10, (PPCContext& ctx)) {
+  const float aspect = g_camera_aspect_override.load(std::memory_order_relaxed);
+  if (aspect > 0.5f && aspect < 5.0f && IsWidescreenAspectValue(ctx.f10.f64)) {
+    static std::atomic<float> s_logged{0.0f};
+    ctx.f10.f64 = static_cast<double>(aspect);
+    LogCameraAspectApplied(s_logged, "0x8291439C-persp", aspect);
+  }
+}
+REX_MIDASM_AT(WoSCameraPerspAspectReadF10, 0x8291439C, after, ctx);
+
+// Mathematical proof & final guarantee at call to real perspective builder 0x82912AD0 (0x8291442C).
+REX_MIDASM_HOOK(WoSCameraPerspMatrixEnforce, (PPCContext& ctx)) {
+  const float target = g_camera_aspect_override.load(std::memory_order_relaxed);
+  const double f1 = ctx.f1.f64;
+  const double f2 = ctx.f2.f64;
+  if (!(std::fabs(f1) > 1e-6 && std::fabs(f2) > 1e-6 && target > 0.5f && target < 5.0f)) {
+    return;
+  }
+  const double before_ratio = f2 / f1;
+  bool enforced = false;
+  if (IsWidescreenAspectValue(before_ratio) &&
+      std::fabs(before_ratio - static_cast<double>(target)) > 0.01) {
+    ctx.f1.f64 = f2 / static_cast<double>(target);
+    enforced = true;
+  }
+  const double after_ratio = f2 / ctx.f1.f64;
+  static std::atomic<float> s_last_logged{0.0f};
+  const float prev = s_last_logged.load(std::memory_order_relaxed);
+  if (prev == 0.0f || std::fabs(static_cast<float>(after_ratio) - prev) > 0.01f || enforced) {
+    if (std::fabs(static_cast<float>(after_ratio) - prev) > 0.01f || prev == 0.0f) {
+      s_last_logged.store(static_cast<float>(after_ratio), std::memory_order_relaxed);
+      REXLOG_INFO(
+          "wos: 3D persp matrix (0x8291442C) m[1][1]/m[0][0] {:.4f} -> {:.4f} (target={:.4f} "
+          "enf={} f1={:.4f} f2={:.4f} near={:.3f} far={:.1f})",
+          before_ratio, after_ratio, target, enforced ? 1 : 0, ctx.f1.f64, f2, ctx.f3.f64,
+          ctx.f4.f64);
+    }
+  }
+}
+REX_MIDASM_AT(WoSCameraPerspMatrixEnforce, 0x8291442C, before, ctx);
+
 REX_MIDASM_HOOK(WoSCameraProjAspectReadF13, (PPCContext& ctx)) {
   const float aspect = g_camera_aspect_override.load(std::memory_order_relaxed);
-  if (aspect > 0.5f && aspect < 5.0f) {
+  if (aspect > 0.5f && aspect < 5.0f && IsWidescreenAspectValue(ctx.f13.f64)) {
     static std::atomic<float> s_logged{0.0f};
     ctx.f13.f64 = static_cast<double>(aspect);
-    LogCameraAspectApplied(s_logged, "0x82914598", aspect);
+    LogCameraAspectApplied(s_logged, "0x82914598-ortho", aspect);
   }
 }
 REX_MIDASM_AT(WoSCameraProjAspectReadF13, 0x82914598, after, ctx);
+
+// Read-only diagnostic proving ortho/HUD matrix m[1][1]/m[0][0] at 0x829145B4 (bl 0x82912B70).
+REX_MIDASM_HOOK(WoSCameraOrthoMatrixLog, (PPCContext& ctx)) {
+  if (!(std::fabs(ctx.f1.f64) > 1e-6 && std::fabs(ctx.f2.f64) > 1e-6)) {
+    return;
+  }
+  const double ratio = ctx.f2.f64 / ctx.f1.f64;
+  static std::atomic<float> s_last_logged{0.0f};
+  const float prev = s_last_logged.load(std::memory_order_relaxed);
+  if (prev == 0.0f || std::fabs(static_cast<float>(ratio) - prev) > 0.01f) {
+    s_last_logged.store(static_cast<float>(ratio), std::memory_order_relaxed);
+    REXLOG_INFO("wos: ortho matrix (0x829145B4) m[1][1]/m[0][0]={:.4f} (f1={:.4f} f2={:.4f})",
+                ratio, ctx.f1.f64, ctx.f2.f64);
+  }
+}
+REX_MIDASM_AT(WoSCameraOrthoMatrixLog, 0x829145B4, before, ctx);
+
+// Only other reader of 0x8206E73C (16:9) in default.xex: 2D HUD/viewport aspect setup (0x828A1D5C).
+REX_MIDASM_HOOK(WoSHudViewportAspect16x9, (PPCContext& ctx)) {
+  const float aspect = g_camera_aspect_override.load(std::memory_order_relaxed);
+  if (aspect > 0.5f && aspect < 5.0f && IsWidescreenAspectValue(ctx.f13.f64)) {
+    static std::atomic<float> s_logged{0.0f};
+    ctx.f13.f64 = static_cast<double>(aspect);
+    LogCameraAspectApplied(s_logged, "0x828A1D5C-hud", aspect);
+  }
+}
+REX_MIDASM_AT(WoSHudViewportAspect16x9, 0x828A1D5C, after, ctx);
+
+// Only writer of 0x82CDB470 (9/16 .data live inverse aspect) at boot/mode switch (0x8290B3FC).
+// Overwrite guest memory directly after `stfs f0, -19344(r10)` to avoid non_argument_as_local f0.
+REX_MIDASM_HOOK(WoSInvAspectLiveSync, (PPCContext& ctx)) {
+  (void)ctx;
+  const float aspect = g_camera_aspect_override.load(std::memory_order_relaxed);
+  if (!(aspect > 0.5f && aspect < 5.0f)) {
+    return;
+  }
+  rex::kernel::GuestMemory* mem = REX_GUEST_MEMORY();
+  if (!mem) {
+    return;
+  }
+  const float inv = 1.0f / aspect;
+  (void)mem->Store<rex::be_f32>(wos::hooks::guest_addrs::kInvAspectRatioLiveAddr,
+                                rex::be_f32(inv));
+  static std::atomic<float> s_logged{0.0f};
+  const float prev = s_logged.load(std::memory_order_relaxed);
+  if (prev == 0.0f || std::fabs(inv - prev) > 0.01f) {
+    s_logged.store(inv, std::memory_order_relaxed);
+    REXLOG_INFO("wos: inv aspect applied (0x8290B3FC -> 0x82CDB470) -> {:.4f}", inv);
+  }
+}
+REX_MIDASM_AT(WoSInvAspectLiveSync, 0x8290B3FC, after, ctx);
 
 namespace wos::hooks {
 
 bool QueryLiveTildeQte(int64_t now_ms, int32_t* out_button_id, const char** out_label) noexcept {
   const int64_t seen = g_tilde_qte_seen_ms.load(std::memory_order_acquire);
-  if (seen == 0 || now_ms < seen || (now_ms - seen) > 350) {
+  if (seen == 0 || now_ms < seen || (now_ms - seen) > 600) {
     return false;
   }
   const int32_t bid = g_tilde_qte_btn_id.load(std::memory_order_acquire);
