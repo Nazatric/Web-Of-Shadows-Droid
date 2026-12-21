@@ -53,8 +53,8 @@ void TestJson() {
 void TestLayout() {
   using namespace wos::touch;
   const Layout layout = DefaultLayout();
-  Check(layout.version == kCurrentLayoutVersion && layout.version == 6, "default layout is v6");
-  Check(layout.controls.size() == 16, "default v6 layout has 16 non-duplicate controls (no rstick/wall/sprint dupes)");
+  Check(layout.version == kCurrentLayoutVersion && layout.version == 7, "default layout is v7");
+  Check(layout.controls.size() == 16, "default v7 layout has 16 non-duplicate controls (no rstick/wall/sprint dupes)");
   Check(layout.Find("boost") != nullptr && layout.Find("boost")->button == kA, "Jump/Boost = A");
   Check(layout.Find("lstick")->IsStick() && layout.Find("rstick") == nullptr,
         "only left stick exists; camera is direct touch-drag");
@@ -106,7 +106,7 @@ void TestLayout() {
   const std::string text = LayoutToJson(modified);
   const auto back = LayoutFromJson(text);
   Check(back.has_value(), "layout json parses");
-  Check(back->version == 6 && back->left_handed, "v6 version and left_handed survive");
+  Check(back->version == 7 && back->left_handed, "v7 version and left_handed survive");
   Check(back->controls.size() == layout.controls.size(), "layout round trip keeps the controls");
   CheckNear(back->Find("attack")->opacity, 0.55f, 1e-4f, "per-button opacity survives");
   Check(!back->Find("map")->visible, "per-button visible survives");
@@ -127,7 +127,7 @@ void TestLayout() {
   }
 
   // A partial v4 document keeps the defaults for what it does not say.
-  const auto partial = LayoutFromJson(R"({"version":6,"controls":[{"id":"boost","x":0.5,"y":0.5,"opacity":0.4}]})");
+  const auto partial = LayoutFromJson(R"({"version":7,"controls":[{"id":"boost","x":0.5,"y":0.5,"opacity":0.4}]})");
   Check(partial.has_value(), "partial v4 layout parses");
   Check(partial->controls.size() == layout.controls.size(), "partial layout fills the defaults");
   CheckNear(partial->Find("boost")->x, 0.5f, 1e-6, "partial layout applies its values");
@@ -232,7 +232,7 @@ void TestState() {
   Check(s.thumb_rx > 30000 && s.buttons == 0, "camera follows direct touch drag");
   Check(state.PointerTarget(10) == "camera", "camera keeps its finger");
   // A second finger does not steal direct camera drag.
-  state.PointerDown(11, 0.70f * w, 0.50f * h, 5020);
+  state.PointerDown(11, 0.58f * w, 0.42f * h, 5020);
   Check(state.PointerTarget(11).empty(), "one finger per camera drag");
   state.PointerUp(11, 5025);
   state.PointerUp(10, 5030);
@@ -665,8 +665,8 @@ void TestResponsiveTapsAndMenuHub() {
       R"({"id":"start","x":0.93,"y":0.082}]})";
   const auto migrated = LayoutFromJson(legacy_json);
   Check(migrated.has_value() && migrated->version == kCurrentLayoutVersion &&
-            migrated->version == 6,
-        "legacy saved layout migrates cleanly to v6");
+            migrated->version == 7,
+        "legacy saved layout migrates cleanly to v7");
   if (migrated) {
     CheckNear(migrated->opacity, 0.65f, 1e-4, "migration preserves custom opacity");
     CheckNear(migrated->scale, 1.15f, 1e-4, "migration preserves custom scale");
@@ -674,16 +674,17 @@ void TestResponsiveTapsAndMenuHub() {
     Check(migrated->controls.size() == 16 && migrated->Find("swing") != nullptr &&
               migrated->Find("attack") != nullptr && migrated->Find("wall") == nullptr &&
               migrated->Find("sprint") == nullptr,
-          "migration adopts v6 ergonomic controls with zero duplicate wall/sprint buttons");
+          "migration adopts v7 ergonomic controls with zero duplicate wall/sprint buttons");
   }
-  // v5 saved config migrates cleanly to v6.
-  const char* v5_json =
-      R"({"version":5,"opacity":0.85,"controls":[{"id":"pause","visible":true},{"id":"boost","x":0.798,"y":0.70,"r":0.066}]})";
-  const auto from_v5 = LayoutFromJson(v5_json);
-  Check(from_v5.has_value() && from_v5->version == 6 && !from_v5->Find("pause")->visible &&
-            from_v5->Find("suit")->y >= 0.28f &&
-            (from_v5->Find("boost")->y + from_v5->Find("boost")->radius) < 0.77f,
-        "v5 -> v6 migration hides pause, clears top HUD y>=0.28, and clears portrait");
+  // v6 saved config migrates cleanly to v7 clearing Combo/Meter (y>=0.34) and Portrait (y<0.80).
+  const char* v6_json =
+      R"({"version":6,"opacity":0.85,"controls":[{"id":"pause","visible":true},{"id":"suit","x":0.94,"y":0.302,"r":0.055}]})";
+  const auto from_v6 = LayoutFromJson(v6_json);
+  Check(from_v6.has_value() && from_v6->version == 7 && !from_v6->Find("pause")->visible &&
+            (from_v6->Find("suit")->y - from_v6->Find("suit")->radius) >= 0.34f &&
+            (from_v6->Find("sense")->y - from_v6->Find("sense")->radius) >= 0.34f &&
+            (from_v6->Find("boost")->y + from_v6->Find("boost")->radius) < 0.79f,
+        "v6 -> v7 migration hides pause, clears combo/meter y>=0.34, and clears portrait");
 }
 
 void TestV4TouchSystem() {
@@ -954,20 +955,35 @@ void TestV4TouchSystem() {
   Check(ClassifyGuestState(load_m0) == GameUiMode::kLoading,
         "mission=0 loading screen stays kLoading (never leaks gameplay buttons)");
 
-  // 12. Wall context (spidey_mode 2) shows climb as icon_sprint and hides ground-only shield.
+  // 12. Wall context (spidey_mode 2 crawl AND mode 7 wall-sprint!) shows climb as icon_sprint
+  //     and hides ground-only shield.
   GuestSnapshot wall_snap = webzip;
   wall_snap.qte_active = false;
   wall_snap.is_wall_crawling = true;
   wall_snap.is_swinging = false;
-  wall_snap.spidey_mode = 2;
+  wall_snap.spidey_mode = 7;
   state.SetUiContext(GameUiMode::kGameplay, wall_snap, 6500);
   {
     const DrawList wdl = state.SnapshotAt(6500);
     Check(find_item(wdl, "climb") != nullptr &&
               find_item(wdl, "climb")->icon_name == "icon_sprint" &&
               find_item(wdl, "shield") == nullptr,
-          "kWall (mode 2) shows Wall Sprint (icon_sprint) and hides ground-only shield");
+          "kWall (mode 7 wall-sprint) keeps Wall Sprint (icon_sprint) and hides shield");
   }
+  // 12b. 3D in-engine cutscene / black fade (cs=0/0, HUD Portrait hidden via 0x82F4FFD8!)
+  //      MUST classify as kCutscene so ALL gameplay buttons hide automatically.
+  GuestSnapshot hud_hidden_cs = webzip;
+  hud_hidden_cs.qte_active = false;
+  hud_hidden_cs.hud_mgr_valid = true;
+  hud_hidden_cs.hud_visible = false;
+  hud_hidden_cs.hud_b144 = 0;
+  hud_hidden_cs.hud_b50 = 0;
+  Check(ClassifyGuestState(hud_hidden_cs) == GameUiMode::kCutscene,
+        "HUD-hidden 3D cutscene/fade (b144=0, cs=0/0) classifies as kCutscene");
+  hud_hidden_cs.qte_active = true;
+  hud_hidden_cs.qte_button_id = guest_addrs::kGameBtnRT;
+  Check(ClassifyGuestState(hud_hidden_cs) == GameUiMode::kGameplay,
+        "active QTE overrides HUD-hidden 3D cutscene to kGameplay");
   // 13. Hard-softlock regression: cs=1/1 + active QTE ("Quickly press [B] to save civilians")
   //     MUST override cutscene to kGameplay and isolate ONLY the single QTE button!
   GuestSnapshot qte_cs = webzip;
