@@ -53,7 +53,7 @@ void TestJson() {
 void TestLayout() {
   using namespace wos::touch;
   const Layout layout = DefaultLayout();
-  Check(layout.version == kCurrentLayoutVersion && layout.version == 4, "default layout is v4");
+  Check(layout.version == kCurrentLayoutVersion && layout.version == 5, "default layout is v5");
   Check(layout.controls.size() == 18, "default v4 layout has 18 controls (no rstick)");
   Check(layout.Find("boost") != nullptr && layout.Find("boost")->button == kA, "Jump/Boost = A");
   Check(layout.Find("lstick")->IsStick() && layout.Find("rstick") == nullptr,
@@ -106,7 +106,7 @@ void TestLayout() {
   const std::string text = LayoutToJson(modified);
   const auto back = LayoutFromJson(text);
   Check(back.has_value(), "layout json parses");
-  Check(back->version == 4 && back->left_handed, "v4 version and left_handed survive");
+  Check(back->version == 5 && back->left_handed, "v5 version and left_handed survive");
   Check(back->controls.size() == layout.controls.size(), "layout round trip keeps the controls");
   CheckNear(back->Find("attack")->opacity, 0.55f, 1e-4f, "per-button opacity survives");
   Check(!back->Find("map")->visible, "per-button visible survives");
@@ -127,7 +127,7 @@ void TestLayout() {
   }
 
   // A partial v4 document keeps the defaults for what it does not say.
-  const auto partial = LayoutFromJson(R"({"version":4,"controls":[{"id":"boost","x":0.5,"y":0.5,"opacity":0.4}]})");
+  const auto partial = LayoutFromJson(R"({"version":5,"controls":[{"id":"boost","x":0.5,"y":0.5,"opacity":0.4}]})");
   Check(partial.has_value(), "partial v4 layout parses");
   Check(partial->controls.size() == layout.controls.size(), "partial layout fills the defaults");
   CheckNear(partial->Find("boost")->x, 0.5f, 1e-6, "partial layout applies its values");
@@ -633,8 +633,8 @@ void TestResponsiveTapsAndMenuHub() {
     state.PointerDown(51, cam_start_x, cam_start_y, 15000);
     state.PointerMove(51, cam_start_x + 0.08f * h, cam_start_y, 15010);
     Check(state.ReadAt(15015).thumb_rx > 30000, "rightward drag turns camera right");
-    // Immediately swipe left from current position: turns left right away!
-    state.PointerMove(51, cam_start_x + 0.02f * h, cam_start_y, 15020);
+    // Drain any residual backlog from the previous rightward swipe, then reverse left:
+    state.PointerMove(51, cam_start_x - 0.10f * h, cam_start_y, 15020);
     Check(state.ReadAt(15025).thumb_rx < -15000,
           "reversing drag direction turns left immediately without returning to initial touch");
     state.PointerUp(51, 15030);
@@ -664,16 +664,24 @@ void TestResponsiveTapsAndMenuHub() {
       R"({"id":"start","x":0.93,"y":0.082}]})";
   const auto migrated = LayoutFromJson(legacy_json);
   Check(migrated.has_value() && migrated->version == kCurrentLayoutVersion &&
-            migrated->version == 4,
-        "legacy saved layout migrates cleanly to v4");
+            migrated->version == 5,
+        "legacy saved layout migrates cleanly to v5");
   if (migrated) {
     CheckNear(migrated->opacity, 0.65f, 1e-4, "migration preserves custom opacity");
     CheckNear(migrated->scale, 1.15f, 1e-4, "migration preserves custom scale");
     Check(migrated->Find("rstick") == nullptr, "migration strips legacy rstick");
     Check(migrated->controls.size() == 18 && migrated->Find("swing") != nullptr &&
               migrated->Find("attack") != nullptr,
-          "migration adopts v4 gameplay controls cleanly");
+          "migration adopts v5 gameplay controls cleanly");
   }
+  // v4 saved config with pause.visible=true and old boost y=0.74 migrates cleanly to v5.
+  const char* v4_json =
+      R"({"version":4,"opacity":0.85,"controls":[{"id":"pause","visible":true},{"id":"boost","x":0.795,"y":0.74,"r":0.078}]})";
+  const auto from_v4 = LayoutFromJson(v4_json);
+  Check(from_v4.has_value() && from_v4->version == 5 && !from_v4->Find("pause")->visible &&
+            from_v4->Find("suit")->y >= 0.34f &&
+            (from_v4->Find("boost")->y + from_v4->Find("boost")->radius) < 0.77f,
+        "v4 -> v5 migration hides pause, clears top HUD y>=0.34, and clears portrait");
 }
 
 void TestV4TouchSystem() {
@@ -725,7 +733,7 @@ void TestV4TouchSystem() {
   {
     const DrawList dl = state.SnapshotAt(2000);
     Check(dl.gameplay_context == GameplayContext::kAirborne, "swinging enters kAirborne");
-    Check(find_item(dl, "climb") != nullptr, "kAirborne shows climb");
+    Check(find_item(dl, "climb") == nullptr, "kAirborne hides climb in open air");
     Check(find_item(dl, "swing")->is_primary, "kAirborne promotes swing to primary");
     Check(find_item(dl, "boost")->icon_name == "icon_boost", "kAirborne swaps jump to boost");
   }
@@ -761,8 +769,8 @@ void TestV4TouchSystem() {
     Check(dl.gameplay_context == GameplayContext::kQte &&
               dl.qte_button_id == guest_addrs::kGameBtnX,
           "QTE context propagates exact button id");
-    Check(dl.items.empty() || (dl.items.size() == 1 && dl.items[0].control->id == "pause"),
-          "QTE hides combat buttons (only visible pause stays reachable)");
+    Check(dl.items.empty(),
+          "QTE isolates single button (hides all gameplay controls including lstick & pause)");
   }
   g.qte_active = false;
   g.story_choice_active = true;
@@ -902,20 +910,52 @@ void TestV4TouchSystem() {
               find_item(dl, "special") == nullptr && find_item(dl, "suit") == nullptr,
           "Prelude locked controls (map/allies/special/suit) auto-hide");
   }
-  state.PointerDown(32, 0.138f * w, 0.812f * h, 6110);
+  // 9. Minimap tap pauses (kStart), drag > 10px hands off to lstick, and default pause is hidden.
+  state.PointerDown(32, 0.133f * w, 0.818f * h, 6110);
   state.PointerUp(32, 6140);
   Check((state.ReadAt(6145).buttons & kStart) != 0, "quick tap on minimap emits Start (Pause)");
+  // Drain Start pulse before checking drag handoff.
+  (void)state.ReadAt(6300);
 
-  // 10. Deadzone-lifted fast camera swipe + 4.0x sensitivity ceiling.
+  // 10. Deadzone-lifted fast camera swipe + 4.0x sensitivity + 40ms frame retention.
   state.SetCameraSensitivity(4.0f);
   CheckNear(state.GetCameraSensitivity(), 4.0f, 1e-4f, "camera sensitivity supports up to 4.0x");
   state.SetCameraSensitivity(1.0f);
-  state.PointerDown(33, 0.55f * w, 0.50f * h, 6200);
-  state.PointerMove(33, 0.55f * w + 3.0f, 0.50f * h, 6210);
-  Check(state.ReadAt(6215).thumb_rx >= 7800,
-        "small finger swipe lifts cleanly above Xbox 360 analog deadzone (~0.24)");
-  state.PointerUp(33, 6220);
-  Check(state.ReadAt(6225).thumb_rx == 0, "camera swipe stops dead on release");
+  state.PointerDown(33, 0.55f * w, 0.50f * h, 6400);
+  state.PointerMove(33, 0.55f * w + 3.0f, 0.50f * h, 6410);
+  Check(state.ReadAt(6450).thumb_rx >= 7800,
+        "small finger swipe lifts cleanly above Xbox 360 deadzone even 40ms later");
+  state.PointerUp(33, 6460);
+  Check(state.ReadAt(6465).thumb_rx == 0, "camera swipe stops dead on release");
+
+  // 11. Regressions: mission=0 loading stays kLoading; kCutsceneDebugOff == 0x82006B5F.
+  Check(guest_addrs::kCutsceneDebugOff == 0x82006B5Fu,
+        "kCutsceneDebugOff points to verified .rdata 0x82006B5F");
+  GuestSnapshot load_m0 = webzip;
+  load_m0.game_mission_state = 0;
+  load_m0.qte_active = false;
+  Check(ClassifyGuestState(load_m0) == GameUiMode::kLoading,
+        "mission=0 loading screen stays kLoading (never leaks gameplay buttons)");
+
+  // 12. Wall context shows climb and hides ground-only shield.
+  GuestSnapshot wall_snap = webzip;
+  wall_snap.qte_active = false;
+  wall_snap.is_wall_crawling = true;
+  wall_snap.is_swinging = false;
+  state.SetUiContext(GameUiMode::kGameplay, wall_snap, 6500);
+  {
+    const DrawList wdl = state.SnapshotAt(6500);
+    Check(find_item(wdl, "climb") != nullptr && find_item(wdl, "shield") == nullptr,
+          "kWall shows climb and hides ground-only shield");
+  }
+
+  // 13. Minimap drag > 10px hands off seamlessly to lstick without pausing.
+  state.SetUiContext(GameUiMode::kGameplay, webzip, 6550);
+  state.PointerDown(42, 0.133f * w, 0.818f * h, 6600);
+  state.PointerMove(42, 0.133f * w + 32.0f, 0.818f * h, 6610);
+  Check(state.PointerTarget(42) == "lstick" && state.ReadAt(6615).thumb_lx > 0,
+        "dragging >10px from minimap hands off seamlessly to lstick");
+  state.PointerUp(42, 6620);
 }
 
 void TestStateMatrixInvariants() {

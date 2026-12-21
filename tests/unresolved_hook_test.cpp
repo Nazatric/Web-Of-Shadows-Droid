@@ -299,16 +299,21 @@ void TestGameStateClassificationAndMenuResolution() {
         "frontend_state >= 4 with world_ready_byte=0 classifies as kLoading");
   s.world_ready_byte = 1;
   s.game_load_state = 0;
+  s.game_mission_state = 0;
   s.world_busy_nodes = 0;
   s.fe_load_flag_a = 0;
   s.fe_load_flag_b = 0;
   s.fe_load_mask = 0;
+  Check(ClassifyGuestState(s) == GameUiMode::kLoading,
+        "mission=0 loading screen stays kLoading even when world_ready=1");
+  s.game_mission_state = 4;
   Check(ClassifyGuestState(s) == GameUiMode::kGameplay,
         "settled world_ready=1 with zero load barrier classifies Prelude frontend_state=5 as kGameplay");
   s.fe_load_mask = 0x8u;
   Check(ClassifyGuestState(s) == GameUiMode::kGameplay,
         "fe_load_mask=0x8 (UI widget bitmask 0x825be2c8) with world_ready=1 stays kGameplay");
   s.fe_load_mask = 0;
+  s.game_mission_state = 0;
   s.world_ready_byte = 0;
   s.frontend_state = 0;
 
