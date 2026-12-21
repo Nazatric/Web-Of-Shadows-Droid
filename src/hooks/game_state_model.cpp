@@ -69,7 +69,17 @@ GameUiMode ClassifyGuestState(const GuestSnapshot& s) noexcept {
       const bool load_barrier_active =
           s.game_load_state != 0 || s.world_busy_nodes != 0 || s.fe_load_flag_a != 0 ||
           !s.world_ready_byte || (s.game_mission_state < 4u && !s.qte_active);
-      return load_barrier_active ? GameUiMode::kLoading : GameUiMode::kGameplay;
+      if (load_barrier_active) {
+        return GameUiMode::kLoading;
+      }
+      // In-engine 3D cutscenes (dropship crash, Vultureling grab) and black fades keep cs=0/0,
+      // yet IGO3DHeroPortraitWidget[2] (0x825d7cc8) hides the game's own Portrait/HUD when
+      // *(mgr+0x4C+0x144)==0 or *(mgr+0x50)!=0. Hide gameplay controls automatically unless an
+      // interactive QTE is active!
+      if (!s.qte_active && s.hud_mgr_valid && !s.hud_visible) {
+        return GameUiMode::kCutscene;
+      }
+      return GameUiMode::kGameplay;
     }
     return GameUiMode::kMenu;
   }

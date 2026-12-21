@@ -555,11 +555,11 @@ int32_t ParseTildeButtonId(const char* tok, const char** out_label) noexcept {
 }
 }  // namespace
 
-// Live ~button token observer at ParseTildeToken (0x825BC0C8): detects scripted QTE prompts
-// ("Quickly press ~circle to save civilians", "Quickly press ~circle to shoot Webs",
-// "Tap ~swing once to Web-Zip") even when cs=1/1 or IGO3DFaceButtonSystem stays idle, AND detects
-// active loading tips ("Target-Lock ... civilians, then press") so gameplay controls stay hidden
-// until the loading screen truly exits.
+// Live ~button token observer at REAL ParseTildeToken (0x825B6CC8, 9 callers including font draw
+// loops 0x825bb90c, 0x8260f768, 0x826110f0; previously mis-hooked at 0x825BC0C8!).
+// Detects scripted QTE prompts ("Quickly press ~circle to save civilians", "Quickly press ~circle
+// to shoot Webs", "Tap ~swing once to Web-Zip") even when cs=1/1 or IGO3DFaceButtonSystem stays
+// idle, AND detects active loading tips ("Target-Lock ... civilians, then press").
 REX_MIDASM_HOOK(WoSOnParseTildeToken, (PPCContext& ctx)) {
   rex::kernel::GuestMemory* mem = REX_GUEST_MEMORY();
   if (!mem) {
@@ -577,24 +577,31 @@ REX_MIDASM_HOOK(WoSOnParseTildeToken, (PPCContext& ctx)) {
   if (tok[0] != '~') {
     return;
   }
-  char sentence[144] = {};
+  char sentence[160] = {};
   if (!ReadGuestAsciiWindow(*mem, tok_va, sentence, sizeof(sentence))) {
     return;
   }
-  // Ignore Main Menu legend strings completely.
-  if (ContainsAscii(sentence, "NAVIGATE") || ContainsAscii(sentence, "STORAGE DEVICE")) {
+  // Ignore Main Menu legend strings and passive swing tutorial completely.
+  if (ContainsAscii(sentence, "NAVIGATE") || ContainsAscii(sentence, "STORAGE DEVICE") ||
+      ContainsAscii(sentence, "swing farther")) {
     return;
   }
   const int64_t now_ms = SteadyNowMs();
   if (ContainsAscii(sentence, "Target-Lock") || ContainsAscii(sentence, "LOADING") ||
       ContainsAscii(sentence, "civilians, then press")) {
     g_loading_tip_seen_ms.store(now_ms, std::memory_order_release);
+    static int64_t s_last_load_log = 0;
+    if (now_ms - s_last_load_log > 2000) {
+      s_last_load_log = now_ms;
+      REXLOG_INFO("wos: tilde loading tip detected tok='{}' txt='{}'", tok, sentence);
+    }
     return;
   }
   const bool is_qte_phrase =
-      ContainsAscii(sentence, "Quickly ") || ContainsAscii(sentence, "to save civilians") ||
-      ContainsAscii(sentence, "to shoot Webs") || ContainsAscii(sentence, "to Web-Zip") ||
-      ContainsAscii(sentence, "Tap ~swing once") || ContainsAscii(sentence, "Tap ~r2");
+      ContainsAscii(sentence, "Quickly ") || ContainsAscii(sentence, "Rapidly ") ||
+      ContainsAscii(sentence, "to save civilians") || ContainsAscii(sentence, "to shoot Webs") ||
+      ContainsAscii(sentence, "to Web-Zip") || ContainsAscii(sentence, "Tap ~swing") ||
+      ContainsAscii(sentence, "Tap ~r2");
   if (!is_qte_phrase) {
     return;
   }
@@ -604,23 +611,67 @@ REX_MIDASM_HOOK(WoSOnParseTildeToken, (PPCContext& ctx)) {
     if (ContainsAscii(sentence, "save civilians")) {
       label = "SAVE";
     }
-    g_tilde_qte_btn_id.store(bid, std::memory_order_release);
+    const int32_t prev_bid = g_tilde_qte_btn_id.exchange(bid, std::memory_order_release);
     g_tilde_qte_label.store(label, std::memory_order_release);
-    g_tilde_qte_seen_ms.store(now_ms, std::memory_order_release);
+    const int64_t prev_ms = g_tilde_qte_seen_ms.exchange(now_ms, std::memory_order_release);
+    if (prev_bid != bid || (now_ms - prev_ms) > 1000) {
+      REXLOG_INFO("wos: tilde qte detected btn={} label='{}' tok='{}' txt='{}'", bid,
+                  label ? label : "", tok, sentence);
+    }
   }
 }
-REX_MIDASM_AT(WoSOnParseTildeToken, 0x825BC0C8, before, ctx);
+REX_MIDASM_AT(WoSOnParseTildeToken, 0x825B6CC8, before, ctx);
 
-// Override 3D camera projection aspect ratio ONLY at camera+0x4B8 store (0x8291B3C4), leaving
-// global 0x8206E73C at native 16:9 so inline button glyphs (~l2, ~circle, ~swing) align cleanly
-// inside their text gaps on ultrawide screens.
-REX_MIDASM_HOOK(WoSCameraAspectOverride, (PPCContext& ctx)) {
+// True Hor+ 3D camera projection aspect override (previously mis-hooked at 0x8291B3C4!).
+// Disassembly of default.xex proves camera+0x4B8 (1208) is written at 0x82915FC4 (16:9),
+// 0x82915FF8 (4:3), and 0x829152B0 (SetCameraAspect), and consumed by the perspective projection
+// matrix builder at 0x82914598 (`lfs f13, 1208(r31)` -> `fmuls f12, f0, f13` -> `fdivs f1, 1, f12`
+// -> `bl 0x82912b70`). Overriding ALL 4 sites keeps 3D Hor+ mathematically exact (m[1][1]/m[0][0]
+// == panel_w/panel_h) while leaving 0x8206E73C at native 16:9 so inline glyphs never shift left.
+static void LogCameraAspectApplied(const char* site, float aspect) noexcept {
+  static std::atomic<float> s_logged_aspect{0.0f};
+  const float prev = s_logged_aspect.load(std::memory_order_relaxed);
+  if (prev == 0.0f || (aspect > prev + 0.01f) || (aspect < prev - 0.01f)) {
+    s_logged_aspect.store(aspect, std::memory_order_relaxed);
+    REXLOG_INFO("wos: 3D proj aspect applied ({}) -> {:.4f} (m[1][1]/m[0][0] Hor+)", site, aspect);
+  }
+}
+
+REX_MIDASM_HOOK(WoSCameraAspectStoreF0_16x9, (PPCContext& ctx)) {
   const float aspect = g_camera_aspect_override.load(std::memory_order_relaxed);
   if (aspect > 0.5f && aspect < 5.0f) {
     ctx.f0.f64 = static_cast<double>(aspect);
+    LogCameraAspectApplied("0x82915FC4", aspect);
   }
 }
-REX_MIDASM_AT(WoSCameraAspectOverride, 0x8291B3C4, before, ctx);
+REX_MIDASM_AT(WoSCameraAspectStoreF0_16x9, 0x82915FC4, before, ctx);
+
+REX_MIDASM_HOOK(WoSCameraAspectStoreF0_4x3, (PPCContext& ctx)) {
+  const float aspect = g_camera_aspect_override.load(std::memory_order_relaxed);
+  if (aspect > 0.5f && aspect < 5.0f) {
+    ctx.f0.f64 = static_cast<double>(aspect);
+    LogCameraAspectApplied("0x82915FF8", aspect);
+  }
+}
+REX_MIDASM_AT(WoSCameraAspectStoreF0_4x3, 0x82915FF8, before, ctx);
+
+REX_MIDASM_HOOK(WoSCameraAspectStoreF1, (PPCContext& ctx)) {
+  const float aspect = g_camera_aspect_override.load(std::memory_order_relaxed);
+  if (aspect > 0.5f && aspect < 5.0f) {
+    ctx.f1.f64 = static_cast<double>(aspect);
+    LogCameraAspectApplied("0x829152B0", aspect);
+  }
+}
+REX_MIDASM_AT(WoSCameraAspectStoreF1, 0x829152B0, before, ctx);
+
+REX_MIDASM_HOOK(WoSCameraProjAspectReadF13, (PPCContext& ctx)) {
+  const float aspect = g_camera_aspect_override.load(std::memory_order_relaxed);
+  if (aspect > 0.5f && aspect < 5.0f) {
+    ctx.f13.f64 = static_cast<double>(aspect);
+    LogCameraAspectApplied("0x82914598", aspect);
+  }
+}
+REX_MIDASM_AT(WoSCameraProjAspectReadF13, 0x82914598, after, ctx);
 
 namespace wos::hooks {
 

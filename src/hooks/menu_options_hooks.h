@@ -28,14 +28,14 @@ bool IsPauseOptionsOpen() noexcept;
 /** Clears the Pause Menu PORT OPTIONS open flag when returning to the In-Game Pause Menu. */
 void ClosePauseOptions() noexcept;
 
-/** Queries live ~button QTE prompt detected by WoSOnParseTildeToken (0x825BC0C8). */
+/** Queries live ~button QTE prompt detected by WoSOnParseTildeToken (0x825B6CC8). */
 bool QueryLiveTildeQte(int64_t now_ms, int32_t* out_button_id,
                        const char** out_label = nullptr) noexcept;
 
 /** True while a loading tip containing "Target-Lock"/"LOADING" was just rendered. */
 bool IsLiveLoadingTipVisible(int64_t now_ms) noexcept;
 
-/** Updates the Hor+ 3D camera aspect ratio applied ONLY at 0x8291B3C4 (leaves 2D 0x8206E73C 16:9). */
+/** Updates the Hor+ 3D camera aspect ratio applied at 0x82915FC4/0x82915FF8/0x829152B0/0x82914598. */
 void SetCameraAspectOverride(float aspect) noexcept;
 float GetCameraAspectOverride() noexcept;
 

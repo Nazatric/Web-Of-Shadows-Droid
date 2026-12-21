@@ -602,11 +602,12 @@ GuestSnapshot SampleGuestSnapshot(const rex::kernel::GuestMemory& mem) noexcept 
               s.spidey_flag_252 = f252.value_or(0u);
               s.spidey_flag_253 = f253.value_or(0u);
               s.is_swinging = (s.spidey_mode == 3u) || (swing_b && *swing_b != 0u);
-              // Ground-truth spidey_mode verified directly from run 11:44:21-11:48:00 log:
+              // Ground-truth spidey_mode verified directly from main.63 & run 017 logs:
               //   1 = ground idle/walk, 2 = wall-crawling, 3 = swinging (webline),
               //   4 = landing/transition, 5 = airborne free-fall/jump (NOT wall-crawling!),
-              //   9 = melee combat, 19 = shield/block, 26 = web-strike/aerial lunge.
-              s.is_wall_crawling = (s.spidey_mode == 2u);
+              //   7 = wall-sprinting (MUST keep wall=1!), 9 = melee combat, 19 = shield/block,
+              //   26 = web-strike/aerial lunge.
+              s.is_wall_crawling = (s.spidey_mode == 2u || s.spidey_mode == 7u);
               s.is_airborne = (s.spidey_mode == 5u || s.spidey_mode == 26u) && !s.is_swinging;
               if (const auto sense_b =
                       TryLoadU8(mem, spidey + guest_addrs::kSpideySenseByteOffset)) {
@@ -653,9 +654,28 @@ GuestSnapshot SampleGuestSnapshot(const rex::kernel::GuestMemory& mem) noexcept 
     }
   }
 
-  // Live ~button QTE & loading-tip detector hooked at ParseTildeToken (0x825BC0C8).
-  // Overrides IGO3DFaceButtonSystem (which stayed qte=0/-1 in 100% of run 017) AND overrides
-  // cs=1/1 during interactive QTEs like "Quickly press [B] to save civilians".
+  // Verified HUD/Portrait visibility gate from IGO3DHeroPortraitWidget[2] (0x825d7cc8..0x825d7d04):
+  // hides gameplay controls during 3D in-engine cutscenes & black fades where cs=0/0.
+  if (const auto hud_mgr = TryLoadU32(mem, guest_addrs::kHudMgrPtrAddr)) {
+    if (IsPlausibleGuestPtr(*hud_mgr)) {
+      if (const auto sub4c = TryLoadU32(mem, *hud_mgr + guest_addrs::kHudMgrSub4COffset)) {
+        if (IsPlausibleGuestPtr(*sub4c)) {
+          const auto b144 = TryLoadU8(mem, *sub4c + guest_addrs::kHudSub4CPortraitVisOffset);
+          const auto b50 = TryLoadU8(mem, *hud_mgr + guest_addrs::kHudMgrHideByteOffset);
+          if (b144 && b50) {
+            s.hud_mgr_valid = true;
+            s.hud_b144 = *b144;
+            s.hud_b50 = *b50;
+            s.hud_visible = (*b144 != 0u) && (*b50 == 0u);
+          }
+        }
+      }
+    }
+  }
+
+  // Live ~button QTE & loading-tip detector hooked at REAL ParseTildeToken (0x825B6CC8).
+  // Overrides IGO3DFaceButtonSystem AND overrides cs=1/1 during interactive QTEs like
+  // "Quickly press [B] to save civilians".
   {
     const int64_t now_ms =
         std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -729,13 +749,15 @@ void RefreshProcessGameState() noexcept {
   if (next.qte_active != prev_snapshot.qte_active ||
       next.qte_button_id != prev_snapshot.qte_button_id ||
       next.spidey_mode != prev_snapshot.spidey_mode ||
-      next.is_wall_crawling != prev_snapshot.is_wall_crawling) {
+      next.is_wall_crawling != prev_snapshot.is_wall_crawling ||
+      next.hud_visible != prev_snapshot.hud_visible) {
     REXLOG_INFO(
-        "wos: ctx qte={}/{} wflags=0x{:X} banner={} spidey_mode={} swing={} wall={} f250..253={}/{}/{}/{}",
+        "wos: ctx qte={}/{} wflags=0x{:X} banner={} hud_vis={}({}/{}) spidey_mode={} swing={} "
+        "wall={} f250..253={}/{}/{}/{}",
         next.qte_active ? 1 : 0, next.qte_button_id, next.qte_widget_flags,
-        next.qte_banner_active ? 1 : 0, next.spidey_mode, next.is_swinging ? 1 : 0,
-        next.is_wall_crawling ? 1 : 0, next.spidey_flag_250, next.is_swinging ? 1 : 0,
-        next.spidey_flag_252, next.spidey_flag_253);
+        next.qte_banner_active ? 1 : 0, next.hud_visible ? 1 : 0, next.hud_b144, next.hud_b50,
+        next.spidey_mode, next.is_swinging ? 1 : 0, next.is_wall_crawling ? 1 : 0,
+        next.spidey_flag_250, next.is_swinging ? 1 : 0, next.spidey_flag_252, next.spidey_flag_253);
   }
   const bool load_gate_changed =
       next.game_ptr != prev_snapshot.game_ptr ||
@@ -850,10 +872,9 @@ void SyncGuestAspectRatio(float aspect) noexcept {
   if (!(aspect > 0.5f && aspect < 5.0f)) {
     return;
   }
-  // Feed Hor+ 3D aspect ratio exclusively into WoSCameraAspectOverride (0x8291B3C4 -> camera+0x4B8)
-  // while leaving kAspectRatio16x9Addr (0x8206E73C) and kInvAspectRatio* at native 16:9 / 9:16!
-  // Patching 0x8206E73C directly shifted inline prompt glyphs (~l2, ~circle, ~swing) left by
-  // (16/9) / aspect over preceding words ("tap[LT]", "press[B]").
+  // Feed Hor+ 3D aspect ratio exclusively into REAL camera+0x4B8 hooks (0x82915FC4 / 0x82915FF8 /
+  // 0x829152B0 / 0x82914598) while leaving kAspectRatio16x9Addr (0x8206E73C) at native 16:9 so
+  // inline prompt glyphs (~l2, ~circle, ~swing) align inside their text gaps on ultrawide screens.
   SetCameraAspectOverride(aspect);
   rex::kernel::GuestMemory* mem = REX_GUEST_MEMORY();
   if (!mem) {
@@ -870,7 +891,9 @@ void SyncGuestAspectRatio(float aspect) noexcept {
     (void)mem->Store<rex::be_f32>(guest_addrs::kAspectRatio16x9Addr, rex::be_f32(kNative16x9));
   }
   if (std::fabs(aspect - g_last_aspect) >= 1e-3f) {
-    REXLOG_INFO("wos: synced 3D camera aspect -> {:.4f} (2D aspect kept native 16:9)", aspect);
+    REXLOG_INFO(
+        "wos: synced 3D Hor+ aspect -> {:.4f} (0x82914598/0x82915FC4/0x829152B0; 2D kept 16:9)",
+        aspect);
     g_last_aspect = aspect;
   }
 }

@@ -131,6 +131,13 @@ inline constexpr uint32_t kSummonCanOffset = 0x48u;             // u8 can_summon
 inline constexpr uint32_t kFrontEndGameButtonsOffset = 0x124u;  // IGO3DFaceButtonSystem* (0x827bf8bc)
 inline constexpr uint32_t kGameButtonWidgetIdOffset = 0x154u;   // i32 ui_button_xe_* ID (0..11)
 
+// Verified HUD/Portrait visibility gate from IGO3DHeroPortraitWidget[2] (0x825d7cc8..0x825d7d04):
+//   portrait_visible = (mgr != 0) && (*(mgr+0x4C + 0x144) != 0) && (*(mgr+0x50) == 0).
+inline constexpr uint32_t kHudMgrPtrAddr = 0x82F4FFD8u;
+inline constexpr uint32_t kHudMgrSub4COffset = 0x4Cu;
+inline constexpr uint32_t kHudMgrHideByteOffset = 0x50u;
+inline constexpr uint32_t kHudSub4CPortraitVisOffset = 0x144u;
+
 // Exact 0..11 ui_button_xe_* IDs from boot initializer 0x82b9a784:
 inline constexpr int32_t kGameBtnA = 0;
 inline constexpr int32_t kGameBtnY = 1;
@@ -209,6 +216,10 @@ struct GuestSnapshot {
   bool qte_active = false;
   bool qte_banner_active = false;  // Active fe+0x130 overlay/tutorial/QTE banner (fe_load_mask bit 0x08).
   bool loading_tip_active = false; // Live loading-screen tip detected via WoSOnParseTildeToken.
+  bool hud_mgr_valid = false;      // True when *(0x82F4FFD8) & +0x4C resolved cleanly.
+  bool hud_visible = true;         // False when game hides Portrait/HUD (3D cutscenes & black fades).
+  uint8_t hud_b144 = 1;
+  uint8_t hud_b50 = 0;
   int32_t qte_button_id = -1;      // 0..11 (kGameBtn*), -1 when none active
   const char* qte_label = nullptr; // Concise action label (e.g. "WEB-ZIP", "SAVE", "WEB SHOT")
   uint32_t qte_widget_flags = 0;   // Raw flags from active IGO3DFaceButtonSystem widget for diagnostics.
