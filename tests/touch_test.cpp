@@ -445,7 +445,10 @@ void TestContextUiModes() {
   // tapping anywhere reveals corner Skip (Start | A) & Pause (Start) for ~3 seconds; tapping Skip triggers cleanly.
   GuestSnapshot cs_snap{};
   cs_snap.memory_ready = true;
-  cs_snap.cutscene_active_byte = 1;
+  cs_snap.movie_player_ptr = 0x40003000u;
+  cs_snap.movie_state = 1;
+  cs_snap.cutscene_mgr_ptr = 0x40001000u;
+  cs_snap.cutscene_mgr_playing = 1;
   state.SetUiContext(GameUiMode::kCutscene, cs_snap, 4000);
   Check(!state.SnapshotAt(4000).cutscene_hud_visible, "cutscene HUD starts hidden");
   Check(state.SnapshotAt(4000).ui_pills.empty(),
@@ -519,7 +522,10 @@ void TestResponsiveTapsAndMenuHub() {
   // 1. Slow frame stall (>200ms) never drops a quick Skip tap before ReadAt samples it once.
   GuestSnapshot cs_snap{};
   cs_snap.memory_ready = true;
-  cs_snap.cutscene_active_byte = 1;
+  cs_snap.movie_player_ptr = 0x40003000u;
+  cs_snap.movie_state = 1;
+  cs_snap.cutscene_mgr_ptr = 0x40001000u;
+  cs_snap.cutscene_mgr_playing = 1;
   state.SetUiContext(GameUiMode::kCutscene, cs_snap, 10000);
   // Tap once to reveal the Skip / Pause buttons first.
   state.PointerDown(9, 0.50f * w, 0.50f * h, 10000);
@@ -933,6 +939,8 @@ void TestV4TouchSystem() {
   // Cutscene QTE (cs=1/1, "Quickly press [B] to save civilians") overrides kCutscene -> kGameplay,
   // hides Skip/Pause, isolates (0.82, 0.65) SAVE button, and emits kB when tapped.
   webzip.cutscene_active_byte = 1;
+  webzip.cutscene_mgr_ptr = 0x40001000u;
+  webzip.cutscene_mgr_playing = 1;
   webzip.qte_active = true;
   webzip.qte_in_cutscene = true;
   webzip.qte_button_id = guest_addrs::kGameBtnB;
@@ -957,6 +965,8 @@ void TestV4TouchSystem() {
   // 9. Minimap tap pauses (kStart), and default pause button starts hidden.
   Check(!def.Find("pause")->visible, "standalone pause button defaults hidden (minimap pauses)");
   webzip.cutscene_active_byte = 0;
+  webzip.cutscene_mgr_ptr = 0;
+  webzip.cutscene_mgr_playing = 0;
   webzip.qte_banner_active = false;
   webzip.gameplay_state_valid = true;
   webzip.map_unlocked = false;
@@ -1013,8 +1023,8 @@ void TestV4TouchSystem() {
               find_item(wdl, "shield") == nullptr,
           "kWall (mode 7 wall-sprint) keeps Wall Sprint (icon_sprint) and hides shield");
   }
-  // 12b. hud_vis anti-hijack safety invariant (proven by main.64 14:59:40-15:01:22):
-  //      hud_vis=0 MUST NEVER hijack kGameplay -> kCutscene unless hud_vis=1 was ALREADY observed!
+  // 12b. hud_vis is diagnostic-only (main.64 proved r144==0 in live gameplay):
+  //      hud_vis=0 MUST NEVER hijack kGameplay -> kCutscene even if hud_vis=1 was seen earlier.
   GuestSnapshot hud_hidden_cs = webzip;
   hud_hidden_cs.qte_active = false;
   hud_hidden_cs.hud_mgr_valid = true;
@@ -1025,12 +1035,8 @@ void TestV4TouchSystem() {
   Check(ClassifyGuestState(hud_hidden_cs) == GameUiMode::kGameplay,
         "hud_vis=0 NEVER hijacks kGameplay when hud_vis=1 was never observed");
   hud_hidden_cs.hud_vis_ever_observed_true = true;
-  Check(ClassifyGuestState(hud_hidden_cs) == GameUiMode::kCutscene,
-        "HUD-hidden 3D cutscene/fade (after hud_vis=1 seen) classifies as kCutscene");
-  hud_hidden_cs.qte_active = true;
-  hud_hidden_cs.qte_button_id = guest_addrs::kGameBtnRT;
   Check(ClassifyGuestState(hud_hidden_cs) == GameUiMode::kGameplay,
-        "active QTE overrides HUD-hidden 3D cutscene to kGameplay");
+        "hud_vis=0 NEVER hijacks kGameplay even after hud_vis=1 was seen");
   // 12c. Touch-OFF anti-lockout: when gameplay touch is OFF, ui_touch_allowed keeps PRESS START /
   //      Menu / Cutscene pills clickable while keeping gameplay buttons completely disabled!
   state.SetEnabled(false);
@@ -1067,6 +1073,89 @@ void TestV4TouchSystem() {
     Check(qdl.gameplay_context == GameplayContext::kQte && qdl.items.empty() &&
               qdl.qte_button_id == guest_addrs::kGameBtnB,
           "QTE #3 isolates ONLY single B button");
+  }
+
+  // 14. Post-medevac-cutscene lock regression (exact main.66 20:32:42 -> 20:33:05 -> 20:33:09
+  //     -> 20:33:14 timeline): cutscene_active_byte (0x82F4E3F0) stays stuck at 1 after
+  //     cutscene_mgr_playing (+0x0C) drops 1 -> 0! Must NEVER lock live street gameplay into
+  //     Skip/Pause (kCutscene) once the objective banner fades out.
+  GuestSnapshot medevac{};
+  medevac.memory_ready = true;
+  medevac.frontend_ptr = 0x00BD4FA0u;
+  medevac.frontend_state = 4;
+  medevac.game_ptr = 0x40002000u;
+  medevac.game_mission_state = 4;
+  medevac.world_ready_byte = 1;
+  medevac.cutscene_mgr_ptr = 0x40001000u;
+  medevac.cutscene_active_byte = 1;
+  medevac.cutscene_mgr_playing = 1;
+  Check(ClassifyGuestState(medevac) == GameUiMode::kCutscene,
+        "medevac cutscene (cs=1/1) classifies as kCutscene");
+  // 05:30/05:32: cutscene ends (mgr+0x0C == 0), banner up, cs_byte stuck at 1.
+  medevac.cutscene_mgr_playing = 0;
+  medevac.frontend_state = 5;
+  medevac.qte_banner_active = true;
+  Check(ClassifyGuestState(medevac) == GameUiMode::kGameplay,
+        "post-medevac banner (cs=1/0, state=5, banner=1) classifies as kGameplay");
+  // 05:34: banner fades out, state=4, cs_byte STILL stuck at 1, live street battle!
+  medevac.frontend_state = 4;
+  medevac.qte_banner_active = false;
+  medevac.spidey_mode = 1;
+  Check(ClassifyGuestState(medevac) == GameUiMode::kGameplay,
+        "post-medevac street battle (cs=1/0, state=4, banner=0) NEVER locks into Skip/Pause");
+  // Pause -> Resume with cs=1/0 still stays in kGameplay.
+  medevac.pause_widget_visible = true;
+  Check(ClassifyGuestState(medevac) == GameUiMode::kMenu, "pause during street battle is kMenu");
+  medevac.pause_widget_visible = false;
+  Check(ClassifyGuestState(medevac) == GameUiMode::kGameplay,
+        "resuming pause with stuck cs_byte (cs=1/0) stays kGameplay");
+  state.SetUiContext(ClassifyGuestState(medevac), medevac, 6600);
+  Check(!state.SnapshotAt(6600).items.empty() && state.SnapshotAt(6600).ui_pills.empty(),
+        "post-medevac gameplay renders full touch controls with zero Skip/Pause pills");
+
+  // 15. Last-resort anti-softlock: non-movie Skip stuck in kCutscene >=1.0s forces kGameplay.
+  GuestSnapshot stuck_cs = medevac;
+  stuck_cs.cutscene_mgr_playing = 1;
+  state.SetUiContext(GameUiMode::kCutscene, stuck_cs, 7000);
+  state.PointerDown(50, 0.50f * w, 0.50f * h, 7010);  // reveal Skip/Pause
+  state.PointerUp(50, 7020);
+  auto find_pill_local = [](const std::vector<UiPill>& pills, std::string_view id) -> const UiPill* {
+    for (const UiPill& p : pills) {
+      if (p.id == id) return &p;
+    }
+    return nullptr;
+  };
+  const auto stuck_pills = state.SnapshotAt(7030).ui_pills;
+  const UiPill* stuck_skip = find_pill_local(stuck_pills, "ui_cutscene_skip");
+  Check(stuck_skip != nullptr, "stuck non-movie cutscene reveals Skip pill");
+  if (stuck_skip) {
+    state.PointerDown(51, stuck_skip->nx * w, stuck_skip->ny * h, 7040);
+    state.PointerUp(51, 7050);
+    // Before 1000ms: still kCutscene.
+    Check(state.UiMode() == GameUiMode::kCutscene,
+          "non-movie Skip waits 1s before anti-softlock escape");
+    // At >=1000ms: anti-softlock forces kGameplay and restores controls!
+    Check(!state.SnapshotAt(8060).items.empty() && state.UiMode() == GameUiMode::kGameplay,
+          "non-movie Skip stuck >=1s forces kGameplay and restores touch controls");
+    // Next frame still reporting kCutscene stays rescued until cutscene exits.
+    state.SetUiContext(GameUiMode::kCutscene, stuck_cs, 8100);
+    Check(state.UiMode() == GameUiMode::kGameplay,
+          "anti-softlock rescue persists while stuck non-movie cutscene flag remains set");
+  }
+  // Real Bink movie (movie_state == 1) must NOT trigger the 1s escape.
+  GuestSnapshot fmv_cs = stuck_cs;
+  fmv_cs.movie_player_ptr = 0x40003000u;
+  fmv_cs.movie_state = 1;
+  state.SetUiContext(GameUiMode::kCutscene, fmv_cs, 8200);
+  state.PointerDown(52, 0.50f * w, 0.50f * h, 8210);
+  state.PointerUp(52, 8220);
+  const auto fmv_pills = state.SnapshotAt(8230).ui_pills;
+  const UiPill* fmv_skip = find_pill_local(fmv_pills, "ui_cutscene_skip");
+  if (fmv_skip) {
+    state.PointerDown(53, fmv_skip->nx * w, fmv_skip->ny * h, 8240);
+    state.PointerUp(53, 8250);
+    Check(state.SnapshotAt(9400).items.empty() && state.UiMode() == GameUiMode::kCutscene,
+          "real Bink FMV movie is unaffected by non-movie Skip escape");
   }
   // 14. Active loading tip ("Target-Lock...") keeps kLoading even when mission==4.
   GuestSnapshot load_tip = webzip;

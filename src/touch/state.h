@@ -355,12 +355,14 @@ class ControlState {
   float stick_deadzone_ = kStickDeadzone;
   float camera_sensitivity_ = 1.0f;
   Zone ui_blocker_{};
-  wos::hooks::GameUiMode ui_mode_ = wos::hooks::GameUiMode::kGameplay;
+  mutable wos::hooks::GameUiMode ui_mode_ = wos::hooks::GameUiMode::kGameplay;
   wos::hooks::GuestSnapshot guest_snapshot_{};
   InputModality modality_ = InputModality::kTouch;
   int64_t last_touch_ms_ = 0;
   int64_t last_controller_ms_ = 0;
-  int64_t cutscene_controls_until_ms_ = 0;
+  mutable int64_t cutscene_controls_until_ms_ = 0;
+  int64_t cutscene_skip_pressed_ms_ = 0;
+  mutable bool cutscene_force_gameplay_override_ = false;
   int64_t last_cam_tap_ms_ = 0;
 
   // Direct native screen-drag camera look (replaces virtual right joystick).

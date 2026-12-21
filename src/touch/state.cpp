@@ -612,6 +612,18 @@ void ControlState::SetUiContext(wos::hooks::GameUiMode mode,
                                 const wos::hooks::GuestSnapshot& snapshot, int64_t now_ms) {
   std::lock_guard lock(mutex_);
   guest_snapshot_ = snapshot;
+  const bool movie_playing = wos::hooks::IsMoviePlaying(snapshot);
+  if (mode != wos::hooks::GameUiMode::kCutscene || movie_playing) {
+    cutscene_skip_pressed_ms_ = 0;
+    cutscene_force_gameplay_override_ = false;
+  } else if (cutscene_force_gameplay_override_ ||
+             (cutscene_skip_pressed_ms_ != 0 && (now_ms - cutscene_skip_pressed_ms_) >= 1000)) {
+    if (!cutscene_force_gameplay_override_) {
+      ReportDiag("touch: non-movie Skip stayed in cutscene >=1s -> forcing gameplay controls");
+    }
+    cutscene_force_gameplay_override_ = true;
+    mode = wos::hooks::GameUiMode::kGameplay;
+  }
   if (mode != ui_mode_) {
     ui_mode_ = mode;
     // Presses and pills are kept across the transition on purpose. Every menu tap that is accepted
@@ -946,6 +958,10 @@ void ControlState::PointerDown(uint32_t pointer_id, float x, float y, int64_t no
                              best_pill->right_trigger, hold_ms, now_ms, 1);
       if (ui_mode_ == wos::hooks::GameUiMode::kCutscene) {
         cutscene_controls_until_ms_ = now_ms + kCutsceneRevealMs;
+        if (best_pill->id == "ui_cutscene_skip" &&
+            !wos::hooks::IsMoviePlaying(guest_snapshot_) && cutscene_skip_pressed_ms_ == 0) {
+          cutscene_skip_pressed_ms_ = now_ms;
+        }
       }
     } else if (ui_mode_ == wos::hooks::GameUiMode::kStartScreen) {
       ptr.pill_id = "ui_start_prompt";
@@ -1663,6 +1679,16 @@ DrawList ControlState::SnapshotAt(int64_t now_ms) const {
     list.idle_dim = 1.0f;
   }
 
+  if (ui_mode_ == wos::hooks::GameUiMode::kCutscene &&
+      !wos::hooks::IsMoviePlaying(guest_snapshot_) && cutscene_skip_pressed_ms_ != 0 &&
+      (now_ms - cutscene_skip_pressed_ms_) >= 1000) {
+    if (!cutscene_force_gameplay_override_) {
+      ReportDiag("touch: non-movie Skip stayed in cutscene >=1s -> forcing gameplay controls");
+    }
+    cutscene_force_gameplay_override_ = true;
+    ui_mode_ = wos::hooks::GameUiMode::kGameplay;
+    cutscene_controls_until_ms_ = 0;
+  }
   PruneUiLatchesLocked(now_ms);
   const bool pills_active = PillsActiveLocked();
   list.ui_pills = pills_active ? BuildUiPillsLocked(now_ms) : std::vector<UiPill>{};
