@@ -970,20 +970,42 @@ void TestV4TouchSystem() {
               find_item(wdl, "shield") == nullptr,
           "kWall (mode 7 wall-sprint) keeps Wall Sprint (icon_sprint) and hides shield");
   }
-  // 12b. 3D in-engine cutscene / black fade (cs=0/0, HUD Portrait hidden via 0x82F4FFD8!)
-  //      MUST classify as kCutscene so ALL gameplay buttons hide automatically.
+  // 12b. hud_vis anti-hijack safety invariant (proven by main.64 14:59:40-15:01:22):
+  //      hud_vis=0 MUST NEVER hijack kGameplay -> kCutscene unless hud_vis=1 was ALREADY observed!
   GuestSnapshot hud_hidden_cs = webzip;
   hud_hidden_cs.qte_active = false;
   hud_hidden_cs.hud_mgr_valid = true;
   hud_hidden_cs.hud_visible = false;
+  hud_hidden_cs.hud_vis_ever_observed_true = false;
   hud_hidden_cs.hud_b144 = 0;
   hud_hidden_cs.hud_b50 = 0;
+  Check(ClassifyGuestState(hud_hidden_cs) == GameUiMode::kGameplay,
+        "hud_vis=0 NEVER hijacks kGameplay when hud_vis=1 was never observed");
+  hud_hidden_cs.hud_vis_ever_observed_true = true;
   Check(ClassifyGuestState(hud_hidden_cs) == GameUiMode::kCutscene,
-        "HUD-hidden 3D cutscene/fade (b144=0, cs=0/0) classifies as kCutscene");
+        "HUD-hidden 3D cutscene/fade (after hud_vis=1 seen) classifies as kCutscene");
   hud_hidden_cs.qte_active = true;
   hud_hidden_cs.qte_button_id = guest_addrs::kGameBtnRT;
   Check(ClassifyGuestState(hud_hidden_cs) == GameUiMode::kGameplay,
         "active QTE overrides HUD-hidden 3D cutscene to kGameplay");
+  // 12c. Touch-OFF anti-lockout: when gameplay touch is OFF, ui_touch_allowed keeps PRESS START /
+  //      Menu / Cutscene pills clickable while keeping gameplay buttons completely disabled!
+  state.SetEnabled(false);
+  state.SetUiTouchAllowed(true);
+  GuestSnapshot start_snap{};
+  start_snap.memory_ready = true;
+  start_snap.start_screen_visible = true;
+  state.SetUiContext(GameUiMode::kStartScreen, start_snap, 6502);
+  {
+    const DrawList sdl = state.SnapshotAt(6502);
+    Check(!sdl.ui_pills.empty() && sdl.items.empty(),
+          "Touch-OFF anti-lockout keeps Start Screen pill active (never bricks touch-only phone)");
+  }
+  state.SetUiContext(GameUiMode::kGameplay, webzip, 6504);
+  Check(state.SnapshotAt(6504).items.empty(),
+        "Touch-OFF keeps gameplay buttons completely hidden");
+  state.SetUiTouchAllowed(false);
+  state.SetEnabled(true);
   // 13. Hard-softlock regression: cs=1/1 + active QTE ("Quickly press [B] to save civilians")
   //     MUST override cutscene to kGameplay and isolate ONLY the single QTE button!
   GuestSnapshot qte_cs = webzip;
