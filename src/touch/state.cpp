@@ -460,7 +460,7 @@ bool ControlState::IsControlVisibleInContextLocked(const Control& c, GameplayCon
   }
   if (c.id == "climb") {
     // Climb Web (LB) during active webline swinging (spidey_mode 3), OR Wall Sprint (LB) during
-    // active wall-crawling (spidey_mode 2). NEVER during open-air free-fall (spidey_mode 5)!
+    // active wall-crawling / wall-sprinting (spidey_mode 2 || 7). NEVER during free-fall (mode 5)!
     return ctx == GameplayContext::kAirborne || ctx == GameplayContext::kWall ||
            ctx == GameplayContext::kWallCombat;
   }

@@ -834,7 +834,7 @@ std::string_view QteIconForButtonId(int32_t bid) {
     case wos::hooks::guest_addrs::kGameBtnRB: return "icon_shield";
     case wos::hooks::guest_addrs::kGameBtnLT: return "icon_sense";
     case wos::hooks::guest_addrs::kGameBtnRT: return "icon_zip";
-    case wos::hooks::guest_addrs::kGameBtnLS: return "icon_suit_red";
+    case wos::hooks::guest_addrs::kGameBtnLS: return "stick_thumb";
     case wos::hooks::guest_addrs::kGameBtnRS: return "icon_camera";
     case wos::hooks::guest_addrs::kGameBtnArrow: return "icon_swipe";
     default: return "icon_repeat";
@@ -989,7 +989,7 @@ void TouchOverlay::DrawControls(ImGuiIO& io, const DrawList& list, bool behind_w
           DrawArcProgress(dl, center, r * 1.03f, item.hold_progress, WithAlpha(accent, alpha * 0.95f),
                           kThinRim + 0.3f);
         }
-        const ImU32 icon_tint = (c.id == "suit" || item.active)
+        const ImU32 icon_tint = (item.pressed || item.active)
                                     ? WithAlpha(accent, alpha)
                                     : WithAlpha(flash > 0.1f ? pressed_col : white, alpha);
         BlitWosSprite(dl, wos_atlas_, item.icon_name, center, r * 0.60f, icon_tint);
@@ -2976,9 +2976,9 @@ void TouchOverlay::DrawEditor(ImGuiIO& io, const DrawList& list, bool show_demo_
     // Top Tutorial Bar zone
     dl.AddRectFilled(ImVec2(0.0f, 0.16f * h), ImVec2(w, 0.24f * h), safe_fill);
     dl.AddRect(ImVec2(0.0f, 0.16f * h), ImVec2(w, 0.24f * h), safe_edge, 0.0f, 0, 1.0f);
-    // Top-right Combo / Red-Blue Meter zone
-    dl.AddRectFilled(ImVec2(0.65f * w, 0.08f * h), ImVec2(0.95f * w, 0.24f * h), safe_fill, 3.0f);
-    dl.AddRect(ImVec2(0.65f * w, 0.08f * h), ImVec2(0.95f * w, 0.24f * h), safe_edge, 3.0f, 0, 1.0f);
+    // Top-right Combo / Red-Blue Meter zone (buttons kept cleanly at y >= 0.34).
+    dl.AddRectFilled(ImVec2(0.65f * w, 0.08f * h), ImVec2(0.96f * w, 0.33f * h), safe_fill, 3.0f);
+    dl.AddRect(ImVec2(0.65f * w, 0.08f * h), ImVec2(0.96f * w, 0.33f * h), safe_edge, 3.0f, 0, 1.0f);
     DrawControls(io, list, true);
     for (const DrawItem& item : list.items) {
       const std::string id = "##touch-" + item.control->id;

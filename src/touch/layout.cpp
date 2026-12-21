@@ -95,9 +95,10 @@ const char* GameplayContextName(GameplayContext ctx) {
   }
 }
 
-// Official v6 ergonomic layout: restores generous v4-scale right-thumb arc, removes duplicate
-// left-side wall/sprint buttons, clears the entire top HUD strip (y < 0.25), and keeps a clean
-// vertical gap above the bottom-right Spider-Man portrait (x > 0.72, y > 0.80).
+// Official v7 tight curved AAA thumb-arc layout:
+// - 100% clear top-right Combo Counter / Red-Blue meter zone (x > 0.65, y < 0.34).
+// - 100% clear bottom-right Spider-Man portrait zone (x > 0.72, y > 0.80).
+// - Zero duplicate left-side wall/sprint buttons; climb cleanly shares shield's inner-upper slot.
 Layout DefaultLayout() {
   Layout layout;
   layout.version = kCurrentLayoutVersion;
@@ -128,25 +129,25 @@ Layout DefaultLayout() {
       MakeBtn("map", "Map", kBack, 0.058f, 0.320f, 0.052f, "icon_map"),
       MakeBtn("allies", "Allies", 0, 0.145f, 0.320f, 0.052f, "icon_allies"),
 
-      // Top-right secondary controls (clearly below Combo Counter / Red-Blue meter @ y < 0.25).
-      MakeBtn("suit", "Switch Suit", kLeftThumb, 0.940f, 0.302f, 0.055f, "icon_suit_red"),
-      MakeBtn("sense", "Spider-Sense", 0, 0.842f, 0.302f, 0.055f, "icon_sense",
+      // Top-right secondary controls (STRICTLY below Combo Counter / Red-Blue meter @ y >= 0.34).
+      MakeBtn("suit", "Switch Suit", kLeftThumb, 0.952f, 0.392f, 0.044f, "icon_suit_red"),
+      MakeBtn("sense", "Spider-Sense", 0, 0.794f, 0.398f, 0.048f, "icon_sense",
               ControlKind::kLeftTrigger),
 
-      // Generous v4-scale right-thumb action arc (clears portrait top @ y=0.80 cleanly).
-      MakeBtn("attack", "Attack", kX, 0.790f, 0.530f, 0.084f, "icon_attack"),
-      MakeBtn("swing", "Web Swing", 0, 0.922f, 0.575f, 0.082f, "icon_swing",
+      // Tight curved AAA right-thumb action arc (zero overlap w/ combo y<0.34 & portrait y>0.80).
+      MakeBtn("attack", "Attack", kX, 0.808f, 0.568f, 0.078f, "icon_attack"),
+      MakeBtn("swing", "Web Swing", 0, 0.930f, 0.556f, 0.074f, "icon_swing",
               ControlKind::kRightTrigger),
-      MakeBtn("boost", "Jump / Boost", kA, 0.804f, 0.692f, 0.068f, "icon_jump"),
-      MakeBtn("strike", "Web Strike", kY, 0.916f, 0.422f, 0.064f, "icon_strike"),
-      MakeBtn("shot", "Web Shot / Grab", kB, 0.678f, 0.625f, 0.064f, "icon_shot"),
+      MakeBtn("boost", "Jump / Boost", kA, 0.818f, 0.720f, 0.062f, "icon_jump"),
+      MakeBtn("strike", "Web Strike", kY, 0.892f, 0.412f, 0.056f, "icon_strike"),
+      MakeBtn("shot", "Web Shot / Grab", kB, 0.706f, 0.652f, 0.058f, "icon_shot"),
 
-      // Contextual controls (zero duplicates; climb morphs between Climb Web & Wall Sprint).
-      MakeBtn("climb", "Climb / Wall Run", kLeftShoulder, 0.660f, 0.458f, 0.058f, "icon_climb"),
-      MakeBtn("shield", "Block", kRightShoulder, 0.738f, 0.358f, 0.058f, "icon_shield"),
-      MakeBtn("dodge", "Evade", 0, 0.935f, 0.735f, 0.060f, "icon_dodge"),
-      MakeBtn("special", "Specials", 0, 0.640f, 0.335f, 0.056f, "icon_special"),
-      MakeBtn("talk", "Interact", kY, 0.585f, 0.695f, 0.064f, "icon_talk"),
+      // Contextual controls (climb replaces shield in the exact inner-upper slot during swing/wall).
+      MakeBtn("climb", "Climb / Wall Run", kLeftShoulder, 0.716f, 0.490f, 0.054f, "icon_climb"),
+      MakeBtn("shield", "Block", kRightShoulder, 0.716f, 0.490f, 0.052f, "icon_shield"),
+      MakeBtn("dodge", "Evade", 0, 0.928f, 0.716f, 0.056f, "icon_dodge"),
+      MakeBtn("special", "Specials", 0, 0.625f, 0.410f, 0.050f, "icon_special"),
+      MakeBtn("talk", "Interact", kY, 0.600f, 0.700f, 0.060f, "icon_talk"),
   };
   return layout;
 }
@@ -232,7 +233,7 @@ std::optional<Layout> LayoutFromJson(std::string_view text) {
     layout.left_handed = v.AsBool();
   }
 
-  // Upgrading from v0..v5 migrates cleanly to the official v6 control set while keeping global
+  // Upgrading from v0..v6 migrates cleanly to the official v7 control set while keeping global
   // opacity, scale, and labels preferences.
   if (saved_version < kCurrentLayoutVersion) {
     if (layout.left_handed) {
