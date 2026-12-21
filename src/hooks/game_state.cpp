@@ -602,11 +602,12 @@ GuestSnapshot SampleGuestSnapshot(const rex::kernel::GuestMemory& mem) noexcept 
               s.spidey_flag_252 = f252.value_or(0u);
               s.spidey_flag_253 = f253.value_or(0u);
               s.is_swinging = (s.spidey_mode == 3u) || (swing_b && *swing_b != 0u);
-              // Mode predicates in spiderman_rvb_player_interface (0x826613a8..0x826614cc):
-              // mode 3 = swinging; modes 5/6/7/17 are traversal sub-states (wall/crawl/perch).
-              s.is_wall_crawling = (s.spidey_mode == 5u || s.spidey_mode == 6u ||
-                                    s.spidey_mode == 7u || s.spidey_mode == 17u) &&
-                                   !s.is_swinging;
+              // Ground-truth spidey_mode verified directly from run 11:44:21-11:48:00 log:
+              //   1 = ground idle/walk, 2 = wall-crawling, 3 = swinging (webline),
+              //   4 = landing/transition, 5 = airborne free-fall/jump (NOT wall-crawling!),
+              //   9 = melee combat, 19 = shield/block, 26 = web-strike/aerial lunge.
+              s.is_wall_crawling = (s.spidey_mode == 2u);
+              s.is_airborne = (s.spidey_mode == 5u || s.spidey_mode == 26u) && !s.is_swinging;
               if (const auto sense_b =
                       TryLoadU8(mem, spidey + guest_addrs::kSpideySenseByteOffset)) {
                 s.spider_sense_active = (*sense_b != 0u);
@@ -633,7 +634,6 @@ GuestSnapshot SampleGuestSnapshot(const rex::kernel::GuestMemory& mem) noexcept 
               if (const auto c =
                       TryLoadI32(mem, combo_comp + guest_addrs::kComboCounterOffset)) {
                 s.combo_count = (*c >= 0 && *c < 10000) ? *c : 0;
-                s.special_ready = (s.combo_count >= 5);
               }
             }
           }
@@ -653,7 +653,31 @@ GuestSnapshot SampleGuestSnapshot(const rex::kernel::GuestMemory& mem) noexcept 
     }
   }
 
-  s.map_unlocked = (s.game_mission_state >= 4u && s.world_ready_byte != 0u && !s.is_suit_locked);
+  // Live ~button QTE & loading-tip detector hooked at ParseTildeToken (0x825BC0C8).
+  // Overrides IGO3DFaceButtonSystem (which stayed qte=0/-1 in 100% of run 017) AND overrides
+  // cs=1/1 during interactive QTEs like "Quickly press [B] to save civilians".
+  {
+    const int64_t now_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    int32_t live_bid = -1;
+    const char* live_label = nullptr;
+    if (QueryLiveTildeQte(now_ms, &live_bid, &live_label)) {
+      s.qte_active = true;
+      s.qte_button_id = live_bid;
+      s.qte_label = live_label;
+    }
+    if (!s.main_menu_visible && !s.pause_widget_visible && IsLiveLoadingTipVisible(now_ms)) {
+      s.loading_tip_active = true;
+    }
+  }
+
+  // City Map is locked during Prelude (verified mission == 4 in run 017). Keep hidden until
+  // progression unlocks it (no dead clickable map button in Prelude).
+  s.map_unlocked = (s.game_mission_state >= 5u && s.world_ready_byte != 0u && !s.is_suit_locked);
+  // Special Attacks stay hidden until a real special-attack unlock/meter offset is verified.
+  s.special_ready = false;
 
   return s;
 }
@@ -826,36 +850,28 @@ void SyncGuestAspectRatio(float aspect) noexcept {
   if (!(aspect > 0.5f && aspect < 5.0f)) {
     return;
   }
+  // Feed Hor+ 3D aspect ratio exclusively into WoSCameraAspectOverride (0x8291B3C4 -> camera+0x4B8)
+  // while leaving kAspectRatio16x9Addr (0x8206E73C) and kInvAspectRatio* at native 16:9 / 9:16!
+  // Patching 0x8206E73C directly shifted inline prompt glyphs (~l2, ~circle, ~swing) left by
+  // (16/9) / aspect over preceding words ("tap[LT]", "press[B]").
+  SetCameraAspectOverride(aspect);
   rex::kernel::GuestMemory* mem = REX_GUEST_MEMORY();
   if (!mem) {
     return;
   }
-  // Keep kAspectRatio16x9Addr at native 16:9 during kLoading so loading-screen inline glyphs
-  // (~l2, ~circle) align directly in their text gaps instead of shifting left by 16:9 / aspect.
-  const GameUiMode ui_mode = CurrentGameUiMode();
-  const float effective_aspect =
-      (ui_mode == GameUiMode::kLoading) ? (16.0f / 9.0f) : aspect;
   std::lock_guard lock(g_aspect_mutex);
-  if (std::fabs(effective_aspect - g_last_aspect) < 1e-4f && g_aspect_protected) {
-    return;
-  }
+  constexpr float kNative16x9 = 16.0f / 9.0f;
   if (!g_aspect_protected) {
-    const bool ok_aspect = static_cast<bool>(
-        mem->Protect(guest_addrs::kAspectRatio16x9Addr, 4, rex::kernel::GuestProtect::kReadWrite));
-    if (!ok_aspect) {
+    if (!static_cast<bool>(
+            mem->Protect(guest_addrs::kAspectRatio16x9Addr, 4, rex::kernel::GuestProtect::kReadWrite))) {
       return;
     }
     g_aspect_protected = true;
+    (void)mem->Store<rex::be_f32>(guest_addrs::kAspectRatio16x9Addr, rex::be_f32(kNative16x9));
   }
-  // Keep kInvAspectRatio16x9Addr (0x8203B0BC) and kInvAspectRatioLiveAddr (0x82CDB470) at native
-  // 9/16 (0.5625f): overwriting them with 1/2.2230 shifted inline prompt button quads 1.25x away
-  // from screen center relative to text gaps ("Tap [RT]  once to Web-Zip", "Press[X]  to attack").
-  if (mem->Store<rex::be_f32>(guest_addrs::kAspectRatio16x9Addr, rex::be_f32(effective_aspect))) {
-    if (std::fabs(effective_aspect - g_last_aspect) >= 1e-3f) {
-      REXLOG_INFO("wos: synced guest 3D aspect ratio -> {:.4f} (mode={}, 2D inv_aspect 9/16)",
-                  effective_aspect, GameUiModeName(ui_mode));
-    }
-    g_last_aspect = effective_aspect;
+  if (std::fabs(aspect - g_last_aspect) >= 1e-3f) {
+    REXLOG_INFO("wos: synced 3D camera aspect -> {:.4f} (2D aspect kept native 16:9)", aspect);
+    g_last_aspect = aspect;
   }
 }
 

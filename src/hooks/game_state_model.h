@@ -195,6 +195,7 @@ struct GuestSnapshot {
   bool is_suit_locked = false;
   bool is_swinging = false;
   bool is_wall_crawling = false;
+  bool is_airborne = false;        // Free-fall / jump / web-strike (spidey_mode 5 or 26).
   uint32_t spidey_mode = 0;
   uint8_t spidey_flag_250 = 0;
   uint8_t spidey_flag_252 = 0;
@@ -207,11 +208,13 @@ struct GuestSnapshot {
   bool ally_active = false;
   bool qte_active = false;
   bool qte_banner_active = false;  // Active fe+0x130 overlay/tutorial/QTE banner (fe_load_mask bit 0x08).
+  bool loading_tip_active = false; // Live loading-screen tip detected via WoSOnParseTildeToken.
   int32_t qte_button_id = -1;      // 0..11 (kGameBtn*), -1 when none active
+  const char* qte_label = nullptr; // Concise action label (e.g. "WEB-ZIP", "SAVE", "WEB SHOT")
   uint32_t qte_widget_flags = 0;   // Raw flags from active IGO3DFaceButtonSystem widget for diagnostics.
   bool story_choice_active = false;
-  bool map_unlocked = true;        // False during loading/pre-mission-4 restricted states.
-  bool special_ready = false;      // True when combo/special meter can trigger a Special move.
+  bool map_unlocked = false;       // False during Prelude / locked states (verified mission 4 locked).
+  bool special_ready = false;      // False until real special-attack unlock/meter is verified.
 };
 
 struct MenuTapAction {

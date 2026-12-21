@@ -16,6 +16,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <thread>
 
 #include <rex/kernel/guest_memory.h>
@@ -469,3 +470,187 @@ REX_MIDASM_HOOK(WoSUnlockPresentationInterval, (PPCRegister& r11)) {
   }
 }
 REX_MIDASM_AT(WoSUnlockPresentationInterval, 0x82AC4A10, after, r11);
+
+namespace {
+std::atomic<int64_t> g_tilde_qte_seen_ms{0};
+std::atomic<int32_t> g_tilde_qte_btn_id{-1};
+std::atomic<const char*> g_tilde_qte_label{nullptr};
+std::atomic<int64_t> g_loading_tip_seen_ms{0};
+std::atomic<float> g_camera_aspect_override{16.0f / 9.0f};
+
+int64_t SteadyNowMs() noexcept {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+bool ContainsAscii(const char* haystack, const char* needle) noexcept {
+  return haystack && needle && std::strstr(haystack, needle) != nullptr;
+}
+
+bool StartsWithAscii(const char* s, const char* prefix) noexcept {
+  return s && prefix && std::strncmp(s, prefix, std::strlen(prefix)) == 0;
+}
+
+bool ReadGuestAsciiWindow(const rex::kernel::GuestMemory& mem, uint32_t ptr, char* out,
+                          size_t cap) noexcept {
+  if (!out || cap < 16 || ptr < 0x00010000u || ptr > 0xFFFFFF80u) {
+    return false;
+  }
+  uint32_t start = ptr;
+  for (int i = 0; i < 48 && start > 0x00010000u; ++i) {
+    auto ch = mem.Load<rex::u8>(start - 1u);
+    if (!ch || *ch < 32u || *ch >= 127u) {
+      break;
+    }
+    --start;
+  }
+  size_t len = 0;
+  for (uint32_t addr = start; len + 1 < cap && addr < 0xFFFFFFFCu; ++addr) {
+    auto ch = mem.Load<rex::u8>(addr);
+    if (!ch || *ch == 0u || *ch < 32u || *ch >= 127u) {
+      break;
+    }
+    out[len++] = static_cast<char>(*ch);
+  }
+  out[len] = '\0';
+  return len > 0;
+}
+
+int32_t ParseTildeButtonId(const char* tok, const char** out_label) noexcept {
+  using namespace wos::hooks::guest_addrs;
+  if (StartsWithAscii(tok, "~circle")) {
+    if (out_label) *out_label = "WEB SHOT";
+    return kGameBtnB;
+  }
+  if (StartsWithAscii(tok, "~swing") || StartsWithAscii(tok, "~r2")) {
+    if (out_label) *out_label = "WEB-ZIP";
+    return kGameBtnRT;
+  }
+  if (StartsWithAscii(tok, "~l2") || StartsWithAscii(tok, "~senses")) {
+    if (out_label) *out_label = "SENSE";
+    return kGameBtnLT;
+  }
+  if (StartsWithAscii(tok, "~square") || StartsWithAscii(tok, "~attack")) {
+    if (out_label) *out_label = "MASH";
+    return kGameBtnX;
+  }
+  if (StartsWithAscii(tok, "~triangle") || StartsWithAscii(tok, "~counter")) {
+    if (out_label) *out_label = "STRIKE";
+    return kGameBtnY;
+  }
+  if (StartsWithAscii(tok, "~jump") || StartsWithAscii(tok, "~cross")) {
+    if (out_label) *out_label = "JUMP";
+    return kGameBtnA;
+  }
+  if (StartsWithAscii(tok, "~l1")) {
+    if (out_label) *out_label = "SPRINT";
+    return kGameBtnLB;
+  }
+  if (StartsWithAscii(tok, "~r1")) {
+    if (out_label) *out_label = "CLIMB";
+    return kGameBtnRB;
+  }
+  return -1;
+}
+}  // namespace
+
+// Live ~button token observer at ParseTildeToken (0x825BC0C8): detects scripted QTE prompts
+// ("Quickly press ~circle to save civilians", "Quickly press ~circle to shoot Webs",
+// "Tap ~swing once to Web-Zip") even when cs=1/1 or IGO3DFaceButtonSystem stays idle, AND detects
+// active loading tips ("Target-Lock ... civilians, then press") so gameplay controls stay hidden
+// until the loading screen truly exits.
+REX_MIDASM_HOOK(WoSOnParseTildeToken, (PPCContext& ctx)) {
+  rex::kernel::GuestMemory* mem = REX_GUEST_MEMORY();
+  if (!mem) {
+    return;
+  }
+  const uint32_t tok_va = ctx.r3.u32;
+  char tok[24] = {};
+  for (size_t i = 0; i + 1 < sizeof(tok); ++i) {
+    auto ch = mem->Load<rex::u8>(tok_va + static_cast<uint32_t>(i));
+    if (!ch || *ch == 0u || *ch == ' ') {
+      break;
+    }
+    tok[i] = static_cast<char>(*ch);
+  }
+  if (tok[0] != '~') {
+    return;
+  }
+  char sentence[144] = {};
+  if (!ReadGuestAsciiWindow(*mem, tok_va, sentence, sizeof(sentence))) {
+    return;
+  }
+  // Ignore Main Menu legend strings completely.
+  if (ContainsAscii(sentence, "NAVIGATE") || ContainsAscii(sentence, "STORAGE DEVICE")) {
+    return;
+  }
+  const int64_t now_ms = SteadyNowMs();
+  if (ContainsAscii(sentence, "Target-Lock") || ContainsAscii(sentence, "LOADING") ||
+      ContainsAscii(sentence, "civilians, then press")) {
+    g_loading_tip_seen_ms.store(now_ms, std::memory_order_release);
+    return;
+  }
+  const bool is_qte_phrase =
+      ContainsAscii(sentence, "Quickly ") || ContainsAscii(sentence, "to save civilians") ||
+      ContainsAscii(sentence, "to shoot Webs") || ContainsAscii(sentence, "to Web-Zip") ||
+      ContainsAscii(sentence, "Tap ~swing once") || ContainsAscii(sentence, "Tap ~r2");
+  if (!is_qte_phrase) {
+    return;
+  }
+  const char* label = nullptr;
+  const int32_t bid = ParseTildeButtonId(tok, &label);
+  if (bid >= 0) {
+    if (ContainsAscii(sentence, "save civilians")) {
+      label = "SAVE";
+    }
+    g_tilde_qte_btn_id.store(bid, std::memory_order_release);
+    g_tilde_qte_label.store(label, std::memory_order_release);
+    g_tilde_qte_seen_ms.store(now_ms, std::memory_order_release);
+  }
+}
+REX_MIDASM_AT(WoSOnParseTildeToken, 0x825BC0C8, before, ctx);
+
+// Override 3D camera projection aspect ratio ONLY at camera+0x4B8 store (0x8291B3C4), leaving
+// global 0x8206E73C at native 16:9 so inline button glyphs (~l2, ~circle, ~swing) align cleanly
+// inside their text gaps on ultrawide screens.
+REX_MIDASM_HOOK(WoSCameraAspectOverride, (PPCContext& ctx)) {
+  const float aspect = g_camera_aspect_override.load(std::memory_order_relaxed);
+  if (aspect > 0.5f && aspect < 5.0f) {
+    ctx.f0.f64 = static_cast<double>(aspect);
+  }
+}
+REX_MIDASM_AT(WoSCameraAspectOverride, 0x8291B3C4, before, ctx);
+
+namespace wos::hooks {
+
+bool QueryLiveTildeQte(int64_t now_ms, int32_t* out_button_id, const char** out_label) noexcept {
+  const int64_t seen = g_tilde_qte_seen_ms.load(std::memory_order_acquire);
+  if (seen == 0 || now_ms < seen || (now_ms - seen) > 350) {
+    return false;
+  }
+  const int32_t bid = g_tilde_qte_btn_id.load(std::memory_order_acquire);
+  if (bid < 0) {
+    return false;
+  }
+  if (out_button_id) *out_button_id = bid;
+  if (out_label) *out_label = g_tilde_qte_label.load(std::memory_order_acquire);
+  return true;
+}
+
+bool IsLiveLoadingTipVisible(int64_t now_ms) noexcept {
+  const int64_t seen = g_loading_tip_seen_ms.load(std::memory_order_acquire);
+  return seen != 0 && now_ms >= seen && (now_ms - seen) <= 450;
+}
+
+void SetCameraAspectOverride(float aspect) noexcept {
+  if (aspect > 0.5f && aspect < 5.0f) {
+    g_camera_aspect_override.store(aspect, std::memory_order_relaxed);
+  }
+}
+
+float GetCameraAspectOverride() noexcept {
+  return g_camera_aspect_override.load(std::memory_order_relaxed);
+}
+
+}  // namespace wos::hooks

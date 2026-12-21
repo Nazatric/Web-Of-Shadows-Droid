@@ -29,14 +29,19 @@ GameUiMode ClassifyGuestState(const GuestSnapshot& s) noexcept {
     return GameUiMode::kStartScreen;
   }
 
+  if (s.loading_tip_active && !s.qte_active) {
+    return GameUiMode::kLoading;
+  }
+
   const bool cutscene_playing =
       s.cutscene_active_byte != 0 ||
       (s.cutscene_debug_off == 0 && s.cutscene_mgr_ptr != 0 && s.cutscene_mgr_playing != 0);
   if (cutscene_playing) {
-    // Interactive QTE / tutorial prompt firing over an in-engine cutscene MUST keep gameplay
-    // touch controls visible so the player is never softlocked (e.g. Prelude "Tap [RT] to Web-Zip").
-    if ((s.qte_active || s.qte_banner_active) && s.world_ready_byte != 0 &&
-        s.game_load_state == 0 && s.world_busy_nodes == 0) {
+    // Interactive QTE / slow-mo prompt (e.g. QTE #3 "Quickly press [B] to save civilians" where
+    // cs=1/1 fired on device at 11:48:29.444!) MUST override cutscene so the player is NEVER
+    // softlocked behind Skip/Pause.
+    if (s.qte_active || (s.qte_banner_active && s.world_ready_byte != 0 &&
+                         s.game_load_state == 0 && s.world_busy_nodes == 0)) {
       return GameUiMode::kGameplay;
     }
     return GameUiMode::kCutscene;
