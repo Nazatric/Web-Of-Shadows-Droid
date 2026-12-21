@@ -654,24 +654,35 @@ GuestSnapshot SampleGuestSnapshot(const rex::kernel::GuestMemory& mem) noexcept 
     }
   }
 
-  // Verified HUD/Portrait visibility gate from IGO3DHeroPortraitWidget[2] (0x825d7cc8..0x825d7d04):
-  // hides gameplay controls during 3D in-engine cutscenes & black fades where cs=0/0.
+  // Diagnostic-only HUD/Portrait probe from IGO3DHeroPortraitWidget[2] (0x825d7cc8..0x825d7d04).
+  // Anti-hijack guard: hud_vis==0 NEVER overrides kGameplay unless hud_vis==1 was actually seen!
+  static std::atomic<bool> g_hud_vis_ever_true{false};
   if (const auto hud_mgr = TryLoadU32(mem, guest_addrs::kHudMgrPtrAddr)) {
+    s.hud_mgr_ptr = *hud_mgr;
     if (IsPlausibleGuestPtr(*hud_mgr)) {
       if (const auto sub4c = TryLoadU32(mem, *hud_mgr + guest_addrs::kHudMgrSub4COffset)) {
+        s.hud_sub4c_ptr = *sub4c;
         if (IsPlausibleGuestPtr(*sub4c)) {
+          const auto raw144 = TryLoadU32(mem, *sub4c + guest_addrs::kHudSub4CPortraitVisOffset);
+          const auto raw50 = TryLoadU32(mem, *hud_mgr + guest_addrs::kHudMgrHideByteOffset);
           const auto b144 = TryLoadU8(mem, *sub4c + guest_addrs::kHudSub4CPortraitVisOffset);
           const auto b50 = TryLoadU8(mem, *hud_mgr + guest_addrs::kHudMgrHideByteOffset);
+          if (raw144) s.hud_raw_144 = *raw144;
+          if (raw50) s.hud_raw_50 = *raw50;
           if (b144 && b50) {
             s.hud_mgr_valid = true;
             s.hud_b144 = *b144;
             s.hud_b50 = *b50;
             s.hud_visible = (*b144 != 0u) && (*b50 == 0u);
+            if (s.hud_visible && s.game_mission_state >= 4u && s.world_ready_byte != 0u) {
+              g_hud_vis_ever_true.store(true, std::memory_order_release);
+            }
           }
         }
       }
     }
   }
+  s.hud_vis_ever_observed_true = g_hud_vis_ever_true.load(std::memory_order_acquire);
 
   // Live ~button QTE & loading-tip detector hooked at REAL ParseTildeToken (0x825B6CC8).
   // Overrides IGO3DFaceButtonSystem AND overrides cs=1/1 during interactive QTEs like
@@ -752,12 +763,14 @@ void RefreshProcessGameState() noexcept {
       next.is_wall_crawling != prev_snapshot.is_wall_crawling ||
       next.hud_visible != prev_snapshot.hud_visible) {
     REXLOG_INFO(
-        "wos: ctx qte={}/{} wflags=0x{:X} banner={} hud_vis={}({}/{}) spidey_mode={} swing={} "
-        "wall={} f250..253={}/{}/{}/{}",
+        "wos: ctx qte={}/{} wflags=0x{:X} banner={} hud_vis={}(seen={} mgr=0x{:08X} sub=0x{:08X} "
+        "r144=0x{:08X} r50=0x{:08X}) spidey_mode={} swing={} wall={} f250..253={}/{}/{}/{}",
         next.qte_active ? 1 : 0, next.qte_button_id, next.qte_widget_flags,
-        next.qte_banner_active ? 1 : 0, next.hud_visible ? 1 : 0, next.hud_b144, next.hud_b50,
-        next.spidey_mode, next.is_swinging ? 1 : 0, next.is_wall_crawling ? 1 : 0,
-        next.spidey_flag_250, next.is_swinging ? 1 : 0, next.spidey_flag_252, next.spidey_flag_253);
+        next.qte_banner_active ? 1 : 0, next.hud_visible ? 1 : 0,
+        next.hud_vis_ever_observed_true ? 1 : 0, next.hud_mgr_ptr, next.hud_sub4c_ptr,
+        next.hud_raw_144, next.hud_raw_50, next.spidey_mode, next.is_swinging ? 1 : 0,
+        next.is_wall_crawling ? 1 : 0, next.spidey_flag_250, next.is_swinging ? 1 : 0,
+        next.spidey_flag_252, next.spidey_flag_253);
   }
   const bool load_gate_changed =
       next.game_ptr != prev_snapshot.game_ptr ||

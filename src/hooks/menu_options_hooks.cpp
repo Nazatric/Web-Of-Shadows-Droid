@@ -565,7 +565,7 @@ REX_MIDASM_HOOK(WoSOnParseTildeToken, (PPCContext& ctx)) {
   if (!mem) {
     return;
   }
-  const uint32_t tok_va = ctx.r3.u32;
+  const uint32_t tok_va = ctx.r31.u32;
   char tok[24] = {};
   for (size_t i = 0; i + 1 < sizeof(tok); ++i) {
     auto ch = mem->Load<rex::u8>(tok_va + static_cast<uint32_t>(i));
@@ -573,6 +573,16 @@ REX_MIDASM_HOOK(WoSOnParseTildeToken, (PPCContext& ctx)) {
       break;
     }
     tok[i] = static_cast<char>(*ch);
+  }
+  static std::atomic<int> s_diag_calls{0};
+  if (s_diag_calls.fetch_add(1, std::memory_order_relaxed) < 8) {
+    char snippet[48] = {};
+    for (size_t i = 0; i + 1 < sizeof(snippet); ++i) {
+      auto ch = mem->Load<rex::u8>(tok_va + static_cast<uint32_t>(i));
+      if (!ch || *ch == 0u) break;
+      snippet[i] = (*ch >= 32u && *ch < 127u) ? static_cast<char>(*ch) : '.';
+    }
+    REXLOG_INFO("wos: tilde hook fired va=0x{:08X} tok='{}' snip='{}'", tok_va, tok, snippet);
   }
   if (tok[0] != '~') {
     return;
@@ -620,7 +630,7 @@ REX_MIDASM_HOOK(WoSOnParseTildeToken, (PPCContext& ctx)) {
     }
   }
 }
-REX_MIDASM_AT(WoSOnParseTildeToken, 0x825B6CC8, before, ctx);
+REX_MIDASM_AT(WoSOnParseTildeToken, 0x825B6CDC, before, ctx);
 
 // True Hor+ 3D camera projection aspect override (previously mis-hooked at 0x8291B3C4!).
 // Disassembly of default.xex proves camera+0x4B8 (1208) is written at 0x82915FC4 (16:9),
@@ -628,11 +638,11 @@ REX_MIDASM_AT(WoSOnParseTildeToken, 0x825B6CC8, before, ctx);
 // matrix builder at 0x82914598 (`lfs f13, 1208(r31)` -> `fmuls f12, f0, f13` -> `fdivs f1, 1, f12`
 // -> `bl 0x82912b70`). Overriding ALL 4 sites keeps 3D Hor+ mathematically exact (m[1][1]/m[0][0]
 // == panel_w/panel_h) while leaving 0x8206E73C at native 16:9 so inline glyphs never shift left.
-static void LogCameraAspectApplied(const char* site, float aspect) noexcept {
-  static std::atomic<float> s_logged_aspect{0.0f};
-  const float prev = s_logged_aspect.load(std::memory_order_relaxed);
+static void LogCameraAspectApplied(std::atomic<float>& site_logged, const char* site,
+                                   float aspect) noexcept {
+  const float prev = site_logged.load(std::memory_order_relaxed);
   if (prev == 0.0f || (aspect > prev + 0.01f) || (aspect < prev - 0.01f)) {
-    s_logged_aspect.store(aspect, std::memory_order_relaxed);
+    site_logged.store(aspect, std::memory_order_relaxed);
     REXLOG_INFO("wos: 3D proj aspect applied ({}) -> {:.4f} (m[1][1]/m[0][0] Hor+)", site, aspect);
   }
 }
@@ -640,8 +650,9 @@ static void LogCameraAspectApplied(const char* site, float aspect) noexcept {
 REX_MIDASM_HOOK(WoSCameraAspectStoreF0_16x9, (PPCContext& ctx)) {
   const float aspect = g_camera_aspect_override.load(std::memory_order_relaxed);
   if (aspect > 0.5f && aspect < 5.0f) {
+    static std::atomic<float> s_logged{0.0f};
     ctx.f0.f64 = static_cast<double>(aspect);
-    LogCameraAspectApplied("0x82915FC4", aspect);
+    LogCameraAspectApplied(s_logged, "0x82915FC4", aspect);
   }
 }
 REX_MIDASM_AT(WoSCameraAspectStoreF0_16x9, 0x82915FC4, before, ctx);
@@ -649,8 +660,9 @@ REX_MIDASM_AT(WoSCameraAspectStoreF0_16x9, 0x82915FC4, before, ctx);
 REX_MIDASM_HOOK(WoSCameraAspectStoreF0_4x3, (PPCContext& ctx)) {
   const float aspect = g_camera_aspect_override.load(std::memory_order_relaxed);
   if (aspect > 0.5f && aspect < 5.0f) {
+    static std::atomic<float> s_logged{0.0f};
     ctx.f0.f64 = static_cast<double>(aspect);
-    LogCameraAspectApplied("0x82915FF8", aspect);
+    LogCameraAspectApplied(s_logged, "0x82915FF8", aspect);
   }
 }
 REX_MIDASM_AT(WoSCameraAspectStoreF0_4x3, 0x82915FF8, before, ctx);
@@ -658,8 +670,9 @@ REX_MIDASM_AT(WoSCameraAspectStoreF0_4x3, 0x82915FF8, before, ctx);
 REX_MIDASM_HOOK(WoSCameraAspectStoreF1, (PPCContext& ctx)) {
   const float aspect = g_camera_aspect_override.load(std::memory_order_relaxed);
   if (aspect > 0.5f && aspect < 5.0f) {
+    static std::atomic<float> s_logged{0.0f};
     ctx.f1.f64 = static_cast<double>(aspect);
-    LogCameraAspectApplied("0x829152B0", aspect);
+    LogCameraAspectApplied(s_logged, "0x829152B0", aspect);
   }
 }
 REX_MIDASM_AT(WoSCameraAspectStoreF1, 0x829152B0, before, ctx);
@@ -667,8 +680,9 @@ REX_MIDASM_AT(WoSCameraAspectStoreF1, 0x829152B0, before, ctx);
 REX_MIDASM_HOOK(WoSCameraProjAspectReadF13, (PPCContext& ctx)) {
   const float aspect = g_camera_aspect_override.load(std::memory_order_relaxed);
   if (aspect > 0.5f && aspect < 5.0f) {
+    static std::atomic<float> s_logged{0.0f};
     ctx.f13.f64 = static_cast<double>(aspect);
-    LogCameraAspectApplied("0x82914598", aspect);
+    LogCameraAspectApplied(s_logged, "0x82914598", aspect);
   }
 }
 REX_MIDASM_AT(WoSCameraProjAspectReadF13, 0x82914598, after, ctx);

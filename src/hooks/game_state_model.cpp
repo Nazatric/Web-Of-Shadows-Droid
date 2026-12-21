@@ -72,11 +72,12 @@ GameUiMode ClassifyGuestState(const GuestSnapshot& s) noexcept {
       if (load_barrier_active) {
         return GameUiMode::kLoading;
       }
-      // In-engine 3D cutscenes (dropship crash, Vultureling grab) and black fades keep cs=0/0,
-      // yet IGO3DHeroPortraitWidget[2] (0x825d7cc8) hides the game's own Portrait/HUD when
-      // *(mgr+0x4C+0x144)==0 or *(mgr+0x50)!=0. Hide gameplay controls automatically unless an
-      // interactive QTE is active!
-      if (!s.qte_active && s.hud_mgr_valid && !s.hud_visible) {
+      // ANTI-HIJACK SAFETY GUARD (proven by main.64 logs 14:59:40-15:01:22):
+      // Disassembly of IGO3DHeroPortraitWidget[2] (0x825D7CC8) short-circuits to portrait=1 when
+      // health >= 0, so *(0x82F4FFD8)->sub4c+0x144 is 0 by default in normal live gameplay!
+      // NEVER let hud_vis==0 hijack kGameplay -> kCutscene unless hud_vis has ALREADY been
+      // observed true (1) at least once in this session.
+      if (!s.qte_active && s.hud_mgr_valid && s.hud_vis_ever_observed_true && !s.hud_visible) {
         return GameUiMode::kCutscene;
       }
       return GameUiMode::kGameplay;

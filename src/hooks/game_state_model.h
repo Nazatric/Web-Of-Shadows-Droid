@@ -217,7 +217,12 @@ struct GuestSnapshot {
   bool qte_banner_active = false;  // Active fe+0x130 overlay/tutorial/QTE banner (fe_load_mask bit 0x08).
   bool loading_tip_active = false; // Live loading-screen tip detected via WoSOnParseTildeToken.
   bool hud_mgr_valid = false;      // True when *(0x82F4FFD8) & +0x4C resolved cleanly.
-  bool hud_visible = true;         // False when game hides Portrait/HUD (3D cutscenes & black fades).
+  bool hud_visible = true;         // Diagnostic from 0x825D7CC8 (b144!=0 && b50==0).
+  bool hud_vis_ever_observed_true = false;  // Anti-hijack guard: MUST be true before hud_vis==0 hides gameplay!
+  uint32_t hud_mgr_ptr = 0;
+  uint32_t hud_sub4c_ptr = 0;
+  uint32_t hud_raw_144 = 0;
+  uint32_t hud_raw_50 = 0;
   uint8_t hud_b144 = 1;
   uint8_t hud_b50 = 0;
   int32_t qte_button_id = -1;      // 0..11 (kGameBtn*), -1 when none active
