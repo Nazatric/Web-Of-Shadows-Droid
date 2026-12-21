@@ -361,6 +361,8 @@ class ControlState {
   float cam_prev_x_ = 0.0f;
   float cam_prev_y_ = 0.0f;
   float cam_cycle_accum_x_ = 0.0f;
+  mutable float cam_pending_dx_ = 0.0f;
+  mutable float cam_pending_dy_ = 0.0f;
   float cam_vel_x_ = 0.0f;
   float cam_vel_y_ = 0.0f;
   int64_t cam_last_move_ms_ = 0;

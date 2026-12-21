@@ -596,6 +596,17 @@ void TouchOverlay::SyncAspectSettings(bool movie_playing) {
 bool TouchOverlay::Draw(ImGuiIO& io) {
   ApplyTouchSettings();
 
+#if defined(WOS_ENABLE_NATIVE_RENDERER)
+  if (native_renderer::Enabled()) {
+    static int s_last_touch_prompt = -1;
+    const int want_touch = (controls_.Modality() == InputModality::kTouch) ? 1 : 0;
+    if (want_touch != s_last_touch_prompt) {
+      s_last_touch_prompt = want_touch;
+      native_renderer::SetTouchPrompts(want_touch != 0);
+    }
+  }
+#endif
+
   wos::hooks::RefreshProcessGameState();
   const wos::hooks::GuestSnapshot snapshot = wos::hooks::CurrentGuestSnapshot();
   const bool main_menu_options = wos::hooks::IsMainMenuOptionsOpen();
@@ -763,8 +774,8 @@ void TouchOverlay::DrawFpsHud(const ImGuiIO& io) {
   const float pad_y = 5.0f;
   const float box_w = tsz.x + pad_x * 2.0f;
   const float box_h = tsz.y + pad_y * 2.0f;
-  const float x0 = (io.DisplaySize.x - box_w) * 0.5f;
-  const float y0 = std::max(6.0f, io.DisplaySize.y * 0.012f);
+  const float x0 = std::max(10.0f, io.DisplaySize.x * 0.015f);
+  const float y0 = std::max(8.0f, io.DisplaySize.y * 0.015f);
   const float x1 = x0 + box_w;
   const float y1 = y0 + box_h;
 
@@ -791,6 +802,20 @@ void BlitWosSprite(ImDrawList& dl, const Atlas& atlas, std::string_view name,
                    static_cast<float>(s->y + s->h) * inv_h);
   dl.AddImage(atlas.texture(), ImVec2(center.x - half_size, center.y - half_size),
               ImVec2(center.x + half_size, center.y + half_size), uv0, uv1, tint);
+}
+
+std::string_view QteLabelForButtonId(int32_t bid) {
+  switch (bid) {
+    case wos::hooks::guest_addrs::kGameBtnRT: return "WEB-ZIP";
+    case wos::hooks::guest_addrs::kGameBtnLT: return "LOCK";
+    case wos::hooks::guest_addrs::kGameBtnA: return "JUMP";
+    case wos::hooks::guest_addrs::kGameBtnB: return "WEB SHOT";
+    case wos::hooks::guest_addrs::kGameBtnY: return "STRIKE";
+    case wos::hooks::guest_addrs::kGameBtnX: return "MASH";
+    case wos::hooks::guest_addrs::kGameBtnLB: return "SPRINT";
+    case wos::hooks::guest_addrs::kGameBtnRB: return "CLIMB";
+    default: return "TAP";
+  }
 }
 
 std::string_view QteIconForButtonId(int32_t bid) {
@@ -832,8 +857,8 @@ void TouchOverlay::DrawSpecialWheel(ImDrawList& dl, const DrawList& list, float 
       break;
     }
   }
-  const float cx = (sp ? sp->x : 0.675f) * list.width;
-  const float cy = (sp ? sp->y : 0.245f) * list.height;
+  const float cx = (sp ? sp->x : 0.642f) * list.width;
+  const float cy = (sp ? sp->y : 0.388f) * list.height;
   const float min_dim = std::min(list.width, list.height);
   const float r = min_dim * 0.155f;
   const ImU32 accent = list.is_black_suit ? IM_COL32(216, 220, 255, 255)
@@ -868,6 +893,10 @@ void TouchOverlay::DrawQtePrompt(ImDrawList& dl, const DrawList& list, float alp
   BlitWosSprite(dl, wos_atlas_, "plate_qte", center, r, WithAlpha(IM_COL32(255, 255, 255, 255), alpha));
   BlitWosSprite(dl, wos_atlas_, QteIconForButtonId(list.qte_button_id), center, r * 0.62f,
                 WithAlpha(IM_COL32(255, 255, 255, 255), alpha));
+  const std::string_view label = QteLabelForButtonId(list.qte_button_id);
+  const float fsz = std::max(13.0f, min_dim * 0.026f);
+  MenuText(dl, ImVec2(center.x, center.y + r * 1.18f), label.data(), fsz,
+           WithAlpha(IM_COL32(255, 240, 240, 255), alpha), wos::ui::TextAlign::kCenter);
 }
 
 void TouchOverlay::DrawStoryChoice(ImDrawList& dl, const DrawList& list, float alpha) {
@@ -891,7 +920,7 @@ void TouchOverlay::DrawStoryChoice(ImDrawList& dl, const DrawList& list, float a
 void TouchOverlay::DrawAlliesDrawer(ImDrawList& dl, const DrawList& list, float alpha) {
   const float min_dim = std::min(list.width, list.height);
   const float br = min_dim * 0.044f;
-  const float y = list.height * 0.21f;
+  const float y = list.height * 0.44f;
   const char* icons[4] = {"icon_previous", "icon_call", "icon_dismiss", "icon_next"};
   for (int i = 0; i < 4; ++i) {
     const ImVec2 p(list.width * (0.065f + 0.068f * static_cast<float>(i)), y);
@@ -2236,11 +2265,6 @@ void TouchOverlay::DrawControlsSection(int& row_cursor, int nav_delta_x, bool na
   if (DrawNativeRow("##t_invy", "INVERT CAMERA Y", inv_y ? "ON" : "OFF", row_cursor,
                     selected_row_, nav_delta_x, nav_confirm, is_focused, false) != 0) {
     (void)settings.invert_camera_y.Set(!inv_y);
-  }
-  bool hud_reloc = settings.hud_relocate.Get();
-  if (DrawNativeRow("##t_hudreloc", "MOBILE HUD RELOCATION", hud_reloc ? "ON" : "OFF", row_cursor,
-                    selected_row_, nav_delta_x, nav_confirm, is_focused, false) != 0) {
-    (void)settings.hud_relocate.Set(!hud_reloc);
   }
   bool idle_dim = settings.idle_dimming.Get();
   if (DrawNativeRow("##t_idledim", "SMART IDLE DIMMING", idle_dim ? "ON" : "OFF", row_cursor,

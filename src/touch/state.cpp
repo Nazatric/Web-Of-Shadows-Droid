@@ -95,6 +95,8 @@ void ControlState::ClearActiveTouchesLocked() {
   cam_pointer_id_ = UINT32_MAX;
   cam_vel_x_ = 0.0f;
   cam_vel_y_ = 0.0f;
+  cam_pending_dx_ = 0.0f;
+  cam_pending_dy_ = 0.0f;
   cam_cycle_accum_x_ = 0.0f;
   special_hold_mode_ = false;
   special_hover_sector_ = -1;
@@ -407,6 +409,11 @@ GameplayContext ControlState::ActiveGameplayContextLocked() const {
   if (allies_open_) {
     return GameplayContext::kAllies;
   }
+  if (guest_snapshot_.is_wall_crawling) {
+    return (guest_snapshot_.combo_count > 0 || guest_snapshot_.is_locked_on)
+               ? GameplayContext::kWallCombat
+               : GameplayContext::kWall;
+  }
   if (guest_snapshot_.is_swinging) {
     return GameplayContext::kAirborne;
   }
@@ -425,8 +432,13 @@ bool ControlState::IsControlVisibleInContextLocked(const Control& c, GameplayCon
   if (!c.visible) {
     return false;
   }
-  if (ctx == GameplayContext::kQte || ctx == GameplayContext::kStory) {
-    // Only Pause remains reachable during QTE / Story Choice prompts (plus the QTE prompt circle).
+  if (ctx == GameplayContext::kQte) {
+    // True single-button QTE isolation: hide every gameplay control (including lstick & pause)
+    // so only the single large tappable/mashable QTE prompt circle appears.
+    return false;
+  }
+  if (ctx == GameplayContext::kStory) {
+    // Only Pause remains reachable during Story Choice prompts (plus the two choice circles).
     return c.id == "pause";
   }
   const bool live = !preview_context_.has_value() && guest_snapshot_.gameplay_state_valid;
@@ -447,9 +459,13 @@ bool ControlState::IsControlVisibleInContextLocked(const Control& c, GameplayCon
     }
   }
   if (c.id == "climb") {
-    return ctx == GameplayContext::kAirborne;
+    // Never pop up Web Climb in open-air swinging — only when actively on/near a wall.
+    return ctx == GameplayContext::kWall || ctx == GameplayContext::kWallCombat;
   }
-  if (c.id == "shield" || c.id == "dodge" || c.id == "special") {
+  if (c.id == "shield") {
+    return ctx == GameplayContext::kCombat || ctx == GameplayContext::kDefault;
+  }
+  if (c.id == "dodge" || c.id == "special") {
     return ctx == GameplayContext::kCombat || ctx == GameplayContext::kWallCombat ||
            ctx == GameplayContext::kDefault;
   }
@@ -938,12 +954,11 @@ void ControlState::PointerDown(uint32_t pointer_id, float x, float y, int64_t no
   }
 
   // Tap on bottom-left circular minimap pauses the game (kStart) without needing a standalone
-  // top-left Pause button. Measured from device captures: (0.140, 0.807) in 2.2222, (0.138, 0.818)
-  // in 16:9; never intercepts an already-active left-stick drag.
+  // top-left Pause button. Tight radius (0.082 * min_dim) avoids stealing left-stick drags.
   if (!minimap_pending_ && stick_by_control_.count("lstick") == 0) {
-    const float mm_cx = (layout_.left_handed ? (1.0f - 0.138f) : 0.138f) * width_;
-    const float mm_cy = 0.812f * height_;
-    const float mm_r = 0.115f * std::min(width_, height_);
+    const float mm_cx = (layout_.left_handed ? (1.0f - 0.133f) : 0.133f) * width_;
+    const float mm_cy = 0.818f * height_;
+    const float mm_r = 0.082f * std::min(width_, height_);
     if (Length(x - mm_cx, y - mm_cy) <= mm_r) {
       minimap_pending_ = true;
       minimap_pointer_id_ = pointer_id;
@@ -969,6 +984,8 @@ void ControlState::PointerDown(uint32_t pointer_id, float x, float y, int64_t no
       cam_prev_x_ = x;
       cam_prev_y_ = y;
       cam_cycle_accum_x_ = 0.0f;
+      cam_pending_dx_ = 0.0f;
+      cam_pending_dy_ = 0.0f;
       cam_vel_x_ = 0.0f;
       cam_vel_y_ = 0.0f;
       cam_last_move_ms_ = now_ms;
@@ -1082,8 +1099,41 @@ void ControlState::PointerMove(uint32_t pointer_id, float x, float y, int64_t no
 
   if (ui_mode_ == wos::hooks::GameUiMode::kGameplay && minimap_pending_ &&
       pointer_id == minimap_pointer_id_) {
-    minimap_max_travel_px_ =
-        std::max(minimap_max_travel_px_, Length(x - minimap_down_x_, y - minimap_down_y_));
+    const float travel = Length(x - minimap_down_x_, y - minimap_down_y_);
+    minimap_max_travel_px_ = std::max(minimap_max_travel_px_, travel);
+    // Any intentional drag (> 10 px) hands off seamlessly to the floating left stick.
+    if (travel > 10.0f && stick_by_control_.count("lstick") == 0) {
+      minimap_pending_ = false;
+      minimap_pointer_id_ = UINT32_MAX;
+      if (const Control* stick = layout_.Find("lstick"); stick && stick->visible) {
+        Active a;
+        a.control = stick->id;
+        a.stick = true;
+        a.radius = HitRadius(*stick);
+        a.down_x = minimap_down_x_;
+        a.down_y = minimap_down_y_;
+        a.down_ms = minimap_down_ms_;
+        a.center_x = stick->floating && stick_mode_ != StickMode::kFixed
+                         ? ClampedToZone(minimap_down_x_, stick->zone.x0 * width_ + a.radius,
+                                         stick->zone.x1 * width_ - a.radius, stick->x * width_)
+                         : stick->x * width_;
+        a.center_y = stick->floating && stick_mode_ != StickMode::kFixed
+                         ? ClampedToZone(minimap_down_y_, stick->zone.y0 * height_ + a.radius,
+                                         stick->zone.y1 * height_ - a.radius, stick->y * height_)
+                         : stick->y * height_;
+        a.max_travel_px = travel;
+        active_.emplace(pointer_id, a);
+        stick_by_control_[stick->id] = static_cast<int>(pointer_id);
+        float sdx = (x - a.center_x) / a.radius;
+        float sdy = (y - a.center_y) / a.radius;
+        const float slen = Length(sdx, sdy);
+        if (slen > 1.0f) {
+          sdx /= slen;
+          sdy /= slen;
+        }
+        sticks_[kLeftStick] = {sdx, sdy};
+      }
+    }
     return;
   }
 
@@ -1119,24 +1169,22 @@ void ControlState::PointerMove(uint32_t pointer_id, float x, float y, int64_t no
       return;
     }
 
-    // Snappy 1:1 camera swipe calibrated above the Xbox 360 analog stick deadzone (~0.20) with
-    // subtle flick acceleration so a half-screen thumb swipe turns ~160-180 deg with zero lag,
-    // stopping dead the instant the finger halts.
-    const float norm = std::max(8.0f, 0.018f * min_dim);
+    // Accumulate scaled swipe displacement so slow 30-45ms game frames NEVER drop camera movement
+    // (the old 28ms cutoff dropped most swipe polls on Mali). ReadAt() drains the queue cleanly
+    // and stops dead at (0, 0) the instant pending displacement reaches zero.
     const float sens = std::clamp(camera_sensitivity_, 0.50f, 4.00f);
     const float y_sign = invert_camera_y_ ? -1.0f : 1.0f;
     const float mag_px = Length(dx, dy);
-    if (mag_px < 0.5f) {
-      cam_vel_x_ = 0.0f;
-      cam_vel_y_ = 0.0f;
-      return;
+    if (mag_px >= 0.5f) {
+      const float max_backlog = std::max(80.0f, 0.35f * min_dim) * sens;
+      cam_pending_dx_ = std::clamp(cam_pending_dx_ + dx * sens, -max_backlog, max_backlog);
+      cam_pending_dy_ =
+          std::clamp(cam_pending_dy_ + (dy * y_sign) * sens, -max_backlog, max_backlog);
+      cam_vel_x_ = std::clamp(dx * sens / std::max(6.0f, 0.015f * min_dim), -1.0f, 1.0f);
+      cam_vel_y_ =
+          std::clamp((dy * y_sign) * sens / std::max(6.0f, 0.015f * min_dim), -1.0f, 1.0f);
+      cam_last_move_ms_ = now_ms;
     }
-    const float flick_boost = 1.0f + 0.35f * std::clamp(mag_px / norm, 0.0f, 1.0f);
-    const float raw_mag = (mag_px / norm) * sens * flick_boost;
-    const float lifted_mag = std::clamp(0.24f + raw_mag * 0.85f, 0.24f, 1.0f);
-    cam_vel_x_ = (dx / mag_px) * lifted_mag;
-    cam_vel_y_ = ((dy * y_sign) / mag_px) * lifted_mag;
-    cam_last_move_ms_ = now_ms;
     return;
   }
 
@@ -1218,10 +1266,10 @@ void ControlState::PointerUp(uint32_t pointer_id, int64_t now_ms) {
 
   if (minimap_pending_ && pointer_id == minimap_pointer_id_) {
     const int64_t held_ms = now_ms - minimap_down_ms_;
-    const float tap_tol = std::max(14.0f, 0.025f * std::min(width_, height_));
+    const float tap_tol = 10.0f;
     minimap_pending_ = false;
     minimap_pointer_id_ = UINT32_MAX;
-    if (held_ms < 280 && minimap_max_travel_px_ <= tap_tol &&
+    if (held_ms < 180 && minimap_max_travel_px_ <= tap_tol &&
         ui_mode_ == wos::hooks::GameUiMode::kGameplay) {
       QueuePulseLocked(kStart, 120, now_ms, 2);
       EmitHapticLocked(14);
@@ -1254,6 +1302,8 @@ void ControlState::PointerUp(uint32_t pointer_id, int64_t now_ms) {
     cam_pointer_id_ = UINT32_MAX;
     cam_vel_x_ = 0.0f;
     cam_vel_y_ = 0.0f;
+    cam_pending_dx_ = 0.0f;
+    cam_pending_dy_ = 0.0f;
     cam_cycle_accum_x_ = 0.0f;
     if (is_recenter_tap && ui_mode_ == wos::hooks::GameUiMode::kGameplay) {
       // Quick tap on open right screen area cleanly recenters camera (R3).
@@ -1436,20 +1486,38 @@ PadState ControlState::ReadAt(int64_t now_ms) const {
   };
   out.thumb_lx = axis(sticks_[kLeftStick].dx);
   out.thumb_ly = axis(-sticks_[kLeftStick].dy);  // Screen y grows downward; the pad's grows upward.
-  if (cam_active_) {
-    const int64_t age_ms = std::max<int64_t>(0, now_ms - cam_last_move_ms_);
-    // Stops dead the instant finger stops moving (tight 28ms cutoff prevents spring/float drift).
-    if (age_ms < 28) {
-      const float rx = std::clamp(cam_vel_x_, -1.0f, 1.0f);
-      const float ry = std::clamp(-cam_vel_y_, -1.0f, 1.0f);
-      auto cam_axis = [](float v) {
-        if (std::abs(v) < 0.02f) {
-          return static_cast<int16_t>(0);
+  if (cam_active_ || std::fabs(cam_pending_dx_) > 0.5f || std::fabs(cam_pending_dy_) > 0.5f) {
+    const float min_dim = std::max(1.0f, std::min(width_, height_));
+    if (guest_snapshot_.is_locked_on) {
+      const int64_t age_ms = std::max<int64_t>(0, now_ms - cam_last_move_ms_);
+      if (cam_active_ && age_ms < 80) {
+        out.thumb_rx = static_cast<int16_t>(std::clamp(cam_vel_x_ * 32767.0f, -32767.0f, 32767.0f));
+        out.thumb_ry = 0;
+      }
+    } else {
+      const float pdx = cam_pending_dx_;
+      const float pdy = cam_pending_dy_;
+      const float mag = Length(pdx, pdy);
+      if (mag > 0.5f) {
+        // Drain up to ~1 full-rate step per game poll so every pixel swiped is delivered reliably
+        // across 30-45ms frames, lifted cleanly above the Xbox 360 stick deadzone (~0.20).
+        const float full_step = std::max(8.0f, 0.022f * min_dim);
+        const float take = std::min(mag, full_step);
+        const float frac = std::clamp(take / full_step, 0.0f, 1.0f);
+        const float lifted = std::clamp(0.28f + frac * 0.72f, 0.28f, 1.0f);
+        const float rx = (pdx / mag) * lifted;
+        const float ry = -(pdy / mag) * lifted;
+        out.thumb_rx = static_cast<int16_t>(std::clamp(rx * 32767.0f, -32767.0f, 32767.0f));
+        out.thumb_ry = static_cast<int16_t>(std::clamp(ry * 32767.0f, -32767.0f, 32767.0f));
+        cam_pending_dx_ -= (pdx / mag) * take;
+        cam_pending_dy_ -= (pdy / mag) * take;
+        if (std::fabs(cam_pending_dx_) < 0.5f) {
+          cam_pending_dx_ = 0.0f;
         }
-        return static_cast<int16_t>(std::clamp(v * 32767.0f, -32768.0f, 32767.0f));
-      };
-      out.thumb_rx = cam_axis(rx);
-      out.thumb_ry = cam_axis(ry);
+        if (std::fabs(cam_pending_dy_) < 0.5f) {
+          cam_pending_dy_ = 0.0f;
+        }
+      }
     }
   }
   if (auto_sprint_ && ui_mode_ == wos::hooks::GameUiMode::kGameplay) {

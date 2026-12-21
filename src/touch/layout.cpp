@@ -95,8 +95,9 @@ const char* GameplayContextName(GameplayContext ctx) {
   }
 }
 
-// Official v4 layout derived directly from the 1536x864 reference coordinates in the design kit.
-// All radii are diameter / (2 * 864) so buttons scale proportionally across 16:9 and 20:9 displays.
+// Official v5 layout: clears the entire top HUD strip (y = 0.00..0.28: tutorial banner, combo
+// counter, Red/Blue meter) and keeps a clean vertical gap above the bottom-right health portrait
+// (x = 0.74..0.86, y = 0.80..0.94).
 Layout DefaultLayout() {
   Layout layout;
   layout.version = kCurrentLayoutVersion;
@@ -114,38 +115,38 @@ Layout DefaultLayout() {
   stick.radius = 0.128f;  // Clear above minimap while resting/faint/editing.
   stick.sprite = "stick_base";
   stick.floating = true;
-  stick.zone = Zone{0.0f, 0.22f, 0.45f, 0.96f};
+  stick.zone = Zone{0.0f, 0.24f, 0.44f, 0.96f};
 
-  Control pause_btn = MakeBtn("pause", "Pause", kStart, 0.050f, 0.090f, 0.050f, "icon_pause");
+  Control pause_btn = MakeBtn("pause", "Pause", kStart, 0.055f, 0.340f, 0.044f, "icon_pause");
   // Minimap tap pauses by default; standalone Pause button can be re-enabled in Customize Layout.
   pause_btn.visible = false;
 
   layout.controls = {
       stick,
-      // Top utility strip (kept clear of camera cutouts & relocated mobile HUD corners).
+      // Side utility row cleanly below the top HUD band (y >= 0.34).
       pause_btn,
-      MakeBtn("allies", "Allies", 0, 0.124f, 0.090f, 0.050f, "icon_allies"),
-      MakeBtn("map", "Map", kBack, 0.198f, 0.090f, 0.044f, "icon_map"),
-      MakeBtn("suit", "Switch Suit", kLeftThumb, 0.876f, 0.090f, 0.052f, "icon_suit_red"),
-      MakeBtn("sense", "Spider-Sense", 0, 0.949f, 0.090f, 0.052f, "icon_sense",
+      MakeBtn("allies", "Allies", 0, 0.055f, 0.340f, 0.046f, "icon_allies"),
+      MakeBtn("map", "Map", kBack, 0.130f, 0.340f, 0.044f, "icon_map"),
+      MakeBtn("suit", "Switch Suit", kLeftThumb, 0.942f, 0.340f, 0.048f, "icon_suit_red"),
+      MakeBtn("sense", "Spider-Sense", 0, 0.846f, 0.340f, 0.048f, "icon_sense",
               ControlKind::kLeftTrigger),
 
-      // Primary right-hand ergonomic action cluster (core anchors stay rock-steady across contexts).
-      MakeBtn("attack", "Attack", kX, 0.785f, 0.495f, 0.088f, "icon_attack"),
-      MakeBtn("swing", "Web Swing", 0, 0.911f, 0.552f, 0.086f, "icon_swing",
+      // Primary right-hand ergonomic action cluster (clears bottom-right portrait top @ y=0.80).
+      MakeBtn("attack", "Attack", kX, 0.788f, 0.558f, 0.084f, "icon_attack"),
+      MakeBtn("swing", "Web Swing", 0, 0.916f, 0.600f, 0.082f, "icon_swing",
               ControlKind::kRightTrigger),
-      MakeBtn("boost", "Jump / Boost", kA, 0.796f, 0.692f, 0.072f, "icon_jump"),
-      MakeBtn("strike", "Web Strike", kY, 0.899f, 0.335f, 0.062f, "icon_strike"),
-      MakeBtn("shot", "Web Shot / Grab", kB, 0.686f, 0.635f, 0.062f, "icon_shot"),
+      MakeBtn("boost", "Jump / Boost", kA, 0.798f, 0.700f, 0.066f, "icon_jump"),
+      MakeBtn("strike", "Web Strike", kY, 0.922f, 0.462f, 0.058f, "icon_strike"),
+      MakeBtn("shot", "Web Shot / Grab", kB, 0.674f, 0.640f, 0.058f, "icon_shot"),
 
       // Contextual controls (shown/morphed cleanly per live gameplay state).
-      MakeBtn("climb", "Web Climb", kLeftShoulder, 0.675f, 0.428f, 0.057f, "icon_climb"),
-      MakeBtn("shield", "Block", kRightShoulder, 0.785f, 0.285f, 0.055f, "icon_shield"),
-      MakeBtn("dodge", "Evade", 0, 0.935f, 0.735f, 0.055f, "icon_dodge"),
-      MakeBtn("special", "Specials", 0, 0.675f, 0.245f, 0.056f, "icon_special"),
-      MakeBtn("wall", "Wall Crawl", kRightShoulder, 0.245f, 0.335f, 0.055f, "icon_wall"),
-      MakeBtn("sprint", "Wall Sprint", kLeftShoulder, 0.130f, 0.285f, 0.055f, "icon_sprint"),
-      MakeBtn("talk", "Interact", kY, 0.588f, 0.695f, 0.064f, "icon_talk"),
+      MakeBtn("climb", "Web Climb", kLeftShoulder, 0.665f, 0.505f, 0.052f, "icon_climb"),
+      MakeBtn("shield", "Block", kRightShoulder, 0.740f, 0.415f, 0.050f, "icon_shield"),
+      MakeBtn("dodge", "Evade", 0, 0.934f, 0.762f, 0.052f, "icon_dodge"),
+      MakeBtn("special", "Specials", 0, 0.642f, 0.388f, 0.050f, "icon_special"),
+      MakeBtn("wall", "Wall Crawl", kRightShoulder, 0.245f, 0.365f, 0.052f, "icon_wall"),
+      MakeBtn("sprint", "Wall Sprint", kLeftShoulder, 0.130f, 0.340f, 0.052f, "icon_sprint"),
+      MakeBtn("talk", "Interact", kY, 0.585f, 0.700f, 0.062f, "icon_talk"),
   };
   return layout;
 }
@@ -231,7 +232,7 @@ std::optional<Layout> LayoutFromJson(std::string_view text) {
     layout.left_handed = v.AsBool();
   }
 
-  // Upgrading from v0..v3 migrates cleanly to the official v4 control set while keeping global
+  // Upgrading from v0..v4 migrates cleanly to the official v5 control set while keeping global
   // opacity, scale, and labels preferences.
   if (saved_version < kCurrentLayoutVersion) {
     if (layout.left_handed) {
