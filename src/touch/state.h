@@ -118,6 +118,13 @@ class ControlState {
   /** Enables or disables the pad. While disabled Read returns a neutral state. */
   void SetEnabled(bool enabled);
 
+  /**
+   * Anti-lockout gate: when true (e.g. kStartScreen, kMenu, kCutscene, or Port Options),
+   * contextual menu/skip touch pills stay active even if gameplay touch controls are toggled OFF.
+   */
+  void SetUiTouchAllowed(bool allowed);
+  bool UiTouchAllowed() const;
+
   /** Temporarily pauses pad output & pointer presses while dragging controls in the layout editor. */
   void SetEditingLayout(bool editing);
 
@@ -316,6 +323,7 @@ class ControlState {
   float width_ = 0.0f;
   float height_ = 0.0f;
   bool enabled_ = true;
+  bool ui_touch_allowed_ = false;
   bool editing_layout_ = false;
   bool overlay_hidden_ = false;
   bool auto_hide_in_menus_ = true;

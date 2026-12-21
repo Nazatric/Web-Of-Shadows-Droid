@@ -21,6 +21,7 @@
 #include "touch/module.h"
 #include "touch/overlay.h"
 #include "touch/settings.h"
+#include "wos/loose_gamepad.h"
 #include "wos/video_settings.h"
 #if defined(WOS_ENABLE_NATIVE_RENDERER)
 #include "gpu/native/native_renderer.h"
@@ -276,6 +277,16 @@ rex::Result<void> Port::Init(rex::ui::IUISystem& ui, rex::gpu::IGraphicsSystem* 
   // reads it from the UI system on every frame and logs it the first time it has it.
   const rex::VideoMode mode = ui.GetVideoMode();
   const rex::ui::WindowSize window = ui.GetWindowSize();
+  // Anti-lockout safety recovery on Android: if a prior session persisted touch.enabled = false
+  // and no OEM/loose controller is active at boot, auto-re-enable touch so touch-only players can
+  // ALWAYS skip intro movies, tap PRESS START, and reach PORT OPTIONS. (If a physical gamepad is
+  // later used, NotifyControllerInput() auto-hides the touch overlay cleanly.)
+#if defined(__ANDROID__)
+  if (!touch::Settings().enabled.Get() && !wos::hid_bridge::LooseGamepad().IsActive()) {
+    (void)touch::Settings().enabled.Set(true);
+    REXLOG_INFO("wos: auto-recovered touch controls on Android boot (no physical gamepad active)");
+  }
+#endif
   REXLOG_INFO("wos: video mode {}x{}, window {}x{}, touch controls {}", mode.width, mode.height,
               window.width_px, window.height_px, touch::Settings().enabled.Get() ? "on" : "off");
   boot::Mark("window and video mode known");

@@ -664,17 +664,23 @@ bool TouchOverlay::Draw(ImGuiIO& io) {
                             snapshot.game_ptr == 0;
   const bool hide_fps = boot_curtain || bink_movie;
   const bool auto_hide = Settings().auto_hide.Get();
-  const bool hide_pad = !Settings().enabled.Get() || in_options || edit_mode || boot_curtain;
+  const bool in_menu_or_cs =
+      observed_mode == wos::hooks::GameUiMode::kStartScreen ||
+      observed_mode == wos::hooks::GameUiMode::kMenu ||
+      observed_mode == wos::hooks::GameUiMode::kCutscene;
+  const bool touch_enabled = Settings().enabled.Get();
+  // Anti-lockout invariant: NEVER kill touch navigation on Start Screen, Menus, Cutscenes, or
+  // Port Options even if gameplay touch controls were toggled OFF!
+  const bool ui_touch_allowed = !boot_curtain && (in_menu_or_cs || in_options);
+  controls_.SetUiTouchAllowed(ui_touch_allowed);
+  const bool hide_pad =
+      (!touch_enabled && !ui_touch_allowed) || in_options || edit_mode || boot_curtain;
   controls_.SetOverlayHidden(hide_pad);
   controls_.SetAutoHideInMenus(auto_hide);
   // kStartScreen, kMenu, and kCutscene always allow contextual touch pills when on touch (with
   // kCutscene revealing Skip/Pause on tap); ControlState::PillsActiveLocked hides them automatically
   // whenever a physical controller is driving input, while kLoading/boot_curtain stay 100% hidden.
-  const bool show_pills =
-      !hide_pad &&
-      (observed_mode == wos::hooks::GameUiMode::kStartScreen ||
-       observed_mode == wos::hooks::GameUiMode::kMenu ||
-       observed_mode == wos::hooks::GameUiMode::kCutscene);
+  const bool show_pills = !hide_pad && in_menu_or_cs;
   controls_.SetUiPillsVisible(show_pills);
 
   const wos::hooks::GameUiMode effective_mode =
@@ -706,18 +712,50 @@ bool TouchOverlay::Draw(ImGuiIO& io) {
     item.knob_dy *= sy;
   }
 
-  if (Settings().enabled.Get() && !in_options && !edit_mode) {
+  if ((touch_enabled || ui_touch_allowed) && !in_options && !edit_mode) {
     if (!size_logged_) {
       size_logged_ = true;
       REXLOG_INFO("touch: controls laid out for a {}x{} window, drawn at {}x{} ({:.2f}x scale)",
                   static_cast<int>(list.width), static_cast<int>(list.height),
                   static_cast<int>(io.DisplaySize.x), static_cast<int>(io.DisplaySize.y), sx);
     }
-    if (!logical.items.empty()) {
+    if (touch_enabled && !logical.items.empty()) {
       DrawControls(io, logical);
     }
     if (!logical.ui_pills.empty()) {
       DrawContextUi(io, logical);
+    }
+  }
+
+  // Gameplay touch-OFF recovery pill: if the user disabled touch controls mid-session and no
+  // physical controller is driving input, tapping anywhere reveals a sleek top-right recovery pill
+  // for 4.5s so they can ALWAYS turn touch controls back ON in one tap.
+  if (!touch_enabled && observed_mode == wos::hooks::GameUiMode::kGameplay && !in_options &&
+      !edit_mode && !boot_curtain && controls_.Modality() != InputModality::kController) {
+    const int64_t now_ms = ControlState::NowMs();
+    if (io.MouseClicked[0]) {
+      recovery_pill_until_ms_ = now_ms + 4500;
+    }
+    if (now_ms < recovery_pill_until_ms_) {
+      const float pill_w = 240.0f;
+      ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x - pill_w - 16.0f, 16.0f), ImGuiCond_Always);
+      ImGui::SetNextWindowSize(ImVec2(pill_w, 0.0f), ImGuiCond_Always);
+      ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.06f, 0.07f, 0.11f, 0.88f));
+      ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.84f, 0.16f, 0.22f, 0.90f));
+      ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.5f);
+      ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 8.0f);
+      if (ImGui::Begin("##touch-recovery", nullptr, kPanelWindow | ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.84f, 0.16f, 0.22f, 0.92f));
+        if (ImGui::Button("TOUCH OFF - TAP TO ENABLE", ImVec2(pill_w - 18.0f, 34.0f))) {
+          (void)Settings().enabled.Set(true);
+          SaveAllSettingsToConfig();
+          recovery_pill_until_ms_ = 0;
+        }
+        ImGui::PopStyleColor();
+      }
+      ImGui::End();
+      ImGui::PopStyleVar(2);
+      ImGui::PopStyleColor(2);
     }
   }
 

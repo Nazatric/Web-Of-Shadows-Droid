@@ -209,12 +209,28 @@ Layout ControlState::GetLayout() const {
 void ControlState::SetEnabled(bool enabled) {
   std::lock_guard lock(mutex_);
   enabled_ = enabled;
-  if (!enabled_) {
+  if (!enabled_ && !ui_touch_allowed_) {
     ClearActiveTouchesLocked();
     pulses_.clear();
     pulse_end_ms_ = 0;
     pulse_reads_ = 0;
   }
+}
+
+void ControlState::SetUiTouchAllowed(bool allowed) {
+  std::lock_guard lock(mutex_);
+  ui_touch_allowed_ = allowed;
+  if (!enabled_ && !ui_touch_allowed_) {
+    ClearActiveTouchesLocked();
+    pulses_.clear();
+    pulse_end_ms_ = 0;
+    pulse_reads_ = 0;
+  }
+}
+
+bool ControlState::UiTouchAllowed() const {
+  std::lock_guard lock(mutex_);
+  return ui_touch_allowed_;
 }
 
 void ControlState::SetEditingLayout(bool editing) {
@@ -588,7 +604,7 @@ InputModality ControlState::Modality() const {
 
 void ControlState::PulseButton(uint16_t button, int64_t duration_ms, int64_t now_ms) {
   std::lock_guard lock(mutex_);
-  if (!enabled_ || button == 0) {
+  if ((!enabled_ && !ui_touch_allowed_) || button == 0) {
     return;
   }
   QueuePulseLocked(button, duration_ms, now_ms);
@@ -596,7 +612,7 @@ void ControlState::PulseButton(uint16_t button, int64_t duration_ms, int64_t now
 
 void ControlState::QueueMenuAction(const wos::hooks::MenuTapAction& action, int64_t now_ms) {
   std::lock_guard lock(mutex_);
-  if (!enabled_) {
+  if (!enabled_ && !ui_touch_allowed_) {
     return;
   }
   // Replace any in-flight navigation queue with the latest tap target so rapid taps feel snappy.
@@ -615,8 +631,8 @@ void ControlState::QueueMenuAction(const wos::hooks::MenuTapAction& action, int6
 }
 
 bool ControlState::PillsActiveLocked() const {
-  if (!enabled_ || overlay_hidden_ || !ui_pills_visible_ || editing_layout_ ||
-      modality_ == InputModality::kController) {
+  if ((!enabled_ && !ui_touch_allowed_) || overlay_hidden_ || !ui_pills_visible_ ||
+      editing_layout_ || modality_ == InputModality::kController) {
     return false;
   }
   return ui_mode_ == wos::hooks::GameUiMode::kStartScreen ||
@@ -773,8 +789,12 @@ void ControlState::SetWindowSize(float width, float height) {
 
 void ControlState::PointerDown(uint32_t pointer_id, float x, float y, int64_t now_ms) {
   std::lock_guard lock(mutex_);
-  if (!enabled_ || editing_layout_ || pointer_id == UINT32_MAX || width_ <= 0.0f ||
-      height_ <= 0.0f) {
+  if ((!enabled_ && !ui_touch_allowed_) || editing_layout_ || pointer_id == UINT32_MAX ||
+      width_ <= 0.0f || height_ <= 0.0f) {
+    return;
+  }
+  // When gameplay touch is OFF, ignore gameplay-mode pointers completely (menus/cutscenes still work).
+  if (!enabled_ && ui_mode_ == wos::hooks::GameUiMode::kGameplay) {
     return;
   }
 
@@ -1401,7 +1421,7 @@ PadState ControlState::ComputeUiNavPadLocked(int64_t now_ms) const {
 
 PadState ControlState::ReadUiNavPad(int64_t now_ms) const {
   std::lock_guard lock(mutex_);
-  if (!enabled_ || editing_layout_) {
+  if ((!enabled_ && !ui_touch_allowed_) || editing_layout_) {
     return PadState{};
   }
   return ComputeUiNavPadLocked(now_ms);
@@ -1410,7 +1430,10 @@ PadState ControlState::ReadUiNavPad(int64_t now_ms) const {
 PadState ControlState::ReadAt(int64_t now_ms) const {
   std::lock_guard lock(mutex_);
   PadState out;
-  if (!enabled_ || editing_layout_) {
+  if ((!enabled_ && !ui_touch_allowed_) || editing_layout_) {
+    return out;
+  }
+  if (!enabled_ && ui_mode_ == wos::hooks::GameUiMode::kGameplay) {
     return out;
   }
   if (options_nav_active_ && options_consume_guest_nav_) {
