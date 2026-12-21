@@ -177,6 +177,7 @@ namespace plume {
         ASTC_4X4_UNORM_SRGB,
         ETC2_EAC_R11_UNORM,
         ETC2_EAC_R11G11_UNORM,
+        R11G11B10_FLOAT,
         MAX
     };
 
@@ -566,6 +567,7 @@ namespace plume {
         case RenderFormat::R8G8B8A8_SNORM:
         case RenderFormat::R8G8B8A8_SINT:
         case RenderFormat::B8G8R8A8_UNORM:
+        case RenderFormat::R11G11B10_FLOAT:
         case RenderFormat::R16G16_TYPELESS:
         case RenderFormat::R16G16_FLOAT:
         case RenderFormat::R16G16_UNORM:
@@ -654,6 +656,7 @@ namespace plume {
         case RenderFormat::R8G8B8A8_SNORM:
         case RenderFormat::R8G8B8A8_SINT:
         case RenderFormat::B8G8R8A8_UNORM:
+        case RenderFormat::R11G11B10_FLOAT:
         case RenderFormat::R16G16_TYPELESS:
         case RenderFormat::R16G16_FLOAT:
         case RenderFormat::R16G16_UNORM:

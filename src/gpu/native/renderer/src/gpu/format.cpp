@@ -7,17 +7,34 @@
 #include <atomic>
 
 #include "core/logging.h"
+#include "gpu/settings.h"
 
 namespace eot::gpu {
 
 namespace {
 namespace xe = rex::graphics::xenos;
 
+std::atomic<bool> g_hdr_r11g11b10_hw{false};
+std::atomic<bool> g_shadow_d32_hw{false};
+
 void WarnUnmapped(const char *what, u32 value) {
   static std::atomic<u32> logged{0};
   if (logged.fetch_add(1, std::memory_order_relaxed) < 16)
     EOT_WARN("{}: no plume mapping for value {}, using the neutral default", what, value);
 }
+}
+
+void SetHardwareFormatCaps(bool hdr_r11g11b10_supported, bool shadow_d32_supported) noexcept {
+  g_hdr_r11g11b10_hw.store(hdr_r11g11b10_supported, std::memory_order_release);
+  g_shadow_d32_hw.store(shadow_d32_supported, std::memory_order_release);
+}
+
+bool HdrR11G11B10Enabled() noexcept {
+  return g_hdr_r11g11b10_hw.load(std::memory_order_acquire) && Settings::HdrR11G11B10();
+}
+
+bool ShadowD32Enabled() noexcept {
+  return g_shadow_d32_hw.load(std::memory_order_acquire);
 }
 
 plume::RenderFormat ConvertColorRenderTargetFormat(u32 f) {
@@ -31,8 +48,9 @@ plume::RenderFormat ConvertColorRenderTargetFormat(u32 f) {
     return F::R16G16B16A16_UNORM;
   case xe::ColorRenderTargetFormat::k_2_10_10_10_FLOAT:
   case xe::ColorRenderTargetFormat::k_2_10_10_10_FLOAT_AS_16_16_16_16:
-  case xe::ColorRenderTargetFormat::k_16_16_16_16:
   case xe::ColorRenderTargetFormat::k_16_16_16_16_FLOAT:
+    return HdrR11G11B10Enabled() ? F::R11G11B10_FLOAT : F::R16G16B16A16_FLOAT;
+  case xe::ColorRenderTargetFormat::k_16_16_16_16:
     return F::R16G16B16A16_FLOAT;
   case xe::ColorRenderTargetFormat::k_16_16:
   case xe::ColorRenderTargetFormat::k_16_16_FLOAT:

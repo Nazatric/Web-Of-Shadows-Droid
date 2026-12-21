@@ -1466,6 +1466,58 @@ bool Video::CreateHostDevice(rex::ui::Window *window) {
   }
   s.backend_info = DescribeBackend(s.device.get());
 
+#if !defined(EOT_D3D12)
+  {
+    auto *vk_dev = static_cast<plume::VulkanDevice *>(s.device.get());
+    bool hdr_r11g11b10_ok = false;
+    bool shadow_d32_ok = false;
+    bool depth_d24s8_ok = false;
+    bool lazy_mem_ok = false;
+    if (vk_dev && vk_dev->physicalDevice != VK_NULL_HANDLE) {
+      VkFormatProperties fp{};
+      vkGetPhysicalDeviceFormatProperties(vk_dev->physicalDevice,
+                                          VK_FORMAT_B10G11R11_UFLOAT_PACK32, &fp);
+      const VkFormatFeatureFlags want_hdr =
+          VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
+          VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT |
+          VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+          VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+          VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+          VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+      hdr_r11g11b10_ok = (fp.optimalTilingFeatures & want_hdr) == want_hdr;
+
+      fp = {};
+      vkGetPhysicalDeviceFormatProperties(vk_dev->physicalDevice, VK_FORMAT_D32_SFLOAT, &fp);
+      const VkFormatFeatureFlags want_depth =
+          VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT |
+          VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+          VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+          VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+      shadow_d32_ok = (fp.optimalTilingFeatures & want_depth) == want_depth;
+
+      fp = {};
+      vkGetPhysicalDeviceFormatProperties(vk_dev->physicalDevice, VK_FORMAT_D24_UNORM_S8_UINT, &fp);
+      depth_d24s8_ok = (fp.optimalTilingFeatures & want_depth) == want_depth;
+
+      VkPhysicalDeviceMemoryProperties mp{};
+      vkGetPhysicalDeviceMemoryProperties(vk_dev->physicalDevice, &mp);
+      for (uint32_t i = 0; i < mp.memoryTypeCount; ++i) {
+        if (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT) {
+          lazy_mem_ok = true;
+          break;
+        }
+      }
+      SetHardwareFormatCaps(hdr_r11g11b10_ok, shadow_d32_ok);
+      EOT_INFO("[gpu] mobile caps: r11g11b10={} (on={}) shadow_d32={} d24s8={} lazy_mem={} "
+               "load_store_none={} uma={}",
+               hdr_r11g11b10_ok ? 1 : 0, HdrR11G11B10Enabled() ? 1 : 0, shadow_d32_ok ? 1 : 0,
+               depth_d24s8_ok ? 1 : 0, lazy_mem_ok ? 1 : 0,
+               vk_dev->loadStoreOpNoneSupported ? 1 : 0,
+               vk_dev->capabilities.uma ? 1 : 0);
+    }
+  }
+#endif
+
   s.queue = s.device->createCommandQueue(plume::RenderCommandListType::DIRECT);
   for (u32 i = 0; i < kNumFrames; ++i) {
     s.command_lists[i] = s.queue->createCommandList();

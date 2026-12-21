@@ -101,17 +101,20 @@ float4 CatmullRomUpsample(Texture2D<float4> tex, SamplerState linear_sampler, fl
     return acc / weight;
 }
 
-float FxaaLuma(float3 rgb)
+min16float FxaaLuma(min16float3 rgb)
 {
-    return dot(rgb, float3(0.299, 0.587, 0.114));
+    return dot(rgb, min16float3(0.299, 0.587, 0.114));
 }
 
 float3 ApplyBlitColorAdjust(float3 rgb)
 {
+    if (g_PushConstants.Param0 == 1.0 && g_PushConstants.ColorAdjust.w <= 0.0 &&
+        g_PushConstants.Param1 <= 1.5)
+        return rgb;
     rgb *= g_PushConstants.Param0;
     if (g_PushConstants.ColorAdjust.w > 0.0)
     {
-        float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
+        min16float luma = dot((min16float3)rgb, min16float3(0.2126, 0.7152, 0.0722));
         rgb = lerp(float3(luma, luma, luma), rgb, g_PushConstants.ColorAdjust.z);
         rgb = (rgb - 0.5) * g_PushConstants.ColorAdjust.y + 0.5 + g_PushConstants.ColorAdjust.x;
         rgb = pow(saturate(rgb), 1.0 / g_PushConstants.ColorAdjust.w);
@@ -169,30 +172,30 @@ float4 main(in float4 position : SV_Position, in float2 texCoord : TEXCOORD) : S
     if (g_PushConstants.Extra.w > 0.5 && g_PushConstants.Param1 > 0.5)
     {
         float2 rcp = 1.0 / float2(max(w, 1u), max(h, 1u));
-        float lumaM  = FxaaLuma(rgb);
-        float lumaNW = FxaaLuma(tex.SampleLevel(g_SamplerDescriptorHeap[0u], uv + float2(-0.5, -0.5) * rcp, 0).rgb);
-        float lumaNE = FxaaLuma(tex.SampleLevel(g_SamplerDescriptorHeap[0u], uv + float2( 0.5, -0.5) * rcp, 0).rgb);
-        float lumaSW = FxaaLuma(tex.SampleLevel(g_SamplerDescriptorHeap[0u], uv + float2(-0.5,  0.5) * rcp, 0).rgb);
-        float lumaSE = FxaaLuma(tex.SampleLevel(g_SamplerDescriptorHeap[0u], uv + float2( 0.5,  0.5) * rcp, 0).rgb);
-        float lumaMin = min(lumaM, min(min(lumaNW, lumaNE), min(lumaSW, lumaSE)));
-        float lumaMax = max(lumaM, max(max(lumaNW, lumaNE), max(lumaSW, lumaSE)));
-        float lumaRange = lumaMax - lumaMin;
-        if (lumaRange >= max(0.0625, lumaMax * 0.125))
+        min16float lumaM  = FxaaLuma((min16float3)rgb);
+        min16float lumaNW = FxaaLuma((min16float3)tex.SampleLevel(g_SamplerDescriptorHeap[0u], uv + float2(-0.5, -0.5) * rcp, 0).rgb);
+        min16float lumaNE = FxaaLuma((min16float3)tex.SampleLevel(g_SamplerDescriptorHeap[0u], uv + float2( 0.5, -0.5) * rcp, 0).rgb);
+        min16float lumaSW = FxaaLuma((min16float3)tex.SampleLevel(g_SamplerDescriptorHeap[0u], uv + float2(-0.5,  0.5) * rcp, 0).rgb);
+        min16float lumaSE = FxaaLuma((min16float3)tex.SampleLevel(g_SamplerDescriptorHeap[0u], uv + float2( 0.5,  0.5) * rcp, 0).rgb);
+        min16float lumaMin = min(lumaM, min(min(lumaNW, lumaNE), min(lumaSW, lumaSE)));
+        min16float lumaMax = max(lumaM, max(max(lumaNW, lumaNE), max(lumaSW, lumaSE)));
+        min16float lumaRange = lumaMax - lumaMin;
+        if (lumaRange >= max((min16float)0.0625, lumaMax * (min16float)0.125))
         {
             float2 dir;
-            dir.x = -((lumaNW + lumaNE) - (lumaSW + lumaSE));
-            dir.y =  ((lumaNW + lumaSW) - (lumaNE + lumaSE));
-            float dirReduce = max((lumaNW + lumaNE + lumaSW + lumaSE) * (0.25 * 0.125), 1.0 / 128.0);
+            dir.x = -((float)(lumaNW + lumaNE) - (float)(lumaSW + lumaSE));
+            dir.y =  ((float)(lumaNW + lumaSW) - (float)(lumaNE + lumaSE));
+            float dirReduce = max((float)(lumaNW + lumaNE + lumaSW + lumaSE) * (0.25 * 0.125), 1.0 / 128.0);
             float rcpDirMin = 1.0 / (min(abs(dir.x), abs(dir.y)) + dirReduce);
             dir = clamp(dir * rcpDirMin, float2(-4.0, -4.0), float2(4.0, 4.0)) * rcp;
-            float3 rgbA = 0.5 * (
-                tex.SampleLevel(g_SamplerDescriptorHeap[0u], uv + dir * (1.0 / 3.0 - 0.5), 0).rgb +
-                tex.SampleLevel(g_SamplerDescriptorHeap[0u], uv + dir * (2.0 / 3.0 - 0.5), 0).rgb);
-            float3 rgbB = rgbA * 0.5 + 0.25 * (
-                tex.SampleLevel(g_SamplerDescriptorHeap[0u], uv + dir * -0.5, 0).rgb +
-                tex.SampleLevel(g_SamplerDescriptorHeap[0u], uv + dir *  0.5, 0).rgb);
-            float lumaB = FxaaLuma(rgbB);
-            rgb = (lumaB < lumaMin || lumaB > lumaMax) ? rgbA : rgbB;
+            min16float3 rgbA = (min16float)0.5 * (
+                (min16float3)tex.SampleLevel(g_SamplerDescriptorHeap[0u], uv + dir * (1.0 / 3.0 - 0.5), 0).rgb +
+                (min16float3)tex.SampleLevel(g_SamplerDescriptorHeap[0u], uv + dir * (2.0 / 3.0 - 0.5), 0).rgb);
+            min16float3 rgbB = rgbA * (min16float)0.5 + (min16float)0.25 * (
+                (min16float3)tex.SampleLevel(g_SamplerDescriptorHeap[0u], uv + dir * -0.5, 0).rgb +
+                (min16float3)tex.SampleLevel(g_SamplerDescriptorHeap[0u], uv + dir *  0.5, 0).rgb);
+            min16float lumaB = FxaaLuma(rgbB);
+            rgb = (float3)((lumaB < lumaMin || lumaB > lumaMax) ? rgbA : rgbB);
         }
     }
     rgb = ApplyBlitColorAdjust(rgb);

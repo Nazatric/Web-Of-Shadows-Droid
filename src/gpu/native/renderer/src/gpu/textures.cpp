@@ -1092,7 +1092,19 @@ GuestTexture *GetGuestTexture(VideoState &s, u32 header_va, bool create_host_ima
   } else if (!have) {
     return nullptr;
   }
-  auto &slot = s.textures[header_va];
+  struct TexL1 {
+    u32 va = 0;
+    u64 gen = ~0ull;
+    GuestTexture *ptr = nullptr;
+  };
+  static TexL1 l1[64];
+  const u64 tex_gen = s.texture_generation.load(std::memory_order_relaxed);
+  TexL1 &l1_ent = l1[(header_va >> 4) & 63u];
+  std::shared_ptr<GuestTexture> *slot_ptr = nullptr;
+  GuestTexture *l1_hit = (l1_ent.va == header_va && l1_ent.gen == tex_gen) ? l1_ent.ptr : nullptr;
+  if (!l1_hit) {
+    slot_ptr = &s.textures[header_va];
+  }
   auto same_storage = [](const u32 *a, const u32 *b) {
     auto fmt = [](u32 d1) {
       const u32 f = d1 & 0x3F;
@@ -1118,6 +1130,20 @@ GuestTexture *GetGuestTexture(VideoState &s, u32 header_va, bool create_host_ima
     }
     return best;
   };
+  if (l1_hit && same_storage(l1_hit->fetch, fetch)) {
+    if (std::memcmp(l1_hit->fetch, fetch, sizeof(fetch)) != 0)
+      std::memcpy(l1_hit->fetch, fetch, sizeof(fetch));
+    const u64 epoch = g_owner_epoch.load(std::memory_order_relaxed);
+    if (!((!l1_hit->resolveOwned || l1_hit->resolveProvisional) && !l1_hit->host.isDepth &&
+          l1_hit->ownerScanEpoch != epoch && InResolveMemory(s, *l1_hit)) &&
+        (!create_host_image || l1_hit->host.texture)) {
+      return l1_hit;
+    }
+    slot_ptr = &s.textures[header_va];
+  }
+  if (!slot_ptr)
+    slot_ptr = &s.textures[header_va];
+  auto &slot = *slot_ptr;
   if (slot && same_storage(slot->fetch, fetch)) {
     if (std::memcmp(slot->fetch, fetch, sizeof(fetch)) != 0)
       std::memcpy(slot->fetch, fetch, sizeof(fetch));
@@ -1144,6 +1170,7 @@ GuestTexture *GetGuestTexture(VideoState &s, u32 header_va, bool create_host_ima
         }
         s.texture_generation.fetch_add(1, std::memory_order_relaxed);
         slot = owner;
+        l1_ent = {header_va, s.texture_generation.load(std::memory_order_relaxed), slot.get()};
         return slot.get();
       }
     }
@@ -1152,6 +1179,7 @@ GuestTexture *GetGuestTexture(VideoState &s, u32 header_va, bool create_host_ima
       if (info != infos().end() && CreateHostImage(s, *slot, info->second))
         slot->bindingGeneration++;
     }
+    l1_ent = {header_va, s.texture_generation.load(std::memory_order_relaxed), slot.get()};
     return slot.get();
   }
 
@@ -1482,9 +1510,11 @@ bool EnsureResolveMirror(VideoState &s, GuestTexture &t, bool depth_source, floa
   // the hand-off (src_host != dst_host).
   const bool depth_matches = !t.host.texture || (depth_source == t.host.isDepth && t.host.renderable);
   if (depth_matches) {
-    const plume::RenderFormat want = depth_source && depth_format != plume::RenderFormat::UNKNOWN
-                                         ? depth_format
-                                         : ResolveDestinationFormat(t.format, depth_source);
+    const plume::RenderFormat want =
+        (depth_source || depth_format == plume::RenderFormat::R11G11B10_FLOAT) &&
+                depth_format != plume::RenderFormat::UNKNOWN
+            ? depth_format
+            : ResolveDestinationFormat(t.format, depth_source);
     if (want == plume::RenderFormat::UNKNOWN)
       return false;
     const u32 want_w = ScaleDimBy(InfoWidth(info), kx), want_h = ScaleDimBy(InfoHeight(info), ky);

@@ -50,6 +50,7 @@ const char *FormatName(plume::RenderFormat format) {
   switch (format) {
   case plume::RenderFormat::R32G32B32A32_FLOAT: return "RGBA32F";
   case plume::RenderFormat::R16G16B16A16_FLOAT: return "RGBA16F";
+  case plume::RenderFormat::R11G11B10_FLOAT: return "R11G11B10F";
   case plume::RenderFormat::R16G16B16A16_UNORM: return "RGBA16";
   case plume::RenderFormat::R32G32_FLOAT: return "RG32F";
   case plume::RenderFormat::R8G8B8A8_UNORM: return "RGBA8";

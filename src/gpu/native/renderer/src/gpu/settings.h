@@ -82,6 +82,7 @@ struct Settings {
   static bool PresentGamma();
   static bool PresentFrameLog();
   static bool ResolveClamp7e3();
+  static bool HdrR11G11B10();
 };
 
 // WoS port: Web of Shadows renders its scene at 1280x720 (Edge of Time: 1120x632).

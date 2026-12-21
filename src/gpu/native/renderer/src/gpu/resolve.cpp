@@ -379,9 +379,11 @@ void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
     EOT_CPU_ZONE("resolve destination mirror");
     PerfScope mirror_scope(s.perf.resolve_mirror_ms);
     dest = dest_texture_va ? GetGuestTexture(s, dest_texture_va, false) : nullptr;
-    if (dest && !EnsureResolveMirror(s, *dest, depth_source, surf->scale,
-                                     depth_source ? surf->host.format : plume::RenderFormat::UNKNOWN,
-                                     surf->scaleX))
+    const plume::RenderFormat mirror_fmt =
+        (depth_source || surf->host.format == plume::RenderFormat::R11G11B10_FLOAT)
+            ? surf->host.format
+            : plume::RenderFormat::UNKNOWN;
+    if (dest && !EnsureResolveMirror(s, *dest, depth_source, surf->scale, mirror_fmt, surf->scaleX))
       dest = nullptr;
   }
 
@@ -882,10 +884,12 @@ void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
             surf->stripPromotedDest = dest_texture_va;
             surf->stripPromotedLevel = dest_level;
             surf->stripPromotedTexture = nullptr;
-            u32 n;
-            if (DiagShouldLog(0x7B122, &n) && n < 4)
+            static u32 s_strip122_logged = 0;
+            if (s_strip122_logged < 4) {
+              ++s_strip122_logged;
               EOT_INFO("[strip122] promote depth t{} {:#x} {}x{} -> {:#x} (whole-surface copy)",
                        frame + 1, src_va, surf->width, surf->height, dest_texture_va);
+            }
           }
         }
         if (!depth_strip_promote) {

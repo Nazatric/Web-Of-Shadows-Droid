@@ -214,7 +214,9 @@ namespace {
 bool IsFullFrameSceneMirror(const GuestTexture *t) {
   return t && t->resolveOwned && !t->host.isDepth && t->host.valid() &&
          t->width == kGuestRenderWidth && t->height == kGuestRenderHeight &&
-         t->host.format == plume::RenderFormat::R16G16B16A16_FLOAT && t->host.sampleCount == 1;
+         (t->host.format == plume::RenderFormat::R16G16B16A16_FLOAT ||
+          t->host.format == plume::RenderFormat::R11G11B10_FLOAT) &&
+         t->host.sampleCount == 1;
 }
 
 bool IsFullFrameDepthMirror(const GuestTexture *t) {

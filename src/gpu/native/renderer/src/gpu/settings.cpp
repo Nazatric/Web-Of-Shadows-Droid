@@ -70,6 +70,14 @@ REXCVAR_DEFINE_DOUBLE(eot_taa_feedback, 0.8, "Renderer/Graphics", "TAA history s
     .range(0.3, 0.95);
 REXCVAR_DEFINE_BOOL(eot_resolve_clamp_7e3, false, "Renderer/Graphics",
                     "Force [0, 31.875] HelperBlit clamp on 7e3 (cfmt 3/12) resolves");
+#if defined(__ANDROID__)
+REXCVAR_DEFINE_BOOL(wos_hdr_r11g11b10, true, "WoS",
+                    "Use 32-bit R11G11B10_FLOAT instead of 64-bit RGBA16F for float HDR targets "
+                    "(50% less color DRAM bandwidth on Mali/Adreno/Tensor when supported)");
+#else
+REXCVAR_DEFINE_BOOL(wos_hdr_r11g11b10, false, "WoS",
+                    "Use 32-bit R11G11B10_FLOAT instead of 64-bit RGBA16F for float HDR targets");
+#endif
 REXCVAR_DEFINE_BOOL(eot_motion_vectors, false, "Renderer/Graphics", "Per-object motion vectors");
 REXCVAR_DEFINE_BOOL(eot_bloom, true, "Renderer/Graphics", "Glow around bright lights");
 REXCVAR_DEFINE_BOOL(eot_depth_of_field, true, "Renderer/Graphics", "Depth of field blur");
@@ -226,6 +234,7 @@ double Settings::Saturation() { return REXCVAR_GET(eot_saturation); }
 double Settings::Gamma() { return REXCVAR_GET(eot_gamma); }
 bool Settings::PresentFrameLog() { return REXCVAR_GET(eot_present_log); }
 bool Settings::ResolveClamp7e3() { return REXCVAR_GET(eot_resolve_clamp_7e3); }
+bool Settings::HdrR11G11B10() { return REXCVAR_GET(wos_hdr_r11g11b10); }
 
 namespace {
 

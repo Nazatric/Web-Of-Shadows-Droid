@@ -13,6 +13,10 @@ namespace eot::gpu {
 
 plume::RenderFormat ConvertColorRenderTargetFormat(u32 xenos_color_format);
 
+void SetHardwareFormatCaps(bool hdr_r11g11b10_supported, bool shadow_d32_supported) noexcept;
+bool HdrR11G11B10Enabled() noexcept;
+bool ShadowD32Enabled() noexcept;
+
 inline plume::RenderFormat DepthRenderTargetFormat() {
   return plume::RenderFormat::D32_FLOAT_S8_UINT;
 }
@@ -21,7 +25,8 @@ inline plume::RenderFormat ShadowDepthFormat() {
 #if defined(EOT_D3D12)
   return plume::RenderFormat::D32_FLOAT;
 #else
-  return DepthRenderTargetFormat();
+  return ShadowD32Enabled() ? plume::RenderFormat::D32_FLOAT
+                            : DepthRenderTargetFormat();
 #endif
 }
 
