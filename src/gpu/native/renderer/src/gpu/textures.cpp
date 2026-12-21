@@ -11,6 +11,7 @@
 #include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include <cstdio>
 #include <format>
@@ -36,6 +37,7 @@
 #include "gpu/surfaces.h"
 #include "gpu/format.h"
 #include "gpu/bc_decode.h"
+#include "gpu/touch_prompt_sheets.h"
 
 extern "C" const char *prospero_state_root();
 
@@ -458,17 +460,25 @@ TextureMods &texture_mods() {
   });
   return m;
 }
+std::atomic<bool> g_touch_prompts{true};
+std::atomic<bool> g_prompt_evict_pending{false};
+std::mutex g_prompt_tex_lock;
+std::unordered_set<u32> g_prompt_tex_vas;
+
 // The replacement for a texture about to be uploaded, or null. *bytes = its size.
-std::shared_ptr<const std::vector<u8>> TextureModFor(u32 base, u32 mip_address, u32 base_size,
-                                                     u32 mips_size, const TextureInfo &info,
-                                                     u32 *bytes) {
-  TextureMods &m = texture_mods();
-  if (m.sizes.empty() || !base || !base_size)
+std::shared_ptr<const std::vector<u8>> TextureModFor(u32 tex_va, u32 base, u32 mip_address,
+                                                     u32 base_size, u32 mips_size,
+                                                     const TextureInfo &info, u32 *bytes) {
+  if (!base || !base_size)
     return nullptr;
   u32 size = base_size;
   if (mip_address && mip_address == base + base_size)
     size += mips_size;
-  if (std::find(m.sizes.begin(), m.sizes.end(), size) == m.sizes.end())
+  const bool check_prompt_size = (size == 98304u || size == 81920u);
+  TextureMods &m = texture_mods();
+  const bool check_disk_size =
+      !m.sizes.empty() && std::find(m.sizes.begin(), m.sizes.end(), size) != m.sizes.end();
+  if (!check_prompt_size && !check_disk_size)
     return nullptr;
   if (!mem::gpu_readable(base, size))
     return nullptr;
@@ -476,6 +486,22 @@ std::shared_ptr<const std::vector<u8>> TextureModFor(u32 base, u32 mip_address, 
   if (!data)
     return nullptr;
   const u64 hash = XXH3_64bits(data, size);
+  if (check_prompt_size && IsPromptSheetHash(hash)) {
+    {
+      std::lock_guard lock(g_prompt_tex_lock);
+      g_prompt_tex_vas.insert(tex_va);
+    }
+    if (g_touch_prompts.load(std::memory_order_acquire)) {
+      if (const TouchPromptSheet *sheet = FindTouchPromptSheet(hash, size)) {
+        auto buf = std::make_shared<std::vector<u8>>(sheet->data, sheet->data + sheet->size);
+        *bytes = sheet->size;
+        return buf;
+      }
+    }
+    // Controller mode: fall through to disk mods (if any) or return null for original Xbox 360.
+  }
+  if (!check_disk_size)
+    return nullptr;
   std::lock_guard lock(m.lock);
   auto it = m.sizes_by_hash.find(hash);
   if (it == m.sizes_by_hash.end() || it->second != size) {
@@ -609,7 +635,7 @@ void UploadFromGuest(VideoState &s, GuestTexture &t, const TextureInfo &info) {
   u32 mod_bytes = 0;
   std::shared_ptr<const std::vector<u8>> mod;
   if (!is_3d && slices == 1 && has_base && !t.resolveOwned)
-    mod = TextureModFor(info.memory.base_address, info.memory.mip_address,
+    mod = TextureModFor(t.va, info.memory.base_address, info.memory.mip_address,
                         layout.base.level_data_extent_bytes, layout.mips_total_extent_bytes, info,
                         &mod_bytes);
 
@@ -877,6 +903,29 @@ void EvictStaleGuestTextures(VideoState &s) {
   g_grave_index = (g_grave_index + 1) % kGraveFrames;
   g_texture_grave[g_grave_index].clear();
   bool evicted = false;
+  if (g_prompt_evict_pending.exchange(false, std::memory_order_acq_rel)) {
+    std::vector<u32> prompt_vas;
+    {
+      std::lock_guard lock(g_prompt_tex_lock);
+      prompt_vas.assign(g_prompt_tex_vas.begin(), g_prompt_tex_vas.end());
+    }
+    for (u32 va : prompt_vas) {
+      const auto it = s.textures.find(va);
+      if (it == s.textures.end() || !it->second || it->second->resolveOwned ||
+          !ReadyToRetire(s, it->second))
+        continue;
+      if (it->second.use_count() == 1) {
+        TextureReleaseBorrower(s, *it->second);
+        FlushAliasDependents(s, *it->second);
+        ParkHostTexture(s, it->second->host);
+      }
+      BuryGuestTexture(it->second);
+      infos().erase(it->first);
+      s.textures.erase(it);
+      s.perf.textures_evicted++;
+      evicted = true;
+    }
+  }
   {
     static std::vector<u32> released;
     released.clear();
@@ -1822,4 +1871,12 @@ u32 ResolveSamplerSlotLocked(const plume::RenderSamplerDesc &desc) {
   return slot;
 }
 
+}  // namespace eot::gpu
+
+extern "C" void wos_set_touch_prompts(bool touch) {
+  const bool prev = eot::gpu::g_touch_prompts.exchange(touch, std::memory_order_acq_rel);
+  if (prev != touch) {
+    eot::gpu::g_prompt_evict_pending.store(true, std::memory_order_release);
+    EOT_INFO("[texmods] switched in-game button prompts -> {}", touch ? "Touch" : "Xbox 360");
+  }
 }

@@ -29,6 +29,8 @@
 #include "wos/boot_clock.h"
 #include "wos/video_settings.h"
 
+extern "C" void wos_set_touch_prompts(bool touch);
+
 namespace wos::native_renderer {
 
 namespace {
@@ -366,6 +368,10 @@ rex::gpu::FrameStats GetFrameStats() noexcept {
   stats.frame_time_ms = g_ms_ema;
   stats.frame_count = g_total_swaps;
   return stats;
+}
+
+void SetTouchPrompts(bool touch) noexcept {
+  wos_set_touch_prompts(touch);
 }
 
 }  // namespace wos::native_renderer

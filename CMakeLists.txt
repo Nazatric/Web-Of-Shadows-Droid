@@ -326,7 +326,8 @@ if (WOS_ENABLE_NATIVE_RENDERER)
 
   set(wos_renderer_sources
       gpu/settings.cpp gpu/device.cpp gpu/frame_ring.cpp gpu/present.cpp gpu/imgui_overlay.cpp
-      gpu/format.cpp gpu/textures.cpp gpu/surfaces.cpp gpu/vertex_layout.cpp gpu/draw.cpp
+      gpu/format.cpp gpu/textures.cpp gpu/touch_prompt_sheets.cpp gpu/surfaces.cpp
+      gpu/vertex_layout.cpp gpu/draw.cpp
       gpu/render_thread.cpp gpu/resolve.cpp gpu/trace.cpp gpu/pipeline/pipeline_cache.cpp
       gpu/gpu_timing.cpp gpu/memory_report.cpp gpu/pipeline/pso_records.cpp
       gpu/pipeline/pso_precache.cpp gpu/pipeline/pso_predictor.cpp gpu/taa.cpp
