@@ -60,8 +60,26 @@ inline constexpr uint32_t kCutsceneMgrPlayingOffset = 0x0Cu;
 inline constexpr uint32_t kVideoGlobalsWidescreenOffset = 0x0Au;
 
 inline constexpr uint32_t kFrontEndDialogOffset = 0x0E8u;
+inline constexpr uint32_t kFrontEndHeroHealthOffset = 0x0D8u;    // IGO3DHeroHealthWidget*
+inline constexpr uint32_t kFrontEndHeroPortraitOffset = 0x0DCu;  // IGO3DHeroPortraitWidget*
+inline constexpr uint32_t kFrontEndBossMeterOffset = 0x0E4u;     // IGO3DBossMeterSystem*
+inline constexpr uint32_t kFrontEndRadarOffset = 0x108u;         // IGO3DRadarWidget*
 inline constexpr uint32_t kFrontEndPauseRootOffset = 0x128u;
 inline constexpr uint32_t kFrontEndMapMgrOffset = 0x12Cu;
+
+// Verified Radar 3D viewport .rdata floats (ONLY read inside 0x828A1780 DrawRadarMap):
+inline constexpr uint32_t kRadarCenterX4x3Addr = 0x8206E51Cu;   // 0.160f
+inline constexpr uint32_t kRadarCenterXWideAddr = 0x8206E520u;  // 0.140f
+inline constexpr uint32_t kRadarDiamHAddr = 0x8206E528u;        // 0.230f
+inline constexpr uint32_t kRadarTopYAddr = 0x8206E734u;         // 0.698f
+inline constexpr uint32_t kRadarBotYAddr = 0x8206E738u;         // 0.928f
+
+// Verified IGO3DWidget transform node fields (0x825E6E20..0x825E6E90, 0x82607A40..0x82607B5C):
+inline constexpr uint32_t kWidgetNodeOffset = 0x10u;            // node*
+inline constexpr uint32_t kWidgetNodePosXOffset = 0x1Cu;        // f32
+inline constexpr uint32_t kWidgetNodePosYOffset = 0x20u;        // f32
+inline constexpr uint32_t kWidgetNodeScaleOffset = 0x34u;       // f32 uniform scale
+inline constexpr uint32_t kWidgetNodeDirtyGenOffset = 0x94u;    // u32 dirty generation counter
 inline constexpr uint32_t kFrontEndStartScreenOffset = 0x17Cu;
 inline constexpr uint32_t kFrontEndLegalScreenOffset = 0x180u;
 inline constexpr uint32_t kFrontEndMainMenuOffset = 0x184u;
@@ -239,6 +257,18 @@ struct MenuTapAction {
   bool send_confirm = false;
 };
 
+struct HudWidgetTransform {
+  float x = 0.0f;      // Normalized screen center X [0, 1]
+  float y = 0.0f;      // Normalized screen center Y [0, 1]
+  float scale = 1.0f;  // Scale multiplier [0.6, 1.6]
+};
+
+struct HudWidgetsConfig {
+  HudWidgetTransform minimap{0.095f, 0.175f, 0.95f};  // Default: Top-Left (clear of left thumb)
+  HudWidgetTransform health{0.285f, 0.105f, 1.00f};   // Default: Beside Minimap (clear of Jump/Dodge)
+  HudWidgetTransform boss_bar{0.500f, 0.088f, 1.00f}; // Default: Top-Center (clear of Minimap & FPS)
+};
+
 constexpr bool IsPlausibleGuestPtr(uint32_t addr) noexcept {
   return addr >= guest_addrs::kGuestMin && addr <= guest_addrs::kGuestMax && (addr & 3u) == 0u;
 }
@@ -246,6 +276,21 @@ constexpr bool IsPlausibleGuestPtr(uint32_t addr) noexcept {
 bool IsMoviePlaying(const GuestSnapshot& s) noexcept;
 GameUiMode ClassifyGuestState(const GuestSnapshot& s) noexcept;
 const char* GameUiModeName(GameUiMode mode) noexcept;
+
+enum class TildePromptKind : uint8_t {
+  kNone = 0,        // Passive tutorial / menu legend / unrelated string.
+  kLoadingTip = 1,  // Loading-screen tip (must classify as kLoading, never kQte).
+  kQte = 2,         // Interactive QTE / slow-mo / boss / vehicle / grapple / choice prompt.
+};
+
+/**
+ * Classifies a ~button tutorial/prompt sentence from default.xex ParseTildeToken (0x825B6CC8).
+ * Pure function so mission-2+ prompts ("Press ~circle to grab and throw a vehicle") and passive
+ * tutorials ("Press ~square to attack enemies on the ground") are unit-tested directly.
+ */
+TildePromptKind ClassifyTildePrompt(std::string_view sentence, std::string_view token,
+                                    int32_t* out_button_id = nullptr,
+                                    const char** out_label = nullptr) noexcept;
 
 AspectMode ParseAspectMode(std::string_view text) noexcept;
 const char* AspectModeName(AspectMode mode) noexcept;

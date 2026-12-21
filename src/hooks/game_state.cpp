@@ -1,6 +1,7 @@
 #include "hooks/game_state.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -919,6 +920,163 @@ void SyncGuestAspectRatio(float aspect) noexcept {
         "vp=0x828A1D5C)",
         aspect, inv_aspect);
     g_last_aspect = aspect;
+  }
+}
+
+void SyncGuestHudWidgets(const HudWidgetsConfig& cfg) noexcept {
+  rex::kernel::GuestMemory* mem = REX_GUEST_MEMORY();
+  if (!mem) {
+    return;
+  }
+
+  // 1. Patch the 5 verified 3D Radar viewport .rdata floats (ONLY read inside 0x828A1780).
+  //    Original defaults proven in default.xex + screenshots: cx=0.140, cy=0.813, diam_h=0.230.
+  static std::mutex s_hud_mutex;
+  static bool s_radar_protected = false;
+  static float s_last_mm_x = -1.0f, s_last_mm_y = -1.0f, s_last_mm_s = -1.0f;
+  const float mm_cx = std::clamp(cfg.minimap.x, 0.05f, 0.95f);
+  const float mm_cy = std::clamp(cfg.minimap.y, 0.06f, 0.94f);
+  const float mm_scale = std::clamp(cfg.minimap.scale, 0.60f, 1.50f);
+  const float mm_diam = std::clamp(0.230f * mm_scale, 0.12f, 0.36f);
+  const float mm_top = std::clamp(mm_cy - mm_diam * 0.5f, 0.0f, 1.0f - mm_diam);
+  const float mm_bot = mm_top + mm_diam;
+
+  {
+    std::lock_guard lock(s_hud_mutex);
+    if (std::fabs(mm_cx - s_last_mm_x) > 1e-4f || std::fabs(mm_cy - s_last_mm_y) > 1e-4f ||
+        std::fabs(mm_scale - s_last_mm_s) > 1e-4f) {
+      if (!s_radar_protected) {
+        const bool p1 = static_cast<bool>(mem->Protect(
+            guest_addrs::kRadarCenterX4x3Addr, 16, rex::kernel::GuestProtect::kReadWrite));
+        const bool p2 = static_cast<bool>(
+            mem->Protect(guest_addrs::kRadarTopYAddr, 8, rex::kernel::GuestProtect::kReadWrite));
+        s_radar_protected = p1 && p2;
+      }
+      if (s_radar_protected) {
+        (void)mem->Store<rex::be_f32>(guest_addrs::kRadarCenterX4x3Addr, rex::be_f32(mm_cx));
+        (void)mem->Store<rex::be_f32>(guest_addrs::kRadarCenterXWideAddr, rex::be_f32(mm_cx));
+        (void)mem->Store<rex::be_f32>(guest_addrs::kRadarDiamHAddr, rex::be_f32(mm_diam));
+        (void)mem->Store<rex::be_f32>(guest_addrs::kRadarTopYAddr, rex::be_f32(mm_top));
+        (void)mem->Store<rex::be_f32>(guest_addrs::kRadarBotYAddr, rex::be_f32(mm_bot));
+        s_last_mm_x = mm_cx;
+        s_last_mm_y = mm_cy;
+        s_last_mm_s = mm_scale;
+        REXLOG_INFO(
+            "wos: hud minimap viewport -> cx={:.3f} cy={:.3f} diam={:.3f} y=[{:.3f},{:.3f}]",
+            mm_cx, mm_cy, mm_diam, mm_top, mm_bot);
+      }
+    }
+  }
+
+  // 2. Delta-from-baseline transform on IGO3DWidget root nodes (pos_x/pos_y/scale + dirty_gen).
+  //    Original defaults in 1280x720 space:
+  //      - RadarWidget (fe+0x108):        (0.140, 0.813)
+  //      - HeroHealth/Portrait (D8/DC):   (0.795, 0.870)
+  //      - BossMeterSystem (fe+0xE4):     (0.180, 0.120)
+  //    Each node's initial (base_x, base_y, base_scale) is captured & logged ONCE per session.
+  struct NodeBaseline {
+    uint32_t node_va = 0;
+    float base_x = 0.0f;
+    float base_y = 0.0f;
+    float base_scale = 1.0f;
+    float last_x = 0.0f;
+    float last_y = 0.0f;
+    float last_scale = 1.0f;
+  };
+  static std::array<NodeBaseline, 16> s_baselines{};
+  auto apply_widget_node = [&](const char* name, uint32_t widget_va, float dx_norm, float dy_norm,
+                               float scale_mul) {
+    if (!IsPlausibleGuestPtr(widget_va)) {
+      return;
+    }
+    const auto node_opt = TryLoadU32(*mem, widget_va + guest_addrs::kWidgetNodeOffset);
+    if (!node_opt || !IsPlausibleGuestPtr(*node_opt)) {
+      return;
+    }
+    const uint32_t node_va = *node_opt;
+    NodeBaseline* slot = nullptr;
+    for (auto& b : s_baselines) {
+      if (b.node_va == node_va) {
+        slot = &b;
+        break;
+      }
+    }
+    if (!slot) {
+      for (auto& b : s_baselines) {
+        if (b.node_va == 0u) {
+          const auto bx = mem->Load<rex::be_f32>(node_va + guest_addrs::kWidgetNodePosXOffset);
+          const auto by = mem->Load<rex::be_f32>(node_va + guest_addrs::kWidgetNodePosYOffset);
+          const auto bs = mem->Load<rex::be_f32>(node_va + guest_addrs::kWidgetNodeScaleOffset);
+          if (!bx || !by || !bs) {
+            return;
+          }
+          const float bxf = static_cast<float>(*bx);
+          const float byf = static_cast<float>(*by);
+          const float bsf = static_cast<float>(*bs);
+          if (!(std::isfinite(bxf) && std::isfinite(byf) && std::isfinite(bsf) && bsf > 0.01f &&
+                bsf < 100.0f)) {
+            return;
+          }
+          b = NodeBaseline{node_va, bxf, byf, bsf, bxf, byf, bsf};
+          slot = &b;
+          REXLOG_INFO("wos: hud node '{}' va=0x{:08X} base=({:.2f},{:.2f}) scale={:.3f}", name,
+                      node_va, bxf, byf, bsf);
+          break;
+        }
+      }
+    }
+    if (!slot) {
+      return;
+    }
+    const float tx = slot->base_x + dx_norm * 1280.0f;
+    const float ty = slot->base_y - dy_norm * 720.0f;
+    const float ts = slot->base_scale * std::clamp(scale_mul, 0.60f, 1.60f);
+    if (std::fabs(tx - slot->last_x) < 0.25f && std::fabs(ty - slot->last_y) < 0.25f &&
+        std::fabs(ts - slot->last_scale) < 0.005f) {
+      return;
+    }
+    (void)mem->Store<rex::be_f32>(node_va + guest_addrs::kWidgetNodePosXOffset, rex::be_f32(tx));
+    (void)mem->Store<rex::be_f32>(node_va + guest_addrs::kWidgetNodePosYOffset, rex::be_f32(ty));
+    (void)mem->Store<rex::be_f32>(node_va + guest_addrs::kWidgetNodeScaleOffset, rex::be_f32(ts));
+    if (const auto gen = TryLoadU32(*mem, node_va + guest_addrs::kWidgetNodeDirtyGenOffset)) {
+      (void)mem->Store<rex::be_u32>(node_va + guest_addrs::kWidgetNodeDirtyGenOffset,
+                                    rex::be_u32(*gen + 1u));
+    }
+    slot->last_x = tx;
+    slot->last_y = ty;
+    slot->last_scale = ts;
+  };
+
+  if (const auto fe = TryLoadU32(*mem, guest_addrs::kIGOSystemFrontEnd);
+      fe && IsPlausibleGuestPtr(*fe)) {
+    std::lock_guard lock(s_hud_mutex);
+    if (const auto hh = TryLoadU32(*mem, *fe + guest_addrs::kFrontEndHeroHealthOffset)) {
+      apply_widget_node("hero_health", *hh, cfg.health.x - 0.795f, cfg.health.y - 0.870f,
+                        cfg.health.scale);
+    }
+    if (const auto hp = TryLoadU32(*mem, *fe + guest_addrs::kFrontEndHeroPortraitOffset)) {
+      apply_widget_node("hero_portrait", *hp, cfg.health.x - 0.795f, cfg.health.y - 0.870f,
+                        cfg.health.scale);
+    }
+    if (const auto radar = TryLoadU32(*mem, *fe + guest_addrs::kFrontEndRadarOffset)) {
+      apply_widget_node("radar", *radar, mm_cx - 0.140f, mm_cy - 0.813f, mm_scale);
+    }
+    // BossMeterSystem holds an intrusive/linked vector at +0x08..+0x0C of IGO3DBossMeterWidget*.
+    if (const auto boss_sys = TryLoadU32(*mem, *fe + guest_addrs::kFrontEndBossMeterOffset);
+        boss_sys && IsPlausibleGuestPtr(*boss_sys)) {
+      const auto begin = TryLoadU32(*mem, *boss_sys + 0x08u);
+      const auto end = TryLoadU32(*mem, *boss_sys + 0x0Cu);
+      if (begin && end && IsPlausibleGuestPtr(*begin) && *end >= *begin &&
+          (*end - *begin) <= 0x40u) {
+        const uint32_t count = (*end - *begin) / 4u;
+        for (uint32_t i = 0; i < count && i < 2u; ++i) {
+          if (const auto bw = TryLoadU32(*mem, *begin + i * 4u)) {
+            apply_widget_node("boss_meter", *bw, cfg.boss_bar.x - 0.180f, cfg.boss_bar.y - 0.120f,
+                              cfg.boss_bar.scale);
+          }
+        }
+      }
+    }
   }
 }
 

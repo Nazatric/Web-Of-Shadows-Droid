@@ -591,57 +591,6 @@ bool ReadGuestAsciiWindowView(const rex::kernel::MemoryView& view, uint32_t ptr,
   out[len] = '\0';
   return len > 0;
 }
-
-// Exact token list extracted directly from default.xex ParseTildeToken (0x825B6CC8..0x825B73F0).
-int32_t ParseTildeButtonId(const char* tok, const char** out_label) noexcept {
-  using namespace wos::hooks::guest_addrs;
-  if (StartsWithAsciiCaseInsensitive(tok, "~circle") ||
-      StartsWithAsciiCaseInsensitive(tok, "~web") ||
-      StartsWithAsciiCaseInsensitive(tok, "~cancel")) {
-    if (out_label) *out_label = "WEB SHOT";
-    return kGameBtnB;
-  }
-  if (StartsWithAsciiCaseInsensitive(tok, "~swing") ||
-      StartsWithAsciiCaseInsensitive(tok, "~r2")) {
-    if (out_label) *out_label = "WEB-ZIP";
-    return kGameBtnRT;
-  }
-  if (StartsWithAsciiCaseInsensitive(tok, "~l2") ||
-      StartsWithAsciiCaseInsensitive(tok, "~senses")) {
-    if (out_label) *out_label = "SENSE";
-    return kGameBtnLT;
-  }
-  if (StartsWithAsciiCaseInsensitive(tok, "~square") ||
-      StartsWithAsciiCaseInsensitive(tok, "~attack") ||
-      StartsWithAsciiCaseInsensitive(tok, "~light_attack") ||
-      StartsWithAsciiCaseInsensitive(tok, "~heavy_attack")) {
-    if (out_label) *out_label = "MASH";
-    return kGameBtnX;
-  }
-  if (StartsWithAsciiCaseInsensitive(tok, "~triangle") ||
-      StartsWithAsciiCaseInsensitive(tok, "~counter")) {
-    if (out_label) *out_label = "STRIKE";
-    return kGameBtnY;
-  }
-  if (StartsWithAsciiCaseInsensitive(tok, "~jump") ||
-      StartsWithAsciiCaseInsensitive(tok, "~cross") ||
-      StartsWithAsciiCaseInsensitive(tok, "~confirm")) {
-    if (out_label) *out_label = "JUMP";
-    return kGameBtnA;
-  }
-  if (StartsWithAsciiCaseInsensitive(tok, "~l1") ||
-      StartsWithAsciiCaseInsensitive(tok, "~sprint")) {
-    if (out_label) *out_label = "SPRINT";
-    return kGameBtnLB;
-  }
-  if (StartsWithAsciiCaseInsensitive(tok, "~r1") ||
-      StartsWithAsciiCaseInsensitive(tok, "~interactweb") ||
-      StartsWithAsciiCaseInsensitive(tok, "~interact")) {
-    if (out_label) *out_label = "CLIMB";
-    return kGameBtnRB;
-  }
-  return -1;
-}
 }  // namespace
 
 // Live ~button token observer at REAL ParseTildeToken ENTRY (0x825B6CC8, BEFORE __savegprlr_22).
@@ -677,18 +626,12 @@ REX_MIDASM_HOOK(WoSOnParseTildeToken, (PPCContext& ctx)) {
   if (RememberUniqueDiagHash(HashAscii(sentence))) {
     REXLOG_INFO("wos: tilde seen tok='{}' txt='{}'", tok, sentence);
   }
-  // Ignore Main Menu legend strings and passive tutorials (do NOT illuminate QTE for passive tips).
-  if (ContainsAsciiCaseInsensitive(sentence, "NAVIGATE") ||
-      ContainsAsciiCaseInsensitive(sentence, "STORAGE DEVICE") ||
-      ContainsAsciiCaseInsensitive(sentence, "swing farther") ||
-      ContainsAsciiCaseInsensitive(sentence, "Pulling and holding") ||
-      ContainsAsciiCaseInsensitive(sentence, "Spider-Sense")) {
-    return;
-  }
   const int64_t now_ms = SteadyNowMs();
-  if (ContainsAsciiCaseInsensitive(sentence, "Target-Lock") ||
-      ContainsAsciiCaseInsensitive(sentence, "LOADING") ||
-      ContainsAsciiCaseInsensitive(sentence, "civilians, then press")) {
+  int32_t bid = -1;
+  const char* label = nullptr;
+  const wos::hooks::TildePromptKind kind =
+      wos::hooks::ClassifyTildePrompt(sentence, tok, &bid, &label);
+  if (kind == wos::hooks::TildePromptKind::kLoadingTip) {
     g_loading_tip_seen_ms.store(now_ms, std::memory_order_release);
     static int64_t s_last_load_log = 0;
     if (now_ms - s_last_load_log > 2000) {
@@ -697,27 +640,7 @@ REX_MIDASM_HOOK(WoSOnParseTildeToken, (PPCContext& ctx)) {
     }
     return;
   }
-  const bool is_qte_phrase =
-      ContainsAsciiCaseInsensitive(sentence, "Quickly ") ||
-      ContainsAsciiCaseInsensitive(sentence, "Rapidly ") ||
-      ContainsAsciiCaseInsensitive(sentence, "Mash ") ||
-      ContainsAsciiCaseInsensitive(sentence, "to save civilians") ||
-      ContainsAsciiCaseInsensitive(sentence, "to shoot Webs") ||
-      ContainsAsciiCaseInsensitive(sentence, "to Web-Zip") ||
-      ContainsAsciiCaseInsensitive(sentence, "Tap ~swing") ||
-      ContainsAsciiCaseInsensitive(sentence, "Tap ~r2");
-  if (!is_qte_phrase) {
-    return;
-  }
-  const char* label = nullptr;
-  const int32_t bid = ParseTildeButtonId(tok, &label);
-  if (bid >= 0) {
-    if (ContainsAsciiCaseInsensitive(sentence, "save civilians")) {
-      label = "SAVE";
-    } else if (ContainsAsciiCaseInsensitive(sentence, "Rapidly") ||
-               ContainsAsciiCaseInsensitive(sentence, "Mash")) {
-      label = "MASH";
-    }
+  if (kind == wos::hooks::TildePromptKind::kQte && bid >= 0) {
     const int32_t prev_bid = g_tilde_qte_btn_id.exchange(bid, std::memory_order_release);
     g_tilde_qte_label.store(label, std::memory_order_release);
     const int64_t prev_ms = g_tilde_qte_seen_ms.exchange(now_ms, std::memory_order_release);

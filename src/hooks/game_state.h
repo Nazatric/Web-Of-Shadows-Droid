@@ -42,6 +42,13 @@ GuestSnapshot CurrentGuestSnapshot() noexcept;
  */
 void SyncGuestAspectRatio(float aspect) noexcept;
 
+/**
+ * Applies customized in-game HUD widget positions/scales in guest memory with zero per-frame
+ * allocation: patches the 5 verified 3D Radar viewport .rdata floats (0x8206E51C..0x8206E738)
+ * and updates IGO3DWidget root transform nodes (pos_x/pos_y/scale + dirty_gen).
+ */
+void SyncGuestHudWidgets(const HudWidgetsConfig& cfg) noexcept;
+
 /** Reads/writes live OPT_GAMMA_CORRECTION on OptionsStruct (+0x6C) when profile data is ready. */
 std::optional<float> ReadGuestGamma() noexcept;
 bool WriteGuestGamma(float gamma) noexcept;

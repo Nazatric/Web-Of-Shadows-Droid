@@ -199,4 +199,172 @@ MenuTapAction ResolveMenuTapAction(const GuestSnapshot& s, float nx, float ny) n
   return MenuTapAction{};
 }
 
+namespace {
+
+char AsciiLower(char c) noexcept {
+  return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
+}
+
+bool ContainsCI(std::string_view hay, std::string_view needle) noexcept {
+  if (needle.empty() || needle.size() > hay.size()) {
+    return false;
+  }
+  for (size_t i = 0; i + needle.size() <= hay.size(); ++i) {
+    bool match = true;
+    for (size_t j = 0; j < needle.size(); ++j) {
+      if (AsciiLower(hay[i + j]) != AsciiLower(needle[j])) {
+        match = false;
+        break;
+      }
+    }
+    if (match) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool StartsWithCI(std::string_view s, std::string_view prefix) noexcept {
+  if (prefix.size() > s.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < prefix.size(); ++i) {
+    if (AsciiLower(s[i]) != AsciiLower(prefix[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+int32_t MapTildeTokenButton(std::string_view tok, const char** out_label) noexcept {
+  using namespace guest_addrs;
+  if (StartsWithCI(tok, "~circle") || StartsWithCI(tok, "~web") || StartsWithCI(tok, "~cancel")) {
+    if (out_label) *out_label = "WEB SHOT";
+    return kGameBtnB;
+  }
+  if (StartsWithCI(tok, "~swing") || StartsWithCI(tok, "~r2")) {
+    if (out_label) *out_label = "WEB-ZIP";
+    return kGameBtnRT;
+  }
+  if (StartsWithCI(tok, "~l2") || StartsWithCI(tok, "~senses")) {
+    if (out_label) *out_label = "SENSE";
+    return kGameBtnLT;
+  }
+  if (StartsWithCI(tok, "~square") || StartsWithCI(tok, "~attack") ||
+      StartsWithCI(tok, "~light_attack") || StartsWithCI(tok, "~heavy_attack")) {
+    if (out_label) *out_label = "MASH";
+    return kGameBtnX;
+  }
+  if (StartsWithCI(tok, "~triangle") || StartsWithCI(tok, "~counter")) {
+    if (out_label) *out_label = "STRIKE";
+    return kGameBtnY;
+  }
+  if (StartsWithCI(tok, "~jump") || StartsWithCI(tok, "~cross") || StartsWithCI(tok, "~confirm")) {
+    if (out_label) *out_label = "JUMP";
+    return kGameBtnA;
+  }
+  if (StartsWithCI(tok, "~l1") || StartsWithCI(tok, "~sprint")) {
+    if (out_label) *out_label = "SPRINT";
+    return kGameBtnLB;
+  }
+  if (StartsWithCI(tok, "~r1") || StartsWithCI(tok, "~interactweb") ||
+      StartsWithCI(tok, "~interact")) {
+    if (out_label) *out_label = "CLIMB";
+    return kGameBtnRB;
+  }
+  return -1;
+}
+
+}  // namespace
+
+TildePromptKind ClassifyTildePrompt(std::string_view sentence, std::string_view token,
+                                    int32_t* out_button_id, const char** out_label) noexcept {
+  if (out_button_id) *out_button_id = -1;
+  if (out_label) *out_label = nullptr;
+  if (sentence.empty() || token.empty()) {
+    return TildePromptKind::kNone;
+  }
+
+  // 1. Loading-screen tips (verified from _013.log).
+  if (ContainsCI(sentence, "Target-Lock") || ContainsCI(sentence, "LOADING") ||
+      ContainsCI(sentence, "civilians, then press")) {
+    return TildePromptKind::kLoadingTip;
+  }
+
+  // 2. Passive tutorial info banners & menu legends (must NOT dim gameplay).
+  if (ContainsCI(sentence, "NAVIGATE") || ContainsCI(sentence, "STORAGE DEVICE") ||
+      ContainsCI(sentence, "Upgrade Screen") || ContainsCI(sentence, "Mission Screen") ||
+      ContainsCI(sentence, "Special-Meter") || ContainsCI(sentence, "dismiss ally") ||
+      ContainsCI(sentence, "swing farther") || ContainsCI(sentence, "power swing") ||
+      ContainsCI(sentence, "Pull and hold") || ContainsCI(sentence, "Pulling and holding") ||
+      ContainsCI(sentence, "Spider-Sense") || ContainsCI(sentence, "attack enemies on the ground") ||
+      ContainsCI(sentence, "while crawling on a wall") ||
+      ContainsCI(sentence, "attach and swing around poles") ||
+      ContainsCI(sentence, "target locks a specific") ||
+      ContainsCI(sentence, "lock the camera on a target") ||
+      ContainsCI(sentence, "locate cars and mission objectives") ||
+      ContainsCI(sentence, "while touching a wall") ||
+      ContainsCI(sentence, "moves between targets")) {
+    return TildePromptKind::kNone;
+  }
+
+  // 3. Interactive QTE / slow-mo / boss / vehicle / grapple / finisher / choice prompts
+  //    (Prelude through Endgame, including _013.log "Press ~circle to grab and throw a vehicle").
+  const bool is_interactive =
+      ContainsCI(sentence, "Quickly ") || ContainsCI(sentence, "Rapidly ") ||
+      ContainsCI(sentence, "Mash ") || ContainsCI(sentence, "Tap ~swing") ||
+      ContainsCI(sentence, "Tap ~r2") || ContainsCI(sentence, "once to ") ||
+      ContainsCI(sentence, "grab and throw") || ContainsCI(sentence, "to grab") ||
+      ContainsCI(sentence, "to throw") || ContainsCI(sentence, "to save civilians") ||
+      ContainsCI(sentence, "to shoot Webs") || ContainsCI(sentence, "to Web-Zip") ||
+      ContainsCI(sentence, "to escape") || ContainsCI(sentence, "break free") ||
+      ContainsCI(sentence, "to finish") || ContainsCI(sentence, "finisher") ||
+      ContainsCI(sentence, "to counter") || ContainsCI(sentence, "to dodge") ||
+      ContainsCI(sentence, "to deflect") || ContainsCI(sentence, "to rip") ||
+      ContainsCI(sentence, "to wrench") || ContainsCI(sentence, "to pry") ||
+      ContainsCI(sentence, "to rescue") || ContainsCI(sentence, "to disarm") ||
+      ContainsCI(sentence, "to shake off") || ContainsCI(sentence, "to struggle") ||
+      ContainsCI(sentence, "to pull") || ContainsCI(sentence, "to toss") ||
+      ContainsCI(sentence, "to launch") || ContainsCI(sentence, "Test of ") ||
+      ContainsCI(sentence, "now!") || ContainsCI(sentence, "in time");
+  if (!is_interactive) {
+    return TildePromptKind::kNone;
+  }
+
+  const char* label = nullptr;
+  const int32_t bid = MapTildeTokenButton(token, &label);
+  if (bid < 0) {
+    return TildePromptKind::kNone;
+  }
+
+  if (ContainsCI(sentence, "grab and throw") || ContainsCI(sentence, "vehicle") ||
+      ContainsCI(sentence, "to grab") || ContainsCI(sentence, "to throw")) {
+    label = "GRAB";
+  } else if (ContainsCI(sentence, "save civilians") || ContainsCI(sentence, "to rescue")) {
+    label = "SAVE";
+  } else if (ContainsCI(sentence, "Rapidly") || ContainsCI(sentence, "Mash") ||
+             ContainsCI(sentence, "break free") || ContainsCI(sentence, "to escape") ||
+             ContainsCI(sentence, "struggle") || ContainsCI(sentence, "shake off")) {
+    label = "MASH";
+  } else if (ContainsCI(sentence, "finish")) {
+    label = "FINISH";
+  } else if (ContainsCI(sentence, "counter") || ContainsCI(sentence, "deflect")) {
+    label = "COUNTER";
+  } else if (ContainsCI(sentence, "dodge")) {
+    label = "DODGE";
+  } else if (ContainsCI(sentence, "shoot webs")) {
+    label = "WEB SHOT";
+  } else if (ContainsCI(sentence, "web-zip")) {
+    label = "WEB-ZIP";
+  } else if (ContainsCI(sentence, "hold ") || ContainsCI(sentence, "to rip") ||
+             ContainsCI(sentence, "to pull") || ContainsCI(sentence, "to pry") ||
+             ContainsCI(sentence, "to wrench")) {
+    label = "HOLD";
+  }
+
+  if (out_button_id) *out_button_id = bid;
+  if (out_label) *out_label = label;
+  return TildePromptKind::kQte;
+}
+
 }  // namespace wos::hooks
