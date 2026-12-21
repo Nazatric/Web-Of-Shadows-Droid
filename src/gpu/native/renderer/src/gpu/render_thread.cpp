@@ -37,7 +37,7 @@ constexpr u64 kQueueMask = kQueueSlots - 1;
 constexpr u64 kBatch = 64;
 constexpr u64 kPublishEvery = 8;
 #if defined(__ANDROID__)
-constexpr u32 kIdleSpins = 32;
+constexpr u32 kIdleSpins = 128;
 #else
 constexpr u32 kIdleSpins = 4000;
 #endif

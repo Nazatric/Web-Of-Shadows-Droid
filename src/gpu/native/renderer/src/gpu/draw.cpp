@@ -4455,13 +4455,13 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
       }
     }
   }
-  // WoS port: deduplicate chained full-res 8-tap radial motion-blur passes (ps ab7c930ca8025eb0)
-  // that fired 5x in a single frame on Mali-G720 (104M texture fetches -> 11-13 ms spikes).
-  // When eot_motion_blur is OFF, replace every pass with a 1-tap passthrough blit; when ON,
-  // run pass 1 at full 8-tap and turn chained passes 2..N in the same frame into 1-tap blits.
-  if (ps && ps->hash == 0xab7c930ca8025eb0ull && targets.colorCount == 1 && !targets.depth &&
-      targets.colorImage[0] && targets.samples == 1 &&
-      sc.texture2DIndices[0] != kNullTexture2DDescriptorIndex) {
+  // WoS port: radial motion-blur dedupe (ps ab7c930ca8025eb0) disabled by default because
+  // substituting GetBlitPipeline across rt0 0x19840e8..0x19877c8 broke sliced top strips on
+  // Mali-G720 (main.69 frame 6993). Keep dormant behind a default-OFF guard.
+  constexpr bool kEnableRadialBlurDedupe = false;
+  if (kEnableRadialBlurDedupe && ps && ps->hash == 0xab7c930ca8025eb0ull &&
+      targets.colorCount == 1 && !targets.depth && targets.colorImage[0] &&
+      targets.samples == 1 && sc.texture2DIndices[0] != kNullTexture2DDescriptorIndex) {
     static u64 blur_frame = ~0ull;
     static u32 blur_count = 0;
     if (blur_frame != s.guest_frames) {

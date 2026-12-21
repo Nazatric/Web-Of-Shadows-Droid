@@ -241,12 +241,21 @@ void GpuTimingCollect(VideoState &s, u32 slot) {
       st.used ? vkGetQueryPoolResults(vk_pool->device->vk, vk_pool->vk, 0, st.used, sizeof(u64) * st.used,
                                       ns.data(), sizeof(u64), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT)
               : VK_SUCCESS;
-  if (res != VK_SUCCESS) {
-    EOT_WARN("[gpu-timing] vkGetQueryPoolResults failed ({:#x}) for slot {}; timing disabled", static_cast<u32>(res),
-             slot);
+  if (res == VK_NOT_READY) {
+    static u32 s_not_ready_logged = 0;
+    if (++s_not_ready_logged <= 4)
+      EOT_WARN("[gpu-timing] vkGetQueryPoolResults returned VK_NOT_READY for slot {}; skipping sample",
+               slot);
+    return;
+  }
+  if (res < 0) {
+    EOT_WARN("[gpu-timing] vkGetQueryPoolResults failed ({:#x}) for slot {}; timing disabled",
+             static_cast<u32>(res), slot);
     g_supported = false;
     return;
   }
+  if (res != VK_SUCCESS)
+    return;
   const double period = vk_pool->device->physicalDeviceProperties.limits.timestampPeriod;
   for (u64 &v : ns)
     v = static_cast<u64>(static_cast<double>(v) * period);

@@ -1508,10 +1508,10 @@ bool Video::CreateHostDevice(rex::ui::Window *window) {
         }
       }
       SetHardwareFormatCaps(hdr_r11g11b10_ok, shadow_d32_ok);
-      EOT_INFO("[gpu] mobile caps: r11g11b10={} (on={}) shadow_d32={} d24s8={} lazy_mem={} "
+      EOT_INFO("[gpu] mobile caps: r11g11b10={} (on={}) shadow_d32={} (on={}) d24s8={} lazy_mem={} "
                "load_store_none={} uma={}",
                hdr_r11g11b10_ok ? 1 : 0, HdrR11G11B10Enabled() ? 1 : 0, shadow_d32_ok ? 1 : 0,
-               depth_d24s8_ok ? 1 : 0, lazy_mem_ok ? 1 : 0,
+               ShadowD32Enabled() ? 1 : 0, depth_d24s8_ok ? 1 : 0, lazy_mem_ok ? 1 : 0,
                vk_dev->loadStoreOpNoneSupported ? 1 : 0,
                vk_dev->capabilities.uma ? 1 : 0);
     }

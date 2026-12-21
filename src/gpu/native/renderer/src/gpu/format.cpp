@@ -34,7 +34,7 @@ bool HdrR11G11B10Enabled() noexcept {
 }
 
 bool ShadowD32Enabled() noexcept {
-  return g_shadow_d32_hw.load(std::memory_order_acquire);
+  return g_shadow_d32_hw.load(std::memory_order_acquire) && Settings::ShadowD32();
 }
 
 plume::RenderFormat ConvertColorRenderTargetFormat(u32 f) {
