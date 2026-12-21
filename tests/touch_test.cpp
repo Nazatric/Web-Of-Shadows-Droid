@@ -981,10 +981,16 @@ void TestV4TouchSystem() {
               find_item(dl, "special") == nullptr && find_item(dl, "suit") == nullptr,
           "Prelude locked controls (map/allies/special/suit) auto-hide");
   }
-  // 9. Minimap tap pauses (kStart), drag > 10px hands off to lstick, and default pause is hidden.
-  state.PointerDown(32, 0.133f * w, 0.818f * h, 6110);
+  // 9. Minimap tap pauses (kStart) at new TOP-LEFT default (0.090, 0.165); old bottom-left
+  //    corner (0.133, 0.818) MUST NOT accidentally pause!
+  state.PointerDown(32, 0.133f * w, 0.818f * h, 6102);
+  state.PointerUp(32, 6105);
+  Check((state.ReadAt(6106).buttons & kStart) == 0,
+        "old bottom-left corner no longer triggers minimap pause");
+  state.PointerDown(32, 0.090f * w, 0.165f * h, 6110);
   state.PointerUp(32, 6140);
-  Check((state.ReadAt(6145).buttons & kStart) != 0, "quick tap on minimap emits Start (Pause)");
+  Check((state.ReadAt(6145).buttons & kStart) != 0,
+        "quick tap on top-left minimap emits Start (Pause)");
   // Drain Start pulse before checking drag handoff.
   (void)state.ReadAt(6300);
 
@@ -1178,10 +1184,10 @@ void TestV4TouchSystem() {
   state.SetPreviewContext(std::nullopt);
   state.SetEditingLayout(false);
 
-  // 13. Minimap drag > 10px hands off seamlessly to lstick without pausing.
+  // 13. Minimap drag > 10px from top-left default hands off seamlessly to lstick without pausing.
   state.SetUiContext(GameUiMode::kGameplay, webzip, 6550);
-  state.PointerDown(42, 0.133f * w, 0.818f * h, 6600);
-  state.PointerMove(42, 0.133f * w + 32.0f, 0.818f * h, 6610);
+  state.PointerDown(42, 0.090f * w, 0.165f * h, 6600);
+  state.PointerMove(42, 0.090f * w + 32.0f, 0.165f * h, 6610);
   Check(state.PointerTarget(42) == "lstick" && state.ReadAt(6615).thumb_lx > 0,
         "dragging >10px from minimap hands off seamlessly to lstick");
   state.PointerUp(42, 6620);
@@ -1362,6 +1368,141 @@ void TestStateMatrixInvariants() {
   }
 }
 
+void TestPolishAndQol() {
+  using namespace wos::touch;
+  using namespace wos::hooks;
+
+  // 1. Mission-2+ QTE & interactive prompt classifier (exact _013.log strings!).
+  int32_t bid = -1;
+  const char* label = nullptr;
+  Check(ClassifyTildePrompt("Press ~circle to grab and throw a vehicle", "~circle", &bid, &label) ==
+                TildePromptKind::kQte &&
+            bid == guest_addrs::kGameBtnB && std::string_view(label ? label : "") == "GRAB",
+        "Venom mission vehicle grab prompt illuminates B with GRAB badge");
+  Check(ClassifyTildePrompt("Rapidly press ~square to break free", "~square", &bid, &label) ==
+                TildePromptKind::kQte &&
+            bid == guest_addrs::kGameBtnX && std::string_view(label ? label : "") == "MASH",
+        "grapple-escape prompt illuminates X with MASH badge");
+  Check(ClassifyTildePrompt("Quickly press ~circle to save civilians", "~circle", &bid, &label) ==
+                TildePromptKind::kQte &&
+            bid == guest_addrs::kGameBtnB && std::string_view(label ? label : "") == "SAVE",
+        "save civilians QTE illuminates B with SAVE badge");
+  Check(ClassifyTildePrompt("Tap ~swing once to Web-Zip", "~swing", &bid, &label) ==
+                TildePromptKind::kQte &&
+            bid == guest_addrs::kGameBtnRT && std::string_view(label ? label : "") == "WEB-ZIP",
+        "Web-Zip QTE illuminates RT with WEB-ZIP badge");
+  Check(ClassifyTildePrompt("Press ~square to attack enemies on the ground", "~square", &bid,
+                            &label) == TildePromptKind::kNone,
+        "passive combat tutorial stays non-QTE (does not dim gameplay)");
+  Check(ClassifyTildePrompt("Pulling and holding ~l2 identifies enemies with your Spider-Sense",
+                            "~l2", &bid, &label) == TildePromptKind::kNone,
+        "passive Spider-Sense tutorial stays non-QTE");
+  Check(ClassifyTildePrompt(
+            "Target-Lock (tap ~l2) civilians, then press ~circle, to zip to their rescue", "~l2",
+            &bid, &label) == TildePromptKind::kLoadingTip,
+        "loading tip classifies as kLoadingTip");
+
+  // 2. Idle auto-hide (default 7s, 350ms fade, QTE keeps visible, zero dead tap on wake).
+  ControlState state;
+  constexpr float w = 1280.0f;
+  constexpr float h = 720.0f;
+  state.SetWindowSize(w, h);
+  state.SetLayout(DefaultLayout());
+  Check(state.GetAutoHideSeconds() == 7, "auto-hide idle timeout defaults to 7s");
+  GuestSnapshot gp{};
+  gp.memory_ready = true;
+  gp.frontend_ptr = 0x40100000u;
+  gp.frontend_state = 4;
+  gp.game_ptr = 0x40002000u;
+  gp.game_mission_state = 4;
+  gp.world_ready_byte = 1;
+  state.SetUiContext(GameUiMode::kGameplay, gp, 1000);
+  CheckNear(state.SnapshotAt(7900).auto_hide_alpha, 1.0f, 1e-3f,
+            "controls stay full opacity before 7s idle timeout");
+  const DrawList fading = state.SnapshotAt(8175);
+  Check(fading.auto_hide_alpha > 0.2f && fading.auto_hide_alpha < 0.8f &&
+            state.HasActiveAnimation(8175),
+        "controls smoothly fade over 350ms after 7s idle");
+  const DrawList hidden = state.SnapshotAt(8400);
+  Check(hidden.idle_hidden && hidden.auto_hide_alpha <= 0.001f,
+        "controls reach 0.0 alpha once 7s + 350ms fade completes");
+  // Active QTE immediately keeps controls visible.
+  GuestSnapshot qte_gp = gp;
+  qte_gp.qte_active = true;
+  qte_gp.qte_button_id = guest_addrs::kGameBtnB;
+  state.SetUiContext(GameUiMode::kGameplay, qte_gp, 8500);
+  CheckNear(state.SnapshotAt(8500).auto_hide_alpha, 1.0f, 1e-3f,
+            "active QTE overrides idle auto-hide immediately");
+  // Return to idle, let hide again, then tap Attack: MUST BOTH wake AND fire kX!
+  state.SetUiContext(GameUiMode::kGameplay, gp, 8600);
+  Check(state.SnapshotAt(16000).idle_hidden, "controls hide again after 7s idle");
+  const Layout base_layout = state.GetLayout();
+  const Control* atk = base_layout.Find("attack");
+  Check(atk != nullptr, "default layout contains attack control");
+  state.PointerDown(60, atk->x * w, atk->y * h, 16050);
+  CheckNear(state.SnapshotAt(16050).auto_hide_alpha, 1.0f, 1e-3f,
+            "wake touch restores controls to full opacity immediately");
+  Check((state.ReadAt(16055).buttons & kX) != 0,
+        "wake touch processes Attack immediately (zero dead tap)");
+  state.PointerUp(60, 16080);
+
+  // 3. Customizable HUD widgets: Top-Left Minimap default, JSON persistence, clamping, hitbox sync.
+  const Layout def = DefaultLayout();
+  Check(def.hud_minimap.x < 0.20f && def.hud_minimap.y < 0.30f,
+        "Minimap defaults to Top-Left (clear of left thumb/stick)");
+  Check(def.hud_boss_bar.x > 0.35f && def.hud_boss_bar.x < 0.65f && def.hud_boss_bar.y < 0.20f,
+        "Boss Bar defaults to Top-Center (clear of Minimap & FPS counter)");
+  state.MoveHudWidget("hud_minimap", 0.85f, 0.25f);
+  state.ScaleHudWidget("hud_minimap", 2.5f);  // must clamp to 1.50
+  const Layout moved = state.GetLayout();
+  Check(moved.hud_minimap.scale <= 1.501f && moved.hud_minimap.x > 0.80f,
+        "HUD widget move/scale persists & clamps cleanly");
+  const std::string saved_json = LayoutToJson(moved);
+  const auto parsed = LayoutFromJson(saved_json);
+  Check(parsed.has_value() && std::fabs(parsed->hud_minimap.x - moved.hud_minimap.x) < 1e-3f &&
+            std::fabs(parsed->hud_minimap.scale - 1.50f) < 1e-3f,
+        "HUD widget transforms round-trip cleanly through layout JSON");
+  // Minimap pause hitbox tracks the moved minimap and ignores the old spot!
+  state.PointerDown(61, 0.090f * w, 0.165f * h, 16200);
+  state.PointerUp(61, 16220);
+  Check((state.ReadAt(16225).buttons & kStart) == 0,
+        "tapping old minimap position does NOT pause after moving minimap");
+  state.PointerDown(62, moved.hud_minimap.x * w, moved.hud_minimap.y * h, 16240);
+  state.PointerUp(62, 16260);
+  Check((state.ReadAt(16265).buttons & kStart) != 0,
+        "tapping moved minimap pauses cleanly");
+  (void)state.ReadAt(16450);
+  state.ResetHudWidget("hud_minimap");
+  CheckNear(state.GetLayout().hud_minimap.x, def.hud_minimap.x, 1e-4f,
+            "ResetHudWidget restores Top-Left default");
+
+  // 4. Swing Boost Assist: sliding from Swing toward Boost latches LS alongside RT=255.
+  state.SetSwingBoostAssist(true);
+  const Control* sw = base_layout.Find("swing");
+  const Control* bo = base_layout.Find("boost");
+  Check(sw != nullptr && bo != nullptr, "default layout contains swing & boost controls");
+  state.PointerDown(63, sw->x * w, sw->y * h, 16500);
+  Check(state.ReadAt(16505).right_trigger == 255 &&
+            (state.ReadAt(16505).buttons & kLeftThumb) == 0,
+        "holding Swing emits RT=255 without LS before slide");
+  state.PointerMove(63, bo->x * w, bo->y * h, 16520);
+  const PadState boosted = state.ReadAt(16525);
+  Check(boosted.right_trigger == 255 && (boosted.buttons & kLeftThumb) != 0,
+        "sliding Swing toward Boost latches LS while keeping RT=255");
+  state.PointerUp(63, 16540);
+  Check(state.ReadAt(16545).right_trigger == 0 && (state.ReadAt(16545).buttons & kLeftThumb) == 0,
+        "releasing Swing clears both RT and LS boost");
+
+  // 5. Focus-loss / backgrounding clears all held inputs & Android Back pauses kGameplay.
+  state.PointerDown(64, atk->x * w, atk->y * h, 16600);
+  Check((state.ReadAt(16605).buttons & kX) != 0, "Attack held before focus loss");
+  state.ReleaseAll();
+  Check(state.ReadAt(16610).buttons == 0, "ReleaseAll clears held inputs cleanly");
+  state.TriggerBackAction(16620);
+  Check((state.ReadAt(16625).buttons & kStart) != 0,
+        "Android Back in kGameplay emits Start (Pause)");
+}
+
 }  // namespace
 
 int main() {
@@ -1372,6 +1513,7 @@ int main() {
   TestResponsiveTapsAndMenuHub();
   TestStateMatrixInvariants();
   TestV4TouchSystem();
+  TestPolishAndQol();
   if (g_failures != 0) {
     std::fprintf(stderr, "%d failure(s)\n", g_failures);
     return EXIT_FAILURE;
