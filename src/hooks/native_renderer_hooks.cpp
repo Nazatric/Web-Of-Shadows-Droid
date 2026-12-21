@@ -631,12 +631,8 @@ extern "C" void wos_regs_overlay(uint32_t device, uint8_t* image, uint32_t image
 
   const uint64_t epoch_now = g_overlay_inputs_epoch.load(std::memory_order_relaxed);
   auto state_raw_at = [&](size_t i) -> uint32_t {
-    const StateReg& sr = kStateRegs[i];
-    if (sr.offset + 4 > image_bytes) {
-      return 0u;
-    }
     uint32_t v;
-    std::memcpy(&v, image + sr.offset, 4);
+    std::memcpy(&v, image + kStateRegs[i].offset, 4);
     return v;
   };
 

@@ -752,12 +752,18 @@ bool UploadFloatFile(VideoState &s, DeviceView dev, u32 offset, u32 stage, u32 r
                                           regs * 4);
   static const bool kZeroBe = wos_stack_garbage_zero();
   if (kZeroBe) {
-    auto *w = reinterpret_cast<u32 *>(dst_c.swapped);
+    auto *w64 = reinterpret_cast<u64 *>(dst_c.swapped);
     u32 fixed = 0;
-    for (u32 i = 0, n = regs * 4; i < n; ++i) {
-      if (w[i] == 0xBEBEBEBEu) {
-        w[i] = 0;
-        ++fixed;
+    const u32 n64 = regs * 2;
+    for (u32 i = 0; i < n64; ++i) {
+      const u64 q = w64[i];
+      const u32 lo = static_cast<u32>(q);
+      const u32 hi = static_cast<u32>(q >> 32);
+      if (__builtin_expect(lo == 0xBEBEBEBEu || hi == 0xBEBEBEBEu, 0)) {
+        const u32 nlo = lo == 0xBEBEBEBEu ? 0u : lo;
+        const u32 nhi = hi == 0xBEBEBEBEu ? 0u : hi;
+        fixed += (lo == 0xBEBEBEBEu ? 1u : 0u) + (hi == 0xBEBEBEBEu ? 1u : 0u);
+        w64[i] = static_cast<u64>(nlo) | (static_cast<u64>(nhi) << 32);
       }
     }
     if (fixed) {
@@ -2104,16 +2110,33 @@ void BindTexturesAndSamplers(VideoState &s, DeviceView dev, u32 texture_mask,
     explicit DeferGuard(VideoState &state) : s(state) { s.defer_shader_read_transitions = true; }
     ~DeferGuard() { s.defer_shader_read_transitions = false; }
   } defer_guard(s);
-  for (u32 i = 0; i < 16; ++i) {
-    sc.texture2DIndices[i] = kNullTexture2DDescriptorIndex;
-    sc.texture3DIndices[i] = kNullTexture3DDescriptorIndex;
-    sc.textureCubeIndices[i] = kNullTextureCubeDescriptorIndex;
-    sc.texture1DIndices[i] = kNullTexture2DDescriptorIndex;
-    sc.samplerIndices[i] = kSamplerLinearClamp;
-  }
+  static const u32 kDefaultTexAndSamplers[80] = {
+      kNullTexture2DDescriptorIndex,   kNullTexture2DDescriptorIndex,   kNullTexture2DDescriptorIndex,   kNullTexture2DDescriptorIndex,
+      kNullTexture2DDescriptorIndex,   kNullTexture2DDescriptorIndex,   kNullTexture2DDescriptorIndex,   kNullTexture2DDescriptorIndex,
+      kNullTexture2DDescriptorIndex,   kNullTexture2DDescriptorIndex,   kNullTexture2DDescriptorIndex,   kNullTexture2DDescriptorIndex,
+      kNullTexture2DDescriptorIndex,   kNullTexture2DDescriptorIndex,   kNullTexture2DDescriptorIndex,   kNullTexture2DDescriptorIndex,
+      kNullTexture3DDescriptorIndex,   kNullTexture3DDescriptorIndex,   kNullTexture3DDescriptorIndex,   kNullTexture3DDescriptorIndex,
+      kNullTexture3DDescriptorIndex,   kNullTexture3DDescriptorIndex,   kNullTexture3DDescriptorIndex,   kNullTexture3DDescriptorIndex,
+      kNullTexture3DDescriptorIndex,   kNullTexture3DDescriptorIndex,   kNullTexture3DDescriptorIndex,   kNullTexture3DDescriptorIndex,
+      kNullTexture3DDescriptorIndex,   kNullTexture3DDescriptorIndex,   kNullTexture3DDescriptorIndex,   kNullTexture3DDescriptorIndex,
+      kNullTextureCubeDescriptorIndex, kNullTextureCubeDescriptorIndex, kNullTextureCubeDescriptorIndex, kNullTextureCubeDescriptorIndex,
+      kNullTextureCubeDescriptorIndex, kNullTextureCubeDescriptorIndex, kNullTextureCubeDescriptorIndex, kNullTextureCubeDescriptorIndex,
+      kNullTextureCubeDescriptorIndex, kNullTextureCubeDescriptorIndex, kNullTextureCubeDescriptorIndex, kNullTextureCubeDescriptorIndex,
+      kNullTextureCubeDescriptorIndex, kNullTextureCubeDescriptorIndex, kNullTextureCubeDescriptorIndex, kNullTextureCubeDescriptorIndex,
+      kNullTexture2DDescriptorIndex,   kNullTexture2DDescriptorIndex,   kNullTexture2DDescriptorIndex,   kNullTexture2DDescriptorIndex,
+      kNullTexture2DDescriptorIndex,   kNullTexture2DDescriptorIndex,   kNullTexture2DDescriptorIndex,   kNullTexture2DDescriptorIndex,
+      kNullTexture2DDescriptorIndex,   kNullTexture2DDescriptorIndex,   kNullTexture2DDescriptorIndex,   kNullTexture2DDescriptorIndex,
+      kNullTexture2DDescriptorIndex,   kNullTexture2DDescriptorIndex,   kNullTexture2DDescriptorIndex,   kNullTexture2DDescriptorIndex,
+      kSamplerLinearClamp,             kSamplerLinearClamp,             kSamplerLinearClamp,             kSamplerLinearClamp,
+      kSamplerLinearClamp,             kSamplerLinearClamp,             kSamplerLinearClamp,             kSamplerLinearClamp,
+      kSamplerLinearClamp,             kSamplerLinearClamp,             kSamplerLinearClamp,             kSamplerLinearClamp,
+      kSamplerLinearClamp,             kSamplerLinearClamp,             kSamplerLinearClamp,             kSamplerLinearClamp,
+  };
+  static_assert(offsetof(SharedConstants, samplerIndices) - offsetof(SharedConstants, texture2DIndices) == 64 * sizeof(u32));
+  std::memcpy(sc.texture2DIndices, kDefaultTexAndSamplers, sizeof(kDefaultTexAndSamplers));
   const u64 generation = s.texture_generation.load(std::memory_order_relaxed);
-  for (u32 slot = 0; slot < 16; ++slot)
-    s.draw_bound_textures[slot] = nullptr;
+  std::memset(s.draw_bound_textures, 0, sizeof(s.draw_bound_textures));
+  static u8 slot_mru[16] = {};
   bool copied_while_binding = false;
   for (u32 tm = texture_mask & 0xFFFFu; tm; tm &= tm - 1) {
     const u32 slot = static_cast<u32>(std::countr_zero(tm));
@@ -2169,15 +2192,29 @@ void BindTexturesAndSamplers(VideoState &s, DeviceView dev, u32 texture_mask,
     u32 sampler = 0;
     u8 dimension = 0, biased_bits = 0;
     VideoState::TextureSlotCache *hit = nullptr;
-    for (u32 w = 0; w < VideoState::kTextureSlotWays; ++w) {
+    u64 fc_q0, fc_q1, fc_q2;
+    std::memcpy(&fc_q0, fc_raw, 8);
+    std::memcpy(&fc_q1, fc_raw + 8, 8);
+    std::memcpy(&fc_q2, fc_raw + 16, 8);
+    auto match_fc = [&](const u8 *a) {
+      u64 a0, a1, a2;
+      std::memcpy(&a0, a, 8);
+      std::memcpy(&a1, a + 8, 8);
+      std::memcpy(&a2, a + 16, 8);
+      return a0 == fc_q0 && a1 == fc_q1 && a2 == fc_q2;
+    };
+    const u32 mru_w = slot_mru[slot] % VideoState::kTextureSlotWays;
+    for (u32 k = 0; k < VideoState::kTextureSlotWays; ++k) {
+      const u32 w = (mru_w + k) % VideoState::kTextureSlotWays;
       VideoState::TextureSlotCache &cs = s.slot_cache[slot][w];
       if (cs.texVa == tex_va && cs.generation == generation && cs.texture && cs.texture->aliasPending)
         copied_while_binding |= FlushAliasCopyForDraw(s, *cs.texture);
       if (cs.texVa == tex_va && cs.generation == generation && cs.texture &&
           cs.resourceGeneration == cs.texture->bindingGeneration &&
-          cs.samplerPolicy == sampler_policy && std::memcmp(cs.fc, fc_raw, sizeof(cs.fc)) == 0 &&
+          cs.samplerPolicy == sampler_policy && match_fc(cs.fc) &&
           // WoS port: a CPU-written texture's bytes are compared once a frame (Bink video)
           !(cs.texture->contentHash && cs.texture->contentCheckFrame != s.guest_frames)) {
+        slot_mru[slot] = static_cast<u8>(w);
         hit = &cs;
         break;
       }
@@ -4391,6 +4428,76 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
   if (!BindTargets(s, targets)) {
     Dropped("framebuffer creation failed", 0x6012);
     return;
+  }
+  // WoS port: one-time detector if any draw blends with DEST_ALPHA / INV_DEST_ALPHA on
+  // R11G11B10_FLOAT (which has no alpha channel).
+  if (targets.colorCount && targets.colorImage[0] &&
+      targets.colorImage[0]->format == plume::RenderFormat::R11G11B10_FLOAT) {
+    static std::atomic<bool> warned_dest_alpha{false};
+    if (!warned_dest_alpha.load(std::memory_order_relaxed)) {
+      using B = plume::RenderBlend;
+      for (u32 i = 0; i < targets.colorCount; ++i) {
+        const auto &b = st.blend[i];
+        if (!b.blendEnabled)
+          continue;
+        const bool uses_da =
+            b.srcBlend == B::DEST_ALPHA || b.srcBlend == B::INV_DEST_ALPHA ||
+            b.dstBlend == B::DEST_ALPHA || b.dstBlend == B::INV_DEST_ALPHA ||
+            b.srcBlendAlpha == B::DEST_ALPHA || b.srcBlendAlpha == B::INV_DEST_ALPHA ||
+            b.dstBlendAlpha == B::DEST_ALPHA || b.dstBlendAlpha == B::INV_DEST_ALPHA;
+        if (uses_da && !warned_dest_alpha.exchange(true, std::memory_order_relaxed)) {
+          EOT_WARN("[gpu] R11G11B10F target rt0={:#x} uses DEST_ALPHA blend (ps {:016x} vs {:016x}); "
+                   "set wos_hdr_r11g11b10=false if artifacts appear",
+                   targets.color[0] ? targets.color[0]->va : 0u, ps ? ps->hash : 0ull,
+                   vs ? vs->hash : 0ull);
+          break;
+        }
+      }
+    }
+  }
+  // WoS port: deduplicate chained full-res 8-tap radial motion-blur passes (ps ab7c930ca8025eb0)
+  // that fired 5x in a single frame on Mali-G720 (104M texture fetches -> 11-13 ms spikes).
+  // When eot_motion_blur is OFF, replace every pass with a 1-tap passthrough blit; when ON,
+  // run pass 1 at full 8-tap and turn chained passes 2..N in the same frame into 1-tap blits.
+  if (ps && ps->hash == 0xab7c930ca8025eb0ull && targets.colorCount == 1 && !targets.depth &&
+      targets.colorImage[0] && targets.samples == 1 &&
+      sc.texture2DIndices[0] != kNullTexture2DDescriptorIndex) {
+    static u64 blur_frame = ~0ull;
+    static u32 blur_count = 0;
+    if (blur_frame != s.guest_frames) {
+      blur_frame = s.guest_frames;
+      blur_count = 0;
+    }
+    ++blur_count;
+    if (!Settings::MotionBlur() || blur_count > 1) {
+      if (plume::RenderPipeline *blit_pso =
+              GetBlitPipeline(s, targets.colorImage[0]->format, targets.samples)) {
+        auto *bcmd = s.command_list;
+        plume::RenderViewport bvp(0.0f, 0.0f, static_cast<float>(targets.width),
+                                  static_cast<float>(targets.height), 0.0f, 1.0f);
+        plume::RenderRect bsc(0, 0, static_cast<i32>(targets.width),
+                              static_cast<i32>(targets.height));
+        bcmd->setScissors(&bsc, 1);
+        bcmd->setViewports(&bvp, 1);
+        bcmd->setPipeline(blit_pso);
+        CopyPushConstants pc;
+        pc.resourceDescriptorIndex = sc.texture2DIndices[0];
+        pc.resourceDescriptorIndex2 = 0u;
+        pc.param0 = 1.0f;
+        pc.param1 = 1.0f;
+        bcmd->setGraphicsPushConstants(kCopyPushConstantRangeIndex, &pc,
+                                       kCopyPushConstantByteOffset, sizeof(pc));
+        bcmd->drawInstanced(3, 1, 0, 0);
+        s.bound_pipeline = nullptr;
+        static u32 dedup_logged = 0;
+        if (dedup_logged < 4) {
+          ++dedup_logged;
+          EOT_INFO("[blur] deduped radial blur pass #{} on frame {} (eot_motion_blur={})",
+                   blur_count, s.guest_frames, Settings::MotionBlur() ? 1 : 0);
+        }
+        return;
+      }
+    }
   }
   GuestSurface *work_surface = targets.colorCount ? targets.color[0] : targets.depth;
   if (work_surface)
