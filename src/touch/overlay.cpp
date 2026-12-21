@@ -529,10 +529,21 @@ void TouchOverlay::ApplyTouchSettings() {
   controls_.SetStickMode(ParseStickMode(settings.stick_mode.Get()));
   controls_.SetInvertCameraY(settings.invert_camera_y.Get());
   controls_.SetIdleDimming(settings.idle_dimming.Get());
+  controls_.SetAutoHideSeconds(settings.auto_hide_seconds.Get());
+  controls_.SetSwingBoostAssist(settings.swing_boost_assist.Get());
   controls_.SetHapticsEnabled(settings.haptics.Get());
   controls_.SetSnapGrid(settings.snap_grid.Get());
 
   const Layout current_layout = controls_.GetLayout();
+  // Sync customizable in-game HUD widgets (O(1): only writes guest memory when changed!).
+  wos::hooks::HudWidgetsConfig hud_cfg;
+  hud_cfg.minimap = {current_layout.hud_minimap.x, current_layout.hud_minimap.y,
+                     current_layout.hud_minimap.scale};
+  hud_cfg.health = {current_layout.hud_health.x, current_layout.hud_health.y,
+                    current_layout.hud_health.scale};
+  hud_cfg.boss_bar = {current_layout.hud_boss_bar.x, current_layout.hud_boss_bar.y,
+                      current_layout.hud_boss_bar.scale};
+  wos::hooks::SyncGuestHudWidgets(hud_cfg);
   if (std::fabs(settings.opacity.Get() - static_cast<double>(current_layout.opacity)) > 1e-4 ||
       std::fabs(settings.scale.Get() - static_cast<double>(current_layout.scale)) > 1e-4 ||
       settings.labels.Get() != current_layout.labels ||
@@ -766,6 +777,12 @@ bool TouchOverlay::Draw(ImGuiIO& io) {
       editor_preview_ctx_ = GameplayContext::kDefault;
       controls_.SetPreviewContext(editor_preview_ctx_);
     }
+    if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+      controls_.SetLayout(editor_backup_);
+      controls_.SetPreviewContext(std::nullopt);
+      (void)Settings().edit_mode.Set(false);
+      return true;
+    }
     ReleaseGuestNav();
     DrawEditor(io, logical, observed_mode != wos::hooks::GameUiMode::kGameplay);
     DrawEditorBar(io);
@@ -781,6 +798,9 @@ bool TouchOverlay::Draw(ImGuiIO& io) {
     editor_was_open_ = false;
     controls_.SetPreviewContext(std::nullopt);
     ReleaseGuestNav();
+    if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+      controls_.TriggerBackAction();
+    }
     if (!hide_fps) {
       DrawFpsHud(io);
     }
@@ -790,6 +810,11 @@ bool TouchOverlay::Draw(ImGuiIO& io) {
     controls_.SetPreviewContext(std::nullopt);
   }
   ReleaseGuestNav();
+  if (ImGui::IsKeyPressed(ImGuiKey_Escape, false) &&
+      (observed_mode == wos::hooks::GameUiMode::kGameplay ||
+       observed_mode == wos::hooks::GameUiMode::kMenu)) {
+    controls_.TriggerBackAction();
+  }
   controls_.SetUiBlockerRect(0.0f, 0.0f, 0.0f, 0.0f);
   // Never over the boot curtain, a loading screen or a Bink movie: the meter is gameplay telemetry,
   // not part of the game, and it was the only thing visible on the black frame at 01:06.
@@ -800,7 +825,8 @@ bool TouchOverlay::Draw(ImGuiIO& io) {
 }
 
 void TouchOverlay::DrawFpsHud(const ImGuiIO& io) {
-  if (!Video().fps_overlay.Get()) {
+  const std::string style = Video().fps_style.Get();
+  if (!Video().fps_overlay.Get() || style == "off") {
     return;
   }
   const rex::gpu::FrameStats stats = QueryActiveFrameStats();
@@ -812,15 +838,25 @@ void TouchOverlay::DrawFpsHud(const ImGuiIO& io) {
   ImFont* font = ImGui::GetFont();
   const float font_sz = std::max(13.0f, ImGui::GetFontSize() * 0.96f);
   char buf[64];
-  std::snprintf(buf, sizeof(buf), "%.0f FPS | %.1f ms", fps, ft_ms);
+  if (style == "fps") {
+    std::snprintf(buf, sizeof(buf), "%.0f FPS", fps);
+  } else {
+    std::snprintf(buf, sizeof(buf), "%.0f FPS | %.1f ms", fps, ft_ms);
+  }
   const ImVec2 tsz = font->CalcTextSizeA(font_sz, FLT_MAX, 0.0f, buf);
   const float pad_x = 12.0f;
   const float pad_y = 5.0f;
   const float box_w = tsz.x + pad_x * 2.0f;
   const float box_h = tsz.y + pad_y * 2.0f;
-  const float x0 = std::max(10.0f, io.DisplaySize.x * 0.015f);
-  const float y0 = std::max(8.0f, io.DisplaySize.y * 0.015f);
-  const float x1 = x0 + box_w;
+  // Default TOP-RIGHT: clears new Top-Left Minimap & Top-Center Boss Bar completely.
+  // Shifts cleanly below revealed Cutscene Skip/Pause pills when in kCutscene.
+  const float margin_x = std::max(10.0f, io.DisplaySize.x * 0.015f);
+  float y0 = std::max(8.0f, io.DisplaySize.y * 0.015f);
+  if (controls_.Snapshot().cutscene_hud_visible) {
+    y0 = std::max(y0, io.DisplaySize.y * 0.145f);
+  }
+  const float x1 = io.DisplaySize.x - margin_x;
+  const float x0 = x1 - box_w;
   const float y1 = y0 + box_h;
 
   const ImU32 accent =
@@ -997,9 +1033,13 @@ void TouchOverlay::DrawAlliesDrawer(ImDrawList& dl, const DrawList& list, float 
 
 void TouchOverlay::DrawControls(ImGuiIO& io, const DrawList& list, bool behind_windows) {
   (void)io;
+  const float hide_alpha = std::clamp(list.auto_hide_alpha, 0.0f, 1.0f);
+  if (hide_alpha <= 0.001f && !list.qte_active && !list.story_choice_active) {
+    return;  // Fully auto-hidden after idle timeout (wakes instantly on any touch or QTE).
+  }
   ImDrawList& dl = behind_windows ? *ImGui::GetBackgroundDrawList()
                                   : *ImGui::GetForegroundDrawList();
-  const float base_alpha = std::clamp(list.opacity * list.idle_dim, 0.20f, 1.0f);
+  const float base_alpha = std::clamp(list.opacity * list.idle_dim, 0.20f, 1.0f) * hide_alpha;
   // Keep stroke thickness in crisp logical pixels (never multiply by DisplayFramebufferScale —
   // doing so turned a 2px active rim into a giant 40px opaque red donut on 3x Android panels).
   constexpr float kThinRim = 2.2f;
@@ -1949,11 +1989,19 @@ void TouchOverlay::DrawDisplaySection(int& row_cursor, int nav_delta_x, bool nav
     SaveAllSettingsToConfig();
   }
 
-  bool fps_overlay = Video().fps_overlay.Get();
-  if (DrawNativeRow("##d_fps", "ON-SCREEN FPS COUNTER", fps_overlay ? "ON" : "OFF", row_cursor,
-                    selected_row_, nav_delta_x, nav_confirm, is_focused, false) != 0) {
-    (void)Video().fps_overlay.Set(!fps_overlay);
-    SaveAllSettingsToConfig();
+  {
+    static constexpr const char* kFpsStyleValues[] = {"off", "fps", "fps_ms"};
+    static constexpr const char* kFpsStyleLabels[] = {"OFF", "FPS ONLY", "FPS + MS"};
+    const std::string cur = Video().fps_overlay.Get() ? Video().fps_style.Get() : "off";
+    int idx = (cur == "off") ? 0 : (cur == "fps" ? 1 : 2);
+    if (const int step = DrawNativeRow("##d_fps", "FPS COUNTER STYLE", kFpsStyleLabels[idx],
+                                       row_cursor, selected_row_, nav_delta_x, nav_confirm,
+                                       is_focused, false)) {
+      idx = WrapIndex(idx, step, 3);
+      (void)Video().fps_style.Set(std::string(kFpsStyleValues[idx]));
+      (void)Video().fps_overlay.Set(idx != 0);
+      SaveAllSettingsToConfig();
+    }
   }
 
   DrawNativeSection("RENDERING");
@@ -2395,6 +2443,33 @@ void TouchOverlay::DrawControlsSection(int& row_cursor, int nav_delta_x, bool na
   if (DrawNativeRow("##t_idledim", "SMART IDLE DIMMING", idle_dim ? "ON" : "OFF", row_cursor,
                     selected_row_, nav_delta_x, nav_confirm, is_focused, false) != 0) {
     (void)settings.idle_dimming.Set(!idle_dim);
+  }
+  {
+    static constexpr int32_t kAutoHideValues[] = {0, 3, 5, 7, 10, 15};
+    static constexpr const char* kAutoHideLabels[] = {"OFF", "3S", "5S", "7S", "10S", "15S"};
+    const int32_t cur_sec = settings.auto_hide_seconds.Get();
+    int idx = 3;  // Default 7s
+    int best_diff = 999;
+    for (int i = 0; i < 6; ++i) {
+      const int d = std::abs(cur_sec - kAutoHideValues[i]);
+      if (d < best_diff) {
+        best_diff = d;
+        idx = i;
+      }
+    }
+    if (const int step = DrawNativeRow("##t_autohide", "AUTO-HIDE IDLE CONTROLS",
+                                       kAutoHideLabels[idx], row_cursor, selected_row_, nav_delta_x,
+                                       nav_confirm, is_focused, false)) {
+      idx = WrapIndex(idx, step, 6);
+      (void)settings.auto_hide_seconds.Set(kAutoHideValues[idx]);
+      controls_.SetAutoHideSeconds(kAutoHideValues[idx]);
+    }
+  }
+  bool swing_assist = settings.swing_boost_assist.Get();
+  if (DrawNativeRow("##t_swingassist", "SWING BOOST ASSIST", swing_assist ? "ON" : "OFF",
+                    row_cursor, selected_row_, nav_delta_x, nav_confirm, is_focused, false) != 0) {
+    (void)settings.swing_boost_assist.Set(!swing_assist);
+    controls_.SetSwingBoostAssist(!swing_assist);
   }
   bool haptics = settings.haptics.Get();
   if (DrawNativeRow("##t_hapt", "HAPTICS", haptics ? "ON" : "OFF", row_cursor, selected_row_,
@@ -2951,6 +3026,8 @@ void TouchOverlay::DrawEditorBar(ImGuiIO& io) {
     ImGui::Separator();
 
     // Row 2: Selected control / Global sliders (display Opacity in true 20..100%, NEVER 1%!).
+    const bool sel_is_hud = (selected_ == "hud_minimap" || selected_ == "hud_health" ||
+                             selected_ == "hud_boss_bar");
     if (editor_global_mode_) {
       float gs = static_cast<float>(Settings().scale.Get());
       float go_pct = std::clamp(static_cast<float>(Settings().opacity.Get()) * 100.0f, 20.0f, 100.0f);
@@ -2967,6 +3044,24 @@ void TouchOverlay::DrawEditorBar(ImGuiIO& io) {
       if (ImGui::SliderFloat("##ed_go", &go_pct, 20.0f, 100.0f, "%.0f%%")) {
         (void)Settings().opacity.Set(std::clamp(go_pct * 0.01f, 0.20f, 1.0f));
       }
+    } else if (sel_is_hud) {
+      const HudWidgetLayout hw =
+          selected_ == "hud_minimap"
+              ? layout.hud_minimap
+              : (selected_ == "hud_health" ? layout.hud_health : layout.hud_boss_bar);
+      const char* hname =
+          selected_ == "hud_minimap"
+              ? "HUD: Minimap"
+              : (selected_ == "hud_health" ? "HUD: Health" : "HUD: Boss Bar");
+      float hscale = hw.scale;
+      ImGui::Text("%s  Size:", hname);
+      ImGui::SameLine();
+      ImGui::SetNextItemWidth(bar_w * 0.28f);
+      if (ImGui::SliderFloat("##ed_hscale", &hscale, 0.60f, 1.50f, "%.2fx")) {
+        controls_.ScaleHudWidget(selected_, hscale);
+      }
+      ImGui::SameLine();
+      ImGui::TextDisabled("(%.0f%%, %.0f%%)", hw.x * 100.0f, hw.y * 100.0f);
     } else if (sel) {
       const char* nm = sel->label.empty() ? sel->id.c_str() : sel->label.c_str();
       ImGui::Text("%s  Size:", nm);
@@ -3016,9 +3111,13 @@ void TouchOverlay::DrawEditorBar(ImGuiIO& io) {
       (void)controls_.Undo();
     }
     ImGui::SameLine();
-    if (ImGui::SmallButton("Reset") && sel) {
+    if (ImGui::SmallButton("Reset") && (sel || sel_is_hud)) {
       controls_.PushUndo();
-      controls_.ResetControl(sel->id);
+      if (sel_is_hud) {
+        controls_.ResetHudWidget(selected_);
+      } else {
+        controls_.ResetControl(sel->id);
+      }
     }
     ImGui::SameLine();
     if (ImGui::SmallButton("Defaults")) {
@@ -3080,21 +3179,63 @@ void TouchOverlay::DrawEditor(ImGuiIO& io, const DrawList& list, bool show_demo_
         dl.AddLine(ImVec2(0, gy), ImVec2(w, gy), IM_COL32(255, 255, 255, 18));
       }
     }
-    // HUD safe-zone outlines so players can align buttons around real game HUD elements.
-    const ImU32 safe_fill = IM_COL32(255, 255, 255, 14);
-    const ImU32 safe_edge = IM_COL32(120, 180, 255, 90);
-    // Minimap (bottom-left)
-    dl.AddCircleFilled(ImVec2(0.133f * w, 0.818f * h), 0.105f * md, safe_fill, 40);
-    dl.AddCircle(ImVec2(0.133f * w, 0.818f * h), 0.105f * md, safe_edge, 40, 1.5f);
-    // Portrait / Health (bottom-right)
-    dl.AddRectFilled(ImVec2(0.73f * w, 0.80f * h), ImVec2(0.86f * w, 0.94f * h), safe_fill, 4.0f);
-    dl.AddRect(ImVec2(0.73f * w, 0.80f * h), ImVec2(0.86f * w, 0.94f * h), safe_edge, 4.0f, 0, 1.5f);
-    // Top Tutorial Bar zone
-    dl.AddRectFilled(ImVec2(0.0f, 0.16f * h), ImVec2(w, 0.24f * h), safe_fill);
-    dl.AddRect(ImVec2(0.0f, 0.16f * h), ImVec2(w, 0.24f * h), safe_edge, 0.0f, 0, 1.0f);
-    // Top-right Combo / Red-Blue Meter zone (buttons kept cleanly at y >= 0.34).
-    dl.AddRectFilled(ImVec2(0.65f * w, 0.08f * h), ImVec2(0.96f * w, 0.33f * h), safe_fill, 3.0f);
-    dl.AddRect(ImVec2(0.65f * w, 0.08f * h), ImVec2(0.96f * w, 0.33f * h), safe_edge, 3.0f, 0, 1.0f);
+    // Draggable & resizable in-game HUD widgets (synced live to guest memory in zero-lag O(1)).
+    const Layout ed_layout = controls_.GetLayout();
+    auto draw_hud_handle = [&](const char* id, const char* badge, const HudWidgetLayout& hw,
+                               float hw_w, float hw_h, bool circle) {
+      const float cx = hw.x * w;
+      const float cy = hw.y * h;
+      const float pw = hw_w * hw.scale;
+      const float ph = hw_h * hw.scale;
+      const bool is_sel = (selected_ == id);
+      const ImU32 fill = is_sel ? IM_COL32(255, 57, 74, 48) : IM_COL32(90, 155, 255, 30);
+      const ImU32 edge = is_sel ? IM_COL32(255, 57, 74, 240) : IM_COL32(120, 185, 255, 160);
+      const float ew = is_sel ? 2.6f : 1.5f;
+      if (circle) {
+        dl.AddCircleFilled(ImVec2(cx, cy), ph * 0.5f, fill, 40);
+        dl.AddCircle(ImVec2(cx, cy), ph * 0.5f, edge, 40, ew);
+      } else {
+        dl.AddRectFilled(ImVec2(cx - pw * 0.5f, cy - ph * 0.5f),
+                         ImVec2(cx + pw * 0.5f, cy + ph * 0.5f), fill, 6.0f);
+        dl.AddRect(ImVec2(cx - pw * 0.5f, cy - ph * 0.5f),
+                   ImVec2(cx + pw * 0.5f, cy + ph * 0.5f), edge, 6.0f, 0, ew);
+      }
+      const float bfsz = std::max(11.0f, md * 0.022f);
+      MenuText(dl, ImVec2(cx, cy - MenuLineHeight(bfsz) * 0.5f), badge, bfsz,
+               is_sel ? IM_COL32(255, 240, 240, 255) : IM_COL32(210, 230, 255, 225),
+               wos::ui::TextAlign::kCenter);
+      ImGui::SetCursorScreenPos(ImVec2(cx - pw * 0.5f, cy - ph * 0.5f));
+      const std::string btn_id = std::string("##") + id;
+      ImGui::InvisibleButton(btn_id.c_str(), ImVec2(pw, ph));
+      const bool active = ImGui::IsItemActive();
+      if (active) {
+        selected_ = id;
+      }
+      if (ImGui::IsItemActivated()) {
+        controls_.PushUndo();
+        dragging_ = id;
+        drag_origin_x_ = cx;
+        drag_origin_y_ = cy;
+      }
+      if (active && dragging_ == id) {
+        const ImVec2 delta = ImGui::GetMouseDragDelta(0, 0.0f);
+        controls_.MoveHudWidget(id, (drag_origin_x_ + delta.x) / w,
+                                (drag_origin_y_ + delta.y) / h);
+      }
+      if (ImGui::IsItemDeactivated() && dragging_ == id) {
+        dragging_.clear();
+      }
+    };
+    draw_hud_handle("hud_minimap", "HUD: Minimap", ed_layout.hud_minimap, 0.23f * md, 0.23f * md,
+                    true);
+    draw_hud_handle("hud_health", "HUD: Health", ed_layout.hud_health, 0.16f * w, 0.12f * h,
+                    false);
+    draw_hud_handle("hud_boss_bar", "HUD: Boss Bar", ed_layout.hud_boss_bar, 0.30f * w, 0.08f * h,
+                    false);
+    // Top Tutorial Bar reference zone
+    dl.AddRectFilled(ImVec2(0.0f, 0.16f * h), ImVec2(w, 0.24f * h), IM_COL32(255, 255, 255, 10));
+    dl.AddRect(ImVec2(0.0f, 0.16f * h), ImVec2(w, 0.24f * h), IM_COL32(120, 180, 255, 65), 0.0f, 0,
+               1.0f);
     DrawControls(io, list, true);
     for (const DrawItem& item : list.items) {
       const std::string id = "##touch-" + item.control->id;

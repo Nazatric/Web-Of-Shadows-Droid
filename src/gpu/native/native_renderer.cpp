@@ -26,7 +26,10 @@
 #include "gpu/patches/aspect_ratio.h"
 #include "gpu/pipeline/pso_precache.h"
 #include "gpu/shaders/guest_shaders.h"
+#include "hooks/game_state_model.h"
+#include "touch/controls.h"
 #include "wos/boot_clock.h"
+#include "wos/loose_gamepad.h"
 #include "wos/video_settings.h"
 
 extern "C" void wos_set_touch_prompts(bool touch);
@@ -131,8 +134,20 @@ bool SdlLifecycleWatch(void* /*userdata*/, SDL_Event* event) {
   switch (event->type) {
     case SDL_EVENT_WILL_ENTER_BACKGROUND:
     case SDL_EVENT_DID_ENTER_BACKGROUND:
+    case SDL_EVENT_WINDOW_FOCUS_LOST:
+      wos::touch::Controls().ReleaseAll();
+      wos::hid_bridge::LooseGamepad().ReleaseAll();
+      if (wos::touch::Controls().UiMode() == wos::hooks::GameUiMode::kGameplay) {
+        wos::touch::Controls().PulseButton(wos::touch::kStart, 120);
+      }
+      if (event->type != SDL_EVENT_WINDOW_FOCUS_LOST) {
+        SuspendNativeSurface();
+      }
+      break;
     case SDL_EVENT_WINDOW_DESTROYED:
     case SDL_EVENT_TERMINATING:
+      wos::touch::Controls().ReleaseAll();
+      wos::hid_bridge::LooseGamepad().ReleaseAll();
       SuspendNativeSurface();
       break;
     case SDL_EVENT_DID_ENTER_FOREGROUND:

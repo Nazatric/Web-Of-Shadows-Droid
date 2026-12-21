@@ -356,6 +356,21 @@ void ControlState::SetIdleDimming(bool enabled) {
   idle_dimming_ = enabled;
 }
 
+void ControlState::SetAutoHideSeconds(int32_t seconds) {
+  std::lock_guard lock(mutex_);
+  auto_hide_seconds_ = std::clamp(seconds, 0, 60);
+}
+
+int32_t ControlState::GetAutoHideSeconds() const {
+  std::lock_guard lock(mutex_);
+  return auto_hide_seconds_;
+}
+
+void ControlState::SetSwingBoostAssist(bool enabled) {
+  std::lock_guard lock(mutex_);
+  swing_boost_assist_ = enabled;
+}
+
 void ControlState::SetHapticsEnabled(bool enabled) {
   std::lock_guard lock(mutex_);
   haptics_enabled_ = enabled;
@@ -611,6 +626,7 @@ int ControlState::SpecialSectorAtLocked(float x, float y) const {
 void ControlState::SetUiContext(wos::hooks::GameUiMode mode,
                                 const wos::hooks::GuestSnapshot& snapshot, int64_t now_ms) {
   std::lock_guard lock(mutex_);
+  const bool prev_qte = guest_snapshot_.qte_active;
   guest_snapshot_ = snapshot;
   const bool movie_playing = wos::hooks::IsMoviePlaying(snapshot);
   if (mode != wos::hooks::GameUiMode::kCutscene || movie_playing) {
@@ -624,8 +640,16 @@ void ControlState::SetUiContext(wos::hooks::GameUiMode mode,
     cutscene_force_gameplay_override_ = true;
     mode = wos::hooks::GameUiMode::kGameplay;
   }
+  if (mode == wos::hooks::GameUiMode::kGameplay &&
+      (last_gameplay_action_ms_ == 0 || snapshot.qte_active || snapshot.story_choice_active ||
+       (prev_qte && !snapshot.qte_active))) {
+    last_gameplay_action_ms_ = now_ms;
+  }
   if (mode != ui_mode_) {
     ui_mode_ = mode;
+    if (mode == wos::hooks::GameUiMode::kGameplay) {
+      last_gameplay_action_ms_ = now_ms;
+    }
     // Presses and pills are kept across the transition on purpose. Every menu tap that is accepted
     // changes the UI mode, and clearing here used to drop the very press the title had not sampled
     // yet, so players had to tap several times for one choice. Only a new window size or layout,
@@ -1051,12 +1075,13 @@ void ControlState::PointerDown(uint32_t pointer_id, float x, float y, int64_t no
     }
   }
 
-  // Tap on bottom-left circular minimap pauses the game (kStart) without needing a standalone
-  // top-left Pause button. Tight radius (0.082 * min_dim) avoids stealing left-stick drags.
+  // Tap on circular minimap pauses the game (kStart), dynamically synced to layout_.hud_minimap
+  // (Top-Left default, clears left stick completely; old bottom-left corner never pauses!).
   if (!minimap_pending_ && stick_by_control_.count("lstick") == 0) {
-    const float mm_cx = (layout_.left_handed ? (1.0f - 0.133f) : 0.133f) * width_;
-    const float mm_cy = 0.818f * height_;
-    const float mm_r = 0.082f * std::min(width_, height_);
+    const float mm_cx = layout_.hud_minimap.x * width_;
+    const float mm_cy = layout_.hud_minimap.y * height_;
+    const float mm_r =
+        std::clamp(0.115f * layout_.hud_minimap.scale, 0.06f, 0.18f) * std::min(width_, height_);
     if (Length(x - mm_cx, y - mm_cy) <= mm_r) {
       minimap_pending_ = true;
       minimap_pointer_id_ = pointer_id;
@@ -1212,12 +1237,10 @@ void ControlState::PointerMove(uint32_t pointer_id, float x, float y, int64_t no
         a.down_y = minimap_down_y_;
         a.down_ms = minimap_down_ms_;
         a.center_x = stick->floating && stick_mode_ != StickMode::kFixed
-                         ? ClampedToZone(minimap_down_x_, stick->zone.x0 * width_ + a.radius,
-                                         stick->zone.x1 * width_ - a.radius, stick->x * width_)
+                         ? minimap_down_x_
                          : stick->x * width_;
         a.center_y = stick->floating && stick_mode_ != StickMode::kFixed
-                         ? ClampedToZone(minimap_down_y_, stick->zone.y0 * height_ + a.radius,
-                                         stick->zone.y1 * height_ - a.radius, stick->y * height_)
+                         ? minimap_down_y_
                          : stick->y * height_;
         a.max_travel_px = travel;
         active_.emplace(pointer_id, a);
@@ -1287,10 +1310,34 @@ void ControlState::PointerMove(uint32_t pointer_id, float x, float y, int64_t no
   }
 
   const auto it = active_.find(pointer_id);
-  if (it == active_.end() || !it->second.stick) {
+  if (it == active_.end()) {
     return;
   }
   Active& a = it->second;
+  last_gameplay_action_ms_ = now_ms;
+  if (!a.stick) {
+    // Optional Swing Boost Assist: while holding Swing (RT), sliding thumb toward Boost seamlessly
+    // latches LS boost without releasing RT swing.
+    if (swing_boost_assist_ && a.control == "swing") {
+      if (const Control* boost = layout_.Find("boost")) {
+        const float bx = boost->x * width_;
+        const float by = boost->y * height_;
+        const float br = HitRadius(*boost);
+        const float dist_from_swing = Length(x - a.center_x, y - a.center_y);
+        const float dist_to_boost = Length(x - bx, y - by);
+        const float vx = bx - a.center_x;
+        const float vy = by - a.center_y;
+        const float vlen = Length(vx, vy);
+        const float dot = (vlen > 1.0f && dist_from_swing > 1.0f)
+                              ? ((x - a.center_x) * vx + (y - a.center_y) * vy) /
+                                    (dist_from_swing * vlen)
+                              : 0.0f;
+        a.swing_boost_active = (dist_to_boost <= br * 1.55f) ||
+                               (dist_from_swing >= a.radius * 0.70f && dot >= 0.45f);
+      }
+    }
+    return;
+  }
   const Control* c = layout_.Find(a.control);
   if (!c) {
     return;
@@ -1566,6 +1613,13 @@ PadState ControlState::ReadAt(int64_t now_ms) const {
     ++press_reads_[id];
     apply_control(id);
   }
+  for (const auto& [pid, a] : active_) {
+    (void)pid;
+    if (a.swing_boost_active) {
+      out.buttons = static_cast<uint16_t>(out.buttons | kLeftThumb);
+      break;
+    }
+  }
   std::erase_if(gameplay_latches_, [](const GameplayLatch& l) {
     return l.remaining_reads <= 0;
   });
@@ -1671,12 +1725,35 @@ DrawList ControlState::SnapshotAt(int64_t now_ms) const {
 
   // Smart idle dimming during calm traversal (wakes instantly on touch, combat, or editor).
   if (idle_dimming_ && !editing_layout_ && ctx == GameplayContext::kDefault &&
-      active_.empty() && presses_.empty() &&
+      active_.empty() && presses_.empty() && !list.qte_active &&
       now_ms - last_gameplay_action_ms_ > kIdleDimDelayMs) {
     const float t = std::min(1.0f, static_cast<float>(now_ms - last_gameplay_action_ms_ - kIdleDimDelayMs) / 900.0f);
     list.idle_dim = 1.0f - 0.35f * t;
   } else {
     list.idle_dim = 1.0f;
+  }
+
+  // Idle auto-hide (default 7s, 0 = OFF): fades gameplay touch controls to 0.0 over 350 ms.
+  // Never hides during QTE, story choice, editor, held finger, camera drag, radial/allies, or menus.
+  const bool can_auto_hide = auto_hide_seconds_ > 0 &&
+                             ui_mode_ == wos::hooks::GameUiMode::kGameplay &&
+                             !editing_layout_ && !list.qte_active && !list.story_choice_active &&
+                             !special_open_ && !allies_open_ && active_.empty() &&
+                             presses_.empty() && !cam_active_ && !minimap_pending_;
+  if (can_auto_hide) {
+    const int64_t hide_ms = static_cast<int64_t>(auto_hide_seconds_) * 1000LL;
+    const int64_t idle_ms = now_ms - last_gameplay_action_ms_;
+    if (idle_ms >= hide_ms) {
+      const float fade = std::clamp(static_cast<float>(idle_ms - hide_ms) / 350.0f, 0.0f, 1.0f);
+      list.auto_hide_alpha = 1.0f - fade;
+      list.idle_hidden = (list.auto_hide_alpha <= 0.001f);
+    } else {
+      list.auto_hide_alpha = 1.0f;
+      list.idle_hidden = false;
+    }
+  } else {
+    list.auto_hide_alpha = 1.0f;
+    list.idle_hidden = false;
   }
 
   if (ui_mode_ == wos::hooks::GameUiMode::kCutscene &&
@@ -1811,6 +1888,14 @@ bool ControlState::HasActiveAnimation(int64_t now_ms) const {
       return true;
     }
   }
+  if (auto_hide_seconds_ > 0 && ui_mode_ == wos::hooks::GameUiMode::kGameplay &&
+      !editing_layout_ && active_.empty() && presses_.empty()) {
+    const int64_t hide_ms = static_cast<int64_t>(auto_hide_seconds_) * 1000LL;
+    const int64_t idle_ms = now_ms - last_gameplay_action_ms_;
+    if (idle_ms >= hide_ms && idle_ms <= hide_ms + 450) {
+      return true;
+    }
+  }
   return false;
 }
 
@@ -1886,6 +1971,54 @@ void ControlState::ResetAllControls() {
 void ControlState::MirrorActiveLayout() {
   std::lock_guard lock(mutex_);
   MirrorLayout(layout_);
+}
+
+namespace {
+HudWidgetLayout* FindHudWidgetMutable(Layout& layout, std::string_view id) noexcept {
+  if (id == "hud_minimap") return &layout.hud_minimap;
+  if (id == "hud_health") return &layout.hud_health;
+  if (id == "hud_boss_bar") return &layout.hud_boss_bar;
+  return nullptr;
+}
+}  // namespace
+
+void ControlState::MoveHudWidget(std::string_view id, float x, float y) {
+  std::lock_guard lock(mutex_);
+  if (HudWidgetLayout* hw = FindHudWidgetMutable(layout_, id)) {
+    const float nx = snap_grid_ ? SnapCoord(x, 0.015f) : x;
+    const float ny = snap_grid_ ? SnapCoord(y, 0.020f) : y;
+    hw->x = std::clamp(nx, 0.05f, 0.95f);
+    hw->y = std::clamp(ny, 0.05f, 0.95f);
+  }
+}
+
+void ControlState::ScaleHudWidget(std::string_view id, float scale) {
+  std::lock_guard lock(mutex_);
+  if (HudWidgetLayout* hw = FindHudWidgetMutable(layout_, id)) {
+    hw->scale = std::clamp(scale, 0.60f, 1.50f);
+  }
+}
+
+void ControlState::ResetHudWidget(std::string_view id) {
+  std::lock_guard lock(mutex_);
+  const Layout fresh = DefaultLayout();
+  if (id == "hud_minimap") {
+    layout_.hud_minimap = fresh.hud_minimap;
+  } else if (id == "hud_health") {
+    layout_.hud_health = fresh.hud_health;
+  } else if (id == "hud_boss_bar") {
+    layout_.hud_boss_bar = fresh.hud_boss_bar;
+  }
+}
+
+void ControlState::TriggerBackAction(int64_t now_ms) {
+  std::lock_guard lock(mutex_);
+  if (ui_mode_ == wos::hooks::GameUiMode::kGameplay) {
+    last_gameplay_action_ms_ = now_ms;
+    QueuePulseLocked(kStart, 120, now_ms, 2);
+  } else if (ui_mode_ == wos::hooks::GameUiMode::kMenu) {
+    QueuePulseLocked(kB, 120, now_ms, 2);
+  }
 }
 
 ControlState& Controls() {

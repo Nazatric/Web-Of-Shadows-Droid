@@ -163,6 +163,9 @@ void MirrorLayout(Layout& layout) {
       c.zone.x1 = nx1;
     }
   }
+  layout.hud_minimap.x = Clamp(1.0f - layout.hud_minimap.x, 0.05f, 0.95f);
+  layout.hud_health.x = Clamp(1.0f - layout.hud_health.x, 0.05f, 0.95f);
+  layout.hud_boss_bar.x = Clamp(1.0f - layout.hud_boss_bar.x, 0.05f, 0.95f);
 }
 
 float SnapCoord(float value, float step) {
@@ -208,6 +211,18 @@ std::string LayoutToJson(const Layout& layout) {
     controls.emplace_back(std::move(o));
   }
   root.emplace_back("controls", std::move(controls));
+  auto encode_hud = [](const HudWidgetLayout& hw) {
+    json::Object o;
+    o.emplace_back("x", static_cast<double>(hw.x));
+    o.emplace_back("y", static_cast<double>(hw.y));
+    o.emplace_back("scale", static_cast<double>(hw.scale));
+    return o;
+  };
+  json::Object hud;
+  hud.emplace_back("minimap", encode_hud(layout.hud_minimap));
+  hud.emplace_back("health", encode_hud(layout.hud_health));
+  hud.emplace_back("boss_bar", encode_hud(layout.hud_boss_bar));
+  root.emplace_back("hud_widgets", std::move(hud));
   return json::Write(json::Value(std::move(root)));
 }
 
@@ -300,6 +315,25 @@ std::optional<Layout> LayoutFromJson(std::string_view text) {
   std::erase_if(layout.controls, [](const Control& c) {
     return c.id == "rstick" || c.kind == ControlKind::kRightStick;
   });
+  if (const json::Value& hud = root["hud_widgets"]; hud.IsObject()) {
+    auto decode_hud = [](const json::Value& v, HudWidgetLayout& dst) {
+      if (!v.IsObject()) {
+        return;
+      }
+      if (const json::Value& x = v["x"]; x.IsNumber()) {
+        dst.x = Clamp(static_cast<float>(x.AsNumber()), 0.05f, 0.95f);
+      }
+      if (const json::Value& y = v["y"]; y.IsNumber()) {
+        dst.y = Clamp(static_cast<float>(y.AsNumber()), 0.05f, 0.95f);
+      }
+      if (const json::Value& s = v["scale"]; s.IsNumber()) {
+        dst.scale = Clamp(static_cast<float>(s.AsNumber()), 0.60f, 1.50f);
+      }
+    };
+    decode_hud(hud["minimap"], layout.hud_minimap);
+    decode_hud(hud["health"], layout.hud_health);
+    decode_hud(hud["boss_bar"], layout.hud_boss_bar);
+  }
   layout.version = kCurrentLayoutVersion;
   return layout;
 }

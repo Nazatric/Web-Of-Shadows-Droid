@@ -98,6 +98,8 @@ struct DrawList {
   std::string_view qte_label;
   bool story_choice_active = false;
   float idle_dim = 1.0f;
+  float auto_hide_alpha = 1.0f;  // 1.0 = visible, fades to 0.0 after auto_hide_seconds idle.
+  bool idle_hidden = false;
   bool cutscene_hud_visible = false;
   float cutscene_hud_alpha = 0.0f;
   float width = 0.0f;   /**< The window size the items are in. */
@@ -173,6 +175,9 @@ class ControlState {
   bool GetInvertCameraY() const;
 
   void SetIdleDimming(bool enabled);
+  void SetAutoHideSeconds(int32_t seconds);
+  int32_t GetAutoHideSeconds() const;
+  void SetSwingBoostAssist(bool enabled);
   void SetHapticsEnabled(bool enabled);
   void SetHapticCallback(std::function<void(int)> cb);
 
@@ -201,6 +206,11 @@ class ControlState {
   void ResetControl(std::string_view id);
   void ResetAllControls();
   void MirrorActiveLayout();
+  void MoveHudWidget(std::string_view id, float x, float y);
+  void ScaleHudWidget(std::string_view id, float scale);
+  void ResetHudWidget(std::string_view id);
+  /** Android Back / edge-swipe back handler: kGameplay -> Pause (Start), kMenu -> Back (B). */
+  void TriggerBackAction(int64_t now_ms = NowMs());
 
   /** Updates active UI mode & guest UI snapshot from guest-memory observer. */
   void SetUiContext(wos::hooks::GameUiMode mode, const wos::hooks::GuestSnapshot& snapshot,
@@ -252,6 +262,7 @@ class ControlState {
     float down_y = 0.0f;
     int64_t down_ms = 0;
     float max_travel_px = 0.0f;
+    bool swing_boost_active = false;  // Sliding from Swing toward Boost latches LS alongside RT.
   };
 
   struct UiPointer {
@@ -339,6 +350,8 @@ class ControlState {
   StickMode stick_mode_ = StickMode::kAuto;
   bool invert_camera_y_ = false;
   bool idle_dimming_ = true;
+  int32_t auto_hide_seconds_ = 7;  // Default 7s idle auto-hide (0 = disabled).
+  bool swing_boost_assist_ = true;
   bool haptics_enabled_ = true;
   bool snap_grid_ = true;
   std::function<void(int)> haptic_cb_;

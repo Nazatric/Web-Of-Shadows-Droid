@@ -32,6 +32,11 @@ class TouchSettings final : public rex::SettingOwner {
               "Relocate bottom HUD widgets out of thumb zones in Touch mode");
   REX_SETTING(bool, idle_dimming, true,
               "Gently dim secondary buttons during calm traversal");
+  REX_SETTING(int32_t, auto_hide_seconds, 7,
+              "Auto-hide idle gameplay touch controls after N seconds (0=OFF)",
+              rex::Range{0, 60});
+  REX_SETTING(bool, swing_boost_assist, true,
+              "Slide from Swing toward Boost to trigger LS boost without releasing RT");
   REX_SETTING(bool, haptics, true,
               "Short haptic pulse on suit switch, web strike, and QTE hits");
   REX_SETTING(bool, left_handed, false, "Mirror gameplay touch layout for left-handed play");

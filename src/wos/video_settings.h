@@ -20,6 +20,9 @@ class VideoSettings final : public rex::SettingOwner {
               "unstretched 16:9");
   REX_SETTING(bool, fps_overlay, false,
               "Show a compact real-time FPS and frame-time HUD badge");
+  REX_SETTING(std::string, fps_style, "fps_ms",
+              "On-screen FPS counter style: off, fps (compact), or fps_ms",
+              rex::Allowed("off", "fps", "fps_ms"));
   REX_SETTING(bool, developer_diagnostics, false,
               "Show guest state, load gates and cache paths in the options menu; off for players");
   REX_SETTING(std::string, perf_preset,

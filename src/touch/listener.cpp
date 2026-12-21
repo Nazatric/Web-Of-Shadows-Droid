@@ -2,6 +2,7 @@
 
 #include <rex/logging/log_category.h>
 
+#include "hooks/game_state_model.h"
 #include "touch/controls.h"
 #include "wos/loose_gamepad.h"
 
@@ -38,6 +39,10 @@ void TouchListener::OnUIEvent(const rex::ui::UIEvent& event) {
     case Type::kClosing:
       controls_.ReleaseAll();
       wos::hid_bridge::LooseGamepad().ReleaseAll();
+      if (event.GetType() != Type::kClosing &&
+          controls_.UiMode() == wos::hooks::GameUiMode::kGameplay) {
+        controls_.PulseButton(kStart, 120);
+      }
       break;
     default:
       break;
@@ -57,6 +62,9 @@ void TouchListener::OnInputEvent(rex::InputEvent& event) {
     case rex::InputEvent::Type::kFocusLost:
       controls_.ReleaseAll();
       wos::hid_bridge::LooseGamepad().ReleaseAll();
+      if (controls_.UiMode() == wos::hooks::GameUiMode::kGameplay) {
+        controls_.PulseButton(kStart, 120);
+      }
       break;
     default:
       break;

@@ -89,6 +89,12 @@ struct Control {
 
 inline constexpr int kCurrentLayoutVersion = 7;
 
+struct HudWidgetLayout {
+  float x = 0.5f;      /**< Normalized center X [0.05, 0.95]. */
+  float y = 0.5f;      /**< Normalized center Y [0.05, 0.95]. */
+  float scale = 1.0f;  /**< Scale multiplier [0.60, 1.50]. */
+};
+
 struct Layout {
   int version = kCurrentLayoutVersion;
   std::vector<Control> controls;
@@ -96,6 +102,10 @@ struct Layout {
   float scale = 1.0f;     /**< Global radius multiplier [0.5, 2.0]. */
   bool labels = false;    /**< No text captions under gameplay buttons by default. */
   bool left_handed = false;
+  // Customizable in-game HUD widget positions/scales (new mobile-friendly defaults):
+  HudWidgetLayout hud_minimap{0.090f, 0.165f, 0.90f};   /**< Top-Left (clear of left thumb). */
+  HudWidgetLayout hud_health{0.238f, 0.095f, 1.00f};    /**< Beside Minimap (clear of Boss & Jump). */
+  HudWidgetLayout hud_boss_bar{0.500f, 0.085f, 1.00f};  /**< Top-Center (clear of Health & FPS). */
 
   const Control* Find(std::string_view id) const;
   Control* Find(std::string_view id);
