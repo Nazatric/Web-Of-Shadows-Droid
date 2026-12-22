@@ -2019,13 +2019,15 @@ void TouchOverlay::DrawDisplaySection(int& row_cursor, int nav_delta_x, bool nav
   const bool native_active = false;
 #endif
   if (native_active) {
-    static constexpr double kNativeScaleValues[] = {0.5, 0.75, 1.0, 1.25, 1.5, 0.0, 2.0};
+    static constexpr double kNativeScaleValues[] = {0.5, 0.6, 0.7, 0.8, 0.9,
+                                                    1.0, 1.25, 1.5, 0.0, 2.0};
     static constexpr const char* kNativeScaleLabels[] = {
-        "0.5X (360P)",  "0.75X (540P)", "1X (720P)", "1.25X (900P)",
-        "1.5X (1080P)", "NATIVE (PANEL)", "2X (1440P)"};
-    static constexpr int kNativeScaleCount = 7;
+        "50% (360P)",   "60% (432P)",  "70% (504P)",  "80% (576P)",
+        "90% (648P)",   "100% (720P)", "125% (900P)", "150% (1080P)",
+        "NATIVE (PANEL)", "200% (1440P)"};
+    static constexpr int kNativeScaleCount = 10;
     const double current_scale = Video().render_scale.Get();
-    int idx = 2;
+    int idx = 5;
     double best_diff = 1e9;
     for (int i = 0; i < kNativeScaleCount; ++i) {
       const double d = std::abs(current_scale - kNativeScaleValues[i]);
@@ -2034,7 +2036,7 @@ void TouchOverlay::DrawDisplaySection(int& row_cursor, int nav_delta_x, bool nav
         idx = i;
       }
     }
-    const int step = DrawNativeRow("##d_res", "INTERNAL RESOLUTION", kNativeScaleLabels[idx],
+    const int step = DrawNativeRow("##d_res", "RESOLUTION SCALE", kNativeScaleLabels[idx],
                                    row_cursor, selected_row_, nav_delta_x, nav_confirm, is_focused,
                                    false);
     if (step != 0) {
@@ -2181,21 +2183,18 @@ void TouchOverlay::DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool na
       (void)WriteSettingText("wos.perf_preset", preset);
       if (native_active) {
         if (preset == "performance") {
-          (void)Video().render_scale.Set(1.0);
           (void)Video().msaa.Set(0);
           (void)Video().anisotropy.Set(2);
           (void)Video().host_aa.Set("off");
           (void)WriteSettingText("gpu.vsync", "false");
           (void)WriteSettingText("gpu.frame_limit", "60");
         } else if (preset == "balanced") {
-          (void)Video().render_scale.Set(1.25);
           (void)Video().msaa.Set(0);
           (void)Video().anisotropy.Set(4);
           (void)Video().host_aa.Set("fxaa");
           (void)WriteSettingText("gpu.vsync", "false");
           (void)WriteSettingText("gpu.frame_limit", "60");
         } else {
-          (void)Video().render_scale.Set(1.5);
           (void)Video().msaa.Set(0);
           (void)Video().anisotropy.Set(8);
           (void)Video().host_aa.Set("fxaa");

@@ -40,11 +40,7 @@ REXCVAR_DEFINE_BOOL(eot_profiler, false, "Renderer/Debug", "Start Tracy at boot"
 REXCVAR_DEFINE_INT32(eot_hitch_ms, 40, "Renderer/Debug", "Log frames slower than this")
     .range(0, 1000);
 REXCVAR_DEFINE_DOUBLE(eot_render_scale, 1.0, "Renderer/Video", "Internal render scale");
-#if defined(__ANDROID__)
-REXCVAR_DEFINE_STRING(eot_resolution, "native", "Renderer/Video", "Internal render resolution")
-#else
-REXCVAR_DEFINE_STRING(eot_resolution, "1080p", "Renderer/Video", "Internal render resolution")
-#endif
+REXCVAR_DEFINE_STRING(eot_resolution, "720p", "Renderer/Video", "Internal render resolution")
     .allowed({"native", "720p", "1080p", "1440p", "2160p", "display"});
 REXCVAR_DEFINE_STRING(eot_fullscreen_mode, "borderless", "Renderer/Video", "Borderless or exclusive fullscreen")
     .allowed({"borderless", "exclusive"})
@@ -76,7 +72,7 @@ REXCVAR_DEFINE_BOOL(wos_hdr_r11g11b10, false, "WoS",
 REXCVAR_DEFINE_BOOL(wos_shadow_d32, false, "WoS",
                     "Use 32-bit D32_FLOAT instead of D32_FLOAT_S8_UINT for shadow depth "
                     "(default OFF pending isolated testing after main.69)");
-REXCVAR_DEFINE_INT32(wos_vrs_mode, 2, "WoS",
+REXCVAR_DEFINE_INT32(wos_vrs_mode, 0, "WoS",
                      "Hardware VRS mode on full 16f+z world draws when supported "
                      "(0=OFF, 1=VFX 2x2 blended, 2=BALANCED 2x1 opaque / 2x2 blended, 3=MAX 2x2)")
     .range(0, 3);
