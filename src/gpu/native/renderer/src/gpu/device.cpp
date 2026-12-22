@@ -1507,13 +1507,30 @@ bool Video::CreateHostDevice(rex::ui::Window *window) {
           break;
         }
       }
+      bool vrs_ok = false;
+      {
+        uint32_t ext_count = 0;
+        if (vkEnumerateDeviceExtensionProperties(vk_dev->physicalDevice, nullptr, &ext_count,
+                                                 nullptr) == VK_SUCCESS && ext_count > 0) {
+          std::vector<VkExtensionProperties> exts(ext_count);
+          if (vkEnumerateDeviceExtensionProperties(vk_dev->physicalDevice, nullptr, &ext_count,
+                                                   exts.data()) == VK_SUCCESS) {
+            for (const auto &e : exts) {
+              if (std::strcmp(e.extensionName, "VK_KHR_fragment_shading_rate") == 0) {
+                vrs_ok = true;
+                break;
+              }
+            }
+          }
+        }
+      }
       SetHardwareFormatCaps(hdr_r11g11b10_ok, shadow_d32_ok);
       EOT_INFO("[gpu] mobile caps: r11g11b10={} (on={}) shadow_d32={} (on={}) d24s8={} lazy_mem={} "
-               "load_store_none={} uma={}",
+               "load_store_none={} uma={} vrs={}",
                hdr_r11g11b10_ok ? 1 : 0, HdrR11G11B10Enabled() ? 1 : 0, shadow_d32_ok ? 1 : 0,
                ShadowD32Enabled() ? 1 : 0, depth_d24s8_ok ? 1 : 0, lazy_mem_ok ? 1 : 0,
                vk_dev->loadStoreOpNoneSupported ? 1 : 0,
-               vk_dev->capabilities.uma ? 1 : 0);
+               vk_dev->capabilities.uma ? 1 : 0, vrs_ok ? 1 : 0);
     }
   }
 #endif

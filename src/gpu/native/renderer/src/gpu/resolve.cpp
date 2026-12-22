@@ -870,6 +870,10 @@ void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
             }
             if (surf->stripFullLearn)
               depth_strip_promote = true;
+          } else if (surf->stripFullLearn && vy == 0 && vh < static_cast<i32>(surf->height)) {
+            // A fresh top-to-bottom strip sequence started mid-frame (e.g. writeSerial changed
+            // on the second predicated-tiling resolve pass); promote it to one whole copy too.
+            depth_strip_promote = true;
           }
           surf->stripFrame = frame;
           surf->stripSerial = surf->writeSerial;
