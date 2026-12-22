@@ -1468,6 +1468,37 @@ void TestPolishAndQol() {
   state.ResetHudWidget("hud_fps");
   CheckNear(state.GetLayout().hud_fps.x, def.hud_fps.x, 1e-4f,
             "ResetHudWidget restores hud_fps default");
+
+  // Regression: exact main.72 CONTINUE loaded-save snapshot must enter kGameplay (not kLoading).
+  GuestSnapshot cont_snap{};
+  cont_snap.memory_ready = true;
+  cont_snap.game_ptr = 0x00BD0000;
+  cont_snap.frontend_ptr = 0x00BD4FA0;
+  cont_snap.frontend_state = 4;
+  cont_snap.game_load_state = 0;
+  cont_snap.game_sub_state = 0;
+  cont_snap.game_mission_state = 1;
+  cont_snap.world_ready_byte = 1;
+  cont_snap.world_busy_nodes = 0;
+  cont_snap.fe_load_flag_a = 0;
+  cont_snap.fe_load_flag_b = 0;
+  cont_snap.fe_load_mask = 0;
+  cont_snap.qte_banner_active = true;
+  cont_snap.hud_visible = false;
+  cont_snap.movie_state = 2;
+  Check(ClassifyGuestState(cont_snap) == GameUiMode::kGameplay,
+        "main.72 CONTINUE save (mission=1, mask=0, banner=1, hud_vis=0) enters kGameplay");
+  cont_snap.loading_tip_active = true;
+  Check(ClassifyGuestState(cont_snap) == GameUiMode::kGameplay,
+        "stale loading_tip_active cannot trap live loaded save in kLoading");
+  cont_snap.loading_tip_active = false;
+  cont_snap.fe_load_mask = 0x8;
+  Check(ClassifyGuestState(cont_snap) == GameUiMode::kLoading,
+        "mission=1 with mask=0x8 still stays in kLoading");
+  cont_snap.fe_load_mask = 0;
+  cont_snap.game_mission_state = 0;
+  Check(ClassifyGuestState(cont_snap) == GameUiMode::kLoading,
+        "mission=0 still stays in kLoading");
   state.MoveHudWidget("hud_minimap", 0.85f, 0.25f);
   state.ScaleHudWidget("hud_minimap", 2.5f);  // must clamp to 1.50
   const Layout moved = state.GetLayout();

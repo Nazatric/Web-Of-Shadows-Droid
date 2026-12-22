@@ -29,7 +29,11 @@ GameUiMode ClassifyGuestState(const GuestSnapshot& s) noexcept {
     return GameUiMode::kStartScreen;
   }
 
-  if (s.loading_tip_active && !s.qte_active) {
+  const bool world_live =
+      s.frontend_ptr != 0 && s.frontend_state >= 4 && s.game_load_state == 0 &&
+      s.game_sub_state == 0 && s.world_ready_byte != 0 && s.world_busy_nodes == 0 &&
+      s.fe_load_flag_a == 0 && s.fe_load_mask == 0 && s.game_mission_state >= 1u;
+  if (s.loading_tip_active && !s.qte_active && !world_live) {
     return GameUiMode::kLoading;
   }
 

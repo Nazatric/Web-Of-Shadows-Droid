@@ -727,11 +727,14 @@ void RefreshProcessGameState() noexcept {
 
   const GuestSnapshot next = SampleGuestSnapshot(*mem);
   GameUiMode next_mode = ClassifyGuestState(next);
+  const bool mission_loading =
+      (next.game_mission_state == 0u) ||
+      (next.game_mission_state < 4u && next.fe_load_mask != 0u);
   if (next_mode == GameUiMode::kGameplay &&
-      (next.game_ptr == 0 || next.world_ready_byte == 0 ||
-       (next.game_mission_state < 4u && !next.qte_active))) {
-    // Without an instantiated game singleton, ready world, and active mission (>= 4), treat
-    // transitional frames as kLoading so the combat HUD never flashes on LOADING screens.
+      (next.game_ptr == 0 || next.world_ready_byte == 0 || (mission_loading && !next.qte_active))) {
+    // Without an instantiated game singleton, ready world, and active mission (mission>=1 with
+    // mask==0 on loaded saves, or mission>=4 during Prelude QTEs), treat transitional frames as
+    // kLoading so the combat HUD never flashes on LOADING screens.
     next_mode = GameUiMode::kLoading;
   }
   const GameUiMode prev_mode = g_mode.exchange(next_mode, std::memory_order_acq_rel);
@@ -834,12 +837,30 @@ void RefreshProcessGameState() noexcept {
       } else {
         io_text = "io_read=n/a";
       }
+      std::string why;
+      auto add_why = [&](const char* r) {
+        if (!why.empty()) why += '|';
+        why += r;
+      };
+      if (next.game_ptr == 0) add_why("game_ptr0");
+      if (next.frontend_ptr == 0) add_why("fe0");
+      if (next.frontend_state == 0) add_why("fe_state0");
+      if (next.loading_tip_active && !next.qte_active) add_why("tip");
+      if (next.game_load_state != 0) add_why("state");
+      if (next.world_busy_nodes != 0) add_why("busy");
+      if (next.fe_load_flag_a != 0) add_why("flag_a");
+      if (next.world_ready_byte == 0) add_why("!wr");
+      if (next.game_mission_state == 0 && !next.qte_active) add_why("mission0");
+      else if (next.game_mission_state < 4 && next.fe_load_mask != 0 && !next.qte_active)
+        add_why("mission<4&mask");
+      if (why.empty()) why = "other";
       REXLOG_INFO(
           "wos: loading {} ms: fe_state={} state={} sub={} mission={} world_ready={} busy_nodes={} "
-          "fe_flags={}/{} mask=0x{:X} {} cpu+={} threads={}",
+          "fe_flags={}/{} mask=0x{:X} why={} {} cpu+={} threads={}",
           held_ms, next.frontend_state, next.game_load_state, next.game_sub_state,
           next.game_mission_state, next.world_ready_byte, next.world_busy_nodes,
-          next.fe_load_flag_a, next.fe_load_flag_b, next.fe_load_mask, io_text, cpu_delta, threads);
+          next.fe_load_flag_a, next.fe_load_flag_b, next.fe_load_mask, why, io_text, cpu_delta,
+          threads);
       // Print the slot table every five seconds: the gate's decision is a single job state, and the
       // slot-9 dump names the guest step function that has to return zero for the loading screen to
       // come down. Repeated lines also show whether that state ever moves at all.
