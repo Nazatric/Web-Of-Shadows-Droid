@@ -76,6 +76,10 @@ REXCVAR_DEFINE_BOOL(wos_hdr_r11g11b10, false, "WoS",
 REXCVAR_DEFINE_BOOL(wos_shadow_d32, false, "WoS",
                     "Use 32-bit D32_FLOAT instead of D32_FLOAT_S8_UINT for shadow depth "
                     "(default OFF pending isolated testing after main.69)");
+REXCVAR_DEFINE_INT32(wos_vrs_mode, 2, "WoS",
+                     "Hardware VRS mode on full 16f+z world draws when supported "
+                     "(0=OFF, 1=VFX 2x2 blended, 2=BALANCED 2x1 opaque / 2x2 blended, 3=MAX 2x2)")
+    .range(0, 3);
 REXCVAR_DEFINE_BOOL(eot_motion_vectors, false, "Renderer/Graphics", "Per-object motion vectors");
 REXCVAR_DEFINE_BOOL(eot_bloom, true, "Renderer/Graphics", "Glow around bright lights");
 REXCVAR_DEFINE_BOOL(eot_depth_of_field, true, "Renderer/Graphics", "Depth of field blur");
@@ -234,6 +238,7 @@ bool Settings::PresentFrameLog() { return REXCVAR_GET(eot_present_log); }
 bool Settings::ResolveClamp7e3() { return REXCVAR_GET(eot_resolve_clamp_7e3); }
 bool Settings::HdrR11G11B10() { return REXCVAR_GET(wos_hdr_r11g11b10); }
 bool Settings::ShadowD32() { return REXCVAR_GET(wos_shadow_d32); }
+i32 Settings::VrsMode() { return REXCVAR_GET(wos_vrs_mode); }
 
 namespace {
 

@@ -4547,6 +4547,48 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
     last_vp = vp.vp;
     s.perf.viewport_bind_calls++;
   }
+#if !defined(EOT_D3D12)
+  // WoS port: Hardware VRS (VK_KHR_fragment_shading_rate) on full 16f+z@1x world draws.
+  // Keeps UI/HUD (full 8+z@1x), bloom (small 16f), tonemap (full 8@1x), and depth/shadows 1x1.
+  {
+    auto *vk_dev = static_cast<plume::VulkanDevice *>(s.device.get());
+    if (vk_dev && vk_dev->fragmentShadingRateSupported && vk_dev->cmdSetFragmentShadingRateKHR &&
+        targets.colorCount > 0 && targets.depth != nullptr) {
+      static u32 last_vrs_w = 0, last_vrs_h = 0;
+      if (dynamic_state_invalid || pipeline_changed) {
+        last_vrs_w = 0;
+        last_vrs_h = 0;
+      }
+      u32 vrs_w = 1, vrs_h = 1;
+      const i32 mode = Settings::VrsMode();
+      if (mode > 0 && targets.width == kGuestRenderWidth && targets.height == kGuestRenderHeight) {
+        const auto cfmt = targets.colorImage[0] ? targets.colorImage[0]->format
+                                                : plume::RenderFormat::UNKNOWN;
+        if (cfmt == plume::RenderFormat::R16G16B16A16_FLOAT ||
+            cfmt == plume::RenderFormat::R11G11B10_FLOAT) {
+          const bool blended = targets.additive || (targets.colorCount > 0 && st.blend[0].blendEnabled);
+          if (mode == 1) {
+            if (blended) { vrs_w = 2; vrs_h = 2; }
+          } else if (mode == 2) {
+            if (blended) { vrs_w = 2; vrs_h = 2; } else { vrs_w = 2; vrs_h = 1; }
+          } else if (mode >= 3) {
+            vrs_w = 2; vrs_h = 2;
+          }
+        }
+      }
+      if (last_vrs_w != vrs_w || last_vrs_h != vrs_h) {
+        const VkExtent2D fsr_size{vrs_w, vrs_h};
+        const VkFragmentShadingRateCombinerOpKHR combiner[2] = {
+            VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR,
+            VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR};
+        auto *vk_cmd = static_cast<plume::VulkanCommandList *>(cmd);
+        vk_dev->cmdSetFragmentShadingRateKHR(vk_cmd->vk, &fsr_size, combiner);
+        last_vrs_w = vrs_w;
+        last_vrs_h = vrs_h;
+      }
+    }
+  }
+#endif
   const UploadAlloc *roots[2] = {&pk.vs_consts, &pk.ps_consts};
   auto bind_root_cbv = [&](u32 r, const UploadAlloc &alloc) {
 #if defined(EOT_D3D12)

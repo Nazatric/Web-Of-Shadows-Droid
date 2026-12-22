@@ -97,6 +97,7 @@ namespace plume {
         VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME,
         VK_EXT_SAMPLE_LOCATIONS_EXTENSION_NAME,
         VK_EXT_LOAD_STORE_OP_NONE_EXTENSION_NAME,
+        VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME,
         VK_KHR_PRESENT_ID_EXTENSION_NAME,
         VK_KHR_PRESENT_WAIT_EXTENSION_NAME,
         VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME,
@@ -1691,6 +1692,13 @@ namespace plume {
 
         if (desc.dynamicDepthBiasEnabled) {
             dynamicStates.emplace_back(VK_DYNAMIC_STATE_DEPTH_BIAS);
+        }
+
+        // WoS port: enable dynamic Fragment Shading Rate only on color+depth pipelines so
+        // blits, resolves, bloom (small 16f), tonemap (full 8), and UI/present ALWAYS stay 1x1.
+        if (device->fragmentShadingRateSupported && desc.renderTargetCount > 0 &&
+            desc.depthTargetFormat != RenderFormat::UNKNOWN) {
+            dynamicStates.emplace_back(VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR);
         }
 
         VkPipelineDynamicStateCreateInfo dynamicState = {};
@@ -4324,6 +4332,14 @@ namespace plume {
             featuresChain = &robustnessFeatures;
         }
 
+        VkPhysicalDeviceFragmentShadingRateFeaturesKHR fsrFeatures = {};
+        const bool fsrFound = supportedOptionalExtensions.find(VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME) != supportedOptionalExtensions.end();
+        if (fsrFound) {
+            fsrFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR;
+            fsrFeatures.pNext = featuresChain;
+            featuresChain = &fsrFeatures;
+        }
+
         VkPhysicalDeviceBufferDeviceAddressFeatures bufferDeviceAddressFeatures = {};
         const bool bufferDeviceAddressFound = supportedOptionalExtensions.find(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME) != supportedOptionalExtensions.end();
         if (bufferDeviceAddressFound) {
@@ -4414,6 +4430,14 @@ namespace plume {
         if (nullDescriptorSupported) {
             robustnessFeatures.pNext = createDeviceChain;
             createDeviceChain = &robustnessFeatures;
+        }
+
+        fragmentShadingRateSupported = fsrFound && (fsrFeatures.pipelineFragmentShadingRate == VK_TRUE);
+        if (fragmentShadingRateSupported) {
+            fsrFeatures.primitiveFragmentShadingRate = VK_FALSE;
+            fsrFeatures.attachmentFragmentShadingRate = VK_FALSE;
+            fsrFeatures.pNext = createDeviceChain;
+            createDeviceChain = &fsrFeatures;
         }
 
         const bool bufferDeviceAddressSupported = bufferDeviceAddressFeatures.bufferDeviceAddress;
@@ -4619,6 +4643,13 @@ namespace plume {
 
         // Fill Vulkan-only capabilities.
         loadStoreOpNoneSupported = supportedOptionalExtensions.find(VK_EXT_LOAD_STORE_OP_NONE_EXTENSION_NAME) != supportedOptionalExtensions.end();
+        if (fragmentShadingRateSupported) {
+            cmdSetFragmentShadingRateKHR = reinterpret_cast<PFN_vkCmdSetFragmentShadingRateKHR>(
+                vkGetDeviceProcAddr(vk, "vkCmdSetFragmentShadingRateKHR"));
+            if (!cmdSetFragmentShadingRateKHR) {
+                fragmentShadingRateSupported = false;
+            }
+        }
 
         if (!nullDescriptorSupported) {
             nullBuffer = createBuffer(RenderBufferDesc::DefaultBuffer(16, RenderBufferFlag::VERTEX));

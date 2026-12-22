@@ -440,6 +440,8 @@ namespace plume {
         bool loadStoreOpNoneSupported = false;
         bool nullDescriptorSupported = false;
         bool depthClampSupported = false;
+        bool fragmentShadingRateSupported = false;
+        PFN_vkCmdSetFragmentShadingRateKHR cmdSetFragmentShadingRateKHR = nullptr;
         VkPipelineCache pipelineCache = VK_NULL_HANDLE;
         std::mutex pipelineCacheMutex;
         std::atomic<uint32_t> pipelineCacheCreations{0};
