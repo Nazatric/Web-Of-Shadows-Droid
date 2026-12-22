@@ -376,8 +376,11 @@ void TestContextUiModes() {
   const auto pause_pills = state.SnapshotAt(2820).ui_pills;
   const UiPill* tab_prev = find_pill(pause_pills, "ui_menu_tab_prev");
   const UiPill* tab_next = find_pill(pause_pills, "ui_menu_tab_next");
-  Check(pause_pills.size() == 8 && tab_prev != nullptr && tab_next != nullptr,
-        "pause menu exposes < Tab and Tab > pills");
+  Check(pause_pills.size() == 11 && tab_prev != nullptr && tab_next != nullptr &&
+            find_pill(pause_pills, "ui_menu_lb") != nullptr &&
+            find_pill(pause_pills, "ui_menu_rb") != nullptr &&
+            find_pill(pause_pills, "ui_menu_auto_upgrade") != nullptr,
+        "pause menu exposes < Tab, Tab >, LB, RB, and Auto-Upg pills");
   {
     // Regression for the device audit: a hidden row must not be clickable. While the row is hidden
     // a tap on the D-pad position has to leave the title untouched.
@@ -571,7 +574,7 @@ void TestResponsiveTapsAndMenuHub() {
 
   // 3. Continuous circular D-pad hub has no dead zones between cardinal arrows.
   const float dp_cx = 0.115f * w;
-  const float dp_cy = 0.780f * h;
+  const float dp_cy = 0.700f * h;
   const float dp_r = std::max(54.0f, h * 0.145f);
   state.PointerDown(20, dp_cx - dp_r * 0.35f, dp_cy - dp_r * 0.55f, 12100);
   Check((state.ReadAt(12105).buttons & kDPadUp) != 0,
@@ -1452,8 +1455,9 @@ void TestPolishAndQol() {
         "Minimap defaults to Top-Left (clear of left thumb/stick)");
   Check(def.hud_boss_bar.x > 0.35f && def.hud_boss_bar.x < 0.65f && def.hud_boss_bar.y < 0.20f,
         "Boss Bar defaults to Top-Center (clear of Minimap & FPS counter)");
-  Check(def.hud_fps.x > 0.80f && def.hud_fps.y > 0.24f && def.hud_fps.y < 0.34f,
-        "FPS Meter defaults cleanly below Back/Skip/Banner and above Suit");
+  Check(def.hud_fps.x > 0.45f && def.hud_fps.x < 0.70f && def.hud_fps.y > 0.04f &&
+            def.hud_fps.y < 0.14f,
+        "FPS Meter defaults cleanly between < Tab and PAUSE MENU / Back");
   state.MoveHudWidget("hud_fps", 0.15f, 0.90f);
   state.ScaleHudWidget("hud_fps", 1.25f);
   const Layout fps_moved = state.GetLayout();

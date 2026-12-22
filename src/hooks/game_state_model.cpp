@@ -68,11 +68,15 @@ GameUiMode ClassifyGuestState(const GuestSnapshot& s) noexcept {
     // Likewise fe_load_flag_b (0x82DBBD56) is Curtain_Show driven by BeginSense (LT Spider-Sense).
     if (s.frontend_state >= 4) {
       // LOGS_016 line 480-481 proved loading screen reports fe_state=4, state=0, mission=0,
-      // world_ready=1, busy_nodes=0, mask=0x8 BEFORE gameplay actually begins (mission transitions
-      // 0 -> 4 when the world is ready). Require mission >= 4 unless a real QTE widget is active.
+      // world_ready=1, busy_nodes=0, mask=0x8 BEFORE gameplay actually begins. Loaded saves
+      // (CONTINUE in main.71 _020.log) report fe_state=4, state=0, sub=0, mission=1,
+      // world_ready=1, busy_nodes=0, fe_flags=0/0, mask=0x0 once gameplay is live!
+      // Keep loading when mission==0, or mission<4 while mask!=0 (still loading).
+      const bool mission_loading =
+          (s.game_mission_state == 0u) || (s.game_mission_state < 4u && s.fe_load_mask != 0u);
       const bool load_barrier_active =
           s.game_load_state != 0 || s.world_busy_nodes != 0 || s.fe_load_flag_a != 0 ||
-          !s.world_ready_byte || (s.game_mission_state < 4u && !s.qte_active);
+          !s.world_ready_byte || (mission_loading && !s.qte_active);
       if (load_barrier_active) {
         return GameUiMode::kLoading;
       }

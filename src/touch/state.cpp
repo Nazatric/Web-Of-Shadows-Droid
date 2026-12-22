@@ -784,17 +784,19 @@ std::vector<UiPill> ControlState::BuildUiPillsLocked(int64_t now_ms) const {
           static_cast<uint16_t>(kStart | kA), 0.50f, 0.86f, 0.42f, 0.095f);
       break;
     case wos::hooks::GameUiMode::kMenu: {
-      // Directional hub: the same touch D-pad works with a tap or the physical D-pad.
-      add("ui_menu_dp_up", "", "dpad_element_north", kDPadUp, 0.115f, 0.684f, 0.056f, 0.104f, true);
-      add("ui_menu_dp_down", "", "dpad_element_south", kDPadDown, 0.115f, 0.876f, 0.056f, 0.104f,
+      // Directional hub: shifted slightly up to clear bottom NAVIGATE / Auto-Upgrade legend bar.
+      add("ui_menu_dp_up", "", "dpad_element_north", kDPadUp, 0.115f, 0.604f, 0.056f, 0.104f, true);
+      add("ui_menu_dp_down", "", "dpad_element_south", kDPadDown, 0.115f, 0.796f, 0.056f, 0.104f,
           true);
-      add("ui_menu_dp_left", "", "dpad_element_west", kDPadLeft, 0.060f, 0.780f, 0.056f, 0.104f,
+      add("ui_menu_dp_left", "", "dpad_element_west", kDPadLeft, 0.060f, 0.700f, 0.056f, 0.104f,
           true);
-      add("ui_menu_dp_right", "", "dpad_element_east", kDPadRight, 0.170f, 0.780f, 0.056f, 0.104f,
+      add("ui_menu_dp_right", "", "dpad_element_east", kDPadRight, 0.170f, 0.700f, 0.056f, 0.104f,
           true);
 
+      const bool in_pause_or_upgrades =
+          guest_snapshot_.pause_widget_visible || guest_snapshot_.map_or_upgrade_visible;
       const bool show_tabs =
-          guest_snapshot_.pause_widget_visible || guest_snapshot_.map_or_upgrade_visible ||
+          in_pause_or_upgrades ||
           (!guest_snapshot_.main_menu_visible && !guest_snapshot_.dialog_visible);
       if (show_tabs) {
         add_trigger("ui_menu_tab_prev", "< Tab", "icon_prev", 255, 0,
@@ -804,7 +806,12 @@ std::vector<UiPill> ControlState::BuildUiPillsLocked(int64_t now_ms) const {
       }
 
       add("ui_menu_back", "Back", "icon_free_back", kB, 0.89f, 0.085f, 0.135f, 0.082f);
-      if (guest_snapshot_.main_menu_visible && guest_snapshot_.main_menu_subpage == 0) {
+      if (in_pause_or_upgrades) {
+        add("ui_menu_lb", "LB", "icon_prev", kLeftShoulder, 0.415f, 0.870f, 0.110f, 0.082f);
+        add("ui_menu_rb", "RB", "icon_next", kRightShoulder, 0.545f, 0.870f, 0.110f, 0.082f);
+        add("ui_menu_auto_upgrade", "Auto-Upg", "icon_free_save", kY, 0.715f, 0.870f, 0.155f,
+            0.095f);
+      } else if (guest_snapshot_.main_menu_visible && guest_snapshot_.main_menu_subpage == 0) {
         add("ui_menu_storage", "Storage", "icon_free_save", kY, 0.725f, 0.870f, 0.145f, 0.095f);
       }
       add("ui_menu_confirm", "Select", "touch_tap", kA, 0.89f, 0.870f, 0.145f, 0.095f);
@@ -954,7 +961,7 @@ void ControlState::PointerDown(uint32_t pointer_id, float x, float y, int64_t no
       if (best_pill == nullptr && ui_mode_ == wos::hooks::GameUiMode::kMenu) {
         // Continuous circular D-pad hub with zero dead zones between the 4 directional arrows.
         const float dp_cx = 0.115f * width_;
-        const float dp_cy = 0.780f * height_;
+        const float dp_cy = 0.700f * height_;
         const float dp_hit_r = std::max(54.0f, height_ * 0.145f) * 1.25f;
         const float dx = x - dp_cx;
         const float dy = y - dp_cy;

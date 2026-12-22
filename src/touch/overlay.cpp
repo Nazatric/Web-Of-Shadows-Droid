@@ -558,6 +558,14 @@ void TouchOverlay::ApplyTouchSettings() {
 }
 
 void TouchOverlay::SyncAspectSettings(bool movie_playing) {
+  // Ignore embedded preview Bink clips (e.g. 448x336 Upgrades previews) while in Pause/Menus so
+  // Hor+ aspect stays locked at native panel ratio instead of flipping 2.2230 <-> 1.7778.
+  const wos::hooks::GuestSnapshot cur_snap = wos::hooks::CurrentGuestSnapshot();
+  if (movie_playing &&
+      (cur_snap.pause_widget_visible || cur_snap.map_or_upgrade_visible ||
+       wos::hooks::CurrentGameUiMode() == wos::hooks::GameUiMode::kMenu)) {
+    movie_playing = false;
+  }
   const rex::ui::WindowSize win = ui_->GetWindowSize();
   const wos::hooks::AspectMode mode = wos::hooks::ParseAspectMode(Video().aspect_mode.Get());
   const bool fmv_fill = Video().fmv_fill.Get();
