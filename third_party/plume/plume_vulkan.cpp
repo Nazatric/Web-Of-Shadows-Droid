@@ -832,6 +832,9 @@ namespace plume {
 
     static void setObjectName(VkDevice device, VkObjectType objectType, uint64_t object, const std::string &name) {
 #   ifdef VULKAN_OBJECT_NAMES_ENABLED
+        if (vkSetDebugUtilsObjectNameEXT == nullptr) {
+            return;
+        }
         VkDebugUtilsObjectNameInfoEXT nameInfo = {};
         nameInfo.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT;
         nameInfo.objectType = objectType;
@@ -843,6 +846,16 @@ namespace plume {
             return;
         }
 #   endif
+    }
+
+    static VkDeviceAddress getBufferDeviceAddressVk(VkDevice device, const VkBufferDeviceAddressInfo *info) {
+        if (vkGetBufferDeviceAddress != nullptr) {
+            return vkGetBufferDeviceAddress(device, info);
+        }
+        if (vkGetBufferDeviceAddressKHR != nullptr) {
+            return vkGetBufferDeviceAddressKHR(device, info);
+        }
+        return 0;
     }
 
     static void fillSpecInfo(const RenderSpecConstant *specConstants, uint32_t specConstantsCount,
@@ -990,7 +1003,7 @@ namespace plume {
         info.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
         info.pNext = nullptr;
         info.buffer = vk;
-        return vkGetBufferDeviceAddress(device->vk, &info);
+        return getBufferDeviceAddressVk(device->vk, &info);
     }
 
     // VulkanBufferFormattedView
@@ -3306,7 +3319,7 @@ namespace plume {
         tableAddressInfo.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
         tableAddressInfo.buffer = interfaceBuffer->vk;
 
-        const VkDeviceAddress tableAddress = vkGetBufferDeviceAddress(queue->device->vk, &tableAddressInfo) + shaderBindingTable.offset;
+        const VkDeviceAddress tableAddress = getBufferDeviceAddressVk(queue->device->vk, &tableAddressInfo) + shaderBindingTable.offset;
         const RenderShaderBindingGroupInfo &rayGen = shaderBindingGroupsInfo.rayGen;
         const RenderShaderBindingGroupInfo &miss = shaderBindingGroupsInfo.miss;
         const RenderShaderBindingGroupInfo &hitGroup = shaderBindingGroupsInfo.hitGroup;
@@ -3834,7 +3847,7 @@ namespace plume {
         buildGeometryInfo.flags = toRTASBuildFlags(buildInfo.preferFastBuild, buildInfo.preferFastTrace);
         buildGeometryInfo.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
         buildGeometryInfo.dstAccelerationStructure = interfaceAccelerationStructure->vk;
-        buildGeometryInfo.scratchData.deviceAddress = vkGetBufferDeviceAddress(queue->device->vk, &scratchAddressInfo) + scratchBuffer.offset;
+        buildGeometryInfo.scratchData.deviceAddress = getBufferDeviceAddressVk(queue->device->vk, &scratchAddressInfo) + scratchBuffer.offset;
         buildGeometryInfo.pGeometries = reinterpret_cast<const VkAccelerationStructureGeometryKHR *>(buildInfo.buildData.data());
         buildGeometryInfo.geometryCount = buildInfo.meshCount;
 
@@ -3876,14 +3889,14 @@ namespace plume {
 
         VkAccelerationStructureGeometryInstancesDataKHR &instancesData = topGeometry.geometry.instances;
         instancesData.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR;
-        instancesData.data.deviceAddress = vkGetBufferDeviceAddress(queue->device->vk, &instancesAddressInfo) + instancesBuffer.offset;
+        instancesData.data.deviceAddress = getBufferDeviceAddressVk(queue->device->vk, &instancesAddressInfo) + instancesBuffer.offset;
 
         VkAccelerationStructureBuildGeometryInfoKHR buildGeometryInfo = {};
         buildGeometryInfo.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
         buildGeometryInfo.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
         buildGeometryInfo.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
         buildGeometryInfo.dstAccelerationStructure = interfaceAccelerationStructure->vk;
-        buildGeometryInfo.scratchData.deviceAddress = vkGetBufferDeviceAddress(queue->device->vk, &scratchAddressInfo) + scratchBuffer.offset;
+        buildGeometryInfo.scratchData.deviceAddress = getBufferDeviceAddressVk(queue->device->vk, &scratchAddressInfo) + scratchBuffer.offset;
         buildGeometryInfo.pGeometries = &topGeometry;
         buildGeometryInfo.geometryCount = 1;
 
@@ -4770,7 +4783,7 @@ namespace plume {
                 VkBufferDeviceAddressInfo vertexAddressInfo = {};
                 vertexAddressInfo.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
                 vertexAddressInfo.buffer = interfaceVertexBuffer->vk;
-                triangles.vertexData.deviceAddress = vkGetBufferDeviceAddress(vk, &vertexAddressInfo) + mesh.vertexBuffer.offset;
+                triangles.vertexData.deviceAddress = getBufferDeviceAddressVk(vk, &vertexAddressInfo) + mesh.vertexBuffer.offset;
             }
 
             if (interfaceIndexBuffer != nullptr) {
@@ -4779,7 +4792,7 @@ namespace plume {
                 VkBufferDeviceAddressInfo indexAddressInfo = {};
                 indexAddressInfo.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
                 indexAddressInfo.buffer = interfaceIndexBuffer->vk;
-                triangles.indexData.deviceAddress = vkGetBufferDeviceAddress(vk, &indexAddressInfo) + mesh.indexBuffer.offset;
+                triangles.indexData.deviceAddress = getBufferDeviceAddressVk(vk, &indexAddressInfo) + mesh.indexBuffer.offset;
                 geometryPrimitiveCounts[i] = mesh.indexCount / 3;
             }
             else {
@@ -4832,7 +4845,7 @@ namespace plume {
             VkBufferDeviceAddressInfo blasAddressInfo = {};
             blasAddressInfo.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
             blasAddressInfo.buffer = interfaceBottomLevelAS->vk;
-            bufferInstance.accelerationStructureReference = vkGetBufferDeviceAddress(vk, &blasAddressInfo) + instance.bottomLevelAS.offset;
+            bufferInstance.accelerationStructureReference = getBufferDeviceAddressVk(vk, &blasAddressInfo) + instance.bottomLevelAS.offset;
         }
 
         // Retrieve the size the TLAS will require.
