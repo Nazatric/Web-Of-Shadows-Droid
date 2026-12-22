@@ -4424,6 +4424,47 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
                  pk.indexed ? pk.index_count : pk.vertexCount, pk.rectList ? " rectlist" : "");
       }
     }
+    // WoS port: bounded one-shot diagnostic for the Central Park pale sky-blue/white distant
+    // tree LODs (#D8E6F5). Captures the first 16 unique small 8+z draws AND the first 8 unique
+    // fix108 instancing draws (vs 244b6e2f/e5320f0f or ps 6d386ade) with tex0 + alpha/blend info.
+    {
+      const u64 vsh = vs ? vs->hash : 0;
+      const u64 psh = ps ? ps->hash : 0;
+      const bool is_small8z =
+          !(targets.width == kGuestRenderWidth && targets.height == kGuestRenderHeight) &&
+          targets.colorCount && color0_fmt == 20u && targets.depth != nullptr &&
+          targets.samples == 1;
+      const bool is_inst =
+          vsh == 0x244b6e2fc5cadb00ull || vsh == 0xe5320f0f17bdb04full ||
+          psh == 0x6d386adebe7b698aull;
+      if (is_small8z || is_inst) {
+        static u64 seen_k[24];
+        static u32 s8_n = 0, inst_n = 0, total_n = 0;
+        const u64 key = vsh ^ (psh * 0x9E3779B97F4A7C15ull) ^
+                        (u64(targets.width) << 16) ^ u64(targets.height);
+        bool hit = false;
+        for (u32 i = 0; i < total_n; ++i)
+          hit |= seen_k[i] == key;
+        if (!hit && total_n < 24 && ((is_small8z && s8_n < 16) || (is_inst && inst_n < 8))) {
+          seen_k[total_n++] = key;
+          if (is_small8z) ++s8_n;
+          if (is_inst) ++inst_n;
+          const GuestTexture *t0 = s.draw_bound_textures[0];
+          const u32 alpha_test = (dev.U32(dev::kColorControl) & 0x8u) ? 1u : 0u;
+          const u32 blend0 = dev.U32(dev::kBlendControl0);
+          EOT_INFO("[lod-diag] {} t{} rt={:#x} {}x{} fmt={} vs={:016x} ps={:016x} n={} "
+                   "atest={} blend0={:#010x} tex0=[va={:#x} fmt={} {}x{} res={} idx={} white={}] "
+                   "biased={:#x}",
+                   is_inst ? "inst" : "s8z", s.guest_frames + 1,
+                   targets.color[0] ? targets.color[0]->va : 0u, targets.width, targets.height,
+                   color0_fmt, vsh, psh, pk.indexed ? pk.index_count : pk.vertexCount, alpha_test,
+                   blend0, t0 ? t0->va : 0u, t0 ? static_cast<u32>(t0->format) : 0u,
+                   t0 ? t0->width : 0u, t0 ? t0->height : 0u,
+                   t0 && t0->resolveOwned ? 1u : 0u, sc.texture2DIndices[0],
+                   sc.texture2DIndices[0] == s.white_texture_index ? 1u : 0u, sc.biasedTextures);
+        }
+      }
+    }
   }
   if (!BindTargets(s, targets)) {
     Dropped("framebuffer creation failed", 0x6012);
