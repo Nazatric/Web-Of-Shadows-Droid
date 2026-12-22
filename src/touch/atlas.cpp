@@ -19,7 +19,12 @@ namespace wos::touch {
 
 Atlas::~Atlas() {
   if (texture_ != nullptr) {
-    ImGui::UnregisterUserTexture(texture_);
+    ImGuiContext* ctx = ImGui::GetCurrentContext();
+    if (ctx != nullptr && ImGui::GetPlatformIO().Textures.Data != nullptr &&
+        ImGui::GetPlatformIO().Textures.Size > 0 &&
+        texture_->Status != ImTextureStatus_Destroyed) {
+      ImGui::UnregisterUserTexture(texture_);
+    }
     IM_DELETE(texture_);
     texture_ = nullptr;
   }

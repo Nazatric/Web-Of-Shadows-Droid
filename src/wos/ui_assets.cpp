@@ -133,11 +133,17 @@ Skin::~Skin() { Release(); }
 bool Skin::has_font() const { return atlas_ != nullptr && atlas_->has_font; }
 
 void Skin::Release() {
+  ImGuiContext* ctx = ImGui::GetCurrentContext();
+  const bool have_imgui_context =
+      ctx != nullptr && ImGui::GetPlatformIO().Textures.Data != nullptr &&
+      ImGui::GetPlatformIO().Textures.Size > 0;
   for (ImTextureData* texture : textures_) {
     if (texture == nullptr) {
       continue;
     }
-    ImGui::UnregisterUserTexture(texture);
+    if (have_imgui_context && texture->RefCount > 0 && texture->Status != ImTextureStatus_Destroyed) {
+      ImGui::UnregisterUserTexture(texture);
+    }
     IM_DELETE(texture);
   }
   textures_.clear();

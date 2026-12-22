@@ -2537,7 +2537,7 @@ namespace plume {
     void VulkanSwapChain::wait() {
         assert(desc.enablePresentWait && "Present wait should've been explicitly enabled during swap chain creation before using the wait function.");
 
-        if (currentPresentId >= desc.maxFrameLatency) {
+        if (currentPresentId >= desc.maxFrameLatency && vkWaitForPresentKHR != nullptr) {
             constexpr uint64_t waitTimeout = 100000000;
             vkWaitForPresentKHR(commandQueue->device->vk, vk, currentPresentId - (desc.maxFrameLatency - 1), waitTimeout);
         }
@@ -2585,6 +2585,13 @@ namespace plume {
         createInfo.clipped = VK_TRUE;
         createInfo.oldSwapchain = vk;
 
+        // WoS port: PowerVR/Vulkan 1.1 drivers may return nullptr for vkGetBufferDeviceAddress
+        // if volk only loaded core 1.2 tables. Also null-check vkCreateSwapchainKHR /
+        // vkGetPhysicalDeviceSurfaceCapabilitiesKHR before calling.
+        if (vkCreateSwapchainKHR == nullptr || vkGetSwapchainImagesKHR == nullptr) {
+            fprintf(stderr, "Vulkan swapchain extension functions missing.\n");
+            return false;
+        }
         VkResult res = vkCreateSwapchainKHR(commandQueue->device->vk, &createInfo, nullptr, &vk);
         if (res != VK_SUCCESS) {
             fprintf(stderr, "vkCreateSwapchainKHR failed with error code 0x%X.\n", res);
@@ -3915,6 +3922,9 @@ namespace plume {
     }
 
     void VulkanCommandList::resetQueryPool(const RenderQueryPool *queryPool, uint32_t queryFirstIndex, uint32_t queryCount) {
+        if (vkCmdResetQueryPool == nullptr) {
+            return;
+        }
         assert(queryPool != nullptr);
 
         const VulkanQueryPool *interfaceQueryPool = static_cast<const VulkanQueryPool *>(queryPool);
@@ -3922,6 +3932,9 @@ namespace plume {
     }
 
     void VulkanCommandList::writeTimestamp(const RenderQueryPool *queryPool, uint32_t queryIndex) {
+        if (vkCmdWriteTimestamp == nullptr) {
+            return;
+        }
         assert(queryPool != nullptr);
 
         const VulkanQueryPool *interfaceQueryPool = static_cast<const VulkanQueryPool *>(queryPool);

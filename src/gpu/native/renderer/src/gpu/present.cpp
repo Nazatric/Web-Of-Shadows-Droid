@@ -1029,13 +1029,14 @@ void PresentLocked(VideoState &s, u32 front_buffer_texture_va) {
         s_hdr_present_vas[s_hdr_present_count++] = front->va;
         EOT_INFO("[hdr-present-diag] t{} front={:#x} host={}x{} fmt={} layout={} res={} "
                  "swizzle={:#x} lut={} fit=({:.0f},{:.0f} {:.0f}x{:.0f}) out={}x{} mode={} "
-                 "stretch={} aspect={:.4f}",
+                 "stretch={} aspect={:.4f} gamma={:.3f} bright={:.3f} contrast={:.3f} sat={:.3f}",
                  s.guest_frames, front->va, front->host.width, front->host.height,
                  static_cast<u32>(front->host.format), static_cast<u32>(front->host.layout),
                  front->resolveOwned ? 1 : 0, SamplingSwizzle(*front, front->fetch[3] >> 1),
                  lut_index, fit_x, fit_y, fit_w, fit_h, s.swap_chain->getWidth(),
                  s.swap_chain->getHeight(), static_cast<u32>(pc.extra[0]),
-                 ConfiguredStretchMode() ? 1 : 0, ConfiguredAspectRatio());
+                 ConfiguredStretchMode() ? 1 : 0, ConfiguredAspectRatio(),
+                 pc.colorAdjust[3], pc.colorAdjust[0], pc.colorAdjust[1], pc.colorAdjust[2]);
       }
     }
   } else if (front_buffer_texture_va) {
