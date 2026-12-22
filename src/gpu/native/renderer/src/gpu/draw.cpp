@@ -2100,7 +2100,7 @@ bool FlushAliasCopyForDraw(VideoState &s, GuestTexture &t) {
 
 void BindTexturesAndSamplers(VideoState &s, DeviceView dev, u32 texture_mask,
                              SharedConstants &sc, const Targets *refresh_targets,
-                             u64 vs_hash) {
+                             u64 vs_hash, u64 ps_hash = 0) {
   // A resolve copy queued earlier in the frame must land before anything samples its destination.
   FlushPendingResolveCopies(s);
   const u32 sampler_policy = static_cast<u32>(Settings::Anisotropy());
@@ -2259,11 +2259,14 @@ void BindTexturesAndSamplers(VideoState &s, DeviceView dev, u32 texture_mask,
                    gt->host.isDepth ? "depth" : "colour");
         continue;
       }
+      const bool is_bloom_ps =
+          ps_hash == 0x2773a0f76e1bfd30ull || ps_hash == 0x6811817f35e83fecull ||
+          ps_hash == 0x06ec6133c7103323ull || ps_hash == 0x539fc9f00bfb0b9cull;
+      const bool is_hdr_color =
+          !gt->host.isDepth && (gt->host.format == plume::RenderFormat::R16G16B16A16_FLOAT ||
+                                gt->host.format == plume::RenderFormat::R11G11B10_FLOAT);
       const bool force_linear_hdr =
-          gt->resolveOwned && !gt->host.isDepth &&
-          (gt->host.format == plume::RenderFormat::R16G16B16A16_FLOAT ||
-           gt->host.format == plume::RenderFormat::R11G11B10_FLOAT) &&
-          gt->width <= 512 && gt->height <= 512;
+          is_hdr_color && (is_bloom_ps || (gt->resolveOwned && gt->width <= 512 && gt->height <= 512));
       sampler = ResolveSamplerSlotLocked(DecodeSamplerFromFetch(
           fc, !gt->resolveOwned && !gt->host.isDepth && gt->host.mipLevels > 1, gt->synthMips,
           force_linear_hdr));
@@ -2299,6 +2302,37 @@ void BindTexturesAndSamplers(VideoState &s, DeviceView dev, u32 texture_mask,
     }
     gt->perfSamples++;
     s.draw_bound_textures[slot] = gt;
+    // WoS port: guarantee bloom upsample/blur/tonemap passes NEVER reuse a stale cached NEAREST
+    // sampler from slot_cache (main.76 still showed razor-sharp 8x4..64x32 bloom squares).
+    if (ps_hash == 0x2773a0f76e1bfd30ull || ps_hash == 0x6811817f35e83fecull ||
+        ps_hash == 0x06ec6133c7103323ull || ps_hash == 0x539fc9f00bfb0b9cull) {
+      const bool is_hdr_color =
+          !gt->host.isDepth && (gt->host.format == plume::RenderFormat::R16G16B16A16_FLOAT ||
+                                gt->host.format == plume::RenderFormat::R11G11B10_FLOAT);
+      if (is_hdr_color && gt->width <= 1280 && gt->height <= 720) {
+        sampler = kSamplerLinearClamp;
+      }
+      if (ps_hash == 0x2773a0f76e1bfd30ull || ps_hash == 0x539fc9f00bfb0b9cull) {
+        static u64 seen_bs[16];
+        static u32 seen_bs_n = 0;
+        const u64 bkey = ps_hash ^ (u64(slot) << 56) ^ (u64(gt->width) << 16) ^ u64(gt->height) ^
+                         (u64(sampler) << 32);
+        bool bs_hit = false;
+        for (u32 i = 0; i < seen_bs_n; ++i)
+          bs_hit |= seen_bs[i] == bkey;
+        if (!bs_hit && seen_bs_n < 16) {
+          seen_bs[seen_bs_n++] = bkey;
+          const u32 fc3 = rex::memory::load_and_swap<u32>(fc_raw + 12);
+          const u32 orig_mag = (fc3 >> 19) & 3u;
+          const u32 orig_min = (fc3 >> 17) & 3u;
+          EOT_INFO("[bloom-samp] ps={:016x} slot={} tex={}x{} host={}x{} fmt={} res={} "
+                   "force_lin={} orig_mag={} orig_min={} final_samp={}",
+                   ps_hash, slot, gt->width, gt->height, gt->host.width, gt->host.height,
+                   static_cast<u32>(gt->host.format), gt->resolveOwned ? 1 : 0,
+                   is_hdr_color ? 1 : 0, orig_mag, orig_min, sampler);
+        }
+      }
+    }
     // WoS port (fix101): the black square. The street there samples its horizon map
     // (16_16_16_16_EXPAND 512x256) from 0x1CAF1000, scratch memory the game reuses every
     // frame: the shadow map (24_8_FLOAT 1024x1024) is resolved there before the street is
@@ -4121,7 +4155,8 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
     const u32 zfunc = (dc >> 4) & 7;
     const bool scene_draw = !pk.rectList && (dc & 2) &&
                             (zfunc == 1 || zfunc == 3 || zfunc == 4 || zfunc == 6);
-    BindTexturesAndSamplers(s, dev, texture_mask, sc, scene_draw ? &targets : nullptr, vs->hash);
+    BindTexturesAndSamplers(s, dev, texture_mask, sc, scene_draw ? &targets : nullptr, vs->hash,
+                            ps ? ps->hash : 0ull);
     if (!reflections && sc.textureCubeIndices[3] != kNullTextureCubeDescriptorIndex) {
       // WoS port: substitute the sky cube only when the slot-3 cube cannot be trusted as
       // uploaded content - a resolve-owned render target (cube faces are not resolved yet),
