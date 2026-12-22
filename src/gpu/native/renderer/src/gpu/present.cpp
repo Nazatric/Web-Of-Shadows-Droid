@@ -1017,6 +1017,27 @@ void PresentLocked(VideoState &s, u32 front_buffer_texture_va) {
     cmd->setGraphicsPushConstants(kCopyPushConstantRangeIndex, &pc, kCopyPushConstantByteOffset,
                                   sizeof(pc));
     cmd->drawInstanced(3, 1, 0, 0);
+    // One-time diagnostic per front-buffer VA (max 4) so tester logs pinpoint any
+    // remaining Adreno present/tonemap mismatch without per-frame overhead.
+    static u32 s_hdr_present_vas[4] = {};
+    static u32 s_hdr_present_count = 0;
+    if (s_hdr_present_count < 4 && front->width == 1280 && front->height == 720) {
+      bool seen_va = false;
+      for (u32 i = 0; i < s_hdr_present_count; ++i)
+        seen_va |= (s_hdr_present_vas[i] == front->va);
+      if (!seen_va) {
+        s_hdr_present_vas[s_hdr_present_count++] = front->va;
+        EOT_INFO("[hdr-present-diag] t{} front={:#x} host={}x{} fmt={} layout={} res={} "
+                 "swizzle={:#x} lut={} fit=({:.0f},{:.0f} {:.0f}x{:.0f}) out={}x{} mode={} "
+                 "stretch={} aspect={:.4f}",
+                 s.guest_frames, front->va, front->host.width, front->host.height,
+                 static_cast<u32>(front->host.format), static_cast<u32>(front->host.layout),
+                 front->resolveOwned ? 1 : 0, SamplingSwizzle(*front, front->fetch[3] >> 1),
+                 lut_index, fit_x, fit_y, fit_w, fit_h, s.swap_chain->getWidth(),
+                 s.swap_chain->getHeight(), static_cast<u32>(pc.extra[0]),
+                 ConfiguredStretchMode() ? 1 : 0, ConfiguredAspectRatio());
+      }
+    }
   } else if (front_buffer_texture_va) {
     u32 n;
     if (DiagShouldLog(0x8002, &n))

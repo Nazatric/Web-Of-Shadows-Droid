@@ -4432,7 +4432,12 @@ namespace plume {
             createDeviceChain = &robustnessFeatures;
         }
 
-        fragmentShadingRateSupported = fsrFound && (fsrFeatures.pipelineFragmentShadingRate == VK_TRUE);
+        // Disable pipeline VRS by default on Qualcomm Adreno (0x5143): menu (full 8+z) renders fine
+        // while New Game (full 16f+z, the only pass emitting 2x1/2x2 VRS) went black on Adreno 750.
+        // Mali-G720 (0x13B5) keeps VRS enabled.
+        const bool is_adreno = (physicalDeviceProperties.vendorID == 0x5143);
+        fragmentShadingRateSupported =
+            !is_adreno && fsrFound && (fsrFeatures.pipelineFragmentShadingRate == VK_TRUE);
         if (fragmentShadingRateSupported) {
             fsrFeatures.primitiveFragmentShadingRate = VK_FALSE;
             fsrFeatures.attachmentFragmentShadingRate = VK_FALSE;
