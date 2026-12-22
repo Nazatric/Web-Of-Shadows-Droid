@@ -509,11 +509,15 @@ void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
                          vw == static_cast<i32>(surf->width) &&
                          vh == static_cast<i32>(surf->height) && vw == mip_w && vh == mip_h;
       const bool same_format = src_host->format == target.host.format;
-      // WoS port: a 7e3 target is clamped only when eot_resolve_clamp_7e3 is enabled
-      // (matching rexgpu-xenos-vulkan, same-format 7e3->7e3 resolves skip clamping so
-      // the main 3D target can take zero-copy hand-offs instead of full-screen HelperBlit).
+      // WoS port: clamp 7e3 (cfmt 3/12) and small HDR bloom/exposure (cfmt 7 <= 512x512) resolves
+      // to [0, 31.875] with NaN -> 0 so a single sun +Inf/NaN pixel cannot poison the 1x1 exposure
+      // & bloom chain solid #FFFFFF white, while keeping full 1280x720 zero-copy hand-offs fast.
+      const bool small_hdr_bloom =
+          !depth_source && target.width <= 512 && target.height <= 512 &&
+          (surf->colorFormat == 3 || surf->colorFormat == 7 || surf->colorFormat == 12);
       const bool clamp7e3 =
-          Settings::ResolveClamp7e3() && !depth_source && (surf->colorFormat == 3 || surf->colorFormat == 12);
+          small_hdr_bloom || (Settings::ResolveClamp7e3() && !depth_source &&
+                              (surf->colorFormat == 3 || surf->colorFormat == 12));
       const bool clampFixed = !depth_source && (surf->colorFormat == 4 || surf->colorFormat == 5);
       const bool reorder = !depth_source && ResolveStoreSwizzle(target.fetch[3]) != 0;
       const bool covers_image = whole && target.host.mipLevels == 1;

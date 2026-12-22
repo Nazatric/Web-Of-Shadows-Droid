@@ -47,7 +47,8 @@ u64 ResourceUnlockSeq(u32 resource_va);
 namespace eot::gpu {
 
 plume::RenderSamplerDesc DecodeSamplerFromFetch(const u32 fc[6], bool mipmapped_upload = true,
-                                                bool synthesized_mips = false);
+                                                bool synthesized_mips = false,
+                                                bool force_linear_hdr = false);
 
 u32 ResolveSamplerSlotLocked(const plume::RenderSamplerDesc &desc);
 

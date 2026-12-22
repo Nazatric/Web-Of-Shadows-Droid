@@ -1803,7 +1803,7 @@ plume::RenderTextureAddressMode ConvertClamp(xe::ClampMode mode) {
 }
 
 plume::RenderSamplerDesc DecodeSamplerFromFetch(const u32 fc[6], bool mipmapped_upload,
-                                                bool synthesized_mips) {
+                                                bool synthesized_mips, bool force_linear_hdr) {
   xe::TextureFetch fetch;
   std::memcpy(&fetch, fc, sizeof(fetch));
   const bool base_map = fetch.mip_filter == xe::TextureFilter::kBaseMap && !synthesized_mips;
@@ -1812,8 +1812,8 @@ plume::RenderSamplerDesc DecodeSamplerFromFetch(const u32 fc[6], bool mipmapped_
   d.addressU = ConvertClamp(fetch.clamp_x);
   d.addressV = ConvertClamp(fetch.clamp_y);
   d.addressW = ConvertClamp(fetch.clamp_z);
-  const bool mag_point = fetch.mag_filter == xe::TextureFilter::kPoint;
-  const bool min_point = fetch.min_filter == xe::TextureFilter::kPoint;
+  const bool mag_point = !force_linear_hdr && fetch.mag_filter == xe::TextureFilter::kPoint;
+  const bool min_point = !force_linear_hdr && fetch.min_filter == xe::TextureFilter::kPoint;
   const bool mip_point = fetch.mip_filter == xe::TextureFilter::kPoint || base_map;
   d.magFilter = mag_point ? plume::RenderFilter::NEAREST : plume::RenderFilter::LINEAR;
   d.minFilter = min_point ? plume::RenderFilter::NEAREST : plume::RenderFilter::LINEAR;
