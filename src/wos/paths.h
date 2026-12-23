@@ -25,6 +25,9 @@ inline constexpr std::string_view kActionGpuDriverId = "wos-gpu-driver-id";
 inline constexpr std::string_view kActionGpuDriverHook = "wos-gpu-driver-hook";
 inline constexpr std::string_view kActionGpuDriverTmp = "wos-gpu-driver-tmp";
 inline constexpr std::string_view kActionGpuDriverReady = "wos-gpu-driver-ready";
+inline constexpr std::string_view kActionGpuInbox = "wos-gpu-inbox";
+inline constexpr std::string_view kActionGpuRequest = "wos-gpu-request";
+inline constexpr std::string_view kActionGpuCurrentLabel = "wos-gpu-current-label";
 
 struct HostPaths {
   std::filesystem::path app_root;                 /**< The host's folder: config, saves, LOGS/. */
@@ -35,6 +38,9 @@ struct HostPaths {
   std::string gpu_driver_hook;                    /**< nativeLibraryDir holding libadrenotools hooks. */
   std::string gpu_driver_tmp;                     /**< Writable temp folder for the driver loader. */
   std::string gpu_driver_ready;                   /**< Sentinel written after the first presented frame. */
+  std::string gpu_inbox;                          /**< Shared drop folder for driver packages. */
+  std::string gpu_request;                        /**< App-private pending selection request file. */
+  std::string gpu_current_label;                  /**< Display name of the active custom driver. */
 };
 
 /** Fills the paths the actions gave: the host root always, the game root when present. */

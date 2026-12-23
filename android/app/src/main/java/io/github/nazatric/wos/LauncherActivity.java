@@ -91,6 +91,7 @@ public class LauncherActivity extends Activity {
             onGameReturned();
         }
         checkGpuDriverSentinel();
+        applyGpuDriverRequest();
         refresh();
     }
 
@@ -250,6 +251,10 @@ public class LauncherActivity extends Activity {
             secondaryButton.setVisibility(View.GONE);
             return false;
         }
+        File gpuInbox = GpuDrivers.inboxDir();
+        if (!gpuInbox.isDirectory() && !gpuInbox.mkdirs()) {
+            SetupLog.log(Places.logs(), "could not create GPU driver inbox %s", gpuInbox.getAbsolutePath());
+        }
         logs = Places.logs();
         SetupLog.rotate(logs);
         SetupLog.log(logs, "launcher started: app %s, Android %s (API %d), %s %s", appVersion(),
@@ -378,6 +383,19 @@ public class LauncherActivity extends Activity {
                 });
             }
         });
+    }
+
+    /** Applies a driver request written by the native in-game Options menu, if any. */
+    private void applyGpuDriverRequest() {
+        String outcome = GpuDrivers.applyPendingRequest(this);
+        if (outcome == null) {
+            return;
+        }
+        if (logs != null) {
+            SetupLog.log(logs, "%s", outcome);
+        }
+        Toast.makeText(this, outcome, Toast.LENGTH_LONG).show();
+        refreshGpuDriverRow();
     }
 
     private void checkGpuDriverSentinel() {

@@ -15,6 +15,7 @@
 
 #include "hooks/hooks.h"
 #include "wos/boot_clock.h"
+#include "wos/gpu_driver_ui.h"
 #include "wos/menu_font.h"
 #include "touch/controls.h"
 #include "touch/listener.h"
@@ -40,6 +41,9 @@ const rex::CLIAction kActions[] = {
     {kActionGpuDriverHook, "Folder holding the libadrenotools hook libraries"},
     {kActionGpuDriverTmp, "Writable temp folder for the custom GPU driver loader"},
     {kActionGpuDriverReady, "Sentinel file written after the first presented frame"},
+    {kActionGpuInbox, "Folder players drop custom GPU driver packages into"},
+    {kActionGpuRequest, "App-private file for the pending GPU driver selection"},
+    {kActionGpuCurrentLabel, "Display name of the active custom GPU driver"},
 };
 
 void LoadCrispOverlayFont(rex::ui::IUISystem& ui) {
@@ -235,6 +239,12 @@ rex::Result<void> Port::Action(const rex::CLIActionHit& hit) {
     paths_.gpu_driver_tmp = hit.option.value ? *hit.option.value : std::string{};
   } else if (hit.action.name == kActionGpuDriverReady) {
     paths_.gpu_driver_ready = hit.option.value ? *hit.option.value : std::string{};
+  } else if (hit.action.name == kActionGpuInbox) {
+    paths_.gpu_inbox = hit.option.value ? *hit.option.value : std::string{};
+  } else if (hit.action.name == kActionGpuRequest) {
+    paths_.gpu_request = hit.option.value ? *hit.option.value : std::string{};
+  } else if (hit.action.name == kActionGpuCurrentLabel) {
+    paths_.gpu_current_label = hit.option.value ? *hit.option.value : std::string{};
   } else {
     return rex::Err<void>(rex::ErrorCategory::kConfig,
                           std::string{"unknown action --"} + std::string(hit.action.name));
@@ -248,6 +258,14 @@ rex::Result<void> Port::Action(const rex::CLIActionHit& hit) {
   if (paths_.game_root) {
     SetTitleDefault(settings, "title.game_root", rex::string::PathToUTF8(*paths_.game_root), true);
   }
+  auto &gpu_ui = GpuDriverUi();
+  gpu_ui.inbox = paths_.gpu_inbox;
+  gpu_ui.request = paths_.gpu_request;
+  gpu_ui.current_id = paths_.gpu_driver_id;
+  gpu_ui.current_label =
+      !paths_.gpu_current_label.empty()
+          ? paths_.gpu_current_label
+          : (paths_.gpu_driver_id.empty() ? std::string{} : paths_.gpu_driver_id);
   REXLOG_INFO("wos: host folders from the command line: app root '{}', game root '{}'",
               paths_.app_root.empty() ? std::string{"<none>"} : rex::string::PathToUTF8(paths_.app_root),
               paths_.game_root ? rex::string::PathToUTF8(*paths_.game_root) : std::string{"<none>"});

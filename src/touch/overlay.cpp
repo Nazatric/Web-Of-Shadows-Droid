@@ -34,6 +34,7 @@
 #include "touch/sprites.h"
 #include "touch/wos_touch_sprites.h"
 #include "wos/loose_gamepad.h"
+#include "wos/gpu_driver_ui.h"
 #include "wos/paths.h"
 #include "wos/ui_assets.h"
 #include "wos/video_settings.h"
@@ -2093,6 +2094,69 @@ void TouchOverlay::DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool na
   const double ft_ms = stats.frame_time_ms > 0.0 ? stats.frame_time_ms
                                                  : (fps > 0.1 ? 1000.0 / fps : 0.0);
   MenuNoteF("%.1f FPS   %.1f MS", fps, ft_ms);
+
+  DrawNativeSection("GPU DRIVER *");
+  {
+    const auto &cfg = wos::GpuDriverUi();
+    const std::string active_label =
+        cfg.current_id.empty()
+            ? std::string("SYSTEM DEFAULT")
+            : (cfg.current_label.empty() ? cfg.current_id : cfg.current_label);
+    (void)DrawNativeRow("##gpu_active", "ACTIVE GPU DRIVER", active_label.c_str(), row_cursor,
+                        selected_row_, 0, false, is_focused, false);
+    const std::vector<wos::GpuDriverInboxEntry> inbox = wos::ScanGpuDriverInbox();
+    struct Choice {
+      std::string token;
+      std::string label;
+    };
+    std::vector<Choice> choices;
+    choices.push_back({"system", "SYSTEM DEFAULT"});
+    for (const auto &entry : inbox)
+      choices.push_back({entry.token, entry.label});
+    const std::string pending_token = wos::ReadGpuDriverRequest();
+    const bool has_pending = !pending_token.empty();
+    const std::string pending_label =
+        has_pending ? wos::GpuDriverRequestLabel(pending_token) : active_label;
+    const bool pending_matches_active =
+        !has_pending ||
+        (pending_token == "system" && cfg.current_id.empty());
+    int current_idx = 0;
+    if (has_pending) {
+      for (size_t i = 0; i < choices.size(); ++i) {
+        if (choices[i].token == pending_token) {
+          current_idx = static_cast<int>(i);
+          break;
+        }
+      }
+    }
+    std::string selection_label = pending_label;
+    if (has_pending && !pending_matches_active)
+      selection_label += " (RESTART REQUIRED)";
+    const int step = DrawNativeRow("##gpu_select", "DRIVER SELECTION *",
+                                   selection_label.c_str(), row_cursor, selected_row_,
+                                   nav_delta_x, nav_confirm, is_focused, false);
+    if (step != 0) {
+      int next_idx = current_idx;
+      if (!has_pending && !cfg.current_id.empty())
+        next_idx = 0;  // active custom driver is not in the selectable list; start at System Default
+      next_idx = WrapIndex(next_idx, step, static_cast<int>(choices.size()));
+      if (wos::WriteGpuDriverRequest(choices[next_idx].token))
+        restart_needed_ = true;
+    }
+    if (inbox.empty()) {
+      MenuNote("Drop a custom GPU driver .zip or folder into GPU Drivers/ beside game/.");
+    } else {
+      MenuNoteF("%d selectable driver package%s found in GPU Drivers/.",
+                static_cast<int>(inbox.size()), inbox.size() == 1 ? "" : "s");
+    }
+    if (has_pending && !pending_matches_active) {
+      MenuWarn("Restart required: close the game and press Play to apply the selected driver.");
+    } else if (!cfg.current_id.empty()) {
+      MenuNote("Custom driver active. System Default restores stock Vulkan on restart.");
+    } else {
+      MenuNote("System Default works on stock Vulkan (Adreno/Mali); custom drivers are optional.");
+    }
+  }
 
   DrawNativeSection("RENDERER & PRESET");
 #if defined(WOS_ENABLE_NATIVE_RENDERER)

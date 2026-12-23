@@ -24,6 +24,7 @@
 
 #include <rex/filesystem.h>
 #include <rex/runtime.h>
+#include <rex/settings_registry.h>
 
 #if !defined(__PROSPERO__) && !defined(__ANDROID__)
 #include <SDL3/SDL.h>
@@ -264,6 +265,46 @@ bool BuildNullTextureDescriptors(VideoState &s) {
     s.null_texture_views[i] = std::move(view);
   }
   return true;
+}
+
+// WoS port: Adreno 6xx (e.g. 618 on the Snapdragon 7-series phones) has roughly 1/3 of the
+// pixel fill of Adreno 7xx/8xx. On a fresh install (the default 1.0 render scale, mobile preset)
+// drop the internal 720p target to 540p so turnip/custom and stock drivers hold 60 FPS; any
+// player-chosen scale or non-mobile preset is left untouched.
+void ApplyAdreno6xxAutoProfile(VideoState &s) {
+#if defined(__ANDROID__) && !defined(EOT_D3D12)
+  if (!s.device)
+    return;
+  const std::string name = s.device->getDescription().name;
+  bool is_adreno_6xx = false;
+  if (name.find("Adreno") != std::string::npos) {
+    const size_t pos = name.find("Adreno");
+    for (size_t i = pos + 6; i < name.size(); ++i) {
+      if (name[i] >= '0' && name[i] <= '9') {
+        is_adreno_6xx = name[i] == '6';
+        break;
+      }
+    }
+  }
+  if (!is_adreno_6xx)
+    return;
+  const double scale = Settings::RenderScale();
+  if (std::abs(scale - 1.0) > 0.005)
+    return;  // player already picked a resolution scale
+  if (rex::cvar::GetFlagByName("wos.perf_preset") != "performance")
+    return;
+  const char *desired = "0.75";
+  if (auto set = REX_SETTINGS().SetText("wos.render_scale", desired); !set) {
+    EOT_WARN("[gpu] Adreno 6xx auto profile: could not set wos.render_scale={}: {}",
+             desired, set.error().message);
+  }
+  if (!rex::cvar::SetFlagByName("eot_render_scale", desired)) {
+    EOT_WARN("[gpu] Adreno 6xx auto profile: eot_render_scale rejected {}", desired);
+    return;
+  }
+  EOT_INFO("[gpu] Adreno 6xx auto profile ('{}'): render scale 1.00 -> 0.75 (540p internal, "
+           "faster fill on 6xx)", name);
+#endif
 }
 
 std::string DescribeBackend(plume::RenderDevice *device) {
@@ -1676,6 +1717,7 @@ bool Video::CreateHostDevice(rex::ui::Window *window) {
     }
   }
   s.backend_info = DescribeBackend(s.device.get());
+  ApplyAdreno6xxAutoProfile(s);
 
 #if !defined(EOT_D3D12)
   {

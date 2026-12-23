@@ -20,6 +20,7 @@ import android.view.WindowManager;
 import org.libsdl.app.SDLActivity;
 import org.libsdl.app.SDLControllerManager;
 
+import java.util.ArrayList;
 import java.io.File;
 import java.util.Arrays;
 
@@ -222,25 +223,41 @@ public class MainActivity extends SDLActivity {
     protected String[] getArguments() {
         String root = Places.root().getAbsolutePath();
         String game = Places.game().getAbsolutePath();
+        ArrayList<String> args = new ArrayList<>();
+        args.add("--wos-host-root");
+        args.add(root);
+        args.add("--wos-host-game");
+        args.add(game);
+        args.add("--wos-gpu-inbox");
+        args.add(GpuDrivers.inboxDir().getAbsolutePath());
+        args.add("--wos-gpu-request");
+        args.add(GpuDrivers.requestFile(this).getAbsolutePath());
+        String currentLabel = GpuDrivers.selectedId(this) == null ? ""
+                : GpuDrivers.selectedName(this);
+        args.add("--wos-gpu-current-label");
+        args.add(currentLabel);
         File driverDir = GpuDrivers.selectedDir(this);
         String driverLibrary = GpuDrivers.selectedLibrary(this);
         String driverId = GpuDrivers.selectedId(this);
-        if (driverDir == null || driverLibrary == null || driverId == null) {
-            return new String[] {"--wos-host-root", root, "--wos-host-game", game};
+        if (driverDir != null && driverLibrary != null && driverId != null) {
+            File tmp = GpuDrivers.tmpDir(this);
+            if (!tmp.isDirectory()) {
+                tmp.mkdirs();
+            }
+            args.add("--wos-gpu-driver-dir");
+            args.add(driverDir.getAbsolutePath());
+            args.add("--wos-gpu-driver-name");
+            args.add(driverLibrary);
+            args.add("--wos-gpu-driver-id");
+            args.add(driverId);
+            args.add("--wos-gpu-driver-hook");
+            args.add(getApplicationInfo().nativeLibraryDir);
+            args.add("--wos-gpu-driver-tmp");
+            args.add(tmp.getAbsolutePath());
+            args.add("--wos-gpu-driver-ready");
+            args.add(GpuDrivers.presentedFile(this).getAbsolutePath());
         }
-        File tmp = GpuDrivers.tmpDir(this);
-        if (!tmp.isDirectory()) {
-            tmp.mkdirs();
-        }
-        return new String[] {"--wos-host-root", root,
-                             "--wos-host-game", game,
-                             "--wos-gpu-driver-dir", driverDir.getAbsolutePath(),
-                             "--wos-gpu-driver-name", driverLibrary,
-                             "--wos-gpu-driver-id", driverId,
-                             "--wos-gpu-driver-hook", getApplicationInfo().nativeLibraryDir,
-                             "--wos-gpu-driver-tmp", tmp.getAbsolutePath(),
-                             "--wos-gpu-driver-ready",
-                             GpuDrivers.presentedFile(this).getAbsolutePath()};
+        return args.toArray(new String[0]);
     }
 
     /**

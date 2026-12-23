@@ -159,12 +159,79 @@ final class GpuDrivers {
         return id.isEmpty() ? "?" : id;
     }
 
+    static File requestFile(Context context) {
+        return new File(rootDir(context), ".request");
+    }
+
+    /** Shared drop folder where players place driver .zip archives or folders. */
+    static File inboxDir() {
+        return new File(Places.root(), "GPU Drivers");
+    }
+
+    /**
+     * Consumes the pending driver request written by the native Options menu. Returns a message
+     * for the log/toast, or null when there was nothing to apply.
+     */
+    static String applyPendingRequest(Context context) {
+        File request = requestFile(context);
+        if (!request.isFile()) {
+            return null;
+        }
+        List<String> lines;
+        try {
+            lines = Files.readAllLines(request.toPath(), StandardCharsets.UTF_8);
+        } catch (IOException | RuntimeException failure) {
+            request.delete();
+            selectSystemDefault(context);
+            return "GPU driver request could not be read; kept System Default";
+        }
+        request.delete();
+        String mode = lines.isEmpty() ? "" : lines.get(0).trim();
+        if (mode.equals("system")) {
+            selectSystemDefault(context);
+            return "GPU driver: switched to System Default";
+        }
+        if (!mode.equals("import") || lines.size() < 3) {
+            selectSystemDefault(context);
+            return "GPU driver request was invalid; kept System Default";
+        }
+        String kind = lines.get(1).trim();
+        String name = lines.get(2).trim();
+        if (!(kind.equals("zip") || kind.equals("dir")) || name.isEmpty()
+                || name.contains("/") || name.contains("\\") || name.equals(".")
+                || name.equals("..")) {
+            selectSystemDefault(context);
+            return "GPU driver request path was invalid; kept System Default";
+        }
+        File inbox = inboxDir();
+        File source = new File(inbox, name);
+        try {
+            String canonicalInbox = inbox.getCanonicalPath();
+            String canonicalSource = source.getCanonicalPath();
+            if (!canonicalSource.startsWith(canonicalInbox + File.separator)) {
+                throw new IOException("driver is not inside the GPU Drivers folder");
+            }
+            if (kind.equals("zip") && !source.isFile()) {
+                throw new IOException("driver archive not found: " + name);
+            }
+            if (kind.equals("dir") && !source.isDirectory()) {
+                throw new IOException("driver folder not found: " + name);
+            }
+            Driver driver = installInbox(context, source);
+            return "GPU driver selected: " + driver.name + " (" + driver.library + ")";
+        } catch (IOException | RuntimeException failure) {
+            selectSystemDefault(context);
+            String detail = failure.getMessage() == null
+                    ? failure.getClass().getSimpleName() : failure.getMessage();
+            return "GPU driver package not compatible (" + name + "): " + detail
+                    + "; kept System Default";
+        }
+    }
+
     /** Extracts a driver .zip into internal storage and selects it. */
     static Driver install(Context context, Uri uri) throws IOException {
         File root = rootDir(context);
-        if (!root.isDirectory() && !root.mkdirs()) {
-            throw new IOException("could not create " + root.getAbsolutePath());
-        }
+        ensureRoot(root);
         String id = "driver_" + System.currentTimeMillis();
         File staging = new File(root, ".import_" + id);
         deleteRecursively(staging);
@@ -173,72 +240,7 @@ final class GpuDrivers {
         }
         try {
             extractZip(context, uri, staging);
-            File metaFile = findMeta(staging);
-            String metaJson = metaFile != null ? readText(metaFile, 1024 * 1024) : "";
-            String name = jsonString(metaJson, "name");
-            String libraryName = jsonString(metaJson, "libraryName");
-            if (name == null || name.trim().isEmpty()) {
-                String fallback = uri.getLastPathSegment();
-                if (fallback == null || fallback.isEmpty()) {
-                    fallback = "Custom driver";
-                }
-                int slash = fallback.lastIndexOf('/');
-                if (slash >= 0) {
-                    fallback = fallback.substring(slash + 1);
-                }
-                if (fallback.toLowerCase(Locale.ROOT).endsWith(".zip")) {
-                    fallback = fallback.substring(0, fallback.length() - 4);
-                }
-                name = fallback.isEmpty() ? "Custom driver" : fallback;
-            }
-            List<File> libraries = new ArrayList<>();
-            findFiles(staging, ".so", libraries);
-            File library = chooseLibrary(libraries, libraryName);
-            if (library == null) {
-                throw new IOException("the archive contains no arm64 .so Vulkan driver");
-            }
-            verifyArm64Library(library);
-            String libraryBase = library.getName();
-            File sourceDir = library.getParentFile();
-            if (sourceDir == null) {
-                throw new IOException("invalid driver library path");
-            }
-
-            File finalDir = new File(root, id);
-            if (!finalDir.mkdirs()) {
-                throw new IOException("could not create " + finalDir.getAbsolutePath());
-            }
-            boolean copiedLibrary = false;
-            File[] contents = sourceDir.listFiles();
-            if (contents != null) {
-                for (File file : contents) {
-                    if (!file.isFile()) {
-                        continue;
-                    }
-                    File target = new File(finalDir, file.getName());
-                    Files.copy(file.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING);
-                    if (target.getName().equals(libraryBase)) {
-                        copiedLibrary = true;
-                    }
-                }
-            }
-            if (!copiedLibrary) {
-                Files.copy(library.toPath(), new File(finalDir, libraryBase).toPath(),
-                           StandardCopyOption.REPLACE_EXISTING);
-            }
-            if (metaFile != null && metaFile.isFile()) {
-                File targetMeta = new File(finalDir, META);
-                if (!targetMeta.exists()) {
-                    Files.copy(metaFile.toPath(), targetMeta.toPath(),
-                               StandardCopyOption.REPLACE_EXISTING);
-                }
-            }
-            Driver driver = new Driver(id, name.trim(), libraryBase, finalDir.getAbsolutePath());
-            prefs(context).edit().putString(KEY_ID, driver.id)
-                    .putString(KEY_NAME, driver.name)
-                    .putString(KEY_LIBRARY, driver.library)
-                    .apply();
-            return driver;
+            return finalizeInstall(context, root, staging, id, fallbackName(uri));
         } catch (IOException | RuntimeException failure) {
             deleteRecursively(staging);
             deleteRecursively(new File(root, id));
@@ -248,16 +250,163 @@ final class GpuDrivers {
         }
     }
 
+    /** Imports a driver archive or folder dropped into WOB/GPU Drivers/ and selects it. */
+    static Driver installInbox(Context context, File source) throws IOException {
+        File root = rootDir(context);
+        ensureRoot(root);
+        String id = "driver_" + System.currentTimeMillis();
+        File staging = new File(root, ".import_" + id);
+        deleteRecursively(staging);
+        if (!staging.mkdirs()) {
+            throw new IOException("could not create " + staging.getAbsolutePath());
+        }
+        try {
+            if (source.isDirectory()) {
+                copyDirectory(source, staging);
+            } else {
+                try (InputStream raw = new FileInputStream(source)) {
+                    extractZipStream(new BufferedInputStream(raw), staging);
+                }
+            }
+            return finalizeInstall(context, root, staging, id, source.getName());
+        } catch (IOException | RuntimeException failure) {
+            deleteRecursively(staging);
+            deleteRecursively(new File(root, id));
+            throw failure;
+        } finally {
+            deleteRecursively(staging);
+        }
+    }
+
+    private static void ensureRoot(File root) throws IOException {
+        if (!root.isDirectory() && !root.mkdirs()) {
+            throw new IOException("could not create " + root.getAbsolutePath());
+        }
+    }
+
+    private static String fallbackName(Uri uri) {
+        String fallback = uri.getLastPathSegment();
+        if (fallback == null || fallback.isEmpty()) {
+            fallback = "Custom driver";
+        }
+        int slash = fallback.lastIndexOf('/');
+        if (slash >= 0) {
+            fallback = fallback.substring(slash + 1);
+        }
+        if (fallback.toLowerCase(Locale.ROOT).endsWith(".zip")) {
+            fallback = fallback.substring(0, fallback.length() - 4);
+        }
+        return fallback.isEmpty() ? "Custom driver" : fallback;
+    }
+
+    private static Driver finalizeInstall(Context context, File root, File staging, String id,
+                                          String fallbackName) throws IOException {
+        File metaFile = findMeta(staging);
+        String metaJson = metaFile != null ? readText(metaFile, 1024 * 1024) : "";
+        String name = jsonString(metaJson, "name");
+        String libraryName = jsonString(metaJson, "libraryName");
+        if (name == null || name.trim().isEmpty()) {
+            name = fallbackName == null ? "" : fallbackName.trim();
+            if (name.toLowerCase(Locale.ROOT).endsWith(".zip")) {
+                name = name.substring(0, name.length() - 4);
+            }
+            if (name.isEmpty()) {
+                name = "Custom driver";
+            }
+        }
+        List<File> libraries = new ArrayList<>();
+        findFiles(staging, ".so", libraries);
+        File library = chooseLibrary(libraries, libraryName);
+        if (library == null) {
+            throw new IOException("the package contains no arm64 .so Vulkan driver");
+        }
+        verifyArm64Library(library);
+        String libraryBase = library.getName();
+        File sourceDir = library.getParentFile();
+        if (sourceDir == null) {
+            throw new IOException("invalid driver library path");
+        }
+
+        File finalDir = new File(root, id);
+        if (!finalDir.mkdirs()) {
+            throw new IOException("could not create " + finalDir.getAbsolutePath());
+        }
+        boolean copiedLibrary = false;
+        File[] contents = sourceDir.listFiles();
+        if (contents != null) {
+            for (File file : contents) {
+                if (!file.isFile()) {
+                    continue;
+                }
+                File target = new File(finalDir, file.getName());
+                Files.copy(file.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                if (target.getName().equals(libraryBase)) {
+                    copiedLibrary = true;
+                }
+            }
+        }
+        if (!copiedLibrary) {
+            Files.copy(library.toPath(), new File(finalDir, libraryBase).toPath(),
+                       StandardCopyOption.REPLACE_EXISTING);
+        }
+        if (metaFile != null && metaFile.isFile()) {
+            File targetMeta = new File(finalDir, META);
+            if (!targetMeta.exists()) {
+                Files.copy(metaFile.toPath(), targetMeta.toPath(),
+                           StandardCopyOption.REPLACE_EXISTING);
+            }
+        }
+        Driver driver = new Driver(id, name.trim(), libraryBase, finalDir.getAbsolutePath());
+        prefs(context).edit().putString(KEY_ID, driver.id)
+                .putString(KEY_NAME, driver.name)
+                .putString(KEY_LIBRARY, driver.library)
+                .apply();
+        return driver;
+    }
+
+    private static void copyDirectory(File source, File target) throws IOException {
+        File[] files = source.listFiles();
+        if (files == null) {
+            return;
+        }
+        for (File file : files) {
+            if (file.getName().equals(".request")) {
+                continue;
+            }
+            File dest = new File(target, file.getName());
+            if (file.isDirectory()) {
+                if (!dest.mkdirs()) {
+                    throw new IOException("could not create " + dest.getAbsolutePath());
+                }
+                copyDirectory(file, dest);
+            } else if (file.isFile()) {
+                try (InputStream in = new FileInputStream(file);
+                     FileOutputStream out = new FileOutputStream(dest)) {
+                    byte[] buffer = new byte[64 * 1024];
+                    int read;
+                    while ((read = in.read(buffer)) > 0) {
+                        out.write(buffer, 0, read);
+                    }
+                }
+            }
+        }
+    }
+
     private static void extractZip(Context context, Uri uri, File staging) throws IOException {
-        long total = 0;
-        int entries = 0;
-        String rootCanonical = staging.getCanonicalPath();
         InputStream raw = context.getContentResolver().openInputStream(uri);
         if (raw == null) {
             throw new IOException("could not open the driver archive");
         }
-        try (InputStream input = new BufferedInputStream(raw);
-             ZipInputStream zip = new ZipInputStream(input)) {
+        try (InputStream input = new BufferedInputStream(raw)) {
+            extractZipStream(input, staging);
+        }
+    }
+
+    private static void extractZipStream(InputStream input, File staging) throws IOException {
+        long total = 0;
+        int entries = 0;
+        String rootCanonical = staging.getCanonicalPath();
+        try (ZipInputStream zip = new ZipInputStream(input)) {
             ZipEntry entry;
             byte[] buffer = new byte[64 * 1024];
             while ((entry = zip.getNextEntry()) != null) {
