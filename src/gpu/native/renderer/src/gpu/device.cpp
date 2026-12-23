@@ -118,8 +118,6 @@ bool IsSafeCacheIdChar(char c) {
          c == '_' || c == '-' || c == '.';
 }
 
-}  // namespace
-
 void SetCustomGpuDriverId(const std::string &id, const std::string &ready_marker_path) {
   std::string safe;
   for (char c : id) {
@@ -161,8 +159,6 @@ void MarkFirstPresentedFrame() {
 }
 
 const std::string &CustomGpuDriverId() { return g_custom_gpu_driver_id; }
-
-namespace {
 
 VideoState &state() {
   static VideoState s;
