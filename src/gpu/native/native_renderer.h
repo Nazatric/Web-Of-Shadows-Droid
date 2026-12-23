@@ -3,6 +3,8 @@
 #include <rex/gpu/graphics_system.h>
 #include <rex/types.h>
 
+#include <string>
+
 namespace rex::ui {
 class IUISystem;
 }  // namespace rex::ui
@@ -17,6 +19,11 @@ bool Enabled() noexcept;
 
 /** Starts native Plume Vulkan device, shader cache, PSO precache, and UI overlay bridge. */
 bool Start(rex::ui::IUISystem& ui);
+
+/** Configures the optional Android custom GPU driver before the Vulkan device is created. */
+void ConfigureGpuDriver(const std::string &driverDir, const std::string &driverName,
+                        const std::string &driverId, const std::string &hookLibDir,
+                        const std::string &tmpLibDir, const std::string &readyMarker);
 
 /** Stops and frees native renderer resources cleanly on app exit. */
 void Shutdown();

@@ -38,4 +38,12 @@
     <string name="launcher_game_closed">The game closed. Its logs are in %1$s</string>
     <string name="launcher_game_crashed">The game crashed. Its logs, with the crash, are in %1$s</string>
     <string name="launcher_game_error">The game stopped: %1$s (its logs are in %2$s)</string>
+    <string name="launcher_gpu_current_system">GPU driver: System Default</string>
+    <string name="launcher_gpu_current_custom">GPU driver: %1$s (%2$s)</string>
+    <string name="launcher_gpu_import">IMPORT GPU DRIVER (.ZIP)</string>
+    <string name="launcher_gpu_system">SYSTEM DEFAULT</string>
+    <string name="launcher_gpu_remove">REMOVE DRIVER</string>
+    <string name="launcher_gpu_imported">GPU driver selected: %1$s (%2$s)</string>
+    <string name="launcher_gpu_import_failed">GPU driver import failed: %1$s</string>
+    <string name="launcher_gpu_fallback">Custom GPU driver did not present a frame; switched to System Default.</string>
 </resources>

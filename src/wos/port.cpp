@@ -34,6 +34,12 @@ namespace {
 const rex::CLIAction kActions[] = {
     {kActionHostRoot, "Folder for the app's files (Android: the internal storage folder)"},
     {kActionHostGame, "Folder with the game files (Android: the shared storage folder)"},
+    {kActionGpuDriverDir, "Folder holding a custom Android Vulkan GPU driver"},
+    {kActionGpuDriverName, "Library name of the custom Android Vulkan GPU driver"},
+    {kActionGpuDriverId, "Identifier of the custom GPU driver for PSO cache keys"},
+    {kActionGpuDriverHook, "Folder holding the libadrenotools hook libraries"},
+    {kActionGpuDriverTmp, "Writable temp folder for the custom GPU driver loader"},
+    {kActionGpuDriverReady, "Sentinel file written after the first presented frame"},
 };
 
 void LoadCrispOverlayFont(rex::ui::IUISystem& ui) {
@@ -151,6 +157,9 @@ rex::Result<void> Port::Configure(rex::SettingsRegistry& settings) {
   // plugin of the same name, so "touch" never reaches a plugin lookup.
 #if defined(__ANDROID__)
   SetTitleDefault(settings, "hid.drivers", "touch,sdl3", true);
+  // Android devices often only expose 2-channel streams; default the mix to stereo on the title
+  // layer so a saved user override still wins when the config file loads.
+  SetTitleDefault(settings, "apu.force_stereo", "true", false);
 #elif defined(_WIN32)
   SetTitleDefault(settings, "hid.drivers", WOS_TOUCH_DEFAULT_ENABLED ? "touch,xinput,sdl3" : "xinput,sdl3", true);
   SetTitleDefault(settings, "hid.mnk_mode", "true", false);
@@ -214,6 +223,18 @@ rex::Result<void> Port::Action(const rex::CLIActionHit& hit) {
   } else if (hit.action.name == kActionHostGame) {
     paths_.game_root = hit.option.value ? std::optional<std::filesystem::path>(std::filesystem::path(*hit.option.value))
                                        : std::nullopt;
+  } else if (hit.action.name == kActionGpuDriverDir) {
+    paths_.gpu_driver_dir = hit.option.value ? *hit.option.value : std::string{};
+  } else if (hit.action.name == kActionGpuDriverName) {
+    paths_.gpu_driver_name = hit.option.value ? *hit.option.value : std::string{};
+  } else if (hit.action.name == kActionGpuDriverId) {
+    paths_.gpu_driver_id = hit.option.value ? *hit.option.value : std::string{};
+  } else if (hit.action.name == kActionGpuDriverHook) {
+    paths_.gpu_driver_hook = hit.option.value ? *hit.option.value : std::string{};
+  } else if (hit.action.name == kActionGpuDriverTmp) {
+    paths_.gpu_driver_tmp = hit.option.value ? *hit.option.value : std::string{};
+  } else if (hit.action.name == kActionGpuDriverReady) {
+    paths_.gpu_driver_ready = hit.option.value ? *hit.option.value : std::string{};
   } else {
     return rex::Err<void>(rex::ErrorCategory::kConfig,
                           std::string{"unknown action --"} + std::string(hit.action.name));
@@ -251,6 +272,9 @@ rex::Result<void> Port::Init(rex::ui::IUISystem& ui, rex::gpu::IGraphicsSystem* 
   SetActiveGraphicsSystem(graphics);
 #if defined(WOS_ENABLE_NATIVE_RENDERER)
   if (UseNativeRenderer()) {
+    native_renderer::ConfigureGpuDriver(
+        paths_.gpu_driver_dir, paths_.gpu_driver_name, paths_.gpu_driver_id,
+        paths_.gpu_driver_hook, paths_.gpu_driver_tmp, paths_.gpu_driver_ready);
     if (!native_renderer::Start(ui)) {
       return rex::Err<void>(rex::ErrorCategory::kRuntime,
                             "Native Plume Vulkan renderer failed to initialize");

@@ -60,6 +60,58 @@ namespace eot::gpu {
 
 namespace {
 
+void RunPixelProbeLocked(VideoState &s, GuestTexture *front) {
+  auto probe_surface = [&](u32 va, const char *label, bool full, bool lum) {
+    GuestSurface *surf = GetGuestSurface(s, va);
+    if (!surf) {
+      EOT_INFO("[pixel-probe] {} ({:#x}): surface header unavailable", label, va);
+      return;
+    }
+    HostTexture *host = surf->host.valid() ? &surf->host
+                                           : (surf->single.valid() ? &surf->single : nullptr);
+    if (!host) {
+      EOT_INFO("[pixel-probe] {} ({:#x}): surface has no host image ({}x{} fmt {})", label, va,
+               surf->width, surf->height, surf->colorFormat);
+      return;
+    }
+    if (full) {
+      ProbeHostTextureRegionLocked(s, *host, label, 0, 0, host->width, host->height, lum);
+    } else {
+      const u32 w = std::min(4u, host->width), h = std::min(4u, host->height);
+      ProbeHostTextureRegionLocked(s, *host, label, (host->width - w) / 2,
+                                   (host->height - h) / 2, w, h, lum);
+    }
+  };
+  probe_surface(0x82f70e08u, "full16f", false, false);
+  GuestSurface *small = nullptr;
+  for (auto &entry : s.surfaces) {
+    GuestSurface *surf = entry.second.get();
+    if (!surf || surf->isDepth)
+      continue;
+    HostTexture *host = surf->host.valid() ? &surf->host
+                                           : (surf->single.valid() ? &surf->single : nullptr);
+    if (!host || host->format != plume::RenderFormat::R16G16B16A16_FLOAT)
+      continue;
+    if (!small || (surf->width == 1 && surf->height == 1) ||
+        (surf->width * surf->height < small->width * small->height))
+      small = surf;
+  }
+  if (small) {
+    HostTexture *host = small->host.valid() ? &small->host : &small->single;
+    ProbeHostTextureRegionLocked(s, *host, "small16f", 0, 0, 1, 1, true);
+    EOT_INFO("[pixel-probe] small16f chosen va={:#x} guest {}x{} host {}x{}", small->va,
+             small->width, small->height, host->width, host->height);
+  } else {
+    EOT_INFO("[pixel-probe] small16f: no R16G16B16A16_FLOAT surface found");
+  }
+  if (front && front->host.valid() && front->va == 0x82f70e5cu) {
+    ProbeHostTextureRegionLocked(s, front->host, "full8/front", 0, 0, front->host.width,
+                                 front->host.height, false);
+  } else {
+    probe_surface(0x82f70e5cu, "full8/front", true, false);
+  }
+}
+
 bool ReportSwapChainFailure(VideoState &s, const char *operation) {
   bool device_removed = false;
 #if defined(EOT_D3D12)
@@ -1097,10 +1149,19 @@ void PresentLocked(VideoState &s, u32 front_buffer_texture_va) {
   }
   s.presented_frames++;
   trace::PresentMarker(s.presented_frames);
+  if (s.presented_frames == 1)
+    MarkFirstPresentedFrame();
 
   {
     PerfScope perf_scope(s.perf.fence_ms);
     AdvanceAndWaitReused(s);
+  }
+  // WoS port: one-shot pixel-probe around frame 5 (permanently disabled afterwards). Reads a
+  // 4x4 centre of the gameplay full 16f target, a 1x1 luminance texel of the smallest 16f target,
+  // and the full 8-bit front buffer to prove non-black, finite pixels in the device log.
+  if (!s.pixel_probe_done && s.guest_frames >= 5) {
+    s.pixel_probe_done = true;
+    RunPixelProbeLocked(s, front);
   }
   {
     PerfScope house_scope(s.perf.present_house_ms);

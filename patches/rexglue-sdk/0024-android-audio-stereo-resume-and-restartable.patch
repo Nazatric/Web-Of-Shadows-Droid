@@ -1,0 +1,211 @@
+diff --git a/include/rex/apu/audio_system.h b/include/rex/apu/audio_system.h
+index 12f4e7d..9c7670d 100644
+--- a/include/rex/apu/audio_system.h
++++ b/include/rex/apu/audio_system.h
+@@ -49,7 +49,7 @@ class REX_APU_API AudioSettings final : public SettingOwner {
+   REX_SETTING(f64, surround, 1.0, "Surround level on a surround device", Range{0.0, 2.0});
+   REX_SETTING(f64, lfe, 1.0, "LFE level on a surround device", Range{0.0, 2.0});
+   REX_SETTING(bool, force_stereo, false,
+-              "Open the device with 2 channels and fold the mix to stereo", kInitOnly);
++              "Open the device with 2 channels and fold the mix to stereo", kRequiresRestart);
+   REX_SETTING(f64, peak_limit, 0.0, "Silence a stream that stays above this peak, 0 is off",
+               Range{0.0, 8.0});
+   REX_SETTING(u32, max_queued_frames, 8, "Frames a stream may queue", Range{4, 64}, kLockedInGame);
+diff --git a/src/apu/sdl3/sdl3_audio_driver.cpp b/src/apu/sdl3/sdl3_audio_driver.cpp
+index 966bb15..c7baca0 100644
+--- a/src/apu/sdl3/sdl3_audio_driver.cpp
++++ b/src/apu/sdl3/sdl3_audio_driver.cpp
+@@ -2,7 +2,9 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <atomic>
+ #include <format>
++#include <string>
+ 
+ #include <SDL3/SDL.h>
+ 
+@@ -17,6 +19,26 @@ namespace rex::apu::sdl3 {
+ 
+ namespace {
+ 
++std::atomic<SDL3AudioDriver*> g_active_driver{nullptr};
++
++void LogStreamState(SDL_AudioStream* stream, u32 stream_channels, const char* state) {
++  const char* driver_name = SDL_GetCurrentAudioDriver();
++  int freq = static_cast<int>(kAudioSampleRate);
++  int channels = static_cast<int>(stream_channels);
++  SDL_AudioSpec actual = {};
++  const SDL_AudioDeviceID device = stream ? SDL_GetAudioStreamDevice(stream) : 0;
++  if (device && SDL_GetAudioDeviceFormat(device, &actual, nullptr)) {
++    if (actual.freq > 0) {
++      freq = actual.freq;
++    }
++    if (actual.channels > 0) {
++      channels = actual.channels;
++    }
++  }
++  REXAPU_INFO("SDL3 audio {}: driver={} freq={} ch={}", state,
++              driver_name ? driver_name : "unknown", freq, channels);
++}
++
+ std::unique_ptr<IDriver> CreateDriver() {
+   return std::make_unique<SDL3AudioDriver>();
+ }
+@@ -40,8 +62,10 @@ Result<void> SDL3AudioDriver::Initialize(IDriverContext& context) {
+   const Result<void> ran = context.RunOnUIThread([&result] {
+     SDL_SetHint(SDL_HINT_AUDIO_CATEGORY, "playback");
+     if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
++      const std::string why = SDL_GetError();
++      REXAPU_ERROR("SDL3 audio init failed: {}", why);
+       result = Err(ErrorCategory::kPlatform,
+-                   std::format("SDL_InitSubSystem(SDL_INIT_AUDIO) failed: {}", SDL_GetError()));
++                   std::format("SDL_InitSubSystem(SDL_INIT_AUDIO) failed: {}", why));
+     }
+   });
+   if (!ran) {
+@@ -64,40 +88,78 @@ void SDL3AudioDriver::Shutdown() {
+ Result<u32> SDL3AudioDriver::OpenDevice(u32 channels, AudioFill fill) {
+   CloseDevice();
+   fill_ = std::move(fill);
+-  SDL_AudioSpec spec = {};
+-  spec.freq = static_cast<int>(kAudioSampleRate);
+-  spec.format = SDL_AUDIO_F32;
+-  spec.channels = static_cast<int>(channels);
+-  channels_ = channels;
+-  stream_ = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, &OnPull, this);
+-  if (!stream_) {
+-    channels_ = 0;
+-    return Err<u32>(ErrorCategory::kPlatform,
+-                    std::format("SDL_OpenAudioDeviceStream() failed: {}", SDL_GetError()));
+-  }
+-  SDL_AudioSpec device = {};
+-  if (SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(stream_), &device, nullptr) &&
+-      device.channels <= 2 && channels > 2) {
+-    SDL_DestroyAudioStream(stream_);
+-    spec.channels = 2;
+-    channels_ = 2;
++  const auto open_stream = [this](u32 want_channels) -> bool {
++    SDL_AudioSpec spec = {};
++    spec.freq = static_cast<int>(kAudioSampleRate);
++    spec.format = SDL_AUDIO_F32;
++    spec.channels = static_cast<int>(want_channels);
+     stream_ = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, &OnPull, this);
+     if (!stream_) {
+       channels_ = 0;
++      return false;
++    }
++    channels_ = want_channels;
++    return true;
++  };
++
++  const u32 requested = channels;
++  if (!open_stream(requested)) {
++    const std::string first_error = SDL_GetError();
++    REXAPU_WARN("SDL3 audio open failed ({} channels, {} Hz): {}", requested, kAudioSampleRate,
++                first_error);
++    if (requested == 2) {
++      CloseDevice();
+       return Err<u32>(ErrorCategory::kPlatform,
+-                      std::format("SDL_OpenAudioDeviceStream() stereo failed: {}", SDL_GetError()));
++                      std::format("SDL_OpenAudioDeviceStream() failed: {}", first_error));
++    }
++    if (!open_stream(2)) {
++      const std::string stereo_error = SDL_GetError();
++      REXAPU_ERROR("SDL3 audio stereo fallback failed (2 channels, {} Hz): {}",
++                   kAudioSampleRate, stereo_error);
++      CloseDevice();
++      return Err<u32>(
++          ErrorCategory::kPlatform,
++          std::format("SDL_OpenAudioDeviceStream() failed: {}; stereo fallback failed: {}",
++                      first_error, stereo_error));
+     }
++    REXAPU_WARN("SDL3 audio fell back to 2-channel stereo at {} Hz", kAudioSampleRate);
+   }
++
++  SDL_AudioSpec device_spec = {};
++  const SDL_AudioDeviceID opened_device = SDL_GetAudioStreamDevice(stream_);
++  if (channels_ > 2 && opened_device &&
++      SDL_GetAudioDeviceFormat(opened_device, &device_spec, nullptr) &&
++      device_spec.channels > 0 && device_spec.channels <= 2) {
++    SDL_DestroyAudioStream(stream_);
++    stream_ = nullptr;
++    channels_ = 0;
++    if (!open_stream(2)) {
++      const std::string why = SDL_GetError();
++      REXAPU_ERROR("SDL3 audio stereo reopen failed (device has {} channels): {}",
++                   device_spec.channels, why);
++      CloseDevice();
++      return Err<u32>(ErrorCategory::kPlatform,
++                      std::format("SDL_OpenAudioDeviceStream() stereo failed: {}", why));
++    }
++    REXAPU_WARN("SDL3 audio device has {} channels; using 2-channel stereo at {} Hz",
++                device_spec.channels, kAudioSampleRate);
++  }
++
+   if (!SDL_ResumeAudioStreamDevice(stream_)) {
+     const std::string why = SDL_GetError();
++    REXAPU_WARN("SDL3 audio startup resume failed: {}", why);
+     CloseDevice();
+     return Err<u32>(ErrorCategory::kPlatform,
+                     std::format("SDL_ResumeAudioStreamDevice() failed: {}", why));
+   }
++  g_active_driver.store(this, std::memory_order_release);
++  LogStreamState(stream_, channels_, "ready");
+   return channels_;
+ }
+ 
+ void SDL3AudioDriver::CloseDevice() {
++  SDL3AudioDriver* expected = this;
++  g_active_driver.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
+   if (stream_) {
+     SDL_DestroyAudioStream(stream_);
+     stream_ = nullptr;
+@@ -106,6 +168,18 @@ void SDL3AudioDriver::CloseDevice() {
+   fill_ = nullptr;
+ }
+ 
++bool SDL3AudioDriver::Resume() {
++  if (!stream_) {
++    return false;
++  }
++  if (!SDL_ResumeAudioStreamDevice(stream_)) {
++    REXAPU_WARN("SDL3 audio resume failed: {}", SDL_GetError());
++    return false;
++  }
++  LogStreamState(stream_, channels_, "resumed");
++  return true;
++}
++
+ bool SDL3AudioDriver::IsDeviceLost() const {
+   return stream_ && SDL_GetAudioStreamDevice(stream_) == 0;
+ }
+@@ -147,6 +221,14 @@ std::span<const DriverRegistration> SDL3AudioProvider::GetDrivers() const {
+   return kDrivers;
+ }
+ 
++extern "C" REX_API bool RexApuSdl3ResumeAudioDevice() {
++  SDL3AudioDriver* driver = g_active_driver.load(std::memory_order_acquire);
++  if (!driver) {
++    return false;
++  }
++  return driver->Resume();
++}
++
+ }  // namespace rex::apu::sdl3
+ 
+ REX_DECLARE_MODULE(rex::apu::sdl3::SDL3AudioProvider)
+diff --git a/src/apu/sdl3/sdl3_audio_driver.h b/src/apu/sdl3/sdl3_audio_driver.h
+index c81a1bf..4b1597d 100644
+--- a/src/apu/sdl3/sdl3_audio_driver.h
++++ b/src/apu/sdl3/sdl3_audio_driver.h
+@@ -34,6 +34,9 @@ class SDL3AudioDriver final : public IAudioDriver {
+   void CloseDevice() override;
+   bool IsDeviceLost() const override;
+ 
++  /** Resumes the stream after the app returns from the background. */
++  void Resume();
++
+   /** Runs on the SDL audio thread when the stream needs more data. */
+   void Pull(SDL_AudioStream* stream, int additional_amount);
+ 

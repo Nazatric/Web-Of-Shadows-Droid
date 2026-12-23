@@ -93,9 +93,6 @@ constexpr u32 kGuestRenderHeight = 720;
 
 void SetAutoRenderHeight(u32 height);
 void SetDisplayHeight(u32 height);
-// WoS port: Qualcomm Adreno (0x5143) produces a black present when full-frame render targets
-// are widened non-uniformly for auto/Hor+ aspect; keep uniform 16:9 targets on Adreno only.
-void SetGpuIsAdreno(bool is_adreno);
 f32 RenderScaleFactor();
 f32 RenderScaleFactorX();
 u32 InternalRenderWidth();

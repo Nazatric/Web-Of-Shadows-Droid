@@ -220,8 +220,27 @@ public class MainActivity extends SDLActivity {
     /** Passed to the native main, which writes them at the title layer under the player's config. */
     @Override
     protected String[] getArguments() {
-        return new String[] {"--wos-host-root", Places.root().getAbsolutePath(),
-                             "--wos-host-game", Places.game().getAbsolutePath()};
+        String root = Places.root().getAbsolutePath();
+        String game = Places.game().getAbsolutePath();
+        File driverDir = GpuDrivers.selectedDir(this);
+        String driverLibrary = GpuDrivers.selectedLibrary(this);
+        String driverId = GpuDrivers.selectedId(this);
+        if (driverDir == null || driverLibrary == null || driverId == null) {
+            return new String[] {"--wos-host-root", root, "--wos-host-game", game};
+        }
+        File tmp = GpuDrivers.tmpDir(this);
+        if (!tmp.isDirectory()) {
+            tmp.mkdirs();
+        }
+        return new String[] {"--wos-host-root", root,
+                             "--wos-host-game", game,
+                             "--wos-gpu-driver-dir", driverDir.getAbsolutePath(),
+                             "--wos-gpu-driver-name", driverLibrary,
+                             "--wos-gpu-driver-id", driverId,
+                             "--wos-gpu-driver-hook", getApplicationInfo().nativeLibraryDir,
+                             "--wos-gpu-driver-tmp", tmp.getAbsolutePath(),
+                             "--wos-gpu-driver-ready",
+                             GpuDrivers.presentedFile(this).getAbsolutePath()};
     }
 
     /**

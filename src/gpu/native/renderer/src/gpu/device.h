@@ -408,6 +408,7 @@ struct VideoState {
   bool gamma_lut_dirty = false;
   HostTexture gamma_lut;
   u32 last_front_buffer_va = 0;
+  bool pixel_probe_done = false;
 
   std::atomic<bool> pending_up_armed{false};
   std::atomic<bool> surface_suspended{false};
@@ -520,6 +521,12 @@ plume::RenderColor ArgbToRenderColor(u32 argb);
 // WoS port: exact values of an RGBA16F/RGBA8 host image (mip 0) read back and logged -
 // per channel min/max/mean, NaN/Inf counts and a few texels - for diagnosis.
 bool LogHostTextureStatsLocked(VideoState &s, HostTexture &host, const char *label);
+void ProbeHostTextureRegionLocked(VideoState &s, HostTexture &host, const char *label, u32 x,
+                                  u32 y, u32 w, u32 h, bool luminance);
+void SetCustomGpuDriverId(const std::string &id,
+                          const std::string &ready_marker_path = std::string());
+void MarkFirstPresentedFrame();
+const std::string &CustomGpuDriverId();
 
 bool DumpHostTextureLocked(VideoState &s, HostTexture &host, const char *path, float scale,
                            u32 lut_index = kInvalidDescriptorIndex,

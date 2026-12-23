@@ -21,6 +21,12 @@
 #include <filesystem>
 #include <fstream>
 #include <unordered_map>
+#if defined(__ANDROID__)
+#include <dlfcn.h>
+#if defined(WOS_HAVE_ADRENOTOOLS)
+#include <adrenotools/driver.h>
+#endif
+#endif
 
 #if PLUME_SDL_VULKAN_ENABLED
 #   include <SDL3/SDL_init.h>
@@ -1376,7 +1382,10 @@ namespace plume {
         shaderInfo.codeSize = size;
         VkResult res = vkCreateShaderModule(device->vk, &shaderInfo, nullptr, &vk);
         if (res != VK_SUCCESS) {
-            fprintf(stderr, "vkCreateShaderModule failed with error code 0x%X.\n", res);
+            fprintf(stderr, "vkCreateShaderModule failed with error code 0x%X (size %llu, entryPoint \"%s\", vendor 0x%04X device 0x%04X driver 0x%08X).\n",
+                    res, static_cast<unsigned long long>(size), entryPointName ? entryPointName : "main",
+                    device->physicalDeviceProperties.vendorID, device->physicalDeviceProperties.deviceID,
+                    device->physicalDeviceProperties.driverVersion);
             return;
         }
     }
@@ -1469,7 +1478,10 @@ namespace plume {
 
         VkResult res = vkCreateComputePipelines(device->vk, device->pipelineCache, 1, &pipelineInfo, nullptr, &vk);
         if (res != VK_SUCCESS) {
-            fprintf(stderr, "vkCreateComputePipelines failed with error code 0x%X.\n", res);
+            fprintf(stderr, "vkCreateComputePipelines failed with error code 0x%X (entryPoint \"%s\", vendor 0x%04X device 0x%04X driver 0x%08X, cache %p).\n",
+                    res, computeShader->entryPointName.c_str(), device->physicalDeviceProperties.vendorID,
+                    device->physicalDeviceProperties.deviceID, device->physicalDeviceProperties.driverVersion,
+                    reinterpret_cast<void *>(device->pipelineCache));
             return;
         }
         device->pipelineCacheCreations.fetch_add(1, std::memory_order_relaxed);
@@ -1752,7 +1764,18 @@ namespace plume {
 
         VkResult res = vkCreateGraphicsPipelines(device->vk, device->pipelineCache, 1, &pipelineInfo, nullptr, &vk);
         if (res != VK_SUCCESS) {
-            fprintf(stderr, "vkCreateGraphicsPipelines failed with error code 0x%X.\n", res);
+            char formats[128] = {};
+            size_t pos = 0;
+            for (uint32_t i = 0; i < desc.renderTargetCount && pos + 12 < sizeof(formats); i++) {
+                pos += snprintf(formats + pos, sizeof(formats) - pos, "%s0x%X", i ? "," : "", static_cast<uint32_t>(renderTargetFormats[i]));
+            }
+            fprintf(stderr, "vkCreateGraphicsPipelines failed with error code 0x%X (rtCount %u formats [%s] depthFmt 0x%X samples %u stages %u (vs %p ps %p) layout %p renderPass %p cache %p; vendor 0x%04X device 0x%04X driver 0x%08X).\n",
+                    res, desc.renderTargetCount, formats, static_cast<uint32_t>(toVk(desc.depthTargetFormat)),
+                    static_cast<uint32_t>(desc.multisampling.sampleCount), static_cast<uint32_t>(stages.size()),
+                    desc.vertexShader, desc.pixelShader, reinterpret_cast<void *>(pipelineLayout->vk),
+                    reinterpret_cast<void *>(renderPass), reinterpret_cast<void *>(device->pipelineCache),
+                    device->physicalDeviceProperties.vendorID, device->physicalDeviceProperties.deviceID,
+                    device->physicalDeviceProperties.driverVersion);
             return;
         }
         device->pipelineCacheCreations.fetch_add(1, std::memory_order_relaxed);
@@ -1837,7 +1860,15 @@ namespace plume {
             return renderPass;
         }
         else {
-            fprintf(stderr, "vkCreateRenderPass failed with error code 0x%X.\n", res);
+            char formats[128] = {};
+            size_t pos = 0;
+            for (uint32_t i = 0; i < renderTargetCount && pos + 12 < sizeof(formats); i++) {
+                pos += snprintf(formats + pos, sizeof(formats) - pos, "%s0x%X", i ? "," : "",
+                                static_cast<uint32_t>(renderTargetFormat[i]));
+            }
+            fprintf(stderr, "vkCreateRenderPass failed with error code 0x%X (rtCount %u formats [%s] depthFmt 0x%X samples %u).\n",
+                    res, renderTargetCount, formats, static_cast<uint32_t>(depthTargetFormat),
+                    static_cast<uint32_t>(sampleCount));
             return VK_NULL_HANDLE;
         }
     }
@@ -3168,13 +3199,22 @@ namespace plume {
         case RenderTextureLayout::GENERAL:
             return VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
                    VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        case RenderTextureLayout::SHADER_READ:
+            return VK_ACCESS_SHADER_READ_BIT;
         case RenderTextureLayout::COLOR_WRITE:
-            return VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+            return VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
         case RenderTextureLayout::DEPTH_WRITE:
-            return VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+            return VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        case RenderTextureLayout::DEPTH_READ:
+            return VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+        case RenderTextureLayout::COPY_SOURCE:
+        case RenderTextureLayout::RESOLVE_SOURCE:
+            return VK_ACCESS_TRANSFER_READ_BIT;
         case RenderTextureLayout::COPY_DEST:
         case RenderTextureLayout::RESOLVE_DEST:
             return VK_ACCESS_TRANSFER_WRITE_BIT;
+        case RenderTextureLayout::PRESENT:
+            return 0;
         default:
             return 0;
         }
@@ -3297,7 +3337,9 @@ namespace plume {
             imageMemoryBarrier.subresourceRange.layerCount = interfaceTexture->desc.arraySize;
             imageMemoryBarrier.subresourceRange.aspectMask = toAspectFlags(interfaceTexture->desc.format, interfaceTexture->desc.flags);
             imageMemoryBarriers.emplace_back(imageMemoryBarrier);
-            srcStageMask |= toTextureStageFlags(oldLayout, interfaceTexture->barrierStages, geometryEnabled, rtEnabled);
+            srcStageMask |= (oldLayout == RenderTextureLayout::PRESENT)
+                                ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
+                                : toTextureStageFlags(oldLayout, interfaceTexture->barrierStages, geometryEnabled, rtEnabled);
             dstStageMask |= toTextureStageFlags(newLayout, stages, geometryEnabled, rtEnabled);
             interfaceTexture->textureLayout = newLayout;
             interfaceTexture->barrierStages = stages;
@@ -4685,7 +4727,11 @@ namespace plume {
 #   endif
 
         // Fill Vulkan-only capabilities.
-        loadStoreOpNoneSupported = supportedOptionalExtensions.find(VK_EXT_LOAD_STORE_OP_NONE_EXTENSION_NAME) != supportedOptionalExtensions.end();
+        // WoS port: Adreno (0x5143) keeps explicit LOAD/STORE ops; VK_EXT_load_store_op_none on
+        // UBWC/tile-memory attachments can leave undefined/black contents across passes.
+        loadStoreOpNoneSupported =
+            !is_adreno &&
+            supportedOptionalExtensions.find(VK_EXT_LOAD_STORE_OP_NONE_EXTENSION_NAME) != supportedOptionalExtensions.end();
         if (fragmentShadingRateSupported) {
             cmdSetFragmentShadingRateKHR = reinterpret_cast<PFN_vkCmdSetFragmentShadingRateKHR>(
                 vkGetDeviceProcAddr(vk, "vkCmdSetFragmentShadingRateKHR"));
@@ -5117,6 +5163,27 @@ namespace plume {
 
     // VulkanInterface
 
+#if defined(__ANDROID__)
+    namespace {
+        std::string g_androidTmpLibDir;
+        std::string g_androidHookLibDir;
+        std::string g_androidCustomDriverDir;
+        std::string g_androidCustomDriverName;
+        bool g_androidCustomDriverActive = false;
+    }
+
+    void setAndroidCustomDriverConfig(const std::string &tmpLibDir, const std::string &hookLibDir,
+                                      const std::string &customDriverDir, const std::string &customDriverName) {
+        g_androidTmpLibDir = tmpLibDir;
+        g_androidHookLibDir = hookLibDir;
+        g_androidCustomDriverDir = customDriverDir;
+        g_androidCustomDriverName = customDriverName;
+        g_androidCustomDriverActive = false;
+    }
+
+    bool isAndroidCustomDriverActive() { return g_androidCustomDriverActive; }
+#endif
+
     VulkanInterface::VulkanInterface() {
 #   if defined(__PROSPERO__)
         // No Vulkan loader on the console: the RADV linked into the title is
@@ -5124,7 +5191,55 @@ namespace plume {
         volkInitializeCustom(vk_icdGetInstanceProcAddr);
         VkResult res = (vkCreateInstance != nullptr) ? VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED;
 #   else
+#       if defined(__ANDROID__)
+        bool custom_vulkan = false;
+        if (!g_androidCustomDriverDir.empty() && !g_androidCustomDriverName.empty()) {
+            std::string driver_dir = g_androidCustomDriverDir;
+            if (driver_dir.back() != '/')
+                driver_dir.push_back('/');
+#           if defined(WOS_HAVE_ADRENOTOOLS)
+            dlerror();
+            void *vk_loader = adrenotools_open_libvulkan(
+                RTLD_NOW, ADRENOTOOLS_DRIVER_CUSTOM,
+                g_androidTmpLibDir.empty() ? nullptr : g_androidTmpLibDir.c_str(),
+                g_androidHookLibDir.c_str(), driver_dir.c_str(),
+                g_androidCustomDriverName.c_str(), nullptr, nullptr);
+            if (vk_loader) {
+                dlerror();
+                auto gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(
+                    dlsym(vk_loader, "vkGetInstanceProcAddr"));
+                const char *sym_err = gipa ? nullptr : dlerror();
+                if (gipa) {
+                    volkInitializeCustom(gipa);
+                    custom_vulkan = true;
+                    g_androidCustomDriverActive = true;
+                    fprintf(stderr,
+                            "[gpu] AdrenoTools custom Vulkan driver ready: name=%s dir=%s hooks=%s tmp=%s\n",
+                            g_androidCustomDriverName.c_str(), driver_dir.c_str(),
+                            g_androidHookLibDir.c_str(), g_androidTmpLibDir.c_str());
+                } else {
+                    fprintf(stderr,
+                            "[gpu] AdrenoTools custom Vulkan driver '%s': dlsym(vkGetInstanceProcAddr) failed: %s; falling back to system driver\n",
+                            g_androidCustomDriverName.c_str(), sym_err ? sym_err : "unknown error");
+                }
+            } else {
+                const char *err = dlerror();
+                fprintf(stderr,
+                        "[gpu] AdrenoTools custom Vulkan driver '%s' failed to load (dir=%s hooks=%s tmp=%s): %s; falling back to system driver\n",
+                        g_androidCustomDriverName.c_str(), driver_dir.c_str(),
+                        g_androidHookLibDir.c_str(), g_androidTmpLibDir.c_str(),
+                        err ? err : "unknown error");
+            }
+#           else
+            fprintf(stderr,
+                    "[gpu] AdrenoTools custom Vulkan driver '%s' requested but WOS_HAVE_ADRENOTOOLS is not compiled in; falling back to system driver\n",
+                    g_androidCustomDriverName.c_str());
+#           endif
+        }
+        VkResult res = custom_vulkan ? VK_SUCCESS : volkInitialize();
+#       else
         VkResult res = volkInitialize();
+#       endif
 #   endif
         if (res != VK_SUCCESS) {
             fprintf(stderr, "volkInitialize failed with error code 0x%X.\n", res);

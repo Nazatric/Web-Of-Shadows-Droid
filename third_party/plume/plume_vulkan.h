@@ -493,4 +493,14 @@ namespace plume {
         const std::vector<std::string> &getDeviceNames() const override;
         bool isValid() const;
     };
+
+#if defined(__ANDROID__)
+    // WoS port: optional rootless custom Vulkan driver loaded through libadrenotools before
+    // volkInitialize() in VulkanInterface. Empty paths keep the system driver.
+    void setAndroidCustomDriverConfig(const std::string &tmpLibDir, const std::string &hookLibDir,
+                                      const std::string &customDriverDir, const std::string &customDriverName);
+    // True only when the requested custom driver actually initialized (a load failure falls back
+    // to the system driver); the launcher's first-frame sentinel uses this to reject a bad driver.
+    bool isAndroidCustomDriverActive();
+#endif
 };

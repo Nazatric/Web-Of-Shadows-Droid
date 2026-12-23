@@ -152,6 +152,24 @@ string(REGEX REPLACE "[^A-Z0-9]" "_" WOS_GAME_NAME_IDENT "${WOS_GAME_NAME_UPPER}
 string(REPLACE "-" " " WOS_GAME_TITLE "${WOS_GAME_NAME}")
 
 # ---------------------------------------------------------------------------
+# Rootless custom GPU drivers on Android: libadrenotools (with liblinkernsbypass) is linked into
+# the host and its four hook libraries are packaged through jniLibs/arm64-v8a.
+# ---------------------------------------------------------------------------
+if (ANDROID)
+  set(WOS_ADRENOTOOLS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/adrenotools")
+  if (NOT EXISTS "${WOS_ADRENOTOOLS_DIR}/CMakeLists.txt")
+    message(FATAL_ERROR "wos: ${WOS_ADRENOTOOLS_DIR} is missing (libadrenotools)")
+  endif ()
+  set(GEN_INSTALL_TARGET OFF CACHE BOOL "" FORCE)
+  add_subdirectory("${WOS_ADRENOTOOLS_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/adrenotools")
+  set(WOS_ADRENOTOOLS_HOOK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/android/app/build/wos_hooks/arm64-v8a")
+  foreach (wos_hook_target main_hook file_redirect_hook gsl_alloc_hook hook_impl)
+    set_target_properties(${wos_hook_target} PROPERTIES
+      LIBRARY_OUTPUT_DIRECTORY "${WOS_ADRENOTOOLS_HOOK_DIR}")
+  endforeach ()
+endif ()
+
+# ---------------------------------------------------------------------------
 # Port sources, compiled into the host. OBJECT and never STATIC: the linker takes an object out of
 # an archive only for a symbol still undefined, and the hash table hook replaces a weak generated
 # symbol (see the SDK's hooks documentation).
@@ -313,7 +331,9 @@ if (WOS_ENABLE_NATIVE_RENDERER)
   )
   target_compile_definitions(wos_plume PRIVATE NDEBUG NOMINMAX WIN32_LEAN_AND_MEAN)
   if (ANDROID)
-    target_compile_definitions(wos_plume PRIVATE VK_USE_PLATFORM_ANDROID_KHR)
+    target_compile_definitions(wos_plume PRIVATE VK_USE_PLATFORM_ANDROID_KHR WOS_HAVE_ADRENOTOOLS=1)
+    target_include_directories(wos_plume SYSTEM PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/third_party/adrenotools/include")
   endif ()
   target_compile_options(wos_plume PRIVATE -O3 -w -fvisibility=hidden)
 
@@ -431,6 +451,11 @@ if (WOS_BUILD_TITLE)
       target_compile_definitions(main PRIVATE WOS_ENABLE_NATIVE_RENDERER=1)
     endif ()
     target_link_libraries(main PRIVATE log dl android)
+    target_compile_definitions(main PRIVATE WOS_HAVE_ADRENOTOOLS=1)
+    if (TARGET adrenotools)
+      target_link_libraries(main PRIVATE adrenotools)
+      add_dependencies(main main_hook file_redirect_hook gsl_alloc_hook hook_impl)
+    endif ()
     # The host never links SDL3 - the provider modules load it at runtime - but SDL_main.h's rename
     # of main to SDL_main needs SDL's headers, and its generated SDL_config.h lives in SDL's build
     # tree: both are the SDL3::Headers interface target's include directories, nothing to link.

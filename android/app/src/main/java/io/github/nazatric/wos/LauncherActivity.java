@@ -55,6 +55,7 @@ import java.util.concurrent.Executors;
 public class LauncherActivity extends Activity {
     private static final int REQUEST_ISO = 1;
     private static final int REQUEST_STORAGE = 2;
+    private static final int REQUEST_GPU_DRIVER = 3;
     /** The CI writes the executable's SHA-256 here when it builds with the game. */
     private static final String EXPECTED_HASH_ASSET = "wos-expected-xex.sha256";
     private static final String PREFS = "launcher";
@@ -66,6 +67,10 @@ public class LauncherActivity extends Activity {
     private ProgressBar progressBar;
     private Button primaryButton;
     private Button secondaryButton;
+    private TextView gpuDriverView;
+    private Button importGpuButton;
+    private Button systemGpuButton;
+    private Button removeGpuButton;
     private boolean busy;
     /** LOGS/, once storage access is granted and the folders exist; null before that. */
     private File logs;
@@ -85,6 +90,7 @@ public class LauncherActivity extends Activity {
         if (prefs.getBoolean(KEY_GAME_RUNNING, false)) {
             onGameReturned();
         }
+        checkGpuDriverSentinel();
         refresh();
     }
 
@@ -131,12 +137,56 @@ public class LauncherActivity extends Activity {
         secondaryButton.setOnClickListener(view -> pickIso());
         layout.addView(secondaryButton, buttonParams());
 
+        gpuDriverView = new TextView(this);
+        gpuDriverView.setGravity(Gravity.CENTER);
+        gpuDriverView.setPadding(0, padding / 2, 0, padding / 4);
+        layout.addView(gpuDriverView);
+
+        LinearLayout gpuRow = new LinearLayout(this);
+        gpuRow.setOrientation(LinearLayout.HORIZONTAL);
+        importGpuButton = new Button(this);
+        importGpuButton.setText(R.string.launcher_gpu_import);
+        importGpuButton.setOnClickListener(view -> pickGpuDriver());
+        gpuRow.addView(importGpuButton, weightParams());
+        systemGpuButton = new Button(this);
+        systemGpuButton.setText(R.string.launcher_gpu_system);
+        systemGpuButton.setOnClickListener(view -> useSystemGpuDriver());
+        gpuRow.addView(systemGpuButton, weightParams());
+        removeGpuButton = new Button(this);
+        removeGpuButton.setText(R.string.launcher_gpu_remove);
+        removeGpuButton.setOnClickListener(view -> removeGpuDriver());
+        gpuRow.addView(removeGpuButton, weightParams());
+        layout.addView(gpuRow, buttonParams());
+
         setContentView(layout);
     }
 
     private LinearLayout.LayoutParams buttonParams() {
         return new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
                                              LinearLayout.LayoutParams.WRAP_CONTENT);
+    }
+
+    private LinearLayout.LayoutParams weightParams() {
+        return new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.0f);
+    }
+
+    /** Updates the GPU driver row: selected driver label and available actions. */
+    private void refreshGpuDriverRow() {
+        if (gpuDriverView == null) {
+            return;
+        }
+        String id = GpuDrivers.selectedId(this);
+        if (id == null) {
+            gpuDriverView.setText(R.string.launcher_gpu_current_system);
+        } else {
+            gpuDriverView.setText(getString(R.string.launcher_gpu_current_custom,
+                                             GpuDrivers.selectedName(this),
+                                             String.valueOf(GpuDrivers.selectedLibrary(this))));
+        }
+        boolean custom = id != null;
+        importGpuButton.setEnabled(!busy);
+        systemGpuButton.setEnabled(!busy && custom);
+        removeGpuButton.setEnabled(!busy && custom);
     }
 
     private void setButton(Button button, int label, boolean enabled) {
@@ -146,6 +196,7 @@ public class LauncherActivity extends Activity {
 
     /** Shows what the player can do now: give storage access, choose an ISO, or play. */
     private void refresh() {
+        refreshGpuDriverRow();
         if (busy) {
             return;
         }
@@ -258,6 +309,88 @@ public class LauncherActivity extends Activity {
         }
     }
 
+    // --- GPU driver (rootless custom Vulkan driver) ---
+
+    private void pickGpuDriver() {
+        if (busy) {
+            return;
+        }
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("*/*");
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        try {
+            startActivityForResult(intent, REQUEST_GPU_DRIVER);
+        } catch (ActivityNotFoundException exception) {
+            showFailure(getString(R.string.launcher_no_picker), exception);
+        }
+    }
+
+    private void useSystemGpuDriver() {
+        if (busy || GpuDrivers.selectedId(this) == null) {
+            return;
+        }
+        GpuDrivers.selectSystemDefault(this);
+        SetupLog.log(logs, "GPU driver: switched to System Default");
+        refresh();
+    }
+
+    private void removeGpuDriver() {
+        if (busy || GpuDrivers.selectedId(this) == null) {
+            return;
+        }
+        String removed = GpuDrivers.selectedName(this);
+        GpuDrivers.removeSelected(this);
+        SetupLog.log(logs, "GPU driver removed: %s (now System Default)", removed);
+        refresh();
+    }
+
+    private void importGpuDriver(Uri uri) {
+        if (busy) {
+            return;
+        }
+        busy = true;
+        primaryButton.setEnabled(false);
+        secondaryButton.setEnabled(false);
+        refreshGpuDriverRow();
+        SetupLog.log(logs, "GPU driver archive picked: %s", uri);
+        worker.execute(() -> {
+            try {
+                GpuDrivers.Driver driver = GpuDrivers.install(this, uri);
+                SetupLog.log(logs, "GPU driver imported and selected: %s (%s) in %s",
+                             driver.name, driver.library, driver.dir);
+                runOnUiThread(() -> {
+                    busy = false;
+                    Toast.makeText(this,
+                                   getString(R.string.launcher_gpu_imported, driver.name,
+                                             driver.library), Toast.LENGTH_LONG).show();
+                    refresh();
+                });
+            } catch (IOException | RuntimeException failure) {
+                SetupLog.log(logs, failure, "GPU driver import failed: %s", failure.getMessage());
+                runOnUiThread(() -> {
+                    busy = false;
+                    String detail = failure.getMessage() == null
+                                    ? failure.getClass().getSimpleName() : failure.getMessage();
+                    Toast.makeText(this, getString(R.string.launcher_gpu_import_failed, detail),
+                                   Toast.LENGTH_LONG).show();
+                    refresh();
+                });
+            }
+        });
+    }
+
+    private void checkGpuDriverSentinel() {
+        String failed = GpuDrivers.fallbackIfNoFirstFrame(this);
+        if (failed == null) {
+            return;
+        }
+        SetupLog.log(logs, "GPU driver %s exited before its first presented frame; reverted to "
+                     + "System Default", failed);
+        Toast.makeText(this, R.string.launcher_gpu_fallback, Toast.LENGTH_LONG).show();
+        refreshGpuDriverRow();
+    }
+
     // --- choosing the ISO ---
 
     private void pickIso() {
@@ -275,6 +408,12 @@ public class LauncherActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQUEST_GPU_DRIVER) {
+            if (resultCode == RESULT_OK && data != null && data.getData() != null) {
+                importGpuDriver(data.getData());
+            }
+            return;
+        }
         if (requestCode != REQUEST_ISO || resultCode != RESULT_OK || data == null
                 || data.getData() == null) {
             return;  // the player backed out: nothing changed
@@ -447,9 +586,22 @@ public class LauncherActivity extends Activity {
     private void startGame() {
         prefs.edit().putBoolean(KEY_GAME_RUNNING, true).putLong(KEY_GAME_STARTED_AT,
                                                                System.currentTimeMillis()).apply();
-        SetupLog.log(logs, "starting the game (root %s, game %s, libraries %s)",
+        String gpuId = GpuDrivers.selectedId(this);
+        String gpuLabel = "System Default";
+        try {
+            GpuDrivers.beginBoot(this);
+            if (gpuId != null) {
+                gpuLabel = GpuDrivers.selectedName(this) + " (" + gpuId + ")";
+            }
+        } catch (IOException | RuntimeException failure) {
+            SetupLog.log(logs, failure, "GPU driver boot sentinel failed: %s", failure.getMessage());
+            GpuDrivers.selectSystemDefault(this);
+            gpuId = null;
+            gpuLabel = "System Default (sentinel setup failed)";
+        }
+        SetupLog.log(logs, "starting the game (root %s, game %s, libraries %s, gpu driver %s)",
                      Places.root().getAbsolutePath(), Places.game().getAbsolutePath(),
-                     getApplicationInfo().nativeLibraryDir);
+                     getApplicationInfo().nativeLibraryDir, gpuLabel);
         startActivity(new Intent(this, MainActivity.class));
     }
 

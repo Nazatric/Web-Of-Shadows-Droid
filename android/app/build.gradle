@@ -94,7 +94,20 @@ android {
         main {
             // SDL's Java classes come from the SDK's SDL3 submodule.
             java.srcDirs += "${file('../../third_party/rexglue-sdk')}/thirdparty/sdl3/android-project/app/src/main/java"
+            // libmain_hook/libfile_redirect_hook/libgsl_alloc_hook/libhook_impl are written here
+            // by the CMake build; jniLibs packages them into lib/arm64-v8a/.
+            jniLibs.srcDirs += "${buildDir}/wos_hooks"
         }
+    }
+}
+
+// Those hook libraries are created by the CMake step; make each variant's jniLibs merger wait
+// for its native build so a clean checkout never packages the folder before it exists.
+tasks.configureEach { task ->
+    if (task.name.startsWith('merge') && task.name.endsWith('JniLibFolders')) {
+        def variant = task.name.substring('merge'.length(),
+                                           task.name.length() - 'JniLibFolders'.length())
+        task.dependsOn tasks.matching { it.name == "externalNativeBuild${variant}" }
     }
 }
 

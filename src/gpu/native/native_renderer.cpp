@@ -10,6 +10,7 @@
 #if defined(__ANDROID__)
 #include <dlfcn.h>
 #include <SDL3/SDL_events.h>
+#include <plume_vulkan.h>
 #endif
 
 #include <rex/cvar.h>
@@ -250,6 +251,24 @@ bool ShouldEnableAtBoot() noexcept {
 
 bool Enabled() noexcept {
   return g_enabled.load(std::memory_order_acquire);
+}
+
+void ConfigureGpuDriver(const std::string &driverDir, const std::string &driverName,
+                        const std::string &driverId, const std::string &hookLibDir,
+                        const std::string &tmpLibDir, const std::string &readyMarker) {
+  const bool custom = !driverDir.empty() && !driverName.empty();
+  eot::gpu::SetCustomGpuDriverId(custom ? driverId : std::string(), readyMarker);
+#if defined(__ANDROID__)
+  plume::setAndroidCustomDriverConfig(tmpLibDir, hookLibDir, custom ? driverDir : std::string(),
+                                      custom ? driverName : std::string());
+  REXLOG_INFO("wos: GPU driver configured: mode={}, dir={}, library={}, hooks={}, tmp={}",
+              custom ? "custom" : "system", custom ? driverDir : std::string{},
+              custom ? driverName : std::string{}, hookLibDir, tmpLibDir);
+#else
+  (void)hookLibDir;
+  (void)tmpLibDir;
+  REXLOG_INFO("wos: GPU driver configured: mode=system");
+#endif
 }
 
 bool Start(rex::ui::IUISystem& ui) {
