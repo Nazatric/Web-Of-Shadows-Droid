@@ -503,4 +503,9 @@ namespace plume {
     // to the system driver); the launcher's first-frame sentinel uses this to reject a bad driver.
     bool isAndroidCustomDriverActive();
 #endif
+
+    // WoS port: optional diagnostic sink for stock-Adreno pipeline-creation tracing. The renderer
+    // installs this so the exact failing shader/state lands in the game log before a driver crash.
+    typedef void (*VulkanLogCallback)(const char *message);
+    void setVulkanLogCallback(VulkanLogCallback callback);
 };

@@ -111,6 +111,12 @@ extern std::unique_ptr<RenderInterface> CreateVulkanInterface();
 
 namespace eot::gpu {
 
+#if !defined(EOT_D3D12)
+static void PlumeLogToRex(const char *message) {
+  EOT_INFO("{}", message);
+}
+#endif
+
 std::string g_custom_gpu_driver_id;
 std::string g_gpu_first_frame_marker;
 
@@ -1213,7 +1219,9 @@ CreateHostGraphicsPipeline(plume::RenderDevice *device,
                            const plume::RenderGraphicsPipelineDesc &desc, const char *tag) {
   if (!device)
     return nullptr;
-  auto pipeline = device->createGraphicsPipeline(desc);
+  plume::RenderGraphicsPipelineDesc traced = desc;
+  traced.debugTag = tag ? tag : "?";
+  auto pipeline = device->createGraphicsPipeline(traced);
   if (!pipeline
 #if defined(EOT_D3D12)
       || static_cast<plume::D3D12GraphicsPipeline *>(pipeline.get())->d3d == nullptr
@@ -1625,6 +1633,7 @@ bool Video::CreateHostDevice(rex::ui::Window *window) {
   std::lock_guard lock(s.mutex);
   if (s.ready)
     return true;
+  s.gameplay_active.store(false, std::memory_order_release);
   RenderDocInit();
 
   plume::RenderWindow render_window{};
@@ -1676,6 +1685,7 @@ bool Video::CreateHostDevice(rex::ui::Window *window) {
 #endif
   s.render_iface = plume::CreateD3D12Interface();
 #else
+  plume::setVulkanLogCallback(&PlumeLogToRex);
   s.render_iface = plume::CreateVulkanInterface();
 #endif
   if (!s.render_iface) {
@@ -1728,6 +1738,7 @@ bool Video::CreateHostDevice(rex::ui::Window *window) {
     bool lazy_mem_ok = false;
     if (vk_dev && vk_dev->physicalDevice != VK_NULL_HANDLE) {
       const bool is_adreno = vk_dev->physicalDeviceProperties.vendorID == 0x5143;
+      const bool stock_adreno = IsStockAdrenoDevice(s.device.get());
       VkFormatProperties fp{};
       vkGetPhysicalDeviceFormatProperties(vk_dev->physicalDevice,
                                           VK_FORMAT_B10G11R11_UFLOAT_PACK32, &fp);
@@ -1761,10 +1772,11 @@ bool Video::CreateHostDevice(rex::ui::Window *window) {
           break;
         }
       }
-      // WoS port: Qualcomm Adreno (0x5143) UBWC/EDRAM combinations can present solid black when
-      // lazily-allocated (tile-memory) images or load/store-op-NONE attachments are used. Keep
-      // the conservative explicit-load/store path on Adreno; Mali (0x13B5) keeps both features.
-      if (is_adreno)
+      // WoS port: stock Qualcomm Adreno (0x5143) UBWC/EDRAM combinations can present solid black
+      // when lazily-allocated (tile-memory) images or load/store-op-NONE attachments are used.
+      // Keep the conservative explicit-load/store path on the stock driver only; custom drivers
+      // (Turnip/PurpleVK) keep their mobile lazy-memory / load-store-op-NONE capabilities.
+      if (stock_adreno)
         lazy_mem_ok = false;
       bool vrs_ok = false;
       {
@@ -1784,9 +1796,12 @@ bool Video::CreateHostDevice(rex::ui::Window *window) {
         }
       }
       SetHardwareFormatCaps(hdr_r11g11b10_ok, shadow_d32_ok);
-      if (is_adreno)
-        EOT_INFO("[gpu] Adreno (vendor {:#06x}): lazy_mem=0 load_store_none=0 (UBWC conservative "
-                 "path)", vk_dev->physicalDeviceProperties.vendorID);
+      if (stock_adreno)
+        EOT_INFO("[gpu] stock Adreno (vendor {:#06x}): lazy_mem=0 load_store_none=0 (UBWC "
+                 "conservative path)", vk_dev->physicalDeviceProperties.vendorID);
+      else if (is_adreno)
+        EOT_INFO("[gpu] custom Adreno driver active (vendor {:#06x}): keeping mobile lazy_mem / "
+                 "load_store_none capabilities", vk_dev->physicalDeviceProperties.vendorID);
       EOT_INFO("[gpu] mobile caps: r11g11b10={} (on={}) shadow_d32={} (on={}) d24s8={} lazy_mem={} "
                "load_store_none={} uma={} vrs={} (pipe={} mode={})",
                hdr_r11g11b10_ok ? 1 : 0, HdrR11G11B10Enabled() ? 1 : 0, shadow_d32_ok ? 1 : 0,
@@ -1993,6 +2008,10 @@ u32 Video::OutputHeight() {
 
 void Video::RequestResize() {
   state().resize_requested.store(true, std::memory_order_release);
+}
+
+void Video::SetGameplayActive(bool active) {
+  state().gameplay_active.store(active, std::memory_order_release);
 }
 
 void Video::SuspendSurface() {

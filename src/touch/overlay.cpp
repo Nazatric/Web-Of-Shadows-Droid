@@ -623,6 +623,7 @@ bool TouchOverlay::Draw(ImGuiIO& io) {
   if (native_renderer::Enabled()) {
     static int s_last_touch_prompt = -1;
     const wos::hooks::GameUiMode cur_mode = wos::hooks::CurrentGameUiMode();
+    native_renderer::SetGameplayActive(cur_mode == wos::hooks::GameUiMode::kGameplay);
     // NEVER swap gameplay icons on Start Screen or Menus (Main Menu legend must keep clean
     // D-Pad / A / Y prompts, NEVER Jump Up-Arrow for SELECT!).
     const bool in_menu_ui = (cur_mode == wos::hooks::GameUiMode::kStartScreen ||

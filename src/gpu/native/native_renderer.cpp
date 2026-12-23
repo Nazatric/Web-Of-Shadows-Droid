@@ -414,6 +414,12 @@ void SetTouchPrompts(bool touch) noexcept {
   wos_set_touch_prompts(touch);
 }
 
+void SetGameplayActive(bool active) noexcept {
+  if (Enabled()) {
+    eot::gpu::Video::SetGameplayActive(active);
+  }
+}
+
 }  // namespace wos::native_renderer
 
 extern "C" const char* prospero_state_root() {

@@ -16,6 +16,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdarg>
+#include <cstdio>
 #include <climits>
 #include <cstring>
 #include <filesystem>
@@ -56,6 +58,28 @@ namespace plume {
         (void)device;
         return false;
 #endif
+    }
+
+    namespace {
+        std::atomic<VulkanLogCallback> g_vulkanLogCallback{nullptr};
+    }
+
+    void setVulkanLogCallback(VulkanLogCallback callback) {
+        g_vulkanLogCallback.store(callback, std::memory_order_release);
+    }
+
+    static void logVulkanDiagnostic(const char *format, ...) {
+        char buffer[1024];
+        va_list args;
+        va_start(args, format);
+        vsnprintf(buffer, sizeof(buffer), format, args);
+        va_end(args);
+        const VulkanLogCallback callback = g_vulkanLogCallback.load(std::memory_order_acquire);
+        if (callback != nullptr) {
+            callback(buffer);
+        }
+        fprintf(stderr, "%s\n", buffer);
+        fflush(stderr);
     }
 
     // Backend constants.
@@ -1785,8 +1809,77 @@ namespace plume {
         pipelineInfo.layout = pipelineLayout->vk;
         pipelineInfo.renderPass = renderPass;
 
+        const bool stock_adreno_trace = shouldSerializePipelineCreation(device);
+        if (stock_adreno_trace) {
+            char formats[128] = {};
+            size_t pos = 0;
+            for (uint32_t i = 0; i < desc.renderTargetCount && i < 4 && pos + 12 < sizeof(formats); i++) {
+                pos += snprintf(formats + pos, sizeof(formats) - pos, "%s0x%X", i ? "," : "",
+                                static_cast<uint32_t>(renderTargetFormats[i]));
+            }
+            const RenderBlendDesc &blend0 = desc.renderTargetBlend[0];
+            logVulkanDiagnostic(
+                "[pso] stock Adreno vkCreateGraphicsPipelines BEGIN tag=%s vs=%016llx ps=%016llx spec=%#x "
+                "rtCount=%u rt=[%s] depthFmt=0x%X samples=%u topo=%u cull=%u front=%u fill=%u "
+                "depth=%u/%u func=%u bias=%d slope=%.4f clip=%u stencil=%u/%02x/%02x/ref%u "
+                "blend0=%u/%u/%u/%u/%u/%u/%u mask=%#x a2c=%u stages=%u renderPass=%p cache=%p",
+                desc.debugTag ? desc.debugTag : "?",
+                static_cast<unsigned long long>(desc.debugVertexShaderHash),
+                static_cast<unsigned long long>(desc.debugPixelShaderHash),
+                desc.debugSpecConstant, desc.renderTargetCount, formats,
+                static_cast<uint32_t>(toVk(desc.depthTargetFormat)),
+                static_cast<uint32_t>(desc.multisampling.sampleCount),
+                static_cast<uint32_t>(desc.primitiveTopology),
+                static_cast<uint32_t>(desc.cullMode), static_cast<uint32_t>(desc.frontFace),
+                static_cast<uint32_t>(desc.fillMode), desc.depthEnabled ? 1u : 0u,
+                desc.depthWriteEnabled ? 1u : 0u, static_cast<uint32_t>(desc.depthFunction),
+                desc.depthBias, desc.slopeScaledDepthBias, desc.depthClipEnabled ? 1u : 0u,
+                desc.stencilEnabled ? 1u : 0u, desc.stencilReadMask, desc.stencilWriteMask,
+                desc.stencilReference, blend0.blendEnabled ? 1u : 0u,
+                static_cast<uint32_t>(blend0.srcBlend), static_cast<uint32_t>(blend0.dstBlend),
+                static_cast<uint32_t>(blend0.blendOp), static_cast<uint32_t>(blend0.srcBlendAlpha),
+                static_cast<uint32_t>(blend0.dstBlendAlpha),
+                static_cast<uint32_t>(blend0.blendOpAlpha), blend0.renderTargetWriteMask,
+                desc.alphaToCoverageEnabled ? 1u : 0u, static_cast<uint32_t>(stages.size()),
+                reinterpret_cast<void *>(renderPass), reinterpret_cast<void *>(device->pipelineCache));
+        }
+
+        // WoS port: the stock Adreno 618 GLNext compiler crashes with a null dereference in
+        // QGLCCompileToIRShader (fault addr 0x10) on this exact baked shader pair/spec during
+        // boot-PSO precache. Refuse only that pipeline on the stock driver before the driver
+        // call so the rest of boot and the app continue cleanly; custom drivers never reach
+        // this branch.
+        const bool stock_adreno_known_crash_pair =
+            stock_adreno_trace &&
+            desc.debugVertexShaderHash == 0xef2cd75aa587c2aeull &&
+            desc.debugPixelShaderHash == 0x4c5f9f58e0ba8aa8ull &&
+            desc.debugSpecConstant == 0x2u;
+        if (stock_adreno_known_crash_pair) {
+            logVulkanDiagnostic(
+                "[pso] stock Adreno SKIP vkCreateGraphicsPipelines known GLNext crash pair tag=%s "
+                "vs=%016llx ps=%016llx spec=%#x rtCount=%u",
+                desc.debugTag ? desc.debugTag : "?",
+                static_cast<unsigned long long>(desc.debugVertexShaderHash),
+                static_cast<unsigned long long>(desc.debugPixelShaderHash),
+                desc.debugSpecConstant, desc.renderTargetCount);
+            return;
+        }
+
         VkResult res = vkCreateGraphicsPipelines(device->vk, device->pipelineCache, 1, &pipelineInfo, nullptr, &vk);
         if (res != VK_SUCCESS) {
+            if (stock_adreno_trace) {
+                logVulkanDiagnostic(
+                    "[pso] stock Adreno vkCreateGraphicsPipelines FAILED result=0x%X tag=%s vs=%016llx "
+                    "ps=%016llx spec=%#x rtCount=%u depthFmt=0x%X samples=%u topo=%u cull=%u front=%u",
+                    res, desc.debugTag ? desc.debugTag : "?",
+                    static_cast<unsigned long long>(desc.debugVertexShaderHash),
+                    static_cast<unsigned long long>(desc.debugPixelShaderHash),
+                    desc.debugSpecConstant, desc.renderTargetCount,
+                    static_cast<uint32_t>(toVk(desc.depthTargetFormat)),
+                    static_cast<uint32_t>(desc.multisampling.sampleCount),
+                    static_cast<uint32_t>(desc.primitiveTopology),
+                    static_cast<uint32_t>(desc.cullMode), static_cast<uint32_t>(desc.frontFace));
+            }
             char formats[128] = {};
             size_t pos = 0;
             for (uint32_t i = 0; i < desc.renderTargetCount && pos + 12 < sizeof(formats); i++) {
@@ -4531,6 +4624,11 @@ namespace plume {
         // while New Game (full 16f+z, the only pass emitting 2x1/2x2 VRS) went black on Adreno 750.
         // Mali-G720 (0x13B5) keeps VRS enabled.
         const bool is_adreno = (physicalDeviceProperties.vendorID == 0x5143);
+#if defined(__ANDROID__)
+        const bool is_stock_adreno = is_adreno && !isAndroidCustomDriverActive();
+#else
+        const bool is_stock_adreno = is_adreno;
+#endif
         fragmentShadingRateSupported =
             !is_adreno && fsrFound && (fsrFeatures.pipelineFragmentShadingRate == VK_TRUE);
         if (fragmentShadingRateSupported) {
@@ -4750,10 +4848,11 @@ namespace plume {
 #   endif
 
         // Fill Vulkan-only capabilities.
-        // WoS port: Adreno (0x5143) keeps explicit LOAD/STORE ops; VK_EXT_load_store_op_none on
-        // UBWC/tile-memory attachments can leave undefined/black contents across passes.
+        // WoS port: stock Adreno (0x5143) keeps explicit LOAD/STORE ops; VK_EXT_load_store_op_none
+        // on UBWC/tile-memory attachments can leave undefined/black contents across passes.
+        // Custom drivers (Turnip/PurpleVK) keep the mobile load/store-op-NONE capability.
         loadStoreOpNoneSupported =
-            !is_adreno &&
+            !is_stock_adreno &&
             supportedOptionalExtensions.find(VK_EXT_LOAD_STORE_OP_NONE_EXTENSION_NAME) != supportedOptionalExtensions.end();
         if (fragmentShadingRateSupported) {
             cmdSetFragmentShadingRateKHR = reinterpret_cast<PFN_vkCmdSetFragmentShadingRateKHR>(

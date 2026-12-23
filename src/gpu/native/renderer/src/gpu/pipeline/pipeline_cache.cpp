@@ -295,6 +295,9 @@ plume::RenderPipeline *GetOrCreatePipeline(VideoState &s, const PipelineState &s
     desc.renderTargetBlend[i] = st.blend[i];
   }
   desc.depthTargetFormat = st.dsFormat;
+  desc.debugVertexShaderHash = st.vsHash;
+  desc.debugPixelShaderHash = st.psHash;
+  desc.debugSpecConstant = st.spec;
 
 #if !defined(EOT_D3D12)
   const plume::RenderSpecConstant spec_constant(0, st.spec);

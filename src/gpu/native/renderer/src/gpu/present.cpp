@@ -1156,12 +1156,17 @@ void PresentLocked(VideoState &s, u32 front_buffer_texture_va) {
     PerfScope perf_scope(s.perf.fence_ms);
     AdvanceAndWaitReused(s);
   }
-  // WoS port: one-shot pixel-probe around frame 5 (permanently disabled afterwards). Reads a
-  // 4x4 centre of the gameplay full 16f target, a 1x1 luminance texel of the smallest 16f target,
-  // and the full 8-bit front buffer to prove non-black, finite pixels in the device log.
-  if (!s.pixel_probe_done && s.guest_frames >= 5) {
-    s.pixel_probe_done = true;
-    RunPixelProbeLocked(s, front);
+  // WoS port: one-shot pixel-probe once the game is actually in 3D gameplay and the gameplay
+  // full 16f target has drawn (never at frame 5 on the 2D start screen). Reads a 4x4 centre of
+  // the gameplay full 16f target, a 1x1 luminance texel of the smallest 16f target, and the full
+  // 8-bit front buffer to prove non-black, finite pixels in the device log.
+  if (!s.pixel_probe_done && s.gameplay_active.load(std::memory_order_acquire) &&
+      s.guest_frames >= 5) {
+    const GuestSurface *full16f = GetGuestSurface(s, 0x82f70e08u);
+    if (full16f && full16f->drawn && full16f->content == GuestSurface::Content::Drawn) {
+      s.pixel_probe_done = true;
+      RunPixelProbeLocked(s, front);
+    }
   }
   {
     PerfScope house_scope(s.perf.present_house_ms);

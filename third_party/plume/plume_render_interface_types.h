@@ -1344,6 +1344,13 @@ namespace plume {
         uint32_t inputElementsCount = 0;
         const RenderSpecConstant *specConstants = nullptr;
         uint32_t specConstantsCount = 0;
+
+        // WoS port: guest pipeline identifiers and diagnostic tag. Used only by stock-Adreno
+        // pipeline-creation tracing immediately before vkCreateGraphicsPipelines.
+        uint64_t debugVertexShaderHash = 0;
+        uint64_t debugPixelShaderHash = 0;
+        uint32_t debugSpecConstant = 0;
+        const char *debugTag = nullptr;
     };
 
     struct RenderRaytracingPipelineLibrarySymbol {

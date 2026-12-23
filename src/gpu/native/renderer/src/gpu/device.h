@@ -409,6 +409,7 @@ struct VideoState {
   HostTexture gamma_lut;
   u32 last_front_buffer_va = 0;
   bool pixel_probe_done = false;
+  std::atomic<bool> gameplay_active{false};
 
   std::atomic<bool> pending_up_armed{false};
   std::atomic<bool> surface_suspended{false};
@@ -449,6 +450,7 @@ public:
   static void RequestResize();
   static void SuspendSurface();
   static void ResumeSurface(rex::ui::Window *window);
+  static void SetGameplayActive(bool active);
 
   static void Present(u32 front_buffer_texture_va);
   static void PresentOverlayOnly();
