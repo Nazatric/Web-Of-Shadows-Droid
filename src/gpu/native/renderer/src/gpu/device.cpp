@@ -166,7 +166,8 @@ VideoState &state() {
 }
 
 std::string VulkanPipelineCachePath(VideoState &s, const std::filesystem::path &root,
-                                    u32 *vendor_out, u32 *device_out, u32 *driver_out) {
+                                    u32 *vendor_out = nullptr, u32 *device_out = nullptr,
+                                    u32 *driver_out = nullptr) {
   u32 vendor = 0, device = 0, driver = 0;
 #if !defined(EOT_D3D12)
   if (auto *vk_dev = static_cast<plume::VulkanDevice *>(s.device.get())) {
