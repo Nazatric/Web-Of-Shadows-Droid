@@ -311,7 +311,10 @@ void Port::Shutdown() {
   }
   listener_guard_.reset();
   touch_listener_.reset();
-  touch_module_.reset();
+  // Do NOT destroy touch_module_ here: OnShutdown() runs before rex::Stop(), and the SDK's
+  // ModuleGroup still holds a raw IModule* to it and calls Shutdown()/Disconnect() during
+  // rex::Stop(). Its member storage stays alive until Port is destroyed, which happens after
+  // App::Shutdown() and rex::Stop() have disconnected every module.
 }
 
 }  // namespace wos

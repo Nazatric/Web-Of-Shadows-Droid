@@ -240,6 +240,7 @@ namespace {
 
 u32 g_auto_render_height = 1080;
 u32 g_display_height = 0;
+std::atomic<bool> g_gpu_is_adreno{false};
 
 std::atomic<bool> g_fullscreen{true};
 struct FullscreenWatch {
@@ -296,6 +297,9 @@ f32 ComputeRenderScale() {
 
 void SetAutoRenderHeight(u32 height) { g_auto_render_height = height; }
 void SetDisplayHeight(u32 height) { g_display_height = height; }
+void SetGpuIsAdreno(bool is_adreno) {
+  g_gpu_is_adreno.store(is_adreno, std::memory_order_relaxed);
+}
 
 bool Settings::Fullscreen() {
   static const bool initial = [] {
@@ -317,6 +321,12 @@ f32 RenderScaleFactorX() {
   const f32 sy = ComputeRenderScale();
   const std::string aspect_mode = Settings::EffectiveAspectRatio();
   if (aspect_mode == "16:9") {
+    return sy;
+  }
+  // WoS port: Adreno 735 presents solid black when full-frame targets are widened to 1600x720
+  // for auto/Hor+ aspect (Mali renders the same path fine). Keep uniform X/Y scale on Adreno;
+  // the wider Hor+ projection still fills the panel correctly when present stretches 16:9.
+  if (g_gpu_is_adreno.load(std::memory_order_relaxed)) {
     return sy;
   }
   const f32 aspect = std::clamp(TargetPanelAspect(), 0.5f, 4.5f);

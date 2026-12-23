@@ -999,6 +999,10 @@ namespace plume {
 
     uint64_t VulkanBuffer::getDeviceAddress() const {
         assert((desc.flags & RenderBufferFlag::DEVICE_ADDRESSABLE) != 0 && "Buffer must have been created with GPU_ADDRESSABLE flag.");
+        if (!device->capabilities.bufferDeviceAddress ||
+            (vkGetBufferDeviceAddress == nullptr && vkGetBufferDeviceAddressKHR == nullptr)) {
+            return 0;
+        }
         VkBufferDeviceAddressInfo info;
         info.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
         info.pNext = nullptr;
@@ -4575,6 +4579,14 @@ namespace plume {
             fprintf(stderr, "vkCreateDevice failed with error code 0x%X.\n", res);
             return;
         }
+
+        // WoS port: volkLoadInstance() also loads device-level entry points through
+        // vkGetInstanceProcAddr(), which returns non-null loader trampolines for functions the
+        // device never enabled (e.g. core Vulkan 1.2 vkGetBufferDeviceAddress on a Vulkan 1.1
+        // PowerVR device). Calling such a trampoline tail-branches to a null device dispatch and
+        // crashes with PC 0. Reload every device command through vkGetDeviceProcAddr() now, so
+        // unsupported/optional commands become null and are safely guarded at the call sites.
+        volkLoadDevice(vk);
 
         for (uint32_t i = 0; i < queueFamilyCount; i++) {
             for (uint32_t j = 0; j < queueFamilies[i].queues.size(); j++) {

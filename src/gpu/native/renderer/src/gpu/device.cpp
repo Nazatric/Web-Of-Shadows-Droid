@@ -1525,6 +1525,10 @@ bool Video::CreateHostDevice(rex::ui::Window *window) {
         }
       }
       SetHardwareFormatCaps(hdr_r11g11b10_ok, shadow_d32_ok);
+      const bool is_adreno = (vk_dev->physicalDeviceProperties.vendorID == 0x5143);
+      SetGpuIsAdreno(is_adreno);
+      if (is_adreno)
+        EOT_INFO("[gpu] Adreno: uniform render-target scale (no non-uniform Hor+ width expansion)");
       EOT_INFO("[gpu] mobile caps: r11g11b10={} (on={}) shadow_d32={} (on={}) d24s8={} lazy_mem={} "
                "load_store_none={} uma={} vrs={} (pipe={} mode={})",
                hdr_r11g11b10_ok ? 1 : 0, HdrR11G11B10Enabled() ? 1 : 0, shadow_d32_ok ? 1 : 0,
