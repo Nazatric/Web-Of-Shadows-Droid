@@ -298,12 +298,19 @@ plume::RenderPipeline *GetOrCreatePipeline(VideoState &s, const PipelineState &s
 
 #if !defined(EOT_D3D12)
   const plume::RenderSpecConstant spec_constant(0, st.spec);
-  if (st.spec != 0) {
+  if (st.spec != 0 && !HostShaderSpecConstantsBaked(s)) {
     desc.specConstants = &spec_constant;
     desc.specConstantsCount = 1;
   }
 #endif
 
+  if (IsStockAdrenoDevice(s.device.get())) {
+    static std::atomic<u32> attempts{0};
+    const u32 n = attempts.fetch_add(1, std::memory_order_relaxed);
+    if (n < 32)
+      EOT_INFO("[pso] stock Adreno build #{} {} vs={:016x} ps={:016x} spec={:#x} (serialized)",
+               n + 1, worker ? "worker" : "render", st.vsHash, st.psHash, st.spec);
+  }
   EOT_CPU_ZONE("pipeline build");
   auto pso = CreateHostGraphicsPipeline(s.device.get(), desc, "guest-draw");
   std::unique_lock lock(c.mutex);

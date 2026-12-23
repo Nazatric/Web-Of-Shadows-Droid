@@ -45,6 +45,19 @@
 // - Fix resource pools.
 
 namespace plume {
+    // WoS port: Qualcomm's stock Adreno driver is not safe to drive concurrently through the
+    // shared VkPipelineCache (and GLNext crashes inside vkCreateGraphicsPipelines). Serialize
+    // pipeline/render-pass creation for that driver only; custom drivers (Turnip) stay parallel.
+    static bool shouldSerializePipelineCreation(const VulkanDevice *device) {
+#if defined(__ANDROID__)
+        return device != nullptr && device->physicalDeviceProperties.vendorID == 0x5143 &&
+               !isAndroidCustomDriverActive();
+#else
+        (void)device;
+        return false;
+#endif
+    }
+
     // Backend constants.
 
     // Required buffer alignment for acceleration structures.
@@ -1476,6 +1489,11 @@ namespace plume {
         pipelineInfo.layout = pipelineLayout->vk;
         pipelineInfo.stage = stageInfo;
 
+        std::unique_lock<std::mutex> pipelineLock(device->pipelineCacheMutex, std::defer_lock);
+        if (shouldSerializePipelineCreation(device)) {
+            pipelineLock.lock();
+        }
+
         VkResult res = vkCreateComputePipelines(device->vk, device->pipelineCache, 1, &pipelineInfo, nullptr, &vk);
         if (res != VK_SUCCESS) {
             fprintf(stderr, "vkCreateComputePipelines failed with error code 0x%X (entryPoint \"%s\", vendor 0x%04X device 0x%04X driver 0x%08X, cache %p).\n",
@@ -1739,6 +1757,11 @@ namespace plume {
         renderTargetFormats.resize(desc.renderTargetCount);
         for (uint32_t i = 0; i < desc.renderTargetCount; i++) {
             renderTargetFormats[i] = toVk(desc.renderTargetFormat[i]);
+        }
+
+        std::unique_lock<std::mutex> pipelineLock(device->pipelineCacheMutex, std::defer_lock);
+        if (shouldSerializePipelineCreation(device)) {
+            pipelineLock.lock();
         }
 
         renderPass = createRenderPass(device, renderTargetFormats.data(), desc.renderTargetCount, toVk(desc.depthTargetFormat), VkSampleCountFlagBits(desc.multisampling.sampleCount));

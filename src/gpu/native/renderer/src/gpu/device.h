@@ -525,6 +525,9 @@ void ProbeHostTextureRegionLocked(VideoState &s, HostTexture &host, const char *
                                   u32 y, u32 w, u32 h, bool luminance);
 void SetCustomGpuDriverId(const std::string &id,
                           const std::string &ready_marker_path = std::string());
+// WoS port: true only for Qualcomm's stock system Vulkan driver on Android (vendor 0x5143 and no
+// custom driver loaded). Used to route stock-Adreno shaders around the GLNext compiler crash.
+bool IsStockAdrenoDevice(plume::RenderDevice *device);
 void MarkFirstPresentedFrame();
 const std::string &CustomGpuDriverId();
 

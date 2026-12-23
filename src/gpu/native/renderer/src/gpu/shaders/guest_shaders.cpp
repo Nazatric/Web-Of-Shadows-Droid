@@ -5,6 +5,7 @@
 #include "gpu/shaders/guest_shaders.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -297,6 +298,151 @@ const u8 *EntryBytes(const ShaderCacheEntry &e, u32 *size,
 #endif
   return c.blob.data() + offset;
 }
+
+#if !defined(EOT_D3D12)
+// WoS port: Qualcomm's stock Adreno GLNext compiler crashes (null deref in QGLCCompileToIRShader)
+// on the decoded guest SPIR-V: every module that uses specialization has SpecId 0 on a uint
+// OpSpecConstant whose value is folded through OpSpecConstantOp BitwiseAnd, and 307k decorations
+// carry RelaxedPrecision. Resolve specialization at module creation and drop the relaxation
+// decorations so stock Adreno receives plain SPIR-V; custom drivers (Turnip) are left untouched.
+// Returns false if the module uses a construct this baker does not understand.
+bool BakeSpirvForStockAdreno(std::vector<u8> &spirv, u32 spec_value) {
+  constexpr u32 kSpirvMagic = 0x07230203u;
+  constexpr u32 kOpTypeInt = 21;
+  constexpr u32 kOpConstant = 43;
+  constexpr u32 kOpSpecConstantTrue = 48;
+  constexpr u32 kOpSpecConstantFalse = 49;
+  constexpr u32 kOpSpecConstant = 50;
+  constexpr u32 kOpSpecConstantComposite = 51;
+  constexpr u32 kOpSpecConstantOp = 52;
+  constexpr u32 kOpDecorate = 71;
+  constexpr u32 kOpMemberDecorate = 72;
+  constexpr u32 kDecorationRelaxedPrecision = 0;
+  constexpr u32 kDecorationSpecId = 1;
+  constexpr u32 kOpBitwiseAnd = 199;
+  constexpr u32 kSpecIdConstant = 0;
+  if (spirv.size() < 20 || (spirv.size() & 3u) != 0)
+    return false;
+  const size_t count = spirv.size() / 4;
+  std::vector<u32> in(count);
+  std::memcpy(in.data(), spirv.data(), spirv.size());
+  if (in[0] != kSpirvMagic)
+    return false;
+
+  std::unordered_set<u32> spec_ids;
+  std::unordered_set<u32> i32_types;
+  for (size_t i = 5; i < count;) {
+    const u32 wc = in[i] >> 16;
+    const u32 op = in[i] & 0xFFFFu;
+    if (wc == 0 || wc > count - i)
+      return false;
+    if (op == kOpTypeInt) {
+      if (wc == 4 && in[i + 2] == 32)
+        i32_types.insert(in[i + 1]);
+    } else if (op == kOpDecorate) {
+      if (wc < 3)
+        return false;
+      if (in[i + 2] == kDecorationSpecId) {
+        if (wc != 4 || in[i + 3] != kSpecIdConstant)
+          return false;
+        spec_ids.insert(in[i + 1]);
+      }
+    } else if (op == kOpSpecConstantTrue || op == kOpSpecConstantFalse ||
+               op == kOpSpecConstantComposite) {
+      return false;
+    }
+    i += wc;
+  }
+
+  std::vector<u32> out;
+  out.reserve(count);
+  out.insert(out.end(), in.begin(), in.begin() + 5);
+  std::unordered_map<u32, u32> values;
+  bool changed = false;
+  for (size_t i = 5; i < count;) {
+    const u32 wc = in[i] >> 16;
+    const u32 op = in[i] & 0xFFFFu;
+    const u32 *ins = &in[i];
+    if (op == kOpDecorate) {
+      if (wc < 3)
+        return false;
+      const u32 target = ins[1];
+      const u32 decoration = ins[2];
+      if (decoration == kDecorationRelaxedPrecision) {
+        changed = true;
+        i += wc;
+        continue;
+      }
+      if (decoration == kDecorationSpecId && spec_ids.count(target)) {
+        changed = true;
+        i += wc;
+        continue;
+      }
+      out.insert(out.end(), ins, ins + wc);
+      i += wc;
+      continue;
+    }
+    if (op == kOpMemberDecorate) {
+      if (wc < 4)
+        return false;
+      if (ins[3] == kDecorationRelaxedPrecision) {
+        changed = true;
+        i += wc;
+        continue;
+      }
+      out.insert(out.end(), ins, ins + wc);
+      i += wc;
+      continue;
+    }
+    if (op == kOpConstant) {
+      if (wc == 4 && i32_types.count(ins[1]))
+        values[ins[2]] = ins[3];
+      out.insert(out.end(), ins, ins + wc);
+      i += wc;
+      continue;
+    }
+    if (op == kOpSpecConstant) {
+      if (wc != 4 || !i32_types.count(ins[1]))
+        return false;
+      const u32 result_id = ins[2];
+      const u32 value = spec_ids.count(result_id) ? spec_value : ins[3];
+      out.push_back((4u << 16) | kOpConstant);
+      out.push_back(ins[1]);
+      out.push_back(result_id);
+      out.push_back(value);
+      values[result_id] = value;
+      changed = true;
+      i += wc;
+      continue;
+    }
+    if (op == kOpSpecConstantOp) {
+      if (wc != 6 || ins[3] != kOpBitwiseAnd || !i32_types.count(ins[1]))
+        return false;
+      const auto a = values.find(ins[4]);
+      const auto b = values.find(ins[5]);
+      if (a == values.end() || b == values.end())
+        return false;
+      const u32 result_id = ins[2];
+      const u32 value = a->second & b->second;
+      out.push_back((4u << 16) | kOpConstant);
+      out.push_back(ins[1]);
+      out.push_back(result_id);
+      out.push_back(value);
+      values[result_id] = value;
+      changed = true;
+      i += wc;
+      continue;
+    }
+    out.insert(out.end(), ins, ins + wc);
+    i += wc;
+  }
+  if (changed) {
+    spirv.resize(out.size() * 4);
+    std::memcpy(spirv.data(), out.data(), spirv.size());
+  }
+  return true;
+}
+#endif
 
 }
 
@@ -733,8 +879,11 @@ plume::RenderShader *GetHostShaderByHash(VideoState &s, u64 hash, u32 spec_mask,
     return nullptr;
   if (is_pixel && variant != VsVariant::Velocity)
     variant = VsVariant::Trimmed;
-  const u32 effective = 0;
-  (void)spec_mask;
+  const bool stock_adreno = IsStockAdrenoDevice(s.device.get());
+  // On stock Adreno the specialization is baked into the module, so the host-module cache must
+  // distinguish each value the shader actually uses. Other drivers keep one module and pass
+  // VkSpecializationInfo at pipeline creation.
+  const u32 effective = stock_adreno ? (spec_mask & entry->specConstantsMask) : 0;
   const u64 salt = (u64(effective) << 3) | (u64(variant) << 1) | 1u;
   const u64 key = hash ^ (salt * 0x9E3779B97F4A7C15ull) ^ (is_pixel ? 1u : 0u);
   {
@@ -747,6 +896,7 @@ plume::RenderShader *GetHostShaderByHash(VideoState &s, u64 hash, u32 spec_mask,
   const u8 *bytes = EntryBytes(*entry, &size, variant);
 #if !defined(EOT_D3D12)
   std::vector<u8> decoded;
+  bool bake_failed = false;
   if (bytes && size) {
     decoded.resize(smolv::GetDecodedBufferSize(bytes, size));
     if (decoded.empty() || !smolv::Decode(bytes, size, decoded.data(), decoded.size())) {
@@ -756,8 +906,22 @@ plume::RenderShader *GetHostShaderByHash(VideoState &s, u64 hash, u32 spec_mask,
 #if defined(EOT_MVK)
     StrictMathForMetal(decoded);
 #endif
-    bytes = decoded.data();
-    size = static_cast<u32>(decoded.size());
+    if (stock_adreno && !decoded.empty()) {
+      if (!BakeSpirvForStockAdreno(decoded, effective)) {
+        EOT_ERROR("[shaders] stock Adreno SPIR-V bake unsupported for {:016x} spec {:#x}; "
+                  "refusing the module to avoid the GLNext compiler crash", hash, effective);
+        bake_failed = true;
+        decoded.clear();
+      } else {
+        static std::atomic<u32> baked_logs{0};
+        const u32 n = baked_logs.fetch_add(1, std::memory_order_relaxed);
+        if (n < 4)
+          EOT_INFO("[shaders] stock Adreno SPIR-V baked: {:016x} {} spec={:#x} size={}",
+                   hash, is_pixel ? "ps" : "vs", effective, decoded.size());
+      }
+    }
+    bytes = bake_failed ? nullptr : decoded.data();
+    size = bake_failed ? 0u : static_cast<u32>(decoded.size());
   }
 #endif
   std::unique_ptr<plume::RenderShader> host;
@@ -772,6 +936,15 @@ plume::RenderShader *GetHostShaderByHash(VideoState &s, u64 hash, u32 spec_mask,
   std::lock_guard lock(c.host_mutex);
   auto [it, inserted] = c.host.emplace(key, std::move(host));
   return it->second.get();
+}
+
+bool HostShaderSpecConstantsBaked(VideoState &s) {
+#if defined(EOT_D3D12)
+  (void)s;
+  return false;
+#else
+  return IsStockAdrenoDevice(s.device.get());
+#endif
 }
 
 plume::RenderShader *ResolveHostShader(VideoState &s, GuestShader &shader, u32 spec_mask,

@@ -132,6 +132,18 @@ void SetCustomGpuDriverId(const std::string &id, const std::string &ready_marker
            g_gpu_first_frame_marker);
 }
 
+bool IsStockAdrenoDevice(plume::RenderDevice *device) {
+#if defined(__ANDROID__) && !defined(EOT_D3D12)
+  if (!device)
+    return false;
+  const u32 vendor = static_cast<u32>(device->getDescription().vendor);
+  return vendor == 0x5143u && !plume::isAndroidCustomDriverActive();
+#else
+  (void)device;
+  return false;
+#endif
+}
+
 void MarkFirstPresentedFrame() {
   if (g_gpu_first_frame_marker.empty())
     return;
