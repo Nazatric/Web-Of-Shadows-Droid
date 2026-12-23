@@ -204,7 +204,7 @@ index c81a1bf..4b1597d 100644
    bool IsDeviceLost() const override;
  
 +  /** Resumes the stream after the app returns from the background. */
-+  void Resume();
++  bool Resume();
 +
    /** Runs on the SDL audio thread when the stream needs more data. */
    void Pull(SDL_AudioStream* stream, int additional_amount);
