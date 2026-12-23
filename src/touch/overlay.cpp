@@ -2144,7 +2144,7 @@ void TouchOverlay::DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool na
         restart_needed_ = true;
     }
     if (inbox.empty()) {
-      MenuNote("Drop a custom GPU driver .zip or folder into GPU Drivers/ beside game/.");
+      MenuNote("Drop a custom GPU driver .zip or folder into GPU Drivers/ beside game/.", kMenuTextDim);
     } else {
       MenuNoteF("%d selectable driver package%s found in GPU Drivers/.",
                 static_cast<int>(inbox.size()), inbox.size() == 1 ? "" : "s");
@@ -2152,9 +2152,9 @@ void TouchOverlay::DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool na
     if (has_pending && !pending_matches_active) {
       MenuWarn("Restart required: close the game and press Play to apply the selected driver.");
     } else if (!cfg.current_id.empty()) {
-      MenuNote("Custom driver active. System Default restores stock Vulkan on restart.");
+      MenuNote("Custom driver active. System Default restores stock Vulkan on restart.", kMenuTextDim);
     } else {
-      MenuNote("System Default works on stock Vulkan (Adreno/Mali); custom drivers are optional.");
+      MenuNote("System Default works on stock Vulkan (Adreno/Mali); custom drivers are optional.", kMenuTextDim);
     }
   }
 
