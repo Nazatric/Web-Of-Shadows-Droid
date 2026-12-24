@@ -39,6 +39,7 @@ struct Entry {
   PsoSource source = PsoSource::Draw;
   u16 templateIndex = kNoTemplate;
   bool used = false;
+  bool skipped = false;
 };
 
 struct Cache {
@@ -213,7 +214,9 @@ void CanonicalizePipelineState(PipelineState &st, u32 spec_mask, u32 stream_mask
 }
 
 plume::RenderPipeline *GetOrCreatePipeline(VideoState &s, const PipelineState &st, bool worker,
-                                           PsoSource source, u16 template_index) {
+                                           PsoSource source, u16 template_index, bool *skipped) {
+  if (skipped)
+    *skipped = false;
   auto &c = cache();
   const u64 key = HashPipelineState(st);
   struct HotPipeline {
@@ -233,6 +236,8 @@ plume::RenderPipeline *GetOrCreatePipeline(VideoState &s, const PipelineState &s
     std::shared_lock lock(c.mutex);
     auto it = c.map.find(key);
     if (it != c.map.end()) {
+      if (skipped)
+        *skipped = it->second.skipped;
       plume::RenderPipeline *pipeline = it->second.pipeline.get();
       if (!worker && !it->second.used) {
         it->second.used = true;
@@ -315,9 +320,20 @@ plume::RenderPipeline *GetOrCreatePipeline(VideoState &s, const PipelineState &s
                n + 1, worker ? "worker" : "render", st.vsHash, st.psHash, st.spec);
   }
   EOT_CPU_ZONE("pipeline build");
-  auto pso = CreateHostGraphicsPipeline(s.device.get(), desc, "guest-draw");
+  bool pipeline_skipped = false;
+  auto pso =
+      CreateHostGraphicsPipeline(s.device.get(), desc, "guest-draw", &pipeline_skipped);
   std::unique_lock lock(c.mutex);
   if (!pso) {
+    if (pipeline_skipped) {
+      // The stock-Adreno crash guard intentionally refused this pipeline before the driver
+      // call. Record it as skipped, not as a fatal creation failure, so it stays silent on
+      // later frames and never becomes a false launcher error.
+      if (skipped)
+        *skipped = true;
+      c.map.emplace(key, Entry{nullptr, source, template_index, false, true});
+      return nullptr;
+    }
     if (c.failures++ < 32) {
       EOT_ERROR("[pso] creation failed ({}): vs={:016x} ps={:016x} elements={} rt={} ds={} topo={}",
                 SourceName(source), st.vsHash, st.psHash,
@@ -402,9 +418,11 @@ PsoBuildResult BuildPipelineFromRecord(VideoState &s, const PsoRecord &r, PsoSou
       spec_mask |= e->specConstantsMask;
   }
   CanonicalizePipelineState(st, spec_mask, st.layout->streamMask);
-  return GetOrCreatePipeline(s, st, true, source, r.templateIndex)
-             ? PsoBuildResult::Built
-             : PsoBuildResult::Failed;
+  bool skipped = false;
+  auto pipeline = GetOrCreatePipeline(s, st, true, source, r.templateIndex, &skipped);
+  if (pipeline)
+    return PsoBuildResult::Built;
+  return skipped ? PsoBuildResult::Skipped : PsoBuildResult::Failed;
 }
 
 void PsoCachePrecache() {

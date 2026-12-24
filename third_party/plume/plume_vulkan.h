@@ -191,6 +191,8 @@ namespace plume {
     struct VulkanGraphicsPipeline : VulkanPipeline {
         VkPipeline vk = VK_NULL_HANDLE;
         VkRenderPass renderPass = VK_NULL_HANDLE;
+        // WoS port: set when the stock-Adreno crash guard intentionally refused this pipeline.
+        bool stockAdrenoCrashSkipped = false;
 
         VulkanGraphicsPipeline(VulkanDevice *device, const RenderGraphicsPipelineDesc &desc);
         ~VulkanGraphicsPipeline() override;

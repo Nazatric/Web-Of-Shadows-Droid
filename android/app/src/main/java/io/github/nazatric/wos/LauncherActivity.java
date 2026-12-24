@@ -10,10 +10,13 @@ import android.os.Bundle;
 import android.os.ParcelFileDescriptor;
 import android.view.Gravity;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.widget.Button;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -104,11 +107,16 @@ public class LauncherActivity extends Activity {
     // --- the interface ---
 
     private void buildInterface() {
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+
         LinearLayout layout = new LinearLayout(this);
         layout.setOrientation(LinearLayout.VERTICAL);
         layout.setGravity(Gravity.CENTER);
-        int padding = (int) (32 * getResources().getDisplayMetrics().density);
+        int padding = (int) (16 * getResources().getDisplayMetrics().density);
         layout.setPadding(padding, padding, padding, padding);
+        layout.setLayoutParams(new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         TextView title = new TextView(this);
         title.setText(R.string.launcher_title);
@@ -143,23 +151,26 @@ public class LauncherActivity extends Activity {
         gpuDriverView.setPadding(0, padding / 2, 0, padding / 4);
         layout.addView(gpuDriverView);
 
+        boolean stackGpuButtons = getResources().getConfiguration().screenWidthDp < 520;
         LinearLayout gpuRow = new LinearLayout(this);
-        gpuRow.setOrientation(LinearLayout.HORIZONTAL);
+        gpuRow.setOrientation(stackGpuButtons ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
+        gpuRow.setBaselineAligned(false);
         importGpuButton = new Button(this);
         importGpuButton.setText(R.string.launcher_gpu_import);
         importGpuButton.setOnClickListener(view -> pickGpuDriver());
-        gpuRow.addView(importGpuButton, weightParams());
+        gpuRow.addView(importGpuButton, stackGpuButtons ? buttonParams() : weightParams());
         systemGpuButton = new Button(this);
         systemGpuButton.setText(R.string.launcher_gpu_system);
         systemGpuButton.setOnClickListener(view -> useSystemGpuDriver());
-        gpuRow.addView(systemGpuButton, weightParams());
+        gpuRow.addView(systemGpuButton, stackGpuButtons ? buttonParams() : weightParams());
         removeGpuButton = new Button(this);
         removeGpuButton.setText(R.string.launcher_gpu_remove);
         removeGpuButton.setOnClickListener(view -> removeGpuDriver());
-        gpuRow.addView(removeGpuButton, weightParams());
+        gpuRow.addView(removeGpuButton, stackGpuButtons ? buttonParams() : weightParams());
         layout.addView(gpuRow, buttonParams());
 
-        setContentView(layout);
+        scroll.addView(layout);
+        setContentView(scroll);
     }
 
     private LinearLayout.LayoutParams buttonParams() {
@@ -636,7 +647,7 @@ public class LauncherActivity extends Activity {
             File snapshot = SetupLog.snapshotLogcat(logs);
             boolean crashed = snapshot != null && mentionsCrash(snapshot);
             SetupLog.log(logs, crashed ? "the game's log shows a crash" : "no crash in the game's log");
-            String lastError = lastErrorLine(logs);
+            String lastError = crashed ? null : lastErrorLine(logs);
             if (lastError != null) {
                 SetupLog.log(logs, "the game's own log ends with: %s", lastError);
             }
@@ -675,20 +686,36 @@ public class LauncherActivity extends Activity {
             return null;
         }
         String lastError = null;
+        int nonEmptyLines = 0;
+        int lastErrorAt = -1;
         try {
             // The game's lines look like "2026-12-02 01:12:52.029 E core  t26160 modules failed: ...".
             java.util.regex.Pattern error =
                     java.util.regex.Pattern.compile("^\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}\\.\\d{3} E +\\S+ +\\S+ (.*)$");
             for (String line : Files.readAllLines(newest.toPath(), StandardCharsets.ISO_8859_1)) {
-                java.util.regex.Matcher match = error.matcher(line.trim());
+                String trimmed = line.trim();
+                if (trimmed.isEmpty()) {
+                    continue;
+                }
+                nonEmptyLines++;
+                java.util.regex.Matcher match = error.matcher(trimmed);
                 if (match.matches()) {
-                    lastError = match.group(1);
+                    String message = match.group(1).trim();
+                    if (!message.isEmpty()) {
+                        lastError = message;
+                        lastErrorAt = nonEmptyLines;
+                    }
                 }
             }
         } catch (IOException | RuntimeException ignored) {
             // Unreadable: nothing to show.
         }
         if (lastError == null) {
+            return null;
+        }
+        // Only a trailing error is the reason the game stopped. A successful run can log a
+        // non-fatal error early (for example a guarded stock-Adreno PSO skip) and keep running.
+        if (nonEmptyLines - lastErrorAt > 12) {
             return null;
         }
         return lastError.length() > 160 ? lastError.substring(0, 160) + "..." : lastError;

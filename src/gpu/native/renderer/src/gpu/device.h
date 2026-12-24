@@ -465,7 +465,8 @@ std::unique_ptr<plume::RenderTexture> CreateHostTexture(plume::RenderDevice *dev
                                                         plume::RenderPool *pool = nullptr);
 std::unique_ptr<plume::RenderPipeline>
 CreateHostGraphicsPipeline(plume::RenderDevice *device,
-                           const plume::RenderGraphicsPipelineDesc &desc, const char *tag);
+                           const plume::RenderGraphicsPipelineDesc &desc, const char *tag,
+                           bool *skipped = nullptr);
 
 bool BuildPipelineLayout(VideoState &s);
 bool BuildHelperPipelines(VideoState &s);

@@ -1844,24 +1844,34 @@ namespace plume {
                 reinterpret_cast<void *>(renderPass), reinterpret_cast<void *>(device->pipelineCache));
         }
 
-        // WoS port: the stock Adreno 618 GLNext compiler crashes with a null dereference in
-        // QGLCCompileToIRShader (fault addr 0x10) on this exact baked shader pair/spec during
-        // boot-PSO precache. Refuse only that pipeline on the stock driver before the driver
-        // call so the rest of boot and the app continue cleanly; custom drivers never reach
-        // this branch.
+        // WoS port: Qualcomm's stock Adreno GLNext compiler crashes with a null dereference in
+        // QGLCCompileToIRShader (fault addr 0x10) while compiling specific guest shader pairs
+        // during boot-PSO precache. Refuse only those exact pairs on the stock driver before
+        // the driver call so the rest of boot and the app continue cleanly; custom drivers
+        // never reach this branch. The second pair was observed on Adreno 618
+        // (vendor 0x5143/device 0x6010800/driver 0x801f6000).
         const bool stock_adreno_known_crash_pair =
             stock_adreno_trace &&
-            desc.debugVertexShaderHash == 0xef2cd75aa587c2aeull &&
-            desc.debugPixelShaderHash == 0x4c5f9f58e0ba8aa8ull &&
-            desc.debugSpecConstant == 0x2u;
+            ((desc.debugVertexShaderHash == 0xef2cd75aa587c2aeull &&
+              desc.debugPixelShaderHash == 0x4c5f9f58e0ba8aa8ull &&
+              desc.debugSpecConstant == 0x2u) ||
+             (device->physicalDeviceProperties.vendorID == 0x5143 &&
+              device->physicalDeviceProperties.deviceID == 0x6010800 &&
+              device->physicalDeviceProperties.driverVersion == 0x801f6000 &&
+              desc.debugVertexShaderHash == 0x03bd25000c20f7b0ull &&
+              desc.debugPixelShaderHash == 0xd9c38a796986c833ull &&
+              desc.debugSpecConstant == 0u));
         if (stock_adreno_known_crash_pair) {
             logVulkanDiagnostic(
                 "[pso] stock Adreno SKIP vkCreateGraphicsPipelines known GLNext crash pair tag=%s "
-                "vs=%016llx ps=%016llx spec=%#x rtCount=%u",
+                "vs=%016llx ps=%016llx spec=%#x rtCount=%u device=0x%x driver=0x%x",
                 desc.debugTag ? desc.debugTag : "?",
                 static_cast<unsigned long long>(desc.debugVertexShaderHash),
                 static_cast<unsigned long long>(desc.debugPixelShaderHash),
-                desc.debugSpecConstant, desc.renderTargetCount);
+                desc.debugSpecConstant, desc.renderTargetCount,
+                device->physicalDeviceProperties.deviceID,
+                device->physicalDeviceProperties.driverVersion);
+            stockAdrenoCrashSkipped = true;
             return;
         }
 

@@ -68,7 +68,8 @@ void CanonicalizePipelineState(PipelineState &st, u32 spec_mask, u32 stream_mask
 plume::RenderPipeline *GetOrCreatePipeline(VideoState &s, const PipelineState &state,
                                            bool worker = false,
                                            PsoSource source = PsoSource::Draw,
-                                           u16 template_index = 0xFFFF);
+                                           u16 template_index = 0xFFFF,
+                                           bool *skipped = nullptr);
 
 void PsoCachePrecache();
 

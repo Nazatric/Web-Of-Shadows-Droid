@@ -1216,12 +1216,23 @@ CreateHostTexture(plume::RenderDevice *device, const plume::RenderTextureDesc &d
 
 std::unique_ptr<plume::RenderPipeline>
 CreateHostGraphicsPipeline(plume::RenderDevice *device,
-                           const plume::RenderGraphicsPipelineDesc &desc, const char *tag) {
+                           const plume::RenderGraphicsPipelineDesc &desc, const char *tag,
+                           bool *skipped) {
+  if (skipped)
+    *skipped = false;
   if (!device)
     return nullptr;
   plume::RenderGraphicsPipelineDesc traced = desc;
   traced.debugTag = tag ? tag : "?";
   auto pipeline = device->createGraphicsPipeline(traced);
+#if !defined(EOT_D3D12)
+  if (pipeline &&
+      static_cast<plume::VulkanGraphicsPipeline *>(pipeline.get())->stockAdrenoCrashSkipped) {
+    if (skipped)
+      *skipped = true;
+    return nullptr;
+  }
+#endif
   if (!pipeline
 #if defined(EOT_D3D12)
       || static_cast<plume::D3D12GraphicsPipeline *>(pipeline.get())->d3d == nullptr

@@ -4060,17 +4060,20 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
                               layout->streamMask);
     static PipelineState last_state{};
     static plume::RenderPipeline *last_pipeline = nullptr;
+    bool pipeline_skipped = false;
     pipeline = last_pipeline;
     if (!pipeline || std::memcmp(reinterpret_cast<const u8 *>(&st) + kPipelineKeyOffset,
                                  reinterpret_cast<const u8 *>(&last_state) + kPipelineKeyOffset,
                                  sizeof(st) - kPipelineKeyOffset) != 0) {
-      pipeline = GetOrCreatePipeline(s, st);
+      pipeline = GetOrCreatePipeline(s, st, false, PsoSource::Draw, 0xFFFF, &pipeline_skipped);
       if (pipeline) {
         last_state = st;
         last_pipeline = pipeline;
       }
     }
     if (!pipeline) {
+      if (pipeline_skipped)
+        return;
       Dropped("pipeline creation failed", 0x6008);
       return;
     }
