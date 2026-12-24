@@ -17,6 +17,9 @@ bool IsPointerType(rex::ui::UIEvent::Type type) { return type == rex::ui::UIEven
 void TouchListener::OnUIEvent(const rex::ui::UIEvent& event) {
   using Type = rex::ui::UIEvent::Type;
   if (IsPointerType(event.GetType())) {
+    if (controls_.PhysicalControllerConnected()) {
+      return;  // Physical controller mode disables all touchscreen input.
+    }
     const auto& touch = static_cast<const rex::ui::TouchEvent&>(event);
     switch (touch.GetAction()) {
       case rex::ui::TouchEvent::Action::kDown:
@@ -39,7 +42,7 @@ void TouchListener::OnUIEvent(const rex::ui::UIEvent& event) {
     case Type::kClosing:
       controls_.ReleaseAll();
       wos::hid_bridge::LooseGamepad().ReleaseAll();
-      if (event.GetType() != Type::kClosing &&
+      if (event.GetType() != Type::kClosing && !controls_.PhysicalControllerConnected() &&
           controls_.UiMode() == wos::hooks::GameUiMode::kGameplay) {
         controls_.PulseButton(kStart, 120);
       }
@@ -62,7 +65,8 @@ void TouchListener::OnInputEvent(rex::InputEvent& event) {
     case rex::InputEvent::Type::kFocusLost:
       controls_.ReleaseAll();
       wos::hid_bridge::LooseGamepad().ReleaseAll();
-      if (controls_.UiMode() == wos::hooks::GameUiMode::kGameplay) {
+      if (!controls_.PhysicalControllerConnected() &&
+          controls_.UiMode() == wos::hooks::GameUiMode::kGameplay) {
         controls_.PulseButton(kStart, 120);
       }
       break;

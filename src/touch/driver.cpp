@@ -44,7 +44,9 @@ void TouchInputDriver::Shutdown() {}
 
 rex::u64 TouchInputDriver::GetDeviceRevision() const {
   // Re-enumerate when touch controls toggle OR when a loose OEM Android gamepad first appears.
-  const bool virtual_pad_on = Settings().enabled.Get() || Controls().UiTouchAllowed();
+  // The virtual touch pad disappears entirely while a physical controller is connected.
+  const bool virtual_pad_on = !Controls().PhysicalControllerConnected() &&
+                              (Settings().enabled.Get() || Controls().UiTouchAllowed());
   const rex::u64 touch_bit = virtual_pad_on ? 1ULL : 0ULL;
   const rex::u64 loose_bit = wos::hid_bridge::LooseGamepad().IsActive() ? 2ULL : 0ULL;
   return touch_bit | loose_bit;
@@ -52,7 +54,8 @@ rex::u64 TouchInputDriver::GetDeviceRevision() const {
 
 void TouchInputDriver::EnumerateDevices(std::vector<rex::hid::PadDevice>& out) {
   out.clear();
-  if (Settings().enabled.Get() || Controls().UiTouchAllowed()) {
+  if (!Controls().PhysicalControllerConnected() &&
+      (Settings().enabled.Get() || Controls().UiTouchAllowed())) {
     rex::hid::PadDevice device;
     device.id.value = kDeviceID;
     device.name = "Touch controls";
@@ -91,7 +94,8 @@ rex::Result<rex::hid::PadState> TouchInputDriver::GetDeviceState(rex::hid::PadDe
     pad.thumb_ry = reading.thumb_ry;
     return pad;
   }
-  if (id.value != kDeviceID || (!Settings().enabled.Get() && !Controls().UiTouchAllowed())) {
+  if (id.value != kDeviceID || Controls().PhysicalControllerConnected() ||
+      (!Settings().enabled.Get() && !Controls().UiTouchAllowed())) {
     return rex::Err<rex::hid::PadState>(rex::ErrorCategory::kNotFound, "the touch pad is not present");
   }
   const PadState state = Controls().Read();

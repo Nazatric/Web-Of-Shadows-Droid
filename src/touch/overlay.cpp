@@ -628,8 +628,7 @@ bool TouchOverlay::Draw(ImGuiIO& io) {
     // D-Pad / A / Y prompts, NEVER Jump Up-Arrow for SELECT!).
     const bool in_menu_ui = (cur_mode == wos::hooks::GameUiMode::kStartScreen ||
                              cur_mode == wos::hooks::GameUiMode::kMenu);
-    const int want_touch =
-        (controls_.Modality() == InputModality::kTouch && !in_menu_ui) ? 1 : 0;
+    const int want_touch = controls_.WantsTouchPrompts(in_menu_ui) ? 1 : 0;
     if (want_touch != s_last_touch_prompt) {
       s_last_touch_prompt = want_touch;
       native_renderer::SetTouchPrompts(want_touch != 0);
@@ -689,13 +688,16 @@ bool TouchOverlay::Draw(ImGuiIO& io) {
       observed_mode == wos::hooks::GameUiMode::kStartScreen ||
       observed_mode == wos::hooks::GameUiMode::kMenu ||
       observed_mode == wos::hooks::GameUiMode::kCutscene;
+  const bool physical_controller_connected = controls_.PhysicalControllerConnected();
   const bool touch_enabled = Settings().enabled.Get();
   // Anti-lockout invariant: NEVER kill touch navigation on Start Screen, Menus, Cutscenes, or
   // Port Options even if gameplay touch controls were toggled OFF!
-  const bool ui_touch_allowed = !boot_curtain && (in_menu_or_cs || in_options);
+  const bool ui_touch_allowed =
+      !physical_controller_connected && !boot_curtain && (in_menu_or_cs || in_options);
   controls_.SetUiTouchAllowed(ui_touch_allowed);
-  const bool hide_pad =
-      (!touch_enabled && !ui_touch_allowed) || in_options || edit_mode || boot_curtain;
+  const bool hide_pad = physical_controller_connected ||
+                        (!touch_enabled && !ui_touch_allowed) || in_options || edit_mode ||
+                        boot_curtain;
   controls_.SetOverlayHidden(hide_pad);
   controls_.SetAutoHideInMenus(auto_hide);
   // kStartScreen, kMenu, and kCutscene always allow contextual touch pills when on touch (with
@@ -752,7 +754,8 @@ bool TouchOverlay::Draw(ImGuiIO& io) {
   // physical controller is driving input, tapping anywhere reveals a sleek top-right recovery pill
   // for 4.5s so they can ALWAYS turn touch controls back ON in one tap.
   if (!touch_enabled && observed_mode == wos::hooks::GameUiMode::kGameplay && !in_options &&
-      !edit_mode && !boot_curtain && controls_.Modality() != InputModality::kController) {
+      !edit_mode && !boot_curtain && !physical_controller_connected &&
+      controls_.Modality() != InputModality::kController) {
     const int64_t now_ms = ControlState::NowMs();
     if (io.MouseClicked[0]) {
       recovery_pill_until_ms_ = now_ms + 4500;

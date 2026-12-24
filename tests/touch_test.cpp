@@ -11,6 +11,7 @@
 
 #include "touch/json.h"
 #include "touch/layout.h"
+#include "touch/log.h"
 #include "touch/sprites.h"
 #include "touch/state.h"
 #include "touch/wos_touch_sprites.h"
@@ -18,6 +19,9 @@
 namespace {
 
 int g_failures = 0;
+std::string g_last_diag;
+
+void CaptureDiag(std::string_view message) { g_last_diag = message; }
 
 void Check(bool condition, const char* what) {
   if (!condition) {
@@ -1550,6 +1554,164 @@ void TestPolishAndQol() {
         "Android Back in kGameplay emits Start (Pause)");
 }
 
+void TestPhysicalControllerMode() {
+  using namespace wos::touch;
+  using namespace wos::hooks;
+
+  ControlState state;
+  constexpr float w = 1280.0f;
+  constexpr float h = 720.0f;
+  state.SetWindowSize(w, h);
+  state.SetLayout(DefaultLayout());
+  const Control* atk = state.GetLayout().Find("attack");
+  Check(atk != nullptr, "physical controller test has attack control");
+
+  GuestSnapshot gameplay{};
+  gameplay.memory_ready = true;
+  gameplay.frontend_ptr = 0x40100000u;
+  gameplay.frontend_state = 4;
+  gameplay.game_ptr = 0x40002000u;
+  gameplay.game_mission_state = 4;
+  gameplay.world_ready_byte = 1;
+  state.SetUiContext(GameUiMode::kGameplay, gameplay, 1000);
+  Check(!state.SnapshotAt(1000).items.empty(), "touch controls visible before controller connect");
+  Check(state.WantsTouchPrompts(false), "touch prompts active in gameplay before connect");
+
+  const DiagSink previous_diag = Diag();
+  Diag() = &CaptureDiag;
+  g_last_diag.clear();
+  state.SetPhysicalControllerConnected(true, "Xbox 360 \"Test Pad\"");
+  Check(g_last_diag.find("[input] physical controller connected (Xbox 360 \"Test Pad\") -> "
+                         "hiding touch controls") == 0,
+        "physical controller connect logs the touch-off state transition");
+  Check(state.PhysicalControllerConnected(), "physical controller connection state stored");
+  Check(state.Modality() == InputModality::kController,
+        "physical controller connect switches modality to controller");
+  Check(!state.WantsTouchPrompts(false) && !state.WantsTouchPrompts(true),
+        "physical controller connection forbids Touch prompts in every mode");
+  g_last_diag.clear();
+  state.SetPhysicalControllerConnected(true, "duplicate event");
+  Check(g_last_diag.empty(), "duplicate controller connect does not repeat the transition log");
+  state.SetSpecialWheelOpen(true);
+  state.SetAlliesOpen(true);
+  {
+    const DrawList hidden = state.SnapshotAt(1005);
+    Check(hidden.items.empty() && hidden.ui_pills.empty(),
+          "physical controller connection hides gameplay touch visuals and hitboxes");
+    Check(!hidden.special_open && !hidden.allies_open,
+          "physical controller connection refuses touch radial wheel and allies drawer");
+  }
+  if (atk != nullptr) {
+    state.PointerDown(70, atk->x * w, atk->y * h, 1010);
+    state.PointerMove(70, atk->x * w + 24.0f, atk->y * h, 1012);
+    const PadState held = state.ReadAt(1015);
+    state.PointerUp(70, 1020);
+    Check(held.buttons == 0 && held.left_trigger == 0 && held.right_trigger == 0 &&
+              held.thumb_lx == 0 && held.thumb_ly == 0,
+          "physical controller connection ignores gameplay touch pointers and virtual pad output");
+    Check(state.ReadAt(1025).buttons == 0,
+          "ignored touch pointer cannot leak a delayed button press");
+  }
+  state.NotifyTouchInput(1030);
+  Check(state.Modality() == InputModality::kController &&
+            !state.WantsTouchPrompts(false),
+        "touch activity cannot switch prompts back to Touch while controller is connected");
+  Check(state.ReadUiNavPad(1031).buttons == 0,
+        "physical controller connection neutralizes touch UI navigation pad");
+  state.PulseButton(kA, 150, 1032);
+  Check(state.ReadAt(1035).buttons == 0,
+        "physical controller connection suppresses touch-triggered pulses");
+
+  // Start screen: pill, visuals and pointer ignores.
+  GuestSnapshot start{};
+  start.memory_ready = true;
+  start.frontend_ptr = 0x40100000u;
+  start.start_screen_visible = true;
+  state.SetUiContext(GameUiMode::kStartScreen, start, 1100);
+  Check(state.SnapshotAt(1100).ui_pills.empty(),
+        "physical controller connection hides Start Screen touch prompt");
+  state.PointerDown(71, 0.25f * w, 0.30f * h, 1105);
+  state.PointerUp(71, 1110);
+  Check(state.ReadAt(1115).buttons == 0,
+        "physical controller connection ignores Start Screen touch pointer");
+
+  // Main Menu: navigation pills hidden and touches cannot drive menu.
+  GuestSnapshot menu{};
+  menu.memory_ready = true;
+  menu.frontend_ptr = 0x40100000u;
+  menu.main_menu_visible = true;
+  state.SetUiContext(GameUiMode::kMenu, menu, 1200);
+  Check(state.SnapshotAt(1200).ui_pills.empty() && state.SnapshotAt(1200).items.empty(),
+        "physical controller connection hides Main Menu touch pills");
+  state.PointerDown(72, 0.115f * w, 0.876f * h, 1205);
+  state.PointerUp(72, 1210);
+  Check(state.ReadAt(1215).buttons == 0 && state.UiMode() == GameUiMode::kMenu,
+        "physical controller connection ignores Main Menu touch pointer");
+  state.QueueMenuAction(MenuTapAction{2, true}, 1216);
+  Check(state.ReadAt(1220).buttons == 0 && state.ReadUiNavPad(1221).buttons == 0,
+        "physical controller connection suppresses queued menu touch actions");
+
+  // Cutscene: reveal tap does nothing and Skip/Pause pills stay absent.
+  GuestSnapshot cutscene{};
+  cutscene.memory_ready = true;
+  cutscene.frontend_ptr = 0x40100000u;
+  cutscene.frontend_state = 4;
+  cutscene.game_ptr = 0x40002000u;
+  cutscene.game_mission_state = 4;
+  cutscene.world_ready_byte = 1;
+  cutscene.cutscene_mgr_ptr = 0x40001000u;
+  cutscene.cutscene_active_byte = 1;
+  cutscene.cutscene_mgr_playing = 1;
+  state.SetUiContext(GameUiMode::kCutscene, cutscene, 1300);
+  Check(state.SnapshotAt(1300).ui_pills.empty(),
+        "physical controller connection hides Cutscene Skip/Pause pills");
+  state.PointerDown(73, 0.50f * w, 0.50f * h, 1305);
+  state.PointerUp(73, 1310);
+  Check(state.SnapshotAt(1320).ui_pills.empty() && state.ReadAt(1325).buttons == 0,
+        "physical controller connection ignores Cutscene reveal touch");
+
+  // Gameplay QTE: no illuminated touch QTE button and no pointer response.
+  GuestSnapshot qte = gameplay;
+  qte.qte_active = true;
+  qte.qte_button_id = guest_addrs::kGameBtnB;
+  state.SetUiContext(GameUiMode::kGameplay, qte, 1400);
+  {
+    const DrawList qte_hidden = state.SnapshotAt(1400);
+    Check(qte_hidden.items.empty() && !qte_hidden.qte_active,
+          "physical controller connection hides gameplay QTE touch controls and prompt state");
+  }
+  state.PointerDown(74, 0.82f * w, 0.65f * h, 1405);
+  state.PointerUp(74, 1410);
+  Check(state.ReadAt(1415).buttons == 0,
+        "physical controller connection ignores QTE touch pointer");
+
+  // Disconnect restores touch controls, input and Touch prompts without restart.
+  state.SetUiContext(GameUiMode::kGameplay, gameplay, 1500);
+  g_last_diag.clear();
+  state.SetPhysicalControllerConnected(false);
+  Check(g_last_diag.find("[input] physical controller disconnected (none remaining) -> "
+                         "restoring touch controls, switching prompts to Touch") == 0,
+        "physical controller disconnect logs the touch-restore state transition");
+  Check(!state.PhysicalControllerConnected(), "physical controller disconnect clears state");
+  Check(state.Modality() == InputModality::kTouch,
+        "physical controller disconnect restores touch modality");
+  Check(state.WantsTouchPrompts(false), "physical controller disconnect restores Touch prompts");
+  Check(!state.WantsTouchPrompts(true), "menu keeps controller prompts after disconnect");
+  Check(!state.SnapshotAt(1510).items.empty(),
+        "physical controller disconnect restores gameplay touch controls");
+  if (atk != nullptr) {
+    state.PointerDown(75, atk->x * w, atk->y * h, 1520);
+    Check((state.ReadAt(1525).buttons & kX) != 0,
+          "physical controller disconnect restores gameplay touch input");
+    state.PointerUp(75, 1530);
+    Check(state.ReadAt(1540).buttons == 0, "restored touch input releases cleanly");
+  }
+  state.SetUiContext(GameUiMode::kMenu, menu, 1600);
+  Check(!state.SnapshotAt(1600).ui_pills.empty(),
+        "physical controller disconnect restores menu touch pills");
+  Diag() = previous_diag;
+}
+
 }  // namespace
 
 int main() {
@@ -1561,6 +1723,7 @@ int main() {
   TestStateMatrixInvariants();
   TestV4TouchSystem();
   TestPolishAndQol();
+  TestPhysicalControllerMode();
   if (g_failures != 0) {
     std::fprintf(stderr, "%d failure(s)\n", g_failures);
     return EXIT_FAILURE;

@@ -393,6 +393,9 @@ std::optional<GameplayContext> ControlState::GetPreviewContext() const {
 
 void ControlState::SetSpecialWheelOpen(bool open) {
   std::lock_guard lock(mutex_);
+  if (physical_controller_connected_) {
+    open = false;
+  }
   special_open_ = open;
   if (!open) {
     special_hover_sector_ = -1;
@@ -403,6 +406,9 @@ void ControlState::SetSpecialWheelOpen(bool open) {
 
 void ControlState::SetAlliesOpen(bool open) {
   std::lock_guard lock(mutex_);
+  if (physical_controller_connected_) {
+    open = false;
+  }
   allies_open_ = open;
 }
 
@@ -672,12 +678,19 @@ wos::hooks::GameUiMode ControlState::UiMode() const {
 void ControlState::NotifyTouchInput(int64_t now_ms) {
   std::lock_guard lock(mutex_);
   last_touch_ms_ = now_ms;
+  if (physical_controller_connected_) {
+    return;
+  }
   modality_ = InputModality::kTouch;
 }
 
 void ControlState::NotifyControllerInput(int64_t now_ms) {
   std::lock_guard lock(mutex_);
   last_controller_ms_ = now_ms;
+  if (physical_controller_connected_) {
+    modality_ = InputModality::kController;
+    return;
+  }
   // A hand resting on the screen wins: only switch to controller glyphs when the screen has been
   // quiet for a moment, so stick drift on a paired pad cannot flip the prompts mid-touch.
   if (modality_ == InputModality::kController || now_ms - last_touch_ms_ < 800) {
@@ -692,9 +705,64 @@ InputModality ControlState::Modality() const {
   return modality_;
 }
 
+void ControlState::SetPhysicalControllerConnected(bool connected, std::string_view controller) {
+  std::string message;
+  {
+    std::lock_guard lock(mutex_);
+    if (physical_controller_connected_ == connected) {
+      return;
+    }
+    physical_controller_connected_ = connected;
+    if (connected) {
+      modality_ = InputModality::kController;
+      last_controller_ms_ = NowMs();
+      ClearActiveTouchesLocked();
+      pulses_.clear();
+      pulse_end_ms_ = 0;
+      pulse_reads_ = 0;
+      ui_latches_.clear();
+      special_open_ = false;
+      special_hold_mode_ = false;
+      allies_open_ = false;
+      message = "[input] physical controller connected (";
+      if (controller.empty()) {
+        message += "gamepad";
+      } else {
+        message += controller;
+      }
+      message += ") -> hiding touch controls, switching prompts to Xbox 360";
+    } else {
+      modality_ = InputModality::kTouch;
+      last_touch_ms_ = NowMs();
+      ClearActiveTouchesLocked();
+      pulses_.clear();
+      pulse_end_ms_ = 0;
+      pulse_reads_ = 0;
+      ui_latches_.clear();
+      special_open_ = false;
+      special_hold_mode_ = false;
+      allies_open_ = false;
+      message =
+          "[input] physical controller disconnected (none remaining) -> restoring touch controls, "
+          "switching prompts to Touch";
+    }
+  }
+  ReportDiag(message);
+}
+
+bool ControlState::PhysicalControllerConnected() const {
+  std::lock_guard lock(mutex_);
+  return physical_controller_connected_;
+}
+
+bool ControlState::WantsTouchPrompts(bool in_menu_ui) const {
+  std::lock_guard lock(mutex_);
+  return !physical_controller_connected_ && modality_ == InputModality::kTouch && !in_menu_ui;
+}
+
 void ControlState::PulseButton(uint16_t button, int64_t duration_ms, int64_t now_ms) {
   std::lock_guard lock(mutex_);
-  if ((!enabled_ && !ui_touch_allowed_) || button == 0) {
+  if (physical_controller_connected_ || (!enabled_ && !ui_touch_allowed_) || button == 0) {
     return;
   }
   QueuePulseLocked(button, duration_ms, now_ms);
@@ -702,7 +770,7 @@ void ControlState::PulseButton(uint16_t button, int64_t duration_ms, int64_t now
 
 void ControlState::QueueMenuAction(const wos::hooks::MenuTapAction& action, int64_t now_ms) {
   std::lock_guard lock(mutex_);
-  if (!enabled_ && !ui_touch_allowed_) {
+  if (physical_controller_connected_ || (!enabled_ && !ui_touch_allowed_)) {
     return;
   }
   // Replace any in-flight navigation queue with the latest tap target so rapid taps feel snappy.
@@ -722,7 +790,8 @@ void ControlState::QueueMenuAction(const wos::hooks::MenuTapAction& action, int6
 
 bool ControlState::PillsActiveLocked() const {
   if ((!enabled_ && !ui_touch_allowed_) || overlay_hidden_ || !ui_pills_visible_ ||
-      editing_layout_ || modality_ == InputModality::kController) {
+      editing_layout_ || physical_controller_connected_ ||
+      modality_ == InputModality::kController) {
     return false;
   }
   return ui_mode_ == wos::hooks::GameUiMode::kStartScreen ||
@@ -731,6 +800,9 @@ bool ControlState::PillsActiveLocked() const {
 }
 
 bool ControlState::GameplayItemsActiveLocked() const {
+  if (physical_controller_connected_) {
+    return false;
+  }
   if (editing_layout_) {
     return true;
   }
@@ -886,6 +958,9 @@ void ControlState::SetWindowSize(float width, float height) {
 
 void ControlState::PointerDown(uint32_t pointer_id, float x, float y, int64_t now_ms) {
   std::lock_guard lock(mutex_);
+  if (physical_controller_connected_) {
+    return;
+  }
   if ((!enabled_ && !ui_touch_allowed_) || editing_layout_ || pointer_id == UINT32_MAX ||
       width_ <= 0.0f || height_ <= 0.0f) {
     return;
@@ -1199,7 +1274,7 @@ void ControlState::PointerDown(uint32_t pointer_id, float x, float y, int64_t no
 
 void ControlState::PointerMove(uint32_t pointer_id, float x, float y, int64_t now_ms) {
   std::lock_guard lock(mutex_);
-  if (editing_layout_) {
+  if (physical_controller_connected_ || editing_layout_) {
     return;
   }
   if (ui_mode_ == wos::hooks::GameUiMode::kMenu) {
@@ -1363,6 +1438,9 @@ void ControlState::PointerMove(uint32_t pointer_id, float x, float y, int64_t no
 
 void ControlState::PointerUp(uint32_t pointer_id, int64_t now_ms) {
   std::lock_guard lock(mutex_);
+  if (physical_controller_connected_) {
+    return;
+  }
   if (const auto uit = ui_active_.find(pointer_id); uit != ui_active_.end()) {
     const UiPointer ptr = uit->second;
     ui_active_.erase(uit);
@@ -1550,7 +1628,7 @@ PadState ControlState::ComputeUiNavPadLocked(int64_t now_ms) const {
 
 PadState ControlState::ReadUiNavPad(int64_t now_ms) const {
   std::lock_guard lock(mutex_);
-  if ((!enabled_ && !ui_touch_allowed_) || editing_layout_) {
+  if (physical_controller_connected_ || (!enabled_ && !ui_touch_allowed_) || editing_layout_) {
     return PadState{};
   }
   return ComputeUiNavPadLocked(now_ms);
@@ -1559,7 +1637,7 @@ PadState ControlState::ReadUiNavPad(int64_t now_ms) const {
 PadState ControlState::ReadAt(int64_t now_ms) const {
   std::lock_guard lock(mutex_);
   PadState out;
-  if ((!enabled_ && !ui_touch_allowed_) || editing_layout_) {
+  if (physical_controller_connected_ || (!enabled_ && !ui_touch_allowed_) || editing_layout_) {
     return out;
   }
   if (!enabled_ && ui_mode_ == wos::hooks::GameUiMode::kGameplay) {
@@ -1724,6 +1802,16 @@ DrawList ControlState::SnapshotAt(int64_t now_ms) const {
                        : QteDefaultLabelForButtonId(list.qte_button_id);
   list.story_choice_active =
       guest_snapshot_.story_choice_active || (ctx == GameplayContext::kStory);
+  if (physical_controller_connected_) {
+    // Touch-hotplug mode: no touch QTE prompt, wheel, drawer or choice ring may even be present
+    // in the snapshot, not merely skipped by the draw loops.
+    list.special_open = false;
+    list.allies_open = false;
+    list.qte_active = false;
+    list.qte_in_cutscene = false;
+    list.story_choice_active = false;
+    list.qte_label = {};
+  }
   list.width = width_;
   list.height = height_;
   list.opacity = layout_.opacity;
@@ -2023,6 +2111,9 @@ void ControlState::ResetHudWidget(std::string_view id) {
 
 void ControlState::TriggerBackAction(int64_t now_ms) {
   std::lock_guard lock(mutex_);
+  if (physical_controller_connected_) {
+    return;
+  }
   if (ui_mode_ == wos::hooks::GameUiMode::kGameplay) {
     last_gameplay_action_ms_ = now_ms;
     QueuePulseLocked(kStart, 120, now_ms, 2);

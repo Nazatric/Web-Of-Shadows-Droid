@@ -218,9 +218,21 @@ class ControlState {
   wos::hooks::GameUiMode UiMode() const;
 
   /** Records that the player just touched the screen (switch glyphs to touch prompts). */
-  void NotifyTouchInput(int64_t now_ms = NowMs());  /** Records that a physical controller reported input (switch glyphs to controller prompts). */
+  void NotifyTouchInput(int64_t now_ms = NowMs());
+  /** Records that a physical controller reported input (switch glyphs to controller prompts). */
   void NotifyControllerInput(int64_t now_ms = NowMs());
   InputModality Modality() const;
+
+  /**
+   * Sets whether at least one real physical gamepad is currently connected. While connected,
+   * touch controls (visuals, hitboxes and the virtual pad output) stay completely disabled and
+   * touch pointers are ignored in every UI mode, regardless of InputModality. Disconnecting the
+   * last controller restores touch controls and touch prompts immediately.
+   */
+  void SetPhysicalControllerConnected(bool connected, std::string_view controller = {});
+  bool PhysicalControllerConnected() const;
+  /** [texmods] prompt decision: never Touch prompts while a physical controller is connected. */
+  bool WantsTouchPrompts(bool in_menu_ui) const;
 
   /** The window size in physical pixels, which the pointer coordinates are in. */
   void SetWindowSize(float width, float height);
@@ -338,6 +350,7 @@ class ControlState {
   float width_ = 0.0f;
   float height_ = 0.0f;
   bool enabled_ = true;
+  bool physical_controller_connected_ = false;
   bool ui_touch_allowed_ = false;
   bool editing_layout_ = false;
   bool overlay_hidden_ = false;

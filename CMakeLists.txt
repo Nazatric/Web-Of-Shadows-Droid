@@ -186,6 +186,7 @@ add_library(
   src/touch/json.cpp
   src/touch/layout.cpp
   src/touch/state.cpp
+  src/touch/controller_mode.cpp
   src/touch/driver.cpp
   src/touch/module.cpp
   src/touch/listener.cpp
@@ -398,16 +399,19 @@ if (WOS_ENABLE_NATIVE_RENDERER)
     INCLUDE_DIRECTORIES "${wos_renderer_includes}"
     COMPILE_OPTIONS "-w")
   target_compile_definitions(wos_common PRIVATE WOS_ENABLE_NATIVE_RENDERER=1 PLUME_NO_VOLK_IMPLEMENTATION)
-  if (ANDROID)
-    if (TARGET SDL3::Headers)
-      target_include_directories(wos_common SYSTEM PRIVATE
-                                 $<TARGET_PROPERTY:SDL3::Headers,INTERFACE_INCLUDE_DIRECTORIES>)
-    elseif (TARGET SDL3::SDL3-shared)
-      target_include_directories(wos_common SYSTEM PRIVATE
-                                 $<TARGET_PROPERTY:SDL3::SDL3-shared,INTERFACE_INCLUDE_DIRECTORIES>)
-    elseif (REXSDK_DIR)
-      target_include_directories(wos_common SYSTEM PRIVATE "${REXSDK_DIR}/thirdparty/sdl3/include")
-    endif ()
+endif ()
+
+if (ANDROID)
+  # The physical-controller monitor resolves SDL3 symbols at runtime on Android, like the native
+  # renderer's SDL lifecycle watch, and needs SDL's event/gamepad headers to name the event types.
+  if (TARGET SDL3::Headers)
+    target_include_directories(wos_common SYSTEM PRIVATE
+                               $<TARGET_PROPERTY:SDL3::Headers,INTERFACE_INCLUDE_DIRECTORIES>)
+  elseif (TARGET SDL3::SDL3-shared)
+    target_include_directories(wos_common SYSTEM PRIVATE
+                               $<TARGET_PROPERTY:SDL3::SDL3-shared,INTERFACE_INCLUDE_DIRECTORIES>)
+  elseif (REXSDK_DIR)
+    target_include_directories(wos_common SYSTEM PRIVATE "${REXSDK_DIR}/thirdparty/sdl3/include")
   endif ()
 endif ()
 

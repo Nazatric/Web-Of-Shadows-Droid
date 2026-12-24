@@ -17,6 +17,7 @@
 #include "wos/boot_clock.h"
 #include "wos/gpu_driver_ui.h"
 #include "wos/menu_font.h"
+#include "touch/controller_mode.h"
 #include "touch/controls.h"
 #include "touch/listener.h"
 #include "touch/module.h"
@@ -313,6 +314,7 @@ rex::Result<void> Port::Init(rex::ui::IUISystem& ui, rex::gpu::IGraphicsSystem* 
   // integration and dynamic aspect/video sync keep working for physical-controller players too.
   ui.ShowOverlay(touch::kOverlayName, true);
   boot::Mark("touch overlay registered");
+  touch::StartPhysicalControllerMonitor();
 
   // The video mode is the size the title renders at (1280x720 on Android); the window is the
   // phone's panel in its current orientation and is known only once the window is up. The overlay
@@ -326,7 +328,12 @@ rex::Result<void> Port::Init(rex::ui::IUISystem& ui, rex::gpu::IGraphicsSystem* 
 #if defined(__ANDROID__)
   if (!touch::Settings().enabled.Get() && !wos::hid_bridge::LooseGamepad().IsActive()) {
     (void)touch::Settings().enabled.Set(true);
-    REXLOG_INFO("wos: auto-recovered touch controls on Android boot (no physical gamepad active)");
+    if (touch::Controls().PhysicalControllerConnected()) {
+      REXLOG_INFO("wos: auto-recovered touch controls on Android boot (hidden while the physical "
+                  "controller is connected; restored when it disconnects)");
+    } else {
+      REXLOG_INFO("wos: auto-recovered touch controls on Android boot (no physical gamepad active)");
+    }
   }
 #endif
   REXLOG_INFO("wos: video mode {}x{}, window {}x{}, touch controls {}", mode.width, mode.height,
@@ -344,6 +351,7 @@ rex::Result<void> Port::TitleLaunch(rex::kernel::TitleRuntime& title) {
 
 void Port::Shutdown() {
   SetActiveGraphicsSystem(nullptr);
+  touch::StopPhysicalControllerMonitor();
 #if defined(WOS_ENABLE_NATIVE_RENDERER)
   native_renderer::Shutdown();
 #endif
