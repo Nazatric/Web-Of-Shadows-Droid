@@ -1252,8 +1252,11 @@ void PoolSeal(BufferPool &pool, plume::RenderBuffer *buffer, u64 end) {
   for (auto &ch : pool.chunks) {
     if (ch.buffer.get() != buffer)
       continue;
-    if (end > ch.sealed)
+    if (end > ch.sealed) {
+      const u64 from = ch.sealed;
       ch.sealed = end;
+      ch.buffer->flushMappedRange(from, end - from);
+    }
     return;
   }
 }

@@ -29,6 +29,7 @@ struct UploadAlloc {
 
 bool UploadRingInit();
 void UploadRingResetFrame(u32 slot);
+void UploadRingFlushSlot(u32 slot);
 u64 UploadRingEpoch();
 
 bool UploadAllocate(u64 size, u64 alignment, UploadAlloc *out);

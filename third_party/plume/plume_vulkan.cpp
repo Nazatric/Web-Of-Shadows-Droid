@@ -1013,6 +1013,9 @@ namespace plume {
             fprintf(stderr, "vmaCreateBuffer failed with error code 0x%X.\n", res);
             return;
         }
+        VkMemoryPropertyFlags memoryProperties = 0;
+        vmaGetMemoryTypeProperties(device->allocator, allocationInfo.memoryType, &memoryProperties);
+        hostCoherent = (memoryProperties & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
     }
 
     VulkanBuffer::~VulkanBuffer() {
@@ -1028,12 +1031,44 @@ namespace plume {
             fprintf(stderr, "vmaMapMemory failed with error code 0x%X.\n", res);
             return nullptr;
         }
+        // WoS port: readback buffers can land in cached, non-coherent memory. Invalidate before
+        // the CPU reads data written by the GPU; coherent drivers skip this with zero cost.
+        if (!hostCoherent && desc.heapType == RenderHeapType::READBACK) {
+            const uint64_t begin = readRange ? readRange->begin : 0;
+            const uint64_t end = readRange ? readRange->end : desc.size;
+            invalidateMappedRange(begin, end > begin ? end - begin : 0);
+        }
 
         return data;
     }
 
     void VulkanBuffer::unmap(uint32_t subresource, const RenderRange *writtenRange) {
+        if (!hostCoherent) {
+            if (writtenRange != nullptr) {
+                if (writtenRange->end > writtenRange->begin)
+                    flushMappedRange(writtenRange->begin, writtenRange->end - writtenRange->begin);
+            } else if (desc.heapType == RenderHeapType::UPLOAD ||
+                       desc.heapType == RenderHeapType::GPU_UPLOAD) {
+                flushMappedRange(0, desc.size);
+            }
+        }
         vmaUnmapMemory(device->allocator, allocation);
+    }
+
+    void VulkanBuffer::flushMappedRange(uint64_t offset, uint64_t size) {
+        if (hostCoherent || allocation == VK_NULL_HANDLE || size == 0 || offset >= desc.size)
+            return;
+        if (size > desc.size - offset)
+            size = desc.size - offset;
+        vmaFlushAllocation(device->allocator, allocation, offset, size);
+    }
+
+    void VulkanBuffer::invalidateMappedRange(uint64_t offset, uint64_t size) {
+        if (hostCoherent || allocation == VK_NULL_HANDLE || size == 0 || offset >= desc.size)
+            return;
+        if (size > desc.size - offset)
+            size = desc.size - offset;
+        vmaInvalidateAllocation(device->allocator, allocation, offset, size);
     }
 
     std::unique_ptr<RenderBufferFormattedView> VulkanBuffer::createBufferFormattedView(RenderFormat format) {

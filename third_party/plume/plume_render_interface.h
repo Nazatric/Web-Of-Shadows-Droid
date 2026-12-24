@@ -22,6 +22,10 @@ namespace plume {
         virtual ~RenderBuffer() { }
         virtual void *map(uint32_t subresource = 0, const RenderRange *readRange = nullptr) = 0;
         virtual void unmap(uint32_t subresource = 0, const RenderRange *writtenRange = nullptr) = 0;
+        // WoS port: required for persistently mapped buffers on memory types that are not
+        // VK_MEMORY_PROPERTY_HOST_COHERENT_BIT (no-ops on coherent drivers such as Mali/Turnip).
+        virtual void flushMappedRange(uint64_t offset, uint64_t size) { (void)offset; (void)size; }
+        virtual void invalidateMappedRange(uint64_t offset, uint64_t size) { (void)offset; (void)size; }
         virtual std::unique_ptr<RenderBufferFormattedView> createBufferFormattedView(RenderFormat format) = 0;
         virtual void setName(const std::string &name) = 0;
         virtual uint64_t getDeviceAddress() const = 0;

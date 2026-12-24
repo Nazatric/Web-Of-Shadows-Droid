@@ -62,12 +62,15 @@ namespace plume {
         VmaAllocationInfo allocationInfo = {};
         RenderBufferDesc desc;
         RenderBarrierStages barrierStages = RenderBarrierStage::NONE;
+        bool hostCoherent = true;
 
         VulkanBuffer() = default;
         VulkanBuffer(VulkanDevice *device, VulkanPool *pool, const RenderBufferDesc &desc);
         ~VulkanBuffer() override;
         void *map(uint32_t subresource, const RenderRange *readRange) override;
         void unmap(uint32_t subresource, const RenderRange *writtenRange) override;
+        void flushMappedRange(uint64_t offset, uint64_t size) override;
+        void invalidateMappedRange(uint64_t offset, uint64_t size) override;
         std::unique_ptr<RenderBufferFormattedView> createBufferFormattedView(RenderFormat format) override;
         void setName(const std::string &name) override;
         uint64_t getDeviceAddress() const override;

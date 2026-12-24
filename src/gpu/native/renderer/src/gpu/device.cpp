@@ -545,7 +545,11 @@ void ProbeHostTextureRegionLocked(VideoState &s, HostTexture &host, const char *
   y = std::min(y, host.height - 1);
   const u32 w = std::max(1u, std::min(req_w, host.width - x));
   const u32 h = std::max(1u, std::min(req_h, host.height - y));
-  const u32 bpp = half ? 8u : 4u;
+  // D32_SFLOAT_S8_UINT has an 8-byte texel block size (depth in bytes 0..3, stencil in 4..7),
+  // even when the copy selects only the depth aspect. Sizing this as 4 bytes both read garbage
+  // and under-allocated the copy buffer.
+  const bool d32s8 = host.format == plume::RenderFormat::D32_FLOAT_S8_UINT;
+  const u32 bpp = (half || d32s8) ? 8u : 4u;
   auto readback = CreateHostBuffer(s.device.get(), plume::RenderBufferDesc::ReadbackBuffer(u64(w) * h * bpp),
                                    "pixel-probe-readback");
   if (!readback) {

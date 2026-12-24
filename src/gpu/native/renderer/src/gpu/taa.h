@@ -34,6 +34,7 @@ void EndFrame(VideoState &s);
 
 void Reset(VideoState &s);
 void Shutdown(VideoState &s);
+void FlushUploads();
 
 void ForEachImage(const std::function<void(const HostTexture &)> &fn);
 

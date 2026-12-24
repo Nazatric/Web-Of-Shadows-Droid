@@ -1092,6 +1092,14 @@ void ForEachImage(const std::function<void(const HostTexture &)> &fn) {
   }
 }
 
+void FlushUploads() {
+  CaptureState &c = capture();
+  for (ArenaChunk &chunk : c.chunks) {
+    if (chunk.buffer && chunk.used > 0)
+      chunk.buffer->flushMappedRange(0, chunk.used);
+  }
+}
+
 u64 HistoryArenaBytes(u32 *chunks) {
   const CaptureState &c = capture();
   u64 bytes = 0;

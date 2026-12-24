@@ -22,6 +22,7 @@
 #include "gpu/gpu_timing.h"
 #include "gpu/memory_report.h"
 #include "gpu/format.h"
+#include "gpu/taa.h"
 
 namespace eot::gpu {
 
@@ -120,6 +121,11 @@ void SubmitOpenListLocked(VideoState &s) {
     s.bound_root_offset[i] = 0;
   }
   s.bound_spec = ~0u;
+  // WoS port: flush persistently mapped upload/velocity buffers before the GPU reads them.
+  // On non-coherent host memory (stock Adreno) unflushed writes stay invisible to the GPU
+  // (black 3D/UI); on coherent memory (Mali/custom Turnip) these calls are no-ops.
+  UploadRingFlushSlot(cur);
+  taa::FlushUploads();
   const plume::RenderCommandList *lists[] = {s.command_lists[cur].get()};
   s.queue->executeCommandLists(lists, 1, nullptr, 0, nullptr, 0, s.fences[cur].get());
   s.command_list_submitted[cur] = true;
@@ -474,6 +480,16 @@ u64 UploadRingCapacityBytes(u32 *chunks) {
 }
 
 namespace eot::gpu {
+
+void UploadRingFlushSlot(u32 slot) {
+  if (slot >= kNumFrames)
+    return;
+  std::lock_guard lock(g_ring_mutex);
+  for (auto &c : ring().chunks[slot]) {
+    if (c.buffer && c.used > 0)
+      c.buffer->flushMappedRange(0, c.used);
+  }
+}
 
 u32 AllocateDescriptorSlot(VideoState &s) {
   while (!s.descriptor_free_list.empty()) {
