@@ -125,7 +125,7 @@ void SubmitOpenListLocked(VideoState &s) {
   // On non-coherent host memory (stock Adreno) unflushed writes stay invisible to the GPU
   // (black 3D/UI); on coherent memory (Mali/custom Turnip) these calls are no-ops.
   UploadRingFlushSlot(cur);
-  taa::FlushUploads();
+  velocity::FlushUploads();
   const plume::RenderCommandList *lists[] = {s.command_lists[cur].get()};
   s.queue->executeCommandLists(lists, 1, nullptr, 0, nullptr, 0, s.fences[cur].get());
   s.command_list_submitted[cur] = true;
