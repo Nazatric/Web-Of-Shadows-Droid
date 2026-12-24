@@ -100,6 +100,7 @@ struct SwipeScrollState {
   bool dragging_v = false;
   bool dragging_h = false;
   bool just_released_drag = false;
+  bool released_h = false;
   float start_x = 0.0f;
   float start_y = 0.0f;
   float last_x = 0.0f;
@@ -154,6 +155,18 @@ float MenuTextWidth(const char* text, float size) {
   return ImGui::GetFont()->CalcTextSizeA(fitted, FLT_MAX, 0.0f, text).x;
 }
 
+/** Shrinks a text run slightly (never below 68%) when it would overflow its column. */
+float FitTextSize(const char* text, float size, float max_w) {
+  if (text == nullptr || *text == '\0' || max_w <= 0.0f || size <= 0.0f) {
+    return size;
+  }
+  const float w = MenuTextWidth(text, size);
+  if (w <= max_w || w <= 0.0f) {
+    return size;
+  }
+  return std::max(size * 0.68f, size * max_w / w);
+}
+
 /** `pos.y` is the top of the text row, `pos.x` the left/centre/right edge. */
 void MenuText(ImDrawList& dl, ImVec2 pos, const char* text, float size, ImU32 color,
               wos::ui::TextAlign align = wos::ui::TextAlign::kLeft) {
@@ -188,12 +201,12 @@ void MenuNote(const char* text, ImU32 color) {
   if (text == nullptr || *text == '\0') {
     return;
   }
-  const float size = MenuBase() * 0.84f;
+  const float size = MenuBase() * 0.78f;
   const float line = MenuLineHeight(size);
   const ImVec2 p0 = ImGui::GetCursorScreenPos();
   const float avail = ImGui::GetContentRegionAvail().x;
-  MenuText(*ImGui::GetWindowDrawList(), ImVec2(p0.x + 2.0f, p0.y + 1.0f), text, size, color);
-  ImGui::Dummy(ImVec2(avail, line + 2.0f));
+  MenuText(*ImGui::GetWindowDrawList(), ImVec2(p0.x + 12.0f, p0.y + 1.0f), text, size, color);
+  ImGui::Dummy(ImVec2(avail, line + 5.0f));
 }
 
 /** A word-wrapped paragraph in the game's font. */
@@ -201,9 +214,9 @@ void MenuParagraph(const char* text, ImU32 color) {
   if (text == nullptr || *text == '\0') {
     return;
   }
-  const float size = MenuBase() * 0.84f;
+  const float size = MenuBase() * 0.78f;
   const float line = MenuLineHeight(size);
-  const float avail = std::max(80.0f, ImGui::GetContentRegionAvail().x - 4.0f);
+  const float avail = std::max(80.0f, ImGui::GetContentRegionAvail().x - 24.0f);
   const ImVec2 p0 = ImGui::GetCursorScreenPos();
   ImDrawList& dl = *ImGui::GetWindowDrawList();
   float y = p0.y;
@@ -226,7 +239,7 @@ void MenuParagraph(const char* text, ImU32 color) {
     }
     candidate.append(start, static_cast<size_t>(word - start));
     if (!current.empty() && MenuTextWidth(candidate.c_str(), size) > avail) {
-      MenuText(dl, ImVec2(p0.x + 2.0f, y), current.c_str(), size, color);
+      MenuText(dl, ImVec2(p0.x + 12.0f, y), current.c_str(), size, color);
       y += line;
       current.assign(start, static_cast<size_t>(word - start));
     } else {
@@ -234,10 +247,10 @@ void MenuParagraph(const char* text, ImU32 color) {
     }
   }
   if (!current.empty()) {
-    MenuText(dl, ImVec2(p0.x + 2.0f, y), current.c_str(), size, color);
+    MenuText(dl, ImVec2(p0.x + 12.0f, y), current.c_str(), size, color);
     y += line;
   }
-  ImGui::Dummy(ImVec2(avail, std::max(line, y - p0.y) + 2.0f));
+  ImGui::Dummy(ImVec2(avail, std::max(line, y - p0.y) + 5.0f));
 }
 
 /** printf-style MenuNote, standing in for ImGui::TextDisabled across the section bodies. */
@@ -657,7 +670,7 @@ bool TouchOverlay::Draw(ImGuiIO& io) {
   pause_visible_prev_ = pause_visible;
   const bool in_options = options_open_;
   if (in_options && !was_in_options_) {
-    focus_ = MenuFocus::kSidebar;
+    focus_ = MenuFocus::kPane;
     selected_row_ = 0;
     section_changed_ = true;
     exit_confirm_ = 0;
@@ -1278,18 +1291,21 @@ void TouchOverlay::DrawContextUi(ImGuiIO& io, const DrawList& list) {
 namespace {
 
 bool DrawNativeSection(const char* title) {
-  ImGui::Dummy(ImVec2(0.0f, 4.0f));
+  ImGui::Dummy(ImVec2(0.0f, 5.0f));
   const ImVec2 p0 = ImGui::GetCursorScreenPos();
   const float avail = ImGui::GetContentRegionAvail().x;
-  const float size = MenuBase() * 0.78f;
-  const float row_h = std::max(20.0f, MenuLineHeight(size) + 8.0f);
+  const float size = MenuBase() * 0.72f;
+  const float line = MenuLineHeight(size);
+  const float row_h = std::max(22.0f, line + 8.0f);
   ImDrawList& dl = *ImGui::GetWindowDrawList();
   // The red tab and hairline the game puts over its list headers (ui_shell_red / divider).
-  dl.AddRectFilled(ImVec2(p0.x, p0.y + MenuPx(1.0f)),
-                   ImVec2(p0.x + MenuPx(4.0f), p0.y + row_h - MenuPx(3.0f)), kMenuRed);
+  const float bar_x = p0.x + 3.0f;
+  dl.AddRectFilled(ImVec2(bar_x, p0.y + MenuPx(1.5f)),
+                   ImVec2(bar_x + MenuPx(3.5f), p0.y + row_h - MenuPx(5.0f)), kMenuRed);
   dl.AddLine(ImVec2(p0.x, p0.y + row_h - MenuPx(1.0f)),
              ImVec2(p0.x + avail, p0.y + row_h - MenuPx(1.0f)), kMenuHairline, MenuPx(1.0f));
-  MenuText(dl, ImVec2(p0.x + 9.0f, p0.y), title, size, kMenuTextDim);
+  MenuText(dl, ImVec2(p0.x + 12.0f, p0.y + (row_h - line) * 0.5f), title, size,
+           IM_COL32(170, 180, 194, 235));
   ImGui::Dummy(ImVec2(avail, row_h));
   return true;
 }
@@ -1299,12 +1315,277 @@ bool DrawNativeSection(const char* title) {
 bool g_pending_row_scroll = false;
 // Set when a row was clicked, so the pane takes the focus off the section list on a touch tap.
 bool g_row_clicked = false;
+// Description of the focused row, shown in the bottom strip of the right pane.
+std::string g_row_description;
+
+constexpr float kRowPadX = 12.0f;
+
+float OptionLabelSize() { return MenuBase() * 0.94f; }
+float OptionValueSize() { return MenuBase() * 0.86f; }
+float OptionRowHeight() { return std::max(38.0f, MenuLineHeight(OptionLabelSize()) + 16.0f); }
+
+void DrawChevron(ImDrawList& dl, ImVec2 center, float h, bool left, ImU32 color,
+                 float thickness) {
+  const float w = h * 0.55f;
+  const float dir = left ? -1.0f : 1.0f;
+  dl.AddLine(ImVec2(center.x - dir * w * 0.5f, center.y - h * 0.5f),
+             ImVec2(center.x + dir * w * 0.5f, center.y), color, thickness);
+  dl.AddLine(ImVec2(center.x + dir * w * 0.5f, center.y),
+             ImVec2(center.x - dir * w * 0.5f, center.y + h * 0.5f), color, thickness);
+}
+
+void AddArcPoly(ImDrawList& dl, ImVec2 center, float radius, float a0, float a1, ImU32 color,
+                float thickness, int segments = 14) {
+  ImVec2 points[24];
+  const int count = std::clamp(segments, 2, 23);
+  for (int i = 0; i <= count; ++i) {
+    const float t = static_cast<float>(i) / static_cast<float>(count);
+    const float a = a0 + (a1 - a0) * t;
+    points[i] = ImVec2(center.x + std::cos(a) * radius, center.y + std::sin(a) * radius);
+  }
+  dl.AddPolyline(points, count + 1, color, 0, thickness);
+}
+
+// Crisp vector category icons, drawn natively with ImDrawList so they stay sharp at any panel DPI.
+void DrawCategoryIcon(ImDrawList& dl, int section, ImVec2 c, float s, ImU32 color) {
+  const float th = std::max(1.15f, s * 0.09f);
+  auto P = [&](float x, float y) { return ImVec2(c.x + x * s, c.y + y * s); };
+  switch (section) {
+    case 0:  // GAME gamepad
+    case 5: {  // CONTROLS controller
+      dl.AddRect(P(-0.46f, -0.23f), P(0.46f, 0.23f), color, s * 0.18f, 0, th);
+      dl.AddLine(P(-0.29f, 0.02f), P(-0.11f, 0.02f), color, th);
+      dl.AddLine(P(-0.20f, -0.07f), P(-0.20f, 0.11f), color, th);
+      dl.AddCircleFilled(P(0.18f, -0.06f), s * 0.055f, color);
+      dl.AddCircleFilled(P(0.30f, 0.07f), s * 0.055f, color);
+      if (section == 5) {
+        dl.AddCircleFilled(P(0.07f, 0.07f), s * 0.045f, color);
+      }
+      break;
+    }
+    case 1:  // SAVES floppy disk
+      dl.AddRect(P(-0.36f, -0.36f), P(0.36f, 0.36f), color, s * 0.06f, 0, th);
+      dl.AddRect(P(-0.19f, -0.36f), P(0.10f, -0.12f), color, 0.0f, 0, th);
+      dl.AddRect(P(-0.22f, 0.08f), P(0.22f, 0.36f), color, 0.0f, 0, th);
+      break;
+    case 2:  // DISPLAY monitor
+      dl.AddRect(P(-0.42f, -0.34f), P(0.42f, 0.15f), color, s * 0.04f, 0, th);
+      dl.AddLine(P(0.0f, 0.15f), P(0.0f, 0.31f), color, th);
+      dl.AddLine(P(-0.21f, 0.31f), P(0.21f, 0.31f), color, th);
+      break;
+    case 3:  // GRAPHICS sliders
+    case 6: {  // TWEAKS sliders
+      const float ys[3] = {-0.22f, 0.0f, 0.22f};
+      const float kx[3] = {section == 3 ? -0.14f : 0.16f, section == 3 ? 0.18f : -0.15f,
+                           section == 3 ? -0.20f : 0.20f};
+      const float kr = s * 0.085f;
+      for (int i = 0; i < 3; ++i) {
+        const float y = ys[i];
+        const float x = kx[i];
+        dl.AddLine(P(-0.40f, y), P(x - 0.09f, y), color, th);
+        dl.AddLine(P(x + 0.09f, y), P(0.40f, y), color, th);
+        dl.AddCircle(P(x, y), kr, color, 12, th);
+      }
+      break;
+    }
+    case 4: {  // AUDIO speaker
+      const ImVec2 horn[] = {P(-0.42f, -0.11f), P(-0.26f, -0.11f), P(-0.06f, -0.33f),
+                             P(-0.06f, 0.33f),  P(-0.26f, 0.11f),  P(-0.42f, 0.11f)};
+      dl.AddPolyline(horn, 6, color, ImDrawFlags_Closed, th);
+      AddArcPoly(dl, P(0.00f, 0.0f), s * 0.18f, -0.78f, 0.78f, color, th, 8);
+      AddArcPoly(dl, P(0.00f, 0.0f), s * 0.33f, -0.72f, 0.72f, color, th, 10);
+      break;
+    }
+    case 7: {  // MODS puzzle piece
+      ImVec2 pts[40];
+      int n = 0;
+      auto add = [&](float x, float y) { pts[n++] = P(x, y); };
+      add(-0.30f, 0.32f);
+      add(0.30f, 0.32f);
+      add(0.30f, -0.02f);
+      for (int i = 1; i <= 6; ++i) {
+        const float a = 1.5707963f - 3.1415926f * static_cast<float>(i) / 6.0f;
+        add(0.30f + std::cos(a) * 0.14f, -0.16f + std::sin(a) * 0.14f);
+      }
+      add(0.12f, -0.30f);
+      for (int i = 1; i <= 6; ++i) {
+        const float a = -3.1415926f * static_cast<float>(i) / 6.0f;
+        add(0.0f + std::cos(a) * 0.12f, -0.30f + std::sin(a) * 0.12f);
+      }
+      add(-0.30f, -0.30f);
+      add(-0.30f, 0.32f);
+      dl.AddPolyline(pts, n, color, ImDrawFlags_Closed, th);
+      break;
+    }
+    case 8:  // EXIT power
+      AddArcPoly(dl, P(0.0f, 0.04f), s * 0.32f, -0.80f, 3.94f, color, th, 18);
+      dl.AddLine(P(0.0f, -0.12f), P(0.0f, -0.44f), color, th);
+      break;
+    default:
+      break;
+  }
+}
+
+const char* SectionDescription(int section) {
+  switch (section) {
+    case 0:
+      return "Resume gameplay, adjust gameplay, and configure assist options.";
+    case 1:
+      return "Save files written and validated by the game.";
+    case 2:
+      return "Screen, aspect ratio, and display options.";
+    case 3:
+      return "GPU driver, renderer, anti-aliasing, and frame pacing.";
+    case 4:
+      return "Audio output and surround mix options.";
+    case 5:
+      return "Touch controls and controller options.";
+    case 6:
+      return "Timing and diagnostic options.";
+    case 7:
+      return "Installed mods found in the mods folder.";
+    case 8:
+      return "Session and application controls.";
+    default:
+      return "";
+  }
+}
+
+float ButtonGlyphWidth(const ui::Skin& skin, std::string_view sheet, ImVec2 uv0, ImVec2 uv1,
+                       float h) {
+  const ui::SkinTexture& tex = skin.Texture(sheet);
+  if (tex.valid()) {
+    const float uw = (uv1.x - uv0.x) * static_cast<float>(tex.width);
+    const float uh = (uv1.y - uv0.y) * static_cast<float>(tex.height);
+    if (uh > 0.5f) {
+      return h * uw / uh;
+    }
+  }
+  return h * 1.35f;
+}
+
+/** Draws the shipped Xbox 360 button glyph, or a clean vector pill before the skin loads. */
+void DrawButtonGlyph(ImDrawList& dl, const ui::Skin& skin, std::string_view sheet, ImVec2 uv0,
+                     ImVec2 uv1, const char* fallback, ImVec2 pos, float h,
+                     ImU32 tint = IM_COL32(255, 255, 255, 235)) {
+  const float w = ButtonGlyphWidth(skin, sheet, uv0, uv1, h);
+  const ui::SkinTexture& tex = skin.Texture(sheet);
+  if (tex.valid()) {
+    skin.ImageUv(dl, sheet, ImVec2(pos.x, pos.y), ImVec2(pos.x + w, pos.y + h), uv0, uv1, tint);
+    return;
+  }
+  const float rounding = h * 0.24f;
+  dl.AddRectFilled(pos, ImVec2(pos.x + w, pos.y + h), IM_COL32(46, 52, 62, 245), rounding);
+  dl.AddRect(pos, ImVec2(pos.x + w, pos.y + h), IM_COL32(196, 206, 220, 160), rounding, 0,
+             MenuPx(1.0f));
+  const float size = std::min(h * 0.60f, MenuBase() * 0.76f);
+  const float line = MenuLineHeight(size);
+  MenuText(dl, ImVec2(pos.x + w * 0.5f, pos.y + (h - line) * 0.5f), fallback, size,
+           IM_COL32(244, 247, 252, 245), ui::TextAlign::kCenter);
+}
+
+void DrawToggleWidget(ImDrawList& dl, ImVec2 c0, ImVec2 c1, bool value, bool selected,
+                      bool hovered, float text_size) {
+  const float mid = (c0.x + c1.x) * 0.5f;
+  const float rounding = (c1.y - c0.y) * 0.5f;
+  dl.AddRectFilled(c0, c1, IM_COL32(13, 16, 21, 240), rounding);
+  const ImVec2 a0(c0.x + 1.5f, c0.y + 1.5f);
+  const ImVec2 a1(c1.x - 1.5f, c1.y - 1.5f);
+  if (value) {
+    dl.AddRectFilled(ImVec2(mid, a0.y), a1, IM_COL32(158, 36, 24, 245), rounding - 1.0f);
+  } else {
+    dl.AddRectFilled(a0, ImVec2(mid, a1.y), IM_COL32(78, 87, 102, 240), rounding - 1.0f);
+  }
+  dl.AddRect(c0, c1,
+             selected ? IM_COL32(214, 60, 44, 215)
+                      : (hovered ? IM_COL32(196, 204, 216, 190) : IM_COL32(122, 132, 146, 150)),
+             rounding, 0, MenuPx(1.5f));
+  dl.AddLine(ImVec2(mid, c0.y + 2.0f), ImVec2(mid, c1.y - 2.0f), IM_COL32(0, 0, 0, 110),
+             MenuPx(1.0f));
+  const float line = MenuLineHeight(text_size);
+  const float ty = c0.y + ((c1.y - c0.y) - line) * 0.5f;
+  MenuText(dl, ImVec2((c0.x + mid) * 0.5f, ty), "OFF", text_size,
+           value ? IM_COL32(136, 144, 156, 230) : IM_COL32(250, 251, 253, 255),
+           ui::TextAlign::kCenter);
+  MenuText(dl, ImVec2((mid + c1.x) * 0.5f, ty), "ON", text_size,
+           value ? IM_COL32(250, 251, 253, 255) : IM_COL32(136, 144, 156, 230),
+           ui::TextAlign::kCenter);
+}
+
+void DrawArrowButton(ImDrawList& dl, ImVec2 b0, ImVec2 b1, bool left, bool hot, bool selected,
+                     float chevron_h) {
+  const float rounding = 2.5f;
+  dl.AddRectFilled(b0, b1, hot ? IM_COL32(68, 76, 90, 245) : IM_COL32(22, 25, 32, 235),
+                   rounding);
+  dl.AddRect(b0, b1,
+             hot || selected ? IM_COL32(206, 64, 50, 190) : IM_COL32(138, 146, 158, 165),
+             rounding, 0, MenuPx(1.5f));
+  DrawChevron(dl, ImVec2((b0.x + b1.x) * 0.5f, (b0.y + b1.y) * 0.5f), chevron_h, left,
+              hot ? IM_COL32(255, 255, 255, 255) : IM_COL32(214, 222, 232, 235),
+              std::max(1.15f, chevron_h * 0.13f));
+}
+
+void DrawChoiceWidget(ImDrawList& dl, ImVec2 c0, ImVec2 c1, const char* value, bool selected,
+                      bool hover_left, bool hover_right, float value_size) {
+  const float h = c1.y - c0.y;
+  const float rounding = 3.0f;
+  const float arrow_w = std::min(h, (c1.x - c0.x) * 0.22f);
+  const ImVec2 lc1(c0.x + arrow_w, c1.y);
+  const ImVec2 rc0(c1.x - arrow_w, c0.y);
+  dl.AddRectFilled(c0, c1, IM_COL32(16, 19, 25, 235), rounding);
+  dl.AddRectFilled(c0, lc1,
+                   hover_left ? IM_COL32(68, 76, 90, 245) : IM_COL32(25, 28, 35, 210), rounding);
+  dl.AddRectFilled(rc0, c1,
+                   hover_right ? IM_COL32(68, 76, 90, 245) : IM_COL32(25, 28, 35, 210), rounding);
+  dl.AddRect(c0, c1,
+             selected ? IM_COL32(206, 64, 50, 190) : IM_COL32(138, 146, 158, 165), rounding, 0,
+             MenuPx(1.5f));
+  dl.AddLine(ImVec2(lc1.x, c0.y), ImVec2(lc1.x, c1.y), IM_COL32(150, 158, 170, 75),
+             MenuPx(1.0f));
+  dl.AddLine(ImVec2(rc0.x, c0.y), ImVec2(rc0.x, c1.y), IM_COL32(150, 158, 170, 75),
+             MenuPx(1.0f));
+  const float chev_h = h * 0.32f;
+  DrawChevron(dl, ImVec2((c0.x + lc1.x) * 0.5f, c0.y + h * 0.5f), chev_h, true,
+              hover_left ? IM_COL32(255, 255, 255, 255) : IM_COL32(206, 214, 226, 230),
+              std::max(1.1f, chev_h * 0.13f));
+  DrawChevron(dl, ImVec2((rc0.x + c1.x) * 0.5f, c0.y + h * 0.5f), chev_h, false,
+              hover_right ? IM_COL32(255, 255, 255, 255) : IM_COL32(206, 214, 226, 230),
+              std::max(1.1f, chev_h * 0.13f));
+  const float tx0 = lc1.x + 6.0f;
+  const float tx1 = rc0.x - 6.0f;
+  if (tx1 > tx0 && value != nullptr) {
+    const float fit_size = FitTextSize(value, value_size, tx1 - tx0);
+    const float line = MenuLineHeight(fit_size);
+    dl.PushClipRect(ImVec2(tx0, c0.y), ImVec2(tx1, c1.y), true);
+    MenuText(dl, ImVec2((tx0 + tx1) * 0.5f, c0.y + (h - line) * 0.5f), value, fit_size,
+             IM_COL32(246, 248, 252, 255), ui::TextAlign::kCenter);
+    dl.PopClipRect();
+  }
+}
+
+void DrawValueWidget(ImDrawList& dl, ImVec2 c0, ImVec2 c1, const char* text, bool selected,
+                     bool hot, float text_size) {
+  const float h = c1.y - c0.y;
+  const float rounding = 3.0f;
+  dl.AddRectFilled(c0, c1, hot ? IM_COL32(62, 70, 84, 245) : IM_COL32(17, 20, 26, 235),
+                   rounding);
+  dl.AddRect(c0, c1,
+             selected || hot ? IM_COL32(206, 64, 50, 190) : IM_COL32(142, 150, 162, 165),
+             rounding, 0, MenuPx(1.5f));
+  const float fit_size = FitTextSize(text, text_size, (c1.x - c0.x) - 12.0f);
+  const float line = MenuLineHeight(fit_size);
+  dl.PushClipRect(ImVec2(c0.x + 6.0f, c0.y), ImVec2(c1.x - 6.0f, c1.y), true);
+  MenuText(dl, ImVec2((c0.x + c1.x) * 0.5f, c0.y + (h - line) * 0.5f), text, fit_size,
+           IM_COL32(246, 248, 252, 255), ui::TextAlign::kCenter);
+  dl.PopClipRect();
+}
 
 // Natural finger-drag + inertia scrolling helpers (state globals live near top of file).
 
 void BeginChildSwipe(SwipeScrollState& state, const ImGuiIO& io, int64_t now_ms,
                      float scrollbar_margin) {
   state.just_released_drag = false;
+  state.released_h = false;
   g_active_swipe = &state;
   g_active_horiz_steps = 0;
 
@@ -1372,6 +1653,7 @@ void BeginChildSwipe(SwipeScrollState& state, const ImGuiIO& io, int64_t now_ms,
       }
     } else {
       state.just_released_drag = state.dragging_v || state.dragging_h;
+      state.released_h = state.dragging_h;
       if (!state.dragging_v || std::fabs(state.velocity_y) < 40.0f) {
         state.velocity_y = 0.0f;
       }
@@ -1404,132 +1686,342 @@ void EndChildSwipe(SwipeScrollState& state, const ImGuiIO& io) {
   g_active_horiz_steps = 0;
 }
 
-int DrawNativeRow(const char* id, const char* label, const char* value_text, int& row_cursor,
-                  int& selected_row, int nav_delta_x, bool nav_confirm, bool is_focused,
-                  bool scroll_here, bool is_action = false) {
-  const int idx = row_cursor++;
+struct OptionRowFrame {
+  int idx = 0;
+  float row_h = 0.0f;
+  float label_size = 0.0f;
+  float value_size = 0.0f;
+  float line = 0.0f;
+  ImVec2 p0{};
+  ImVec2 p1{};
+  ImVec2 mouse{};
+  bool selected = false;
+  bool hovered = false;
+  bool clicked = false;
+  bool active = false;
+  bool focused = false;
+  bool horiz_dragging = false;
+  int horiz_steps = 0;
+  int nav_delta_x = 0;
+  bool nav_confirm = false;
+};
+
+OptionRowFrame BeginOptionRow(const char* id, const char* label, float control_w,
+                              int& row_cursor, int& selected_row, int nav_delta_x,
+                              bool nav_confirm, bool is_focused, const char* description) {
+  OptionRowFrame f;
+  f.idx = row_cursor++;
+  f.label_size = OptionLabelSize();
+  f.value_size = OptionValueSize();
+  f.line = MenuLineHeight(f.label_size);
+  f.row_h = OptionRowHeight();
   const float avail_w = ImGui::GetContentRegionAvail().x;
-  const float size = MenuBase() * 0.94f;
-  const float line = MenuLineHeight(size);
-  const float row_h = std::max(30.0f, line + 12.0f);
-  const ImVec2 p0 = ImGui::GetCursorScreenPos();
-  const ImVec2 p1(p0.x + avail_w, p0.y + row_h);
+  f.p0 = ImGui::GetCursorScreenPos();
+  f.p1 = ImVec2(f.p0.x + avail_w, f.p0.y + f.row_h);
+  f.focused = is_focused;
+  f.nav_delta_x = nav_delta_x;
+  f.nav_confirm = nav_confirm;
+  f.mouse = ImGui::GetIO().MousePos;
 
   const bool swipe_blocking =
       g_active_swipe != nullptr &&
       (g_active_swipe->dragging_v || g_active_swipe->dragging_h ||
        g_active_swipe->just_released_drag);
-  const bool raw_clicked = ImGui::InvisibleButton(id, ImVec2(avail_w, row_h));
-  const bool clicked = raw_clicked && !swipe_blocking;
-  const bool hovered = ImGui::IsItemHovered() && !swipe_blocking;
-  if (clicked) {
-    selected_row = idx;
+  const bool raw_clicked = ImGui::InvisibleButton(id, ImVec2(avail_w, f.row_h));
+  const bool activated = ImGui::IsItemActivated();
+  f.clicked = raw_clicked && !swipe_blocking;
+  f.hovered = ImGui::IsItemHovered() && !swipe_blocking;
+  f.active = ImGui::IsItemActive();
+  if ((activated && !swipe_blocking) || f.clicked) {
+    selected_row = f.idx;
     g_row_clicked = true;
   }
 
-  const bool horiz_scrub_here =
-      !is_action && g_active_swipe != nullptr && g_active_swipe->dragging_h &&
-      g_active_swipe->start_y >= p0.y && g_active_swipe->start_y < p1.y;
-  if (horiz_scrub_here) {
-    selected_row = idx;
+  const bool swipe_horiz =
+      g_active_swipe != nullptr && (g_active_swipe->dragging_h || g_active_swipe->released_h) &&
+      g_active_swipe->start_y >= f.p0.y && g_active_swipe->start_y < f.p1.y;
+  f.horiz_dragging = swipe_horiz;
+  if (swipe_horiz) {
+    selected_row = f.idx;
     g_row_clicked = true;
+    f.horiz_steps = g_active_horiz_steps;
+    g_active_horiz_steps = 0;
   }
 
-  const bool selected = is_focused && (selected_row == idx);
-  if (selected && (scroll_here || g_pending_row_scroll)) {
+  f.selected = is_focused && selected_row == f.idx;
+  if (f.selected && g_pending_row_scroll) {
     ImGui::SetScrollHereY(0.5f);
   }
-
-  int step = 0;
-  if (horiz_scrub_here && g_active_horiz_steps != 0) {
-    step = g_active_horiz_steps;
-    g_active_horiz_steps = 0;
-  } else if (clicked) {
-    if (is_action) {
-      step = 1;
-    } else {
-      const float mx = ImGui::GetIO().MousePos.x;
-      const float val_zone_start = p0.x + avail_w * 0.56f;
-      const float val_zone_mid = p0.x + avail_w * 0.78f;
-      step = (mx >= val_zone_start && mx < val_zone_mid) ? -1 : 1;
-    }
-  } else if (selected) {
-    if (nav_delta_x != 0) {
-      step = nav_delta_x;
-    } else if (nav_confirm) {
-      step = 1;
-    }
+  if (f.selected && description != nullptr && *description != '\0') {
+    g_row_description = description;
   }
-  if (step != 0 && !is_action) {
+
+  ImDrawList& dl = *ImGui::GetWindowDrawList();
+  if (f.selected) {
+    // Dark crimson wash, red border and left accent rule - the native selected-row state.
+    dl.AddRectFilled(f.p0, f.p1, IM_COL32(44, 12, 10, 215));
+    dl.AddRectFilledMultiColor(f.p0, f.p1, IM_COL32(122, 25, 18, 215),
+                               IM_COL32(70, 16, 13, 175), IM_COL32(28, 10, 10, 125),
+                               IM_COL32(44, 14, 12, 175));
+    dl.AddRect(f.p0, f.p1, IM_COL32(203, 52, 38, 215), 0.0f, 0, MenuPx(1.5f));
+    dl.AddRectFilled(f.p0, ImVec2(f.p0.x + MenuPx(3.5f), f.p1.y), kMenuRed);
+  } else {
+    if (f.hovered) {
+      dl.AddRectFilled(f.p0, f.p1, IM_COL32(255, 255, 255, 12));
+    }
+    dl.AddLine(ImVec2(f.p0.x, f.p1.y - MenuPx(1.0f)), ImVec2(f.p1.x, f.p1.y - MenuPx(1.0f)),
+               kMenuHairline, MenuPx(1.0f));
+  }
+
+  const float label_x0 = f.p0.x + kRowPadX;
+  const float ctrl_left = f.p1.x - kRowPadX - control_w;
+  const float label_x1 = std::max(label_x0 + 24.0f, ctrl_left - 10.0f);
+  if (label != nullptr && *label != '\0') {
+    const ImU32 label_col = f.selected ? IM_COL32(255, 255, 255, 255) : kMenuText;
+    const float fit_size = FitTextSize(label, f.label_size, label_x1 - label_x0);
+    const float fit_line = MenuLineHeight(fit_size);
+    dl.PushClipRect(ImVec2(label_x0, f.p0.y), ImVec2(label_x1, f.p1.y), true);
+    MenuText(dl, ImVec2(label_x0, f.p0.y + (f.row_h - fit_line) * 0.5f), label, fit_size,
+             label_col);
+    dl.PopClipRect();
+  }
+  return f;
+}
+
+bool DrawActionRow(const char* id, const char* label, const char* button_text, int& row_cursor,
+                   int& selected_row, int nav_delta_x, bool nav_confirm, bool is_focused,
+                   const char* description) {
+  const float avail = ImGui::GetContentRegionAvail().x;
+  const float value_size = OptionValueSize();
+  const float wanted = MenuTextWidth(button_text, value_size) + 36.0f;
+  const float control_w = std::clamp(wanted, 86.0f, std::min(180.0f, avail * 0.36f));
+  OptionRowFrame f = BeginOptionRow(id, label, control_w, row_cursor, selected_row, nav_delta_x,
+                                    nav_confirm, is_focused, description);
+  const float btn_h = std::min(f.row_h - 10.0f, 28.0f);
+  const ImVec2 c0(f.p1.x - kRowPadX - control_w, f.p0.y + (f.row_h - btn_h) * 0.5f);
+  const ImVec2 c1(c0.x + control_w, c0.y + btn_h);
+  const bool in_ctrl = f.mouse.x >= c0.x && f.mouse.x <= c1.x && f.mouse.y >= c0.y &&
+                       f.mouse.y <= c1.y;
+  bool activated = f.clicked;
+  if (f.selected && (nav_confirm || nav_delta_x != 0)) {
+    activated = true;
+  }
+  if (f.horiz_dragging && f.horiz_steps != 0) {
+    activated = true;
+  }
+  ImDrawList& dl = *ImGui::GetWindowDrawList();
+  DrawValueWidget(dl, c0, c1, button_text, f.selected, in_ctrl && (f.hovered || f.active),
+                  f.value_size);
+  return activated;
+}
+
+void DrawInfoRow(const char* id, const char* label, const char* value_text, int& row_cursor,
+                 int& selected_row, bool is_focused, const char* description,
+                 float max_frac = 0.52f) {
+  const float avail = ImGui::GetContentRegionAvail().x;
+  const float value_size = OptionValueSize();
+  const float wanted = MenuTextWidth(value_text, value_size) + 26.0f;
+  const float control_w = std::clamp(wanted, 72.0f, avail * max_frac);
+  OptionRowFrame f = BeginOptionRow(id, label, control_w, row_cursor, selected_row, 0, false,
+                                    is_focused, description);
+  const float btn_h = std::min(f.row_h - 10.0f, 28.0f);
+  const ImVec2 c0(f.p1.x - kRowPadX - control_w, f.p0.y + (f.row_h - btn_h) * 0.5f);
+  const ImVec2 c1(c0.x + control_w, c0.y + btn_h);
+  ImDrawList& dl = *ImGui::GetWindowDrawList();
+  DrawValueWidget(dl, c0, c1, value_text, f.selected, false, f.value_size);
+}
+
+bool DrawToggleRow(const char* id, const char* label, bool value, int& row_cursor,
+                   int& selected_row, int nav_delta_x, bool nav_confirm, bool is_focused,
+                   const char* description) {
+  const float avail = ImGui::GetContentRegionAvail().x;
+  const float control_w = std::clamp(avail * 0.16f, 84.0f, 116.0f);
+  OptionRowFrame f = BeginOptionRow(id, label, control_w, row_cursor, selected_row, nav_delta_x,
+                                    nav_confirm, is_focused, description);
+  const float btn_h = std::min(f.row_h - 10.0f, 28.0f);
+  const ImVec2 c0(f.p1.x - kRowPadX - control_w, f.p0.y + (f.row_h - btn_h) * 0.5f);
+  const ImVec2 c1(c0.x + control_w, c0.y + btn_h);
+  const bool in_ctrl = f.mouse.x >= c0.x && f.mouse.x <= c1.x && f.mouse.y >= c0.y &&
+                       f.mouse.y <= c1.y;
+  bool change = false;
+  bool next = value;
+  if (f.clicked) {
+    next = !value;
+    change = true;
+  }
+  if (f.horiz_dragging && f.horiz_steps != 0) {
+    next = !value;
+    change = true;
+  }
+  if (f.selected && (f.nav_confirm || f.nav_delta_x != 0)) {
+    next = !value;
+    change = true;
+  }
+  if (change) {
     g_setting_changed_this_frame = true;
   }
-
-  const ui::Skin& skin = MenuSkin();
   ImDrawList& dl = *ImGui::GetWindowDrawList();
-  if (selected) {
-    // The shipped pages fill the highlighted row with white and draw dark type on it. On a phone
-    // panel with the menu's own dark art behind it that reads as a washed-out grey block, and it
-    // swallows the value box. The port keeps the game's red rule and inverts the fill: a dark
-    // crimson wash, the red accent bar on the left edge, white type.
-    dl.AddRectFilled(p0, p1, IM_COL32(104, 22, 18, 205));
-    dl.AddRectFilled(p0, ImVec2(p0.x + MenuPx(4.0f), p1.y), kMenuRed);
-    dl.AddRectFilled(ImVec2(p0.x + MenuPx(4.0f), p1.y - MenuPx(1.0f)), p1,
-                     IM_COL32(198, 40, 30, 120));
-  } else {
-    if (hovered) {
-      dl.AddRectFilled(p0, p1, IM_COL32(255, 255, 255, 14));
-    }
-    dl.AddLine(ImVec2(p0.x, p1.y - MenuPx(1.0f)), ImVec2(p1.x, p1.y - MenuPx(1.0f)), kMenuHairline,
-               MenuPx(1.0f));
-  }
+  DrawToggleWidget(dl, c0, c1, change ? next : value, f.selected, in_ctrl && f.hovered,
+                   f.value_size);
+  return change;
+}
 
-  const ImU32 fg_label = selected ? IM_COL32(255, 255, 255, 255)
-                                  : (is_action ? IM_COL32(226, 96, 78, 255) : kMenuText);
-
-  // The value sits in one of the game's bordered selector boxes, right-aligned in the row.
-  char value[96];
-  value[0] = '\0';
-  float box_x0 = p1.x;
-  if (value_text != nullptr && *value_text != '\0') {
-    std::snprintf(value, sizeof(value), "%s", value_text);
-    const float box_h = std::min(row_h - 6.0f, line + 8.0f);
-    const float arrow_w = is_action ? 0.0f : MenuTextWidth("<", size) + 8.0f;
-    const float wanted = MenuTextWidth(value, size) + arrow_w * 2.0f + 24.0f;
-    const float box_w = std::clamp(wanted, std::max(66.0f, avail_w * 0.18f), avail_w * 0.46f);
-    const float box_x1 = p1.x - 8.0f;
-    box_x0 = box_x1 - box_w;
-    const ImVec2 b0(box_x0, p0.y + (row_h - box_h) * 0.5f);
-    const ImVec2 b1(box_x1, b0.y + box_h);
-    if (selected) {
-      dl.AddRectFilled(b0, b1, IM_COL32(12, 4, 4, 168));
-      dl.AddRect(b0, b1, IM_COL32(226, 96, 78, 150), 0.0f, 0, MenuPx(1.0f));
+int DrawChoiceRow(const char* id, const char* label, const char* value_text, int& row_cursor,
+                  int& selected_row, int nav_delta_x, bool nav_confirm, bool is_focused,
+                  const char* description) {
+  const float avail = ImGui::GetContentRegionAvail().x;
+  const float value_size = OptionValueSize();
+  const float row_h = OptionRowHeight();
+  const float btn_h = std::min(row_h - 10.0f, 28.0f);
+  const float arrow_w = std::min(btn_h, 30.0f);
+  const float wanted = MenuTextWidth(value_text, value_size) + arrow_w * 2.0f + 24.0f;
+  const float control_w = std::clamp(wanted, std::max(132.0f, avail * 0.24f), avail * 0.62f);
+  OptionRowFrame f = BeginOptionRow(id, label, control_w, row_cursor, selected_row, nav_delta_x,
+                                    nav_confirm, is_focused, description);
+  const float ctrl_h = std::min(f.row_h - 10.0f, 28.0f);
+  const ImVec2 c0(f.p1.x - kRowPadX - control_w, f.p0.y + (f.row_h - ctrl_h) * 0.5f);
+  const ImVec2 c1(c0.x + control_w, c0.y + ctrl_h);
+  const float arrow = std::min(ctrl_h, 30.0f);
+  const bool in_ctrl = f.mouse.x >= c0.x && f.mouse.x <= c1.x && f.mouse.y >= c0.y &&
+                       f.mouse.y <= c1.y;
+  const bool over_left = in_ctrl && f.mouse.x <= c0.x + arrow;
+  const bool over_right = in_ctrl && f.mouse.x >= c1.x - arrow;
+  int delta = 0;
+  if (f.clicked) {
+    if (!in_ctrl) {
+      delta = 1;
     } else {
-      skin.Image(dl, ui::kPanelBlack, b0, b1, IM_COL32(255, 255, 255, 255));
-      dl.AddRectFilled(b0, b1, IM_COL32(6, 8, 11, 96));
-      dl.AddRect(b0, b1, IM_COL32(214, 220, 228, 74), 0.0f, 0, MenuPx(1.0f));
+      delta = over_left ? -1 : 1;
     }
-    const float text_y = b0.y + (box_h - line) * 0.5f;
-    const float text_x0 = b0.x + (is_action ? 8.0f : arrow_w + 4.0f);
-    dl.PushClipRect(ImVec2(text_x0, b0.y), ImVec2(b1.x - (is_action ? 8.0f : arrow_w + 4.0f), b1.y),
-                    true);
-    MenuText(dl, ImVec2((text_x0 + b1.x - (is_action ? 8.0f : arrow_w + 4.0f)) * 0.5f, text_y),
-             value, size, selected ? IM_COL32(255, 255, 255, 255) : kMenuText, ui::TextAlign::kCenter);
-    dl.PopClipRect();
-    if (!is_action) {
-      const ImU32 arrow = selected ? IM_COL32(255, 236, 232, 235) : IM_COL32(198, 206, 216, 220);
-      MenuText(dl, ImVec2(b0.x + 8.0f, text_y), "<", size, arrow);
-      MenuText(dl, ImVec2(b1.x - 8.0f, text_y), ">", size, arrow, ui::TextAlign::kRight);
+  }
+  if (f.horiz_dragging && f.horiz_steps != 0) {
+    delta = f.horiz_steps;
+  }
+  if (f.selected) {
+    if (f.nav_delta_x != 0) {
+      delta = f.nav_delta_x;
+    } else if (f.nav_confirm) {
+      delta = 1;
     }
+  }
+  if (delta != 0) {
+    g_setting_changed_this_frame = true;
+  }
+  ImDrawList& dl = *ImGui::GetWindowDrawList();
+  DrawChoiceWidget(dl, c0, c1, value_text, f.selected, over_left && f.hovered,
+                   over_right && f.hovered, f.value_size);
+  return delta;
+}
+
+bool DrawSliderRow(const char* id, const char* label, double value, double lo, double hi,
+                   double step, const char* format, double display_scale, int& row_cursor,
+                   int& selected_row, int nav_delta_x, bool nav_confirm, bool is_focused,
+                   const char* description, double* out_value) {
+  value = std::clamp(value, lo, hi);
+  const float avail = ImGui::GetContentRegionAvail().x;
+  const float value_size = OptionValueSize();
+  const float control_w = std::clamp(avail * 0.42f, 196.0f, 330.0f);
+  char buf[64];
+  std::snprintf(buf, sizeof(buf), format, value * display_scale);
+  OptionRowFrame f = BeginOptionRow(id, label, control_w, row_cursor, selected_row, nav_delta_x,
+                                    nav_confirm, is_focused, description);
+  const float btn_h = std::min(f.row_h - 10.0f, 28.0f);
+  const float btn_w = btn_h * 0.95f;
+  const float gap = 6.0f;
+  const float ctrl_right = f.p1.x - kRowPadX;
+  const float ctrl_left = ctrl_right - control_w;
+  const float readout_w = std::max(48.0f, MenuTextWidth("-000.00X", value_size) + 4.0f);
+  const float track_x0 = ctrl_left + btn_w + gap;
+  const float track_x1 = std::max(track_x0 + 24.0f, ctrl_right - readout_w - gap - btn_w - gap);
+  const float cy = f.p0.y + f.row_h * 0.5f;
+  const ImVec2 l0(ctrl_left, cy - btn_h * 0.5f);
+  const ImVec2 l1(ctrl_left + btn_w, cy + btn_h * 0.5f);
+  const ImVec2 r0(track_x1 + gap, cy - btn_h * 0.5f);
+  const ImVec2 r1(r0.x + btn_w, cy + btn_h * 0.5f);
+  const bool in_ctrl = f.mouse.x >= ctrl_left && f.mouse.x <= ctrl_right &&
+                       f.mouse.y >= f.p0.y && f.mouse.y <= f.p1.y;
+  const bool over_left = in_ctrl && f.mouse.x >= l0.x && f.mouse.x <= l1.x;
+  const bool over_right = in_ctrl && f.mouse.x >= r0.x && f.mouse.x <= r1.x;
+
+  auto from_x = [&](float mx) {
+    const float t0 = track_x0;
+    const float t1 = std::max(track_x0 + 1.0f, track_x1);
+    const double frac = std::clamp((mx - t0) / (t1 - t0), 0.0f, 1.0f);
+    double raw = lo + frac * (hi - lo);
+    if (step > 0.0) {
+      // Snap to the step grid from zero, not from `lo`: a range like 24..240 in tens still lands
+      // on 60, 90, 120..., and the 0.05..0.40 deadzone keeps its 0.18 default on the grid.
+      raw = std::round(raw / step) * step;
+    }
+    return std::clamp(raw, lo, hi);
+  };
+  bool changed = false;
+  double next = value;
+  auto apply = [&](double candidate) {
+    candidate = std::clamp(candidate, lo, hi);
+    if (std::fabs(candidate - value) > step * 0.25) {
+      next = candidate;
+      changed = true;
+    }
+  };
+  if (f.clicked) {
+    if (over_left) {
+      apply(value - step);
+    } else if (over_right) {
+      apply(value + step);
+    } else if (in_ctrl && f.mouse.x >= track_x0 - 4.0f && f.mouse.x <= track_x1 + 4.0f) {
+      apply(from_x(std::clamp(f.mouse.x, track_x0, track_x1)));
+    }
+  }
+  if (f.horiz_dragging) {
+    const float mx = ImGui::GetIO().MousePos.x;
+    apply(from_x(std::clamp(mx, track_x0, track_x1)));
+  }
+  if (f.selected) {
+    if (f.nav_delta_x != 0) {
+      apply(value + static_cast<double>(f.nav_delta_x) * step);
+    } else if (f.nav_confirm) {
+      apply(value + step);
+    }
+  }
+  if (changed) {
+    value = next;
+    if (out_value != nullptr) {
+      *out_value = next;
+    }
+    g_setting_changed_this_frame = true;
+    std::snprintf(buf, sizeof(buf), format, value * display_scale);
   }
 
-  if (box_x0 - 10.0f > p0.x + 14.0f) {
-    dl.PushClipRect(ImVec2(p0.x + 12.0f, p0.y), ImVec2(box_x0 - 10.0f, p1.y), true);
-    MenuText(dl, ImVec2(p0.x + 12.0f, p0.y + (row_h - line) * 0.5f), label, size, fg_label);
-    dl.PopClipRect();
-  } else {
-    MenuText(dl, ImVec2(p0.x + 12.0f, p0.y + (row_h - line) * 0.5f), label, size, fg_label);
+  ImDrawList& dl = *ImGui::GetWindowDrawList();
+  DrawArrowButton(dl, l0, l1, true, over_left && (f.hovered || f.active), f.selected,
+                  btn_h * 0.34f);
+  DrawArrowButton(dl, r0, r1, false, over_right && (f.hovered || f.active), f.selected,
+                  btn_h * 0.34f);
+  const float track_h = std::max(3.5f, btn_h * 0.16f);
+  const float frac = (hi > lo) ? static_cast<float>((value - lo) / (hi - lo)) : 0.0f;
+  const float knob_x = track_x0 + std::clamp(frac, 0.0f, 1.0f) * (track_x1 - track_x0);
+  dl.AddRectFilled(ImVec2(track_x0, cy - track_h * 0.5f), ImVec2(track_x1, cy + track_h * 0.5f),
+                   IM_COL32(50, 55, 66, 255), track_h * 0.5f);
+  if (knob_x > track_x0) {
+    dl.AddRectFilled(ImVec2(track_x0, cy - track_h * 0.5f), ImVec2(knob_x, cy + track_h * 0.5f),
+                     IM_COL32(222, 48, 32, 255), track_h * 0.5f);
   }
-  return step;
+  const float knob_w = std::max(4.0f, btn_h * 0.18f);
+  const float knob_h = btn_h * 0.68f;
+  dl.AddRectFilled(ImVec2(knob_x - knob_w * 0.5f - MenuPx(1.0f), cy - knob_h * 0.5f),
+                   ImVec2(knob_x + knob_w * 0.5f + MenuPx(1.0f), cy + knob_h * 0.5f),
+                   IM_COL32(0, 0, 0, 120), knob_w * 0.5f);
+  dl.AddRectFilled(ImVec2(knob_x - knob_w * 0.5f, cy - knob_h * 0.5f),
+                   ImVec2(knob_x + knob_w * 0.5f, cy + knob_h * 0.5f),
+                   IM_COL32(248, 249, 252, 255), knob_w * 0.5f);
+  const float fit_size = FitTextSize(buf, value_size, readout_w);
+  const float line = MenuLineHeight(fit_size);
+  dl.PushClipRect(ImVec2(ctrl_right - readout_w, f.p0.y), ImVec2(ctrl_right, f.p1.y), true);
+  MenuText(dl, ImVec2(ctrl_right, f.p0.y + (f.row_h - line) * 0.5f), buf, fit_size,
+           IM_COL32(246, 248, 252, 255), ui::TextAlign::kRight);
+  dl.PopClipRect();
+  return changed;
 }
 
 int WrapIndex(int idx, int step, int count) {
@@ -1659,42 +2151,45 @@ double ReadSettingDouble(const char* name, double fallback) {
   return std::strtod(text.c_str(), nullptr);
 }
 
-/** A toggle row backed by a settings-registry key. Returns the step, like DrawNativeRow. */
+/** A toggle row backed by a settings-registry key. */
 int DrawToggleSettingRow(const char* id, const char* label, const char* setting, bool fallback,
                          int& row_cursor, int& selected_row, int nav_delta_x, bool nav_confirm,
-                         bool is_focused) {
+                         bool is_focused, const char* description = nullptr) {
   const bool value = ReadSettingBool(setting, fallback);
-  const int step = DrawNativeRow(id, label, value ? "ON" : "OFF", row_cursor, selected_row,
-                                 nav_delta_x, nav_confirm, is_focused, false);
-  if (step != 0) {
+  const bool changed = DrawToggleRow(id, label, value, row_cursor, selected_row, nav_delta_x,
+                                     nav_confirm, is_focused, description);
+  if (changed) {
     (void)WriteSettingText(setting, value ? "false" : "true");
+    g_setting_changed_this_frame = true;
   }
-  return step;
+  return changed ? 1 : 0;
 }
 
-/** A numeric row backed by a settings-registry key, stepped by `step` and clamped to [lo, hi]. */
+/** A slider row backed by a settings-registry key, clamped to [lo, hi] and stepped by `step`. */
 int DrawNumericSettingRow(const char* id, const char* label, const char* setting,
                           const char* format, double step, double lo, double hi, int& row_cursor,
-                          int& selected_row, int nav_delta_x, bool nav_confirm, bool is_focused) {
+                          int& selected_row, int nav_delta_x, bool nav_confirm, bool is_focused,
+                          const char* description = nullptr) {
   const double value = std::clamp(ReadSettingDouble(setting, lo), lo, hi);
-  char buf[32];
-  std::snprintf(buf, sizeof(buf), format, value);
-  const int delta = DrawNativeRow(id, label, buf, row_cursor, selected_row, nav_delta_x, nav_confirm,
-                                  is_focused, false);
-  if (delta != 0) {
-    const double next = std::clamp(value + static_cast<double>(delta) * step, lo, hi);
+  double next = value;
+  const bool changed = DrawSliderRow(id, label, value, lo, hi, step, format, 1.0, row_cursor,
+                                     selected_row, nav_delta_x, nav_confirm, is_focused,
+                                     description, &next);
+  if (changed) {
     char out[32];
     std::snprintf(out, sizeof(out), "%.4f", next);
     (void)WriteSettingText(setting, out);
+    g_setting_changed_this_frame = true;
   }
-  return delta;
+  return changed ? 1 : 0;
 }
 
-/** A row that cycles the text of a settings-registry key over `values`. */
+/** A choice row backed by a settings-registry key over `values`. */
 int DrawChoiceSettingRow(const char* id, const char* label, const char* setting,
                          const char* const* values, const char* const* labels, int count,
                          int& row_cursor, int& selected_row, int nav_delta_x, bool nav_confirm,
-                         bool is_focused, int* out_index = nullptr) {
+                         bool is_focused, const char* description = nullptr,
+                         int* out_index = nullptr) {
   const std::string current = ReadSettingText(setting, values[0]);
   int index = 0;
   for (int i = 0; i < count; ++i) {
@@ -1706,11 +2201,12 @@ int DrawChoiceSettingRow(const char* id, const char* label, const char* setting,
   if (out_index != nullptr) {
     *out_index = index;
   }
-  const int delta = DrawNativeRow(id, label, labels[index], row_cursor, selected_row, nav_delta_x,
-                                  nav_confirm, is_focused, false);
+  const int delta = DrawChoiceRow(id, label, labels[index], row_cursor, selected_row,
+                                  nav_delta_x, nav_confirm, is_focused, description);
   if (delta != 0) {
     index = WrapIndex(index, delta, count);
     (void)WriteSettingText(setting, values[index]);
+    g_setting_changed_this_frame = true;
     if (out_index != nullptr) {
       *out_index = index;
     }
@@ -1822,7 +2318,7 @@ void TouchOverlay::CloseOptionsMenu() {
   // screen back to it, on the same tab the player opened us from.
   options_open_ = false;
   swallow_until_release_ = true;
-  focus_ = MenuFocus::kSidebar;
+  focus_ = MenuFocus::kPane;
   selected_row_ = 0;
 }
 
@@ -1897,8 +2393,9 @@ void TouchOverlay::DrawSectionBody(MenuSection section, int& row_cursor, int nav
     case MenuSection::kControls:
     case MenuSection::kTweaks:
       DrawNativeSection("CONFIG");
-      if (DrawNativeRow("##wos_save_config", "SAVE SETTINGS TO CONFIG", "SAVE", row_cursor,
-                        selected_row_, nav_delta_x, nav_confirm, is_focused, false, true) != 0) {
+      if (DrawActionRow("##wos_save_config", "SAVE SETTINGS TO CONFIG", "SAVE", row_cursor,
+                        selected_row_, nav_delta_x, nav_confirm, is_focused,
+                        "Write all current options to the configuration file.")) {
         SaveAllSettingsToConfig();
       }
       break;
@@ -1910,28 +2407,31 @@ void TouchOverlay::DrawSectionBody(MenuSection section, int& row_cursor, int nav
 void TouchOverlay::DrawGameSection(int& row_cursor, int nav_delta_x, bool nav_confirm,
                                    bool is_focused) {
   DrawNativeSection("SESSION");
-  if (DrawNativeRow("##g_resume", "CLOSE OPTIONS MENU", "CLOSE", row_cursor, selected_row_,
-                    nav_delta_x, nav_confirm, is_focused, false, true) != 0) {
+  if (DrawActionRow("##g_resume", "CLOSE OPTIONS MENU", "CLOSE", row_cursor, selected_row_,
+                    nav_delta_x, nav_confirm, is_focused,
+                    "Close this menu and return to the game.")) {
     close_requested_ = true;
   }
 
   DrawNativeSection("GAMEPLAY");
   if (const auto vibration = wos::hooks::ReadGuestVibration()) {
-    if (DrawNativeRow("##g_vib", "CONTROLLER VIBRATION", *vibration ? "ON" : "OFF", row_cursor,
-                      selected_row_, nav_delta_x, nav_confirm, is_focused, false) != 0) {
+    if (DrawToggleRow("##g_vib", "CONTROLLER VIBRATION", *vibration, row_cursor, selected_row_,
+                      nav_delta_x, nav_confirm, is_focused,
+                      "Enable or disable controller rumble feedback.")) {
       (void)wos::hooks::WriteGuestVibration(!*vibration);
+      g_setting_changed_this_frame = true;
     }
   } else {
     MenuNoteF("CONTROLLER VIBRATION: WAITING FOR THE INPUT MANAGER");
   }
 
   if (const auto gamma = wos::hooks::ReadGuestGamma()) {
-    char buf[24];
-    std::snprintf(buf, sizeof(buf), "%.2f", *gamma);
-    if (const int step = DrawNativeRow("##g_gamma", "IN-GAME BRIGHTNESS", buf, row_cursor,
-                                       selected_row_, nav_delta_x, nav_confirm, is_focused, false)) {
-      const float next = std::clamp(*gamma + static_cast<float>(step) * 0.05f, 0.0f, 1.0f);
-      (void)wos::hooks::WriteGuestGamma(next);
+    double next = *gamma;
+    if (DrawSliderRow("##g_gamma", "IN-GAME BRIGHTNESS", *gamma, 0.0, 1.0, 0.05, "%.2f", 1.0,
+                      row_cursor, selected_row_, nav_delta_x, nav_confirm, is_focused,
+                      "Adjust overall screen brightness inside the game.", &next)) {
+      (void)wos::hooks::WriteGuestGamma(static_cast<float>(next));
+      g_setting_changed_this_frame = true;
     }
   } else {
     MenuNoteF("IN-GAME BRIGHTNESS: WAITING FOR PROFILE DATA");
@@ -1939,17 +2439,21 @@ void TouchOverlay::DrawGameSection(int& row_cursor, int nav_delta_x, bool nav_co
 
   DrawNativeSection("ASSISTS");
   if (const auto easy = wos::hooks::ReadGuestEasySwinging()) {
-    if (DrawNativeRow("##g_swing", "EASY WEB SWINGING", *easy ? "ON" : "OFF", row_cursor,
-                      selected_row_, nav_delta_x, nav_confirm, is_focused, false) != 0) {
+    if (DrawToggleRow("##g_swing", "EASY WEB SWINGING", *easy, row_cursor, selected_row_,
+                      nav_delta_x, nav_confirm, is_focused,
+                      "Simpler web-swinging controls for new players.")) {
       (void)wos::hooks::WriteGuestEasySwinging(!*easy);
+      g_setting_changed_this_frame = true;
     }
   } else {
     MenuNoteF("EASY WEB SWINGING: AVAILABLE ONCE PROFILE DATA LOADS.");
   }
-  bool auto_sprint = Settings().auto_sprint.Get();
-  if (DrawNativeRow("##g_sprint", "AUTO-SPRINT ON STICK RIM", auto_sprint ? "ON" : "OFF", row_cursor,
-                    selected_row_, nav_delta_x, nav_confirm, is_focused, false) != 0) {
+  const bool auto_sprint = Settings().auto_sprint.Get();
+  if (DrawToggleRow("##g_sprint", "AUTO-SPRINT ON STICK RIM", auto_sprint, row_cursor,
+                    selected_row_, nav_delta_x, nav_confirm, is_focused,
+                    "Automatically sprint when the stick is held at its edge.")) {
     (void)Settings().auto_sprint.Set(!auto_sprint);
+    g_setting_changed_this_frame = true;
   }
 }
 
@@ -1960,8 +2464,8 @@ void TouchOverlay::DrawSavesSection(int& row_cursor, int nav_delta_x, bool nav_c
   if (saves.empty()) {
     MenuNoteF("NO SAVE FILES FOUND YET. THE GAME WRITES ONE WHEN IT AUTOSAVES.");
   } else {
-    (void)DrawNativeRow("##s_auto", "AUTOSAVE DATA", saves.front().detail.c_str(), row_cursor,
-                        selected_row_, nav_delta_x, nav_confirm, is_focused, false, true);
+    DrawInfoRow("##s_auto", "AUTOSAVE DATA", saves.front().detail.c_str(), row_cursor,
+                selected_row_, is_focused, "Most recent save written by the game.");
   }
 
   if (saves.size() > 1) {
@@ -1969,8 +2473,8 @@ void TouchOverlay::DrawSavesSection(int& row_cursor, int nav_delta_x, bool nav_c
     int shown = 0;
     for (size_t i = 1; i < saves.size() && shown < 12; ++i, ++shown) {
       const std::string id = "##s_file" + std::to_string(i);
-      (void)DrawNativeRow(id.c_str(), saves[i].name.c_str(), saves[i].detail.c_str(), row_cursor,
-                          selected_row_, nav_delta_x, nav_confirm, is_focused, false, true);
+      DrawInfoRow(id.c_str(), saves[i].name.c_str(), saves[i].detail.c_str(), row_cursor,
+                  selected_row_, is_focused, "Save file stored on this device.");
     }
   }
 
@@ -1987,14 +2491,15 @@ void TouchOverlay::DrawDisplaySection(int& row_cursor, int nav_delta_x, bool nav
   static constexpr const char* kAspectLabels[] = {"ULTRAWIDE HOR+", "16:9 CLASSIC", "STRETCH FILL"};
   if (DrawChoiceSettingRow("##d_aspect", "ASPECT RATIO MODE", "wos.aspect_mode", kAspectValues,
                            kAspectLabels, 3, row_cursor, selected_row_, nav_delta_x, nav_confirm,
-                           is_focused) != 0) {
+                           is_focused, "Choose how the 3D image fills the screen.") != 0) {
     SyncAspectSettings(wos::hooks::IsMoviePlaying(wos::hooks::CurrentGuestSnapshot()));
     SaveAllSettingsToConfig();
   }
 
-  bool fmv_fill = Video().fmv_fill.Get();
-  if (DrawNativeRow("##d_fmv", "EXPAND 16:9 CUTSCENES", fmv_fill ? "ON" : "OFF", row_cursor,
-                    selected_row_, nav_delta_x, nav_confirm, is_focused, false) != 0) {
+  const bool fmv_fill = Video().fmv_fill.Get();
+  if (DrawToggleRow("##d_fmv", "EXPAND 16:9 CUTSCENES", fmv_fill, row_cursor, selected_row_,
+                    nav_delta_x, nav_confirm, is_focused,
+                    "Crop-fill cutscenes instead of adding side bars.")) {
     (void)Video().fmv_fill.Set(!fmv_fill);
     SyncAspectSettings(wos::hooks::IsMoviePlaying(wos::hooks::CurrentGuestSnapshot()));
     SaveAllSettingsToConfig();
@@ -2005,12 +2510,15 @@ void TouchOverlay::DrawDisplaySection(int& row_cursor, int nav_delta_x, bool nav
     static constexpr const char* kFpsStyleLabels[] = {"OFF", "FPS ONLY", "FPS + MS"};
     const std::string cur = Video().fps_overlay.Get() ? Video().fps_style.Get() : "off";
     int idx = (cur == "off") ? 0 : (cur == "fps" ? 1 : 2);
-    if (const int step = DrawNativeRow("##d_fps", "FPS COUNTER STYLE", kFpsStyleLabels[idx],
+    if (const int step = DrawChoiceRow("##d_fps", "FPS COUNTER STYLE", kFpsStyleLabels[idx],
                                        row_cursor, selected_row_, nav_delta_x, nav_confirm,
-                                       is_focused, false)) {
+                                       is_focused,
+                                       "Select whether to display frames per second and frame time.");
+        step != 0) {
       idx = WrapIndex(idx, step, 3);
       (void)Video().fps_style.Set(std::string(kFpsStyleValues[idx]));
       (void)Video().fps_overlay.Set(idx != 0);
+      g_setting_changed_this_frame = true;
       SaveAllSettingsToConfig();
     }
   }
@@ -2039,15 +2547,16 @@ void TouchOverlay::DrawDisplaySection(int& row_cursor, int nav_delta_x, bool nav
         idx = i;
       }
     }
-    const int step = DrawNativeRow("##d_res", "RESOLUTION SCALE", kNativeScaleLabels[idx],
+    const int step = DrawChoiceRow("##d_res", "RESOLUTION SCALE", kNativeScaleLabels[idx],
                                    row_cursor, selected_row_, nav_delta_x, nav_confirm, is_focused,
-                                   false);
+                                   "Internal 3D rendering resolution.");
     if (step != 0) {
       idx = WrapIndex(idx, step, kNativeScaleCount);
       (void)Video().render_scale.Set(kNativeScaleValues[idx]);
 #if defined(WOS_ENABLE_NATIVE_RENDERER)
       native_renderer::SyncSettings();
 #endif
+      g_setting_changed_this_frame = true;
       SaveAllSettingsToConfig();
     }
   } else {
@@ -2061,13 +2570,14 @@ void TouchOverlay::DrawDisplaySection(int& row_cursor, int nav_delta_x, bool nav
         break;
       }
     }
-    const int step = DrawNativeRow("##d_res", "INTERNAL RESOLUTION *", kScaleLabels[idx],
+    const int step = DrawChoiceRow("##d_res", "INTERNAL RESOLUTION *", kScaleLabels[idx],
                                    row_cursor, selected_row_, nav_delta_x, nav_confirm, is_focused,
-                                   false);
+                                   "Internal 3D rendering resolution; applies after relaunch.");
     if (step != 0) {
       idx = WrapIndex(idx, step, 3);
       (void)WriteSettingText("gpu.resolution_scale_x", kScaleValues[idx]);
       (void)WriteSettingText("gpu.resolution_scale_y", kScaleValues[idx]);
+      g_setting_changed_this_frame = true;
       SaveAllSettingsToConfig();
       restart_needed_ = true;
     }
@@ -2075,7 +2585,8 @@ void TouchOverlay::DrawDisplaySection(int& row_cursor, int nav_delta_x, bool nav
 
   if (DrawNumericSettingRow("##d_refresh", "TITLE REFRESH RATE", "ui.video_mode_refresh_rate",
                             "%.0f HZ", 10.0, 24.0, 240.0, row_cursor, selected_row_, nav_delta_x,
-                            nav_confirm, is_focused) != 0) {
+                            nav_confirm, is_focused, "Target display refresh rate in hertz.") !=
+      0) {
     SaveAllSettingsToConfig();
   }
 
@@ -2104,8 +2615,8 @@ void TouchOverlay::DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool na
         cfg.current_id.empty()
             ? std::string("SYSTEM DEFAULT")
             : (cfg.current_label.empty() ? cfg.current_id : cfg.current_label);
-    (void)DrawNativeRow("##gpu_active", "ACTIVE GPU DRIVER", active_label.c_str(), row_cursor,
-                        selected_row_, 0, false, is_focused, false);
+    DrawInfoRow("##gpu_active", "ACTIVE GPU DRIVER", active_label.c_str(), row_cursor,
+                selected_row_, is_focused, "GPU driver currently loaded by Vulkan.");
     const std::vector<wos::GpuDriverInboxEntry> inbox = wos::ScanGpuDriverInbox();
     struct Choice {
       std::string token;
@@ -2134,9 +2645,10 @@ void TouchOverlay::DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool na
     std::string selection_label = pending_label;
     if (has_pending && !pending_matches_active)
       selection_label += " (RESTART REQUIRED)";
-    const int step = DrawNativeRow("##gpu_select", "DRIVER SELECTION *",
+    const int step = DrawChoiceRow("##gpu_select", "DRIVER SELECTION *",
                                    selection_label.c_str(), row_cursor, selected_row_,
-                                   nav_delta_x, nav_confirm, is_focused, false);
+                                   nav_delta_x, nav_confirm, is_focused,
+                                   "Choose a custom Vulkan driver package; applies on restart.");
     if (step != 0) {
       int next_idx = current_idx;
       if (!has_pending && !cfg.current_id.empty())
@@ -2178,8 +2690,9 @@ void TouchOverlay::DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool na
                               ? (pending_restart ? "NATIVE VULKAN (APPLIES ON RESTART)"
                                                  : "NATIVE VULKAN (FAST)")
                               : (pending_restart ? "XENOS (APPLIES ON RESTART)" : "XENOS (COMPAT)");
-    if (const int step = DrawNativeRow("##v_renderer", "RENDERER *", r_label, row_cursor,
-                                       selected_row_, nav_delta_x, nav_confirm, is_focused, false);
+    if (const int step = DrawChoiceRow("##v_renderer", "RENDERER *", r_label, row_cursor,
+                                       selected_row_, nav_delta_x, nav_confirm, is_focused,
+                                       "Graphics backend used for rendering; applies on restart.");
         step != 0) {
       r_idx = WrapIndex(r_idx, step, 2);
       const char* next_val = r_idx == 0 ? "native_vulkan" : "xenos_fallback";
@@ -2237,10 +2750,10 @@ void TouchOverlay::DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool na
                ReadSettingText("gpu.xenos.gamma_render_target_as_unorm16", "false") ==
                    (fallback_quality ? "true" : "false") &&
                ReadSettingText("gpu.anisotropic_override", "0") == fallback_aniso);
-    const int step = DrawNativeRow("##v_preset", "PERFORMANCE PRESET",
+    const int step = DrawChoiceRow("##v_preset", "PERFORMANCE PRESET",
                                    preset_matches ? kPresetLabels[stored_idx] : "CUSTOM",
                                    row_cursor, selected_row_, nav_delta_x, nav_confirm, is_focused,
-                                   false);
+                                   "Quick graphics preset for mobile, console or high quality.");
     if (step != 0) {
       // From CUSTOM, either direction lands on FAST (MOBILE) first: it is the mobile default.
       const int base = preset_matches ? stored_idx : (step > 0 ? 2 : 1);
@@ -2325,8 +2838,9 @@ void TouchOverlay::DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool na
     static constexpr const char* kMsaaLabels[] = {"OFF", "2X", "4X"};
     const int32_t cur_msaa = Video().msaa.Get();
     int msaa_idx = cur_msaa == 4 ? 2 : (cur_msaa == 2 ? 1 : 0);
-    if (const int step = DrawNativeRow("##v_native_msaa", "MSAA", kMsaaLabels[msaa_idx], row_cursor,
-                                       selected_row_, nav_delta_x, nav_confirm, is_focused, false);
+    if (const int step = DrawChoiceRow("##v_native_msaa", "MSAA", kMsaaLabels[msaa_idx], row_cursor,
+                                       selected_row_, nav_delta_x, nav_confirm, is_focused,
+                                       "Hardware multisample anti-aliasing.");
         step != 0) {
       msaa_idx = WrapIndex(msaa_idx, step, 3);
       (void)Video().msaa.Set(kMsaaValues[msaa_idx]);
@@ -2343,7 +2857,8 @@ void TouchOverlay::DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool na
     static constexpr const char* kFxaaNativeLabels[] = {"OFF", "FXAA"};
     if (DrawChoiceSettingRow("##v_native_taa", "POST-PROCESS AA", "wos.host_aa", kFxaaNativeValues,
                              kFxaaNativeLabels, 2, row_cursor, selected_row_, nav_delta_x,
-                             nav_confirm, is_focused) != 0) {
+                             nav_confirm, is_focused,
+                             "Screen-space anti-aliasing filter.") != 0) {
 #if defined(WOS_ENABLE_NATIVE_RENDERER)
       native_renderer::SyncSettings();
 #endif
@@ -2360,9 +2875,10 @@ void TouchOverlay::DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool na
         break;
       }
     }
-    if (const int step = DrawNativeRow("##v_native_aniso", "ANISOTROPIC FILTERING",
+    if (const int step = DrawChoiceRow("##v_native_aniso", "ANISOTROPIC FILTERING",
                                        kNativeAnisoLabels[aniso_idx], row_cursor, selected_row_,
-                                       nav_delta_x, nav_confirm, is_focused, false);
+                                       nav_delta_x, nav_confirm, is_focused,
+                                       "Texture filtering quality for angled surfaces.");
         step != 0) {
       aniso_idx = WrapIndex(aniso_idx, step, 6);
       (void)Video().anisotropy.Set(kNativeAnisoValues[aniso_idx]);
@@ -2373,7 +2889,8 @@ void TouchOverlay::DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool na
     }
   } else {
     if (DrawToggleSettingRow("##v_msaa", "NATIVE 2X MSAA *", "gpu.xenos.native_2x_msaa", true,
-                             row_cursor, selected_row_, nav_delta_x, nav_confirm, is_focused) != 0) {
+                             row_cursor, selected_row_, nav_delta_x, nav_confirm, is_focused,
+                             "Enable 2x multisampling in the emulated GPU; applies on restart.") != 0) {
       restart_needed_ = true;
     }
 
@@ -2381,24 +2898,28 @@ void TouchOverlay::DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool na
     static constexpr const char* kFxaaLabels[] = {"OFF", "FXAA", "FXAA+"};
     (void)DrawChoiceSettingRow("##v_fxaa", "POST-PROCESS AA", "gpu.xenos.swap_post_effect",
                                kFxaaValues, kFxaaLabels, 3, row_cursor, selected_row_, nav_delta_x,
-                               nav_confirm, is_focused);
+                               nav_confirm, is_focused,
+                               "Screen-space anti-aliasing filter.");
 
     static constexpr const char* kAnisoValues[] = {"-1", "0", "2", "3", "4", "5"};
     static constexpr const char* kAnisoLabels[] = {"AUTO", "OFF", "2X", "4X", "8X", "16X"};
     (void)DrawChoiceSettingRow("##v_aniso", "ANISOTROPIC FILTERING", "gpu.anisotropic_override",
                                kAnisoValues, kAnisoLabels, 6, row_cursor, selected_row_,
-                               nav_delta_x, nav_confirm, is_focused);
+                               nav_delta_x, nav_confirm, is_focused,
+                               "Texture filtering quality for angled surfaces.");
 
     if (DrawToggleSettingRow("##v_unorm16", "16-BIT GAMMA TARGET *",
                              "gpu.xenos.gamma_render_target_as_unorm16", true, row_cursor,
-                             selected_row_, nav_delta_x, nav_confirm, is_focused) != 0) {
+                             selected_row_, nav_delta_x, nav_confirm, is_focused,
+                             "Use a 16-bit render target format; applies on restart.") != 0) {
       restart_needed_ = true;
     }
   }
 
   DrawNativeSection("FRAME PACING");
   if (DrawToggleSettingRow("##v_vsync", "VSYNC", "gpu.vsync", false, row_cursor, selected_row_,
-                           nav_delta_x, nav_confirm, is_focused) != 0) {
+                           nav_delta_x, nav_confirm, is_focused,
+                           "Synchronize presentation with display refresh.") != 0) {
 #if defined(WOS_ENABLE_NATIVE_RENDERER)
     native_renderer::SyncSettings();
 #endif
@@ -2406,14 +2927,15 @@ void TouchOverlay::DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool na
   }
   if (!native_active) {
     DrawToggleSettingRow("##v_mailbox", "MAILBOX PRESENT", "gpu.vulkan.allow_present_mode_mailbox",
-                         false, row_cursor, selected_row_, nav_delta_x, nav_confirm, is_focused);
+                         false, row_cursor, selected_row_, nav_delta_x, nav_confirm, is_focused,
+                         "Use low-latency mailbox presentation when available.");
   }
   static constexpr const char* kFpsLimitValues[] = {"0", "30", "45", "60", "90", "120"};
   static constexpr const char* kFpsLimitLabels[] = {"MAX", "30 FPS", "45 FPS",
                                                     "60 FPS", "90 FPS", "120 FPS"};
   if (DrawChoiceSettingRow("##v_limit", "FPS LIMIT", "gpu.frame_limit", kFpsLimitValues,
                            kFpsLimitLabels, 6, row_cursor, selected_row_, nav_delta_x,
-                           nav_confirm, is_focused) != 0) {
+                           nav_confirm, is_focused, "Maximum frame rate target.") != 0) {
 #if defined(WOS_ENABLE_NATIVE_RENDERER)
     native_renderer::SyncSettings();
 #endif
@@ -2424,13 +2946,17 @@ void TouchOverlay::DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool na
     DrawNativeSection("XENOS PIPELINE");
     DrawToggleSettingRow("##v_async", "ASYNC SHADER COMPILE",
                          "gpu.xenos.async_shader_compilation", true, row_cursor, selected_row_,
-                         nav_delta_x, nav_confirm, is_focused);
+                         nav_delta_x, nav_confirm, is_focused,
+                         "Compile shaders on background threads.");
     DrawToggleSettingRow("##v_occl", "OCCLUSION QUERIES", "gpu.xenos.occlusion_query_enable", true,
-                         row_cursor, selected_row_, nav_delta_x, nav_confirm, is_focused);
+                         row_cursor, selected_row_, nav_delta_x, nav_confirm, is_focused,
+                         "Allow GPU occlusion tests.");
     DrawToggleSettingRow("##v_page", "REFRESH GPU PAGES", "gpu.xenos.clear_memory_page_state", true,
-                         row_cursor, selected_row_, nav_delta_x, nav_confirm, is_focused);
+                         row_cursor, selected_row_, nav_delta_x, nav_confirm, is_focused,
+                         "Clear page state each frame for accuracy.");
     DrawToggleSettingRow("##v_dither", "SWAPCHAIN DITHERING", "gpu.xenos.present_dither", false,
-                         row_cursor, selected_row_, nav_delta_x, nav_confirm, is_focused);
+                         row_cursor, selected_row_, nav_delta_x, nav_confirm, is_focused,
+                         "Dither the final image to reduce banding.");
     MenuNoteF("POST-AA, ANISO, VSYNC, MAILBOX, FPS LIMIT & PIPELINE FLAGS APPLY LIVE.");
   } else {
     MenuNoteF("PRESET, MSAA, POST-AA, ANISO, VSYNC & FPS LIMIT APPLY LIVE.");
@@ -2444,28 +2970,34 @@ void TouchOverlay::DrawAudioSection(int& row_cursor, int nav_delta_x, bool nav_c
                                     bool is_focused) {
   DrawNativeSection("OUTPUT");
   if (DrawToggleSettingRow("##au_mute", "MUTE ALL AUDIO", "apu.mute", false, row_cursor,
-                           selected_row_, nav_delta_x, nav_confirm, is_focused) != 0) {
+                           selected_row_, nav_delta_x, nav_confirm, is_focused,
+                           "Mute all game audio output.") != 0) {
     SaveAllSettingsToConfig();
   }
   (void)DrawNumericSettingRow("##au_gain", "MASTER GAIN", "apu.gain", "%.2fX", 0.05, 0.0, 4.0,
-                              row_cursor, selected_row_, nav_delta_x, nav_confirm, is_focused);
+                              row_cursor, selected_row_, nav_delta_x, nav_confirm, is_focused,
+                              "Overall output volume multiplier.");
   DrawToggleSettingRow("##au_unfocused", "MUTE WHEN UNFOCUSED", "apu.mute_unfocused", false,
-                       row_cursor, selected_row_, nav_delta_x, nav_confirm, is_focused);
+                       row_cursor, selected_row_, nav_delta_x, nav_confirm, is_focused,
+                       "Mute audio while the app is in the background.");
   (void)DrawNumericSettingRow("##au_peak", "PEAK SILENCE THRESHOLD", "apu.peak_limit", "%.2f", 0.25,
                               0.0, 8.0, row_cursor, selected_row_, nav_delta_x, nav_confirm,
-                              is_focused);
+                              is_focused, "Peak level below which audio is considered silent.");
 
   DrawNativeSection("SURROUND MIX");
   (void)DrawNumericSettingRow("##au_center", "CENTER CHANNEL", "apu.center", "%.2f", 0.05, 0.0, 2.0,
-                              row_cursor, selected_row_, nav_delta_x, nav_confirm, is_focused);
+                              row_cursor, selected_row_, nav_delta_x, nav_confirm, is_focused,
+                              "Center channel output level.");
   (void)DrawNumericSettingRow("##au_surround", "SURROUND CHANNELS", "apu.surround", "%.2f", 0.05,
                               0.0, 2.0, row_cursor, selected_row_, nav_delta_x, nav_confirm,
-                              is_focused);
+                              is_focused, "Surround channel output level.");
   (void)DrawNumericSettingRow("##au_lfe", "LFE CHANNEL", "apu.lfe", "%.2f", 0.05, 0.0, 2.0,
-                              row_cursor, selected_row_, nav_delta_x, nav_confirm, is_focused);
+                              row_cursor, selected_row_, nav_delta_x, nav_confirm, is_focused,
+                              "Low-frequency effects channel output level.");
   if (DrawToggleSettingRow("##au_stereo", "FORCE STEREO OUTPUT (restart required)",
                            "apu.force_stereo", false, row_cursor, selected_row_, nav_delta_x,
-                           nav_confirm, is_focused) != 0) {
+                           nav_confirm, is_focused,
+                           "Mix all channels down to stereo; applies on restart.") != 0) {
     SaveAllSettingsToConfig();
     restart_needed_ = true;
   }
@@ -2475,13 +3007,16 @@ void TouchOverlay::DrawControlsSection(int& row_cursor, int nav_delta_x, bool na
                                        bool is_focused) {
   TouchSettings& settings = Settings();
   DrawNativeSection("TOUCH CONTROLS");
-  bool enabled = settings.enabled.Get();
-  if (DrawNativeRow("##t_en", "ON-SCREEN TOUCH CONTROLS", enabled ? "ON" : "OFF", row_cursor,
-                    selected_row_, nav_delta_x, nav_confirm, is_focused, false) != 0) {
+  const bool enabled = settings.enabled.Get();
+  if (DrawToggleRow("##t_en", "ON-SCREEN TOUCH CONTROLS", enabled, row_cursor, selected_row_,
+                    nav_delta_x, nav_confirm, is_focused,
+                    "Show the on-screen touch controller during gameplay.")) {
     (void)settings.enabled.Set(!enabled);
+    g_setting_changed_this_frame = true;
   }
-  if (DrawNativeRow("##t_edit", "CUSTOMIZE LAYOUT", "OPEN", row_cursor, selected_row_, nav_delta_x,
-                    nav_confirm, is_focused, false, true) != 0) {
+  if (DrawActionRow("##t_edit", "CUSTOMIZE LAYOUT", "OPEN", row_cursor, selected_row_, nav_delta_x,
+                    nav_confirm, is_focused,
+                    "Open the layout editor to move and resize touch controls.")) {
     (void)settings.enabled.Set(true);
     (void)settings.edit_mode.Set(true);
   }
@@ -2490,32 +3025,37 @@ void TouchOverlay::DrawControlsSection(int& row_cursor, int nav_delta_x, bool na
     static const char* kModeLabels[3] = {"AUTO (ON TOUCH)", "ALWAYS FAINT", "FIXED"};
     static const char* kModeValues[3] = {"auto", "faint", "fixed"};
     int idx = static_cast<int>(cur_mode);
-    if (const int step = DrawNativeRow("##t_stickmode", "LEFT STICK VISIBILITY", kModeLabels[idx],
+    if (const int step = DrawChoiceRow("##t_stickmode", "LEFT STICK VISIBILITY", kModeLabels[idx],
                                        row_cursor, selected_row_, nav_delta_x, nav_confirm,
-                                       is_focused, false)) {
+                                       is_focused, "When the on-screen left stick is shown.");
+        step != 0) {
       idx = WrapIndex(idx, step, 3);
       (void)settings.stick_mode.Set(std::string(kModeValues[idx]));
+      g_setting_changed_this_frame = true;
     }
   }
   {
-    const float sens = static_cast<float>(settings.camera_sensitivity.Get());
-    char buf[24];
-    std::snprintf(buf, sizeof(buf), "%.2fX", sens);
-    if (const int step = DrawNativeRow("##t_cam", "CAMERA SWIPE SENSITIVITY", buf, row_cursor,
-                                       selected_row_, nav_delta_x, nav_confirm, is_focused, false)) {
-      (void)settings.camera_sensitivity.Set(
-          std::clamp(sens + static_cast<float>(step) * 0.25f, 0.50f, 4.00f));
+    const double sens = settings.camera_sensitivity.Get();
+    double next = sens;
+    if (DrawSliderRow("##t_cam", "CAMERA SWIPE SENSITIVITY", sens, 0.50, 4.00, 0.25, "%.2fX", 1.0,
+                      row_cursor, selected_row_, nav_delta_x, nav_confirm, is_focused,
+                      "Camera turn speed when swiping on touch.", &next)) {
+      (void)settings.camera_sensitivity.Set(static_cast<float>(next));
+      g_setting_changed_this_frame = true;
     }
   }
-  bool inv_y = settings.invert_camera_y.Get();
-  if (DrawNativeRow("##t_invy", "INVERT CAMERA Y", inv_y ? "ON" : "OFF", row_cursor,
-                    selected_row_, nav_delta_x, nav_confirm, is_focused, false) != 0) {
+  const bool inv_y = settings.invert_camera_y.Get();
+  if (DrawToggleRow("##t_invy", "INVERT CAMERA Y", inv_y, row_cursor, selected_row_, nav_delta_x,
+                    nav_confirm, is_focused, "Reverse vertical camera movement.")) {
     (void)settings.invert_camera_y.Set(!inv_y);
+    g_setting_changed_this_frame = true;
   }
-  bool idle_dim = settings.idle_dimming.Get();
-  if (DrawNativeRow("##t_idledim", "SMART IDLE DIMMING", idle_dim ? "ON" : "OFF", row_cursor,
-                    selected_row_, nav_delta_x, nav_confirm, is_focused, false) != 0) {
+  const bool idle_dim = settings.idle_dimming.Get();
+  if (DrawToggleRow("##t_idledim", "SMART IDLE DIMMING", idle_dim, row_cursor, selected_row_,
+                    nav_delta_x, nav_confirm, is_focused,
+                    "Dim touch controls automatically when idle.")) {
     (void)settings.idle_dimming.Set(!idle_dim);
+    g_setting_changed_this_frame = true;
   }
   {
     static constexpr int32_t kAutoHideValues[] = {0, 3, 5, 7, 10, 15};
@@ -2530,60 +3070,71 @@ void TouchOverlay::DrawControlsSection(int& row_cursor, int nav_delta_x, bool na
         idx = i;
       }
     }
-    if (const int step = DrawNativeRow("##t_autohide", "AUTO-HIDE IDLE CONTROLS",
-                                       kAutoHideLabels[idx], row_cursor, selected_row_, nav_delta_x,
-                                       nav_confirm, is_focused, false)) {
+    if (const int step = DrawChoiceRow("##t_autohide", "AUTO-HIDE IDLE CONTROLS",
+                                       kAutoHideLabels[idx], row_cursor, selected_row_,
+                                       nav_delta_x, nav_confirm, is_focused,
+                                       "Time before touch controls fade while idle.");
+        step != 0) {
       idx = WrapIndex(idx, step, 6);
       (void)settings.auto_hide_seconds.Set(kAutoHideValues[idx]);
       controls_.SetAutoHideSeconds(kAutoHideValues[idx]);
+      g_setting_changed_this_frame = true;
     }
   }
-  bool swing_assist = settings.swing_boost_assist.Get();
-  if (DrawNativeRow("##t_swingassist", "SWING BOOST ASSIST", swing_assist ? "ON" : "OFF",
-                    row_cursor, selected_row_, nav_delta_x, nav_confirm, is_focused, false) != 0) {
+  const bool swing_assist = settings.swing_boost_assist.Get();
+  if (DrawToggleRow("##t_swingassist", "SWING BOOST ASSIST", swing_assist, row_cursor,
+                    selected_row_, nav_delta_x, nav_confirm, is_focused,
+                    "Assistive boost while web-swinging.")) {
     (void)settings.swing_boost_assist.Set(!swing_assist);
     controls_.SetSwingBoostAssist(!swing_assist);
+    g_setting_changed_this_frame = true;
   }
-  bool haptics = settings.haptics.Get();
-  if (DrawNativeRow("##t_hapt", "HAPTICS", haptics ? "ON" : "OFF", row_cursor, selected_row_,
-                    nav_delta_x, nav_confirm, is_focused, false) != 0) {
+  const bool haptics = settings.haptics.Get();
+  if (DrawToggleRow("##t_hapt", "HAPTICS", haptics, row_cursor, selected_row_, nav_delta_x,
+                    nav_confirm, is_focused, "Vibrate the device on touch control input.")) {
     (void)settings.haptics.Set(!haptics);
+    g_setting_changed_this_frame = true;
   }
   {
-    const float opacity = static_cast<float>(settings.opacity.Get());
-    char buf[24];
-    std::snprintf(buf, sizeof(buf), "%.0f%%", opacity * 100.0f);
-    if (const int step = DrawNativeRow("##t_op", "GLOBAL OPACITY", buf, row_cursor, selected_row_,
-                                       nav_delta_x, nav_confirm, is_focused, false)) {
-      (void)settings.opacity.Set(std::clamp(opacity + static_cast<float>(step) * 0.05f, 0.15f, 1.0f));
+    const double opacity = settings.opacity.Get();
+    double next = opacity;
+    if (DrawSliderRow("##t_op", "GLOBAL OPACITY", opacity, 0.15, 1.0, 0.05, "%.0f%%", 100.0,
+                      row_cursor, selected_row_, nav_delta_x, nav_confirm, is_focused,
+                      "Opacity of all touch controls.", &next)) {
+      (void)settings.opacity.Set(static_cast<float>(next));
+      g_setting_changed_this_frame = true;
     }
   }
   {
-    const float scale = static_cast<float>(settings.scale.Get());
-    char buf[24];
-    std::snprintf(buf, sizeof(buf), "%.2fX", scale);
-    if (const int step = DrawNativeRow("##t_sc", "GLOBAL CONTROL SIZE", buf, row_cursor,
-                                       selected_row_, nav_delta_x, nav_confirm, is_focused, false)) {
-      (void)settings.scale.Set(std::clamp(scale + static_cast<float>(step) * 0.05f, 0.55f, 2.0f));
+    const double scale = settings.scale.Get();
+    double next = scale;
+    if (DrawSliderRow("##t_sc", "GLOBAL CONTROL SIZE", scale, 0.55, 2.0, 0.05, "%.2fX", 1.0,
+                      row_cursor, selected_row_, nav_delta_x, nav_confirm, is_focused,
+                      "Scale of all touch controls.", &next)) {
+      (void)settings.scale.Set(static_cast<float>(next));
+      g_setting_changed_this_frame = true;
     }
   }
   {
-    const float dz = static_cast<float>(settings.deadzone.Get());
-    char buf[24];
-    std::snprintf(buf, sizeof(buf), "%.2f", dz);
-    if (const int step = DrawNativeRow("##t_dz", "LEFT STICK DEADZONE", buf, row_cursor,
-                                       selected_row_, nav_delta_x, nav_confirm, is_focused, false)) {
-      (void)settings.deadzone.Set(std::clamp(dz + static_cast<float>(step) * 0.02f, 0.05f, 0.40f));
+    const double dz = settings.deadzone.Get();
+    double next = dz;
+    if (DrawSliderRow("##t_dz", "LEFT STICK DEADZONE", dz, 0.05, 0.40, 0.02, "%.2f", 1.0,
+                      row_cursor, selected_row_, nav_delta_x, nav_confirm, is_focused,
+                      "Ignore small movements near stick center.", &next)) {
+      (void)settings.deadzone.Set(static_cast<float>(next));
+      g_setting_changed_this_frame = true;
     }
   }
 
   DrawNativeSection("CONTROLLER");
   (void)DrawNumericSettingRow("##t_hid_l", "GUEST LEFT STICK DEADZONE",
                               "hid.left_stick_deadzone", "%.2f", 0.02, 0.0, 0.99, row_cursor,
-                              selected_row_, nav_delta_x, nav_confirm, is_focused);
+                              selected_row_, nav_delta_x, nav_confirm, is_focused,
+                              "Deadzone used by the game's controller input.");
   (void)DrawNumericSettingRow("##t_hid_r", "GUEST RIGHT STICK DEADZONE",
                               "hid.right_stick_deadzone", "%.2f", 0.02, 0.0, 0.99, row_cursor,
-                              selected_row_, nav_delta_x, nav_confirm, is_focused);
+                              selected_row_, nav_delta_x, nav_confirm, is_focused,
+                              "Deadzone used by the game's camera input.");
 }
 
 void TouchOverlay::DrawTweaksSection(int& row_cursor, int nav_delta_x, bool nav_confirm,
@@ -2591,13 +3142,15 @@ void TouchOverlay::DrawTweaksSection(int& row_cursor, int nav_delta_x, bool nav_
   DrawNativeSection("TIMING");
   (void)DrawNumericSettingRow("##tw_vblank", "XENOS VBLANK RATE", "gpu.vblank_rate",
                               "%.0f HZ", 30.0, 0.0, 240.0, row_cursor, selected_row_, nav_delta_x,
-                              nav_confirm, is_focused);
+                              nav_confirm, is_focused, "Emulated vertical blank rate in hertz.");
 
   bool diagnostics = Video().developer_diagnostics.Get();
-  if (DrawNativeRow("##tw_diag", "DEVELOPER DIAGNOSTICS", diagnostics ? "ON" : "OFF", row_cursor,
-                    selected_row_, nav_delta_x, nav_confirm, is_focused, false) != 0) {
+  if (DrawToggleRow("##tw_diag", "DEVELOPER DIAGNOSTICS", diagnostics, row_cursor, selected_row_,
+                    nav_delta_x, nav_confirm, is_focused,
+                    "Show internal game state and cache diagnostics.")) {
     diagnostics = !diagnostics;
     (void)Video().developer_diagnostics.Set(diagnostics);
+    g_setting_changed_this_frame = true;
   }
 
   // Everything below is engineering state: it is meaningless to a player, so it only exists while
@@ -2654,8 +3207,8 @@ void TouchOverlay::DrawModsSection(int& row_cursor, int nav_delta_x, bool nav_co
   } else {
     for (size_t i = 0; i < found.size() && i < 16; ++i) {
       const std::string id = "##m_row" + std::to_string(i);
-      (void)DrawNativeRow(id.c_str(), found[i].c_str(), "PRESENT", row_cursor, selected_row_,
-                          nav_delta_x, nav_confirm, is_focused, false, true);
+      DrawInfoRow(id.c_str(), found[i].c_str(), "PRESENT", row_cursor, selected_row_, is_focused,
+                  "Installed mod file or folder.");
     }
   }
   MenuNoteF("Mods live in the mods folder next to the configuration file.");
@@ -2668,15 +3221,17 @@ void TouchOverlay::DrawExitSection(int& row_cursor, int nav_delta_x, bool nav_co
   const bool quit_armed = exit_confirm_ == 2 && now < exit_confirm_deadline_ms_;
 
   DrawNativeSection("SESSION");
-  if (DrawNativeRow("##x_resume", "CLOSE OPTIONS MENU", "CLOSE", row_cursor, selected_row_,
-                    nav_delta_x, nav_confirm, is_focused, false, true) != 0) {
+  if (DrawActionRow("##x_resume", "CLOSE OPTIONS MENU", "CLOSE", row_cursor, selected_row_,
+                    nav_delta_x, nav_confirm, is_focused,
+                    "Close this menu and return to the game.")) {
     close_requested_ = true;
   }
 
   DrawNativeSection("APPLICATION");
-  if (DrawNativeRow("##x_restart", "RESTART APPLICATION",
+  if (DrawActionRow("##x_restart", "RESTART APPLICATION",
                     restart_armed ? "PRESS AGAIN" : "RESTART", row_cursor, selected_row_,
-                    nav_delta_x, nav_confirm, is_focused, false, true) != 0) {
+                    nav_delta_x, nav_confirm, is_focused,
+                    "Restart the application after a second press within four seconds.")) {
     if (restart_armed) {
       SaveAllSettingsToConfig();
       rex::app::RequestRestart();
@@ -2685,9 +3240,9 @@ void TouchOverlay::DrawExitSection(int& row_cursor, int nav_delta_x, bool nav_co
       exit_confirm_deadline_ms_ = now + 4000;
     }
   }
-  if (DrawNativeRow("##x_quit", "QUIT TO ANDROID", quit_armed ? "PRESS AGAIN" : "QUIT",
-                    row_cursor, selected_row_, nav_delta_x, nav_confirm, is_focused, false,
-                    true) != 0) {
+  if (DrawActionRow("##x_quit", "QUIT TO ANDROID", quit_armed ? "PRESS AGAIN" : "QUIT",
+                    row_cursor, selected_row_, nav_delta_x, nav_confirm, is_focused,
+                    "Quit to Android after a second press within four seconds.")) {
     if (quit_armed) {
       SaveAllSettingsToConfig();
       rex::app::RequestShutdown(0);
@@ -2754,11 +3309,14 @@ void TouchOverlay::DrawOptionsHub(ImGuiIO& io, bool in_options_menu) {
   const int64_t now_ms = ControlState::NowMs();
 
   // Whichever device the player touched last decides whether the legend shows pad glyphs or words.
+  const NavInput nav = PollOptionsNav(io);
+  const bool controller_activity =
+      nav.delta_y != 0 || nav.delta_x != 0 || nav.confirm || nav.back || nav.tab_delta != 0;
   if (io.MouseDelta.x != 0.0f || io.MouseDelta.y != 0.0f || io.MouseDown[0]) {
     last_pointer_ms_ = now_ms;
+  } else if (controller_activity) {
+    last_pointer_ms_ = now_ms - 100000;
   }
-
-  const NavInput nav = PollOptionsNav(io);
   const int prev_row = selected_row_;
   const MenuSection prev_section = active_section_;
 
@@ -2769,26 +3327,12 @@ void TouchOverlay::DrawOptionsHub(ImGuiIO& io, bool in_options_menu) {
     section_changed_ = true;
     focus_ = MenuFocus::kPane;
   }
-  if (focus_ == MenuFocus::kSidebar && nav.delta_y != 0) {
-    active_section_ = static_cast<MenuSection>(
-        WrapIndex(static_cast<int>(active_section_), nav.delta_y, section_count));
-    selected_row_ = 0;
-    section_changed_ = true;
-  }
-  if (focus_ == MenuFocus::kSidebar && nav.confirm) {
-    focus_ = MenuFocus::kPane;
-    selected_row_ = 0;
-  }
   if (nav.back) {
-    if (focus_ == MenuFocus::kPane) {
-      focus_ = MenuFocus::kSidebar;
-    } else {
-      CloseOptionsMenu();
-      return;
-    }
+    CloseOptionsMenu();
+    return;
   }
-  if (focus_ == MenuFocus::kPane && nav.delta_y != 0 && row_count_ > 0) {
-    selected_row_ = WrapIndex(selected_row_, nav.delta_y, row_count_);
+  if (nav.delta_y != 0 && row_count_ > 0) {
+    selected_row_ = std::clamp(selected_row_ + nav.delta_y, 0, row_count_ - 1);
   }
   const bool follow_selection = selected_row_ != prev_row || active_section_ != prev_section;
   if (follow_selection) {
@@ -2854,11 +3398,26 @@ void TouchOverlay::DrawOptionsHub(ImGuiIO& io, bool in_options_menu) {
     }
 
     const ui::SkinTexture& art = skin.Texture(ui::kTitleArt);
+    float art_left = w - margin;
     if (art.valid()) {
       const float art_h = header_h * 1.02f;
       const float art_w = art_h * static_cast<float>(art.width) / static_cast<float>(art.height);
-      skin.Image(dl, ui::kTitleArt, ImVec2(w - margin - art_w, header_h - art_h),
+      art_left = w - margin - art_w;
+      skin.Image(dl, ui::kTitleArt, ImVec2(art_left, header_h - art_h),
                  ImVec2(w - margin, header_h), IM_COL32(255, 255, 255, 240));
+    }
+    {
+      const float opt_size = MenuBase();
+      const float opt_line = MenuLineHeight(opt_size);
+      const float opt_right = art_left - 18.0f;
+      const float mid_y = header_h * 0.5f;
+      if (opt_right > margin + MenuTextWidth("OPTIONS", opt_size) + 24.0f) {
+        MenuText(dl, ImVec2(opt_right, mid_y - opt_line - 1.0f), "OPTIONS", opt_size, kMenuText,
+                 ui::TextAlign::kRight);
+        const float sub_size = MenuBase() * 0.68f;
+        MenuText(dl, ImVec2(opt_right, mid_y + 1.0f), "PORT SETTINGS", sub_size, kMenuTextDim,
+                 ui::TextAlign::kRight);
+      }
     }
 
     // The red rule the game closes its banners with.
@@ -2874,13 +3433,33 @@ void TouchOverlay::DrawOptionsHub(ImGuiIO& io, bool in_options_menu) {
                                IM_COL32(3, 4, 6, 225), IM_COL32(3, 4, 6, 225));
     dl.AddRect(s0, s1, IM_COL32(255, 255, 255, 24), 0.0f, 0, MenuPx(1.0f));
 
-    const float item_h = std::clamp(h * 0.047f, 25.0f, 38.0f);
+    const float item_h = std::clamp(h * 0.052f, 28.0f, 38.0f);
     const float item_size = std::clamp(item_h * 0.42f, MenuBase() * 0.72f, MenuBase() * 1.02f);
-    const float item_line = MenuLineHeight(item_size);
-    ImGui::SetCursorScreenPos(ImVec2(margin + 8.0f, body_top + 7.0f));
+    const float side_header_h = std::max(20.0f, item_h - 3.0f);
+    {
+      const float hy = body_top + 6.0f;
+      const float cy = hy + side_header_h * 0.5f;
+      const float hsize = MenuBase() * 0.66f;
+      MenuText(dl, ImVec2(margin + 13.0f, cy - MenuLineHeight(hsize) * 0.5f), "CATEGORIES",
+               hsize, IM_COL32(140, 150, 164, 230));
+      const float gh = std::min(15.0f, side_header_h * 0.70f);
+      const float gw_r = ButtonGlyphWidth(skin, ui::kButtonBumper, ImVec2(0.0f, 0.5f),
+                                          ImVec2(1.0f, 1.0f), gh);
+      const float gw_l = ButtonGlyphWidth(skin, ui::kButtonBumper, ImVec2(0.0f, 0.0f),
+                                          ImVec2(1.0f, 0.5f), gh);
+      const float gx = margin + side_w - 10.0f - gw_r - 3.0f - gw_l;
+      DrawButtonGlyph(dl, skin, ui::kButtonBumper, ImVec2(0.0f, 0.0f), ImVec2(1.0f, 0.5f), "LB",
+                      ImVec2(gx, cy - gh * 0.5f), gh);
+      DrawButtonGlyph(dl, skin, ui::kButtonBumper, ImVec2(0.0f, 0.5f), ImVec2(1.0f, 1.0f), "RB",
+                      ImVec2(gx + gw_l + 3.0f, cy - gh * 0.5f), gh);
+      dl.AddLine(ImVec2(margin + 8.0f, hy + side_header_h - 1.0f),
+                 ImVec2(margin + side_w - 8.0f, hy + side_header_h - 1.0f), kMenuHairline,
+                 MenuPx(1.0f));
+    }
+    ImGui::SetCursorScreenPos(ImVec2(margin + 8.0f, body_top + 6.0f + side_header_h));
     PushMenuScrollbarStyle();
     ImGui::BeginChild("##wos-menu-sections",
-                      ImVec2(side_w - 16.0f, body_bottom - body_top - 14.0f), false,
+                      ImVec2(side_w - 16.0f, body_bottom - body_top - 12.0f - side_header_h), false,
                       ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoNav);
     {
       BeginChildSwipe(g_sidebar_swipe, io, now_ms, 0.0f);
@@ -2900,14 +3479,14 @@ void TouchOverlay::DrawOptionsHub(ImGuiIO& io, bool in_options_menu) {
           focus_ = MenuFocus::kPane;
         }
         const bool hovered = ImGui::IsItemHovered() && !sidebar_swipe_blocking;
-        if (active && focus_ == MenuFocus::kSidebar && g_pending_row_scroll) {
+        if (active && g_pending_row_scroll) {
           ImGui::SetScrollHereY(0.5f);
         }
         const ImVec2 p1(p0.x + row_w, p0.y + item_h - 2.0f);
         if (active) {
           // The shipped pages pick a sidebar entry with the red edge rule over the smoked panel, not
           // with a white block: a wash that falls off to the right keeps the label legible.
-          sdl.AddRectFilledMultiColor(p0, p1, IM_COL32(62, 17, 11, 232), IM_COL32(38, 13, 11, 200),
+          sdl.AddRectFilledMultiColor(p0, p1, IM_COL32(74, 19, 13, 238), IM_COL32(42, 14, 12, 210),
                                       IM_COL32(11, 10, 13, 168), IM_COL32(11, 10, 13, 168));
           sdl.AddRectFilled(p0, ImVec2(p0.x + accent_w, p1.y), kMenuRed);
         } else if (hovered) {
@@ -2917,8 +3496,16 @@ void TouchOverlay::DrawOptionsHub(ImGuiIO& io, bool in_options_menu) {
           sdl.AddRect(p0, p1, IM_COL32(214, 222, 232, 120), 0.0f, 0, MenuPx(1.0f));
         }
         const ImU32 label_col = active ? kMenuText : IM_COL32(178, 188, 202, 240);
-        MenuText(sdl, ImVec2(p0.x + 15.0f, p0.y + (item_h - 2.0f - item_line) * 0.5f),
-                 kMenuSectionNames[i], item_size, label_col);
+        const ImU32 icon_col =
+            active ? IM_COL32(255, 236, 232, 255) : IM_COL32(150, 162, 178, 235);
+        DrawCategoryIcon(sdl, i, ImVec2(p0.x + 17.0f, p0.y + (item_h - 2.0f) * 0.5f),
+                         std::min(15.0f, item_h * 0.56f), icon_col);
+        const float fit_item = FitTextSize(kMenuSectionNames[i], item_size, p1.x - p0.x - 40.0f);
+        const float fit_item_line = MenuLineHeight(fit_item);
+        sdl.PushClipRect(ImVec2(p0.x + 34.0f, p0.y), ImVec2(p1.x - 4.0f, p1.y), true);
+        MenuText(sdl, ImVec2(p0.x + 36.0f, p0.y + (item_h - 2.0f - fit_item_line) * 0.5f),
+                 kMenuSectionNames[i], fit_item, label_col);
+        sdl.PopClipRect();
       }
       EndChildSwipe(g_sidebar_swipe, io);
     }
@@ -2932,6 +3519,35 @@ void TouchOverlay::DrawOptionsHub(ImGuiIO& io, bool in_options_menu) {
     const float title_size = MenuBase();
     const float title_line = MenuLineHeight(title_size);
     MenuText(dl, ImVec2(content_x, body_top), title, title_size, kMenuText);
+    {
+      char counter[32];
+      std::snprintf(counter, sizeof(counter), "%d/%d", static_cast<int>(active_section_) + 1,
+                    section_count);
+      const float cue_size = MenuBase() * 0.70f;
+      const float cue_line = MenuLineHeight(cue_size);
+      const float cue_cy = body_top + title_line * 0.5f;
+      const float right = content_x + content_w;
+      const float counter_w = MenuTextWidth(counter, cue_size);
+      MenuText(dl, ImVec2(right, cue_cy - cue_line * 0.5f), counter, cue_size,
+               IM_COL32(126, 138, 154, 230), ui::TextAlign::kRight);
+      float cx = right - counter_w - 16.0f;
+      const char* cat = "CATEGORY";
+      const float cat_w = MenuTextWidth(cat, cue_size);
+      cx -= cat_w;
+      MenuText(dl, ImVec2(cx, cue_cy - cue_line * 0.5f), cat, cue_size,
+               IM_COL32(170, 180, 194, 235));
+      const float gh = std::min(16.0f, title_line * 0.76f);
+      const float gw_r = ButtonGlyphWidth(skin, ui::kButtonBumper, ImVec2(0.0f, 0.5f),
+                                          ImVec2(1.0f, 1.0f), gh);
+      const float gw_l = ButtonGlyphWidth(skin, ui::kButtonBumper, ImVec2(0.0f, 0.0f),
+                                          ImVec2(1.0f, 0.5f), gh);
+      cx -= 8.0f + gw_r;
+      DrawButtonGlyph(dl, skin, ui::kButtonBumper, ImVec2(0.0f, 0.5f), ImVec2(1.0f, 1.0f), "RB",
+                      ImVec2(cx, cue_cy - gh * 0.5f), gh);
+      cx -= 3.0f + gw_l;
+      DrawButtonGlyph(dl, skin, ui::kButtonBumper, ImVec2(0.0f, 0.0f), ImVec2(1.0f, 0.5f), "LB",
+                      ImVec2(cx, cue_cy - gh * 0.5f), gh);
+    }
     const float rule_y = body_top + title_line + 6.0f;
     const float rule_w = std::min(content_w, MenuTextWidth(title, title_size) * 1.08f + 34.0f);
     dl.AddRectFilled(ImVec2(content_x, rule_y), ImVec2(content_x + rule_w, rule_y + 3.0f),
@@ -2939,11 +3555,16 @@ void TouchOverlay::DrawOptionsHub(ImGuiIO& io, bool in_options_menu) {
     dl.AddRectFilled(ImVec2(content_x + rule_w, rule_y + 1.0f),
                      ImVec2(content_x + content_w, rule_y + 2.0f), IM_COL32(255, 255, 255, 36));
 
-    const float rows_top = rule_y + 12.0f;
+    const float desc_h = std::clamp(h * 0.052f, 20.0f, 34.0f);
+    const float desc_y = body_bottom - desc_h;
+    const float rows_bottom = desc_y - 6.0f;
+    const float rows_top = rule_y + 10.0f;
+    const float rows_h = std::max(40.0f, rows_bottom - rows_top);
+    g_row_description = SectionDescription(static_cast<int>(active_section_));
     ImGui::SetCursorScreenPos(ImVec2(content_x, rows_top));
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0.0f, 0.0f));
     PushMenuScrollbarStyle();
-    ImGui::BeginChild("##wos-menu-rows", ImVec2(content_w, body_bottom - rows_top), false,
+    ImGui::BeginChild("##wos-menu-rows", ImVec2(content_w, rows_h), false,
                       ImGuiWindowFlags_NoNav);
     if (section_changed_) {
       ImGui::SetScrollY(0.0f);
@@ -2974,6 +3595,29 @@ void TouchOverlay::DrawOptionsHub(ImGuiIO& io, bool in_options_menu) {
     PopMenuScrollbarStyle();
     ImGui::PopStyleVar();
 
+    // --- Focused row description strip ------------------------------------------------
+    {
+      const ImVec2 d0(content_x, desc_y);
+      const ImVec2 d1(content_x + content_w, body_bottom);
+      dl.AddRectFilled(d0, d1, IM_COL32(8, 10, 14, 230));
+      if (skin.ready()) {
+        skin.Image(dl, ui::kPanelBlack, d0, d1, IM_COL32(255, 255, 255, 255));
+        dl.AddRectFilled(d0, d1, IM_COL32(5, 7, 10, 175));
+      }
+      dl.AddRectFilled(d0, ImVec2(d0.x + MenuPx(3.0f), d1.y), kMenuRed);
+      dl.AddRect(d0, d1, IM_COL32(255, 255, 255, 24), 0.0f, 0, MenuPx(1.0f));
+      const std::string& desc_ref = g_row_description;
+      const char* desc = desc_ref.empty() ? SectionDescription(static_cast<int>(active_section_))
+                                          : desc_ref.c_str();
+      const float dsize =
+          FitTextSize(desc, MenuBase() * 0.76f, std::max(40.0f, content_w - 24.0f));
+      const float dline = MenuLineHeight(dsize);
+      dl.PushClipRect(ImVec2(d0.x + 12.0f, d0.y), ImVec2(d1.x - 10.0f, d1.y), true);
+      MenuText(dl, ImVec2(d0.x + 12.0f, d0.y + (desc_h - dline) * 0.5f), desc, dsize,
+               IM_COL32(214, 221, 232, 245));
+      dl.PopClipRect();
+    }
+
     // --- Legend bar -------------------------------------------------------------------
     const float hint_y = h - hint_h;
     dl.AddRectFilled(ImVec2(0.0f, hint_y), ImVec2(w, h), IM_COL32(6, 7, 10, 250));
@@ -2985,41 +3629,40 @@ void TouchOverlay::DrawOptionsHub(ImGuiIO& io, bool in_options_menu) {
 
     float bx = margin + 2.0f;
     const float label_size = hint_h * 0.36f;
-    auto legend_badge = [&](std::string_view sheet, ImVec2 uv0, ImVec2 uv1, const char* label) {
-      const ui::SkinTexture& sheet_tex = skin.Texture(sheet);
+    const float label_line = MenuLineHeight(label_size);
+    const ImU32 legend_text_col = IM_COL32(216, 222, 232, 238);
+    auto legend_glyph = [&](std::string_view sheet, ImVec2 uv0, ImVec2 uv1, const char* fallback,
+                            float gap_after) {
       const float bh = hint_h * 0.56f;
-      float bw = bh;
-      if (sheet_tex.valid()) {
-        const float uw = (uv1.x - uv0.x) * static_cast<float>(sheet_tex.width);
-        const float uh = (uv1.y - uv0.y) * static_cast<float>(sheet_tex.height);
-        if (uh > 0.5f) {
-          bw = bh * uw / uh;
-        }
-        const float by = hint_y + (hint_h - bh) * 0.5f;
-        skin.ImageUv(dl, sheet, ImVec2(bx, by), ImVec2(bx + bw, by + bh), uv0, uv1,
-                     IM_COL32(255, 255, 255, 232));
-      } else {
-        const float by = hint_y + (hint_h - bh) * 0.5f;
-        dl.AddRectFilled(ImVec2(bx, by), ImVec2(bx + bw, by + bh), IM_COL32(52, 58, 68, 255), 0.0f);
-        dl.AddRect(ImVec2(bx, by), ImVec2(bx + bw, by + bh), IM_COL32(190, 200, 214, 140), 0.0f, 0,
-                   MenuPx(1.0f));
-      }
-      bx += bw + 7.0f;
-      MenuText(dl, ImVec2(bx, hint_y + (hint_h - MenuLineHeight(label_size)) * 0.5f), label,
-               label_size, IM_COL32(216, 222, 232, 238));
+      const float by = hint_y + (hint_h - bh) * 0.5f;
+      const float bw = ButtonGlyphWidth(skin, sheet, uv0, uv1, bh);
+      DrawButtonGlyph(dl, skin, sheet, uv0, uv1, fallback, ImVec2(bx, by), bh,
+                      IM_COL32(255, 255, 255, 232));
+      bx += bw + gap_after;
+    };
+    auto legend_label = [&](const char* label) {
+      MenuText(dl, ImVec2(bx, hint_y + (hint_h - label_line) * 0.5f), label, label_size,
+               legend_text_col);
       bx += MenuTextWidth(label, label_size) + 18.0f;
+    };
+    auto legend_badge = [&](std::string_view sheet, ImVec2 uv0, ImVec2 uv1, const char* fallback,
+                            const char* label) {
+      legend_glyph(sheet, uv0, uv1, fallback, 7.0f);
+      legend_label(label);
     };
 
     const bool pointer_legend = now_ms - last_pointer_ms_ < 2500;
     if (pointer_legend) {
-      const char* tips = "TAP TO SELECT     DRAG TO ADJUST     SWIPE TO SCROLL";
-      MenuText(dl, ImVec2(bx, hint_y + (hint_h - MenuLineHeight(label_size)) * 0.5f), tips,
-               label_size, IM_COL32(216, 222, 232, 238));
+      const char* tips = "TAP TABS OR TOGGLE     DRAG TO ADJUST     SWIPE TO SCROLL";
+      MenuText(dl, ImVec2(bx, hint_y + (hint_h - label_line) * 0.5f), tips, label_size,
+               legend_text_col);
     } else {
-      legend_badge(ui::kButtonStick, ImVec2(0.0f, 0.5f), ImVec2(0.5f, 1.0f), "NAVIGATE");
-      legend_badge(ui::kButtonFace, ImVec2(0.0f, 0.5f), ImVec2(0.5f, 1.0f), "SELECT");
-      legend_badge(ui::kButtonFace, ImVec2(0.5f, 0.5f), ImVec2(1.0f, 1.0f), "BACK");
-      legend_badge(ui::kButtonBumper, ImVec2(0.0f, 0.0f), ImVec2(1.0f, 0.5f), "SECTION");
+      legend_badge(ui::kButtonStick, ImVec2(0.0f, 0.5f), ImVec2(0.5f, 1.0f), "D-PAD",
+                   "NAVIGATE / ADJUST");
+      legend_badge(ui::kButtonFace, ImVec2(0.0f, 0.5f), ImVec2(0.5f, 1.0f), "A", "SELECT");
+      legend_badge(ui::kButtonFace, ImVec2(0.5f, 0.5f), ImVec2(1.0f, 1.0f), "B", "BACK");
+      legend_glyph(ui::kButtonBumper, ImVec2(0.0f, 0.0f), ImVec2(1.0f, 0.5f), "LB", 3.0f);
+      legend_badge(ui::kButtonBumper, ImVec2(0.0f, 0.5f), ImVec2(1.0f, 1.0f), "RB", "CATEGORY");
     }
 
     char counter[32];
