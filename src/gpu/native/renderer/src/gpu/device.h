@@ -281,6 +281,9 @@ struct VideoState {
   bool stencil_ref_supported = false;
 
   std::string backend_info;
+  // WoS port: v4 pipeline cache keying by the active driver capabilities / effective settings
+  // that select pipeline and render-pass variants (computed once before loading the cache).
+  u64 pipeline_cache_caps_key = 0;
 
   std::mutex mutex;
   std::atomic<bool> ready{false};
@@ -409,6 +412,13 @@ struct VideoState {
   HostTexture gamma_lut;
   u32 last_front_buffer_va = 0;
   bool pixel_probe_done = false;
+  // WoS port: per-frame draw summary for the gameplay full 16f target (0x82f70e08) and the
+  // one-shot pre-resolve probe count logged alongside the present-time pixel probe.
+  u64 probe_full16f_frame = 0;
+  u32 probe_full16f_draws = 0;
+  u64 probe_full16f_first_vs = 0;
+  u64 probe_full16f_first_ps = 0;
+  u32 probe_pre_resolve_count = 0;
   std::atomic<bool> gameplay_active{false};
 
   std::atomic<bool> pending_up_armed{false};

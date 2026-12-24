@@ -4767,6 +4767,22 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
     lap(s.perf.record_ms);
     return;
   }
+  // WoS port: count the draws actually executed into the gameplay full 16f target
+  // (0x82f70e08) and remember the first VS/PS pair of the frame for the one-shot pixel probe.
+  if (targets.colorCount && targets.color[0] && targets.color[0]->va == 0x82f70e08u) {
+    const u64 frame = s.guest_frames + 1;
+    if (s.probe_full16f_frame != frame) {
+      s.probe_full16f_frame = frame;
+      s.probe_full16f_draws = 0;
+      s.probe_full16f_first_vs = 0;
+      s.probe_full16f_first_ps = 0;
+    }
+    if (s.probe_full16f_draws == 0) {
+      s.probe_full16f_first_vs = vs ? vs->hash : 0;
+      s.probe_full16f_first_ps = ps ? ps->hash : 0;
+    }
+    ++s.probe_full16f_draws;
+  }
   if (pk.rectList) {
     plume::RenderIndexBufferView ib(
         plume::RenderBufferReference(pk.index_alloc.buffer, pk.index_alloc.offset), index_count * 4,

@@ -956,6 +956,26 @@ void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
       if (redirect_hit)
         src_host = &surf->redirectMirror->host;
     }
+    // WoS port: one-shot probe of the gameplay full 16f target right before the resolve path
+    // consumes it (bounded to the first few resolves after gameplay becomes active), so the
+    // device log separates "never rendered" from "lost in/after the resolve".
+    if (!depth_strip_skip && !redirect_hit && vw > 0 && vh > 0 && !depth_source &&
+        src_va == 0x82f70e08u && s.gameplay_active.load(std::memory_order_acquire) &&
+        s.guest_frames >= 5 && s.probe_pre_resolve_count < 3) {
+      ++s.probe_pre_resolve_count;
+      EOT_INFO("[pixel-probe] pre-resolve gate t{} src {:#x} -> dst {:#x} flags {:#x} rect "
+               "{},{},{},{} dstrect {},{},{}x{} content {} drawn {} host {}x{} fmt {} alias {} "
+               "msaa {}",
+               s.guest_frames, src_va, dest_texture_va, flags, x0, y0, x1, y1, vx, vy, vw, vh,
+               static_cast<u32>(surf->content), surf->drawn ? 1 : 0, src_host->width,
+               src_host->height, static_cast<u32>(src_host->format), alias_src ? 1 : 0,
+               src_host->sampleCount);
+      const u32 pw = std::min(4u, src_host->width), ph = std::min(4u, src_host->height);
+      ProbeHostTextureRegionLocked(s, *src_host, "full16f/pre-resolve",
+                                   (src_host->width - pw) / 2, (src_host->height - ph) / 2, pw,
+                                   ph, false);
+      resolve_dynamic_valid = false;
+    }
     if (vw > 0 && vh > 0 && redirect_hit) {
       dest->contentSerial++;
       dest->resolvedSurfaceUid = surf->uid;

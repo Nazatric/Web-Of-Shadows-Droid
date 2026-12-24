@@ -97,6 +97,11 @@ void RunPixelProbeLocked(VideoState &s, GuestTexture *front) {
     }
   };
   probe_surface(0x82f70e08u, "full16f", false, false);
+  EOT_INFO("[pixel-probe] full16f draw summary: stored t{} (present t{}) draws {} first_vs {:016x} "
+           "first_ps {:016x} pre-resolve-probes {}",
+           s.probe_full16f_frame, s.guest_frames, s.probe_full16f_draws,
+           s.probe_full16f_first_vs, s.probe_full16f_first_ps, s.probe_pre_resolve_count);
+  probe_surface(0x82f70d80u, "depth32", true, false);
   GuestSurface *small = nullptr;
   for (auto &entry : s.surfaces) {
     GuestSurface *surf = entry.second.get();

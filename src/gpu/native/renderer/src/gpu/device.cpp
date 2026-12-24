@@ -216,8 +216,8 @@ std::string VulkanPipelineCachePath(VideoState &s, const std::filesystem::path &
     *device_out = device;
   if (driver_out)
     *driver_out = driver;
-  std::string name =
-      std::format("plume_vk_pipeline_cache_v3_{:04x}_{:04x}_{:08x}", vendor, device, driver);
+  std::string name = std::format("plume_vk_pipeline_cache_v4_{:04x}_{:04x}_{:08x}_{:016x}",
+                                 vendor, device, driver, s.pipeline_cache_caps_key);
   const std::string &custom = CustomGpuDriverId();
   if (!custom.empty())
     name += "_" + custom;
@@ -534,7 +534,9 @@ void ProbeHostTextureRegionLocked(VideoState &s, HostTexture &host, const char *
   const bool half = host.format == plume::RenderFormat::R16G16B16A16_FLOAT;
   const bool unorm8 = host.format == plume::RenderFormat::R8G8B8A8_UNORM ||
                       host.format == plume::RenderFormat::R8G8B8A8_UNORM_SRGB;
-  if ((!half && !unorm8) || host.sampleCount > 1) {
+  const bool depth32 = host.format == plume::RenderFormat::D32_FLOAT ||
+                       host.format == plume::RenderFormat::D32_FLOAT_S8_UINT;
+  if ((!half && !unorm8 && !depth32) || host.sampleCount > 1) {
     EOT_INFO("[pixel-probe] {}: unsupported host format {} ({}x{} samples {})", label,
              static_cast<u32>(host.format), host.width, host.height, host.sampleCount);
     return;
@@ -556,7 +558,8 @@ void ProbeHostTextureRegionLocked(VideoState &s, HostTexture &host, const char *
   region.bufferRowLength = w;
   region.bufferImageHeight = h;
   region.imageOffset = {static_cast<i32>(x), static_cast<i32>(y), 0};
-  region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+  region.imageSubresource = {depth32 ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT, 0,
+                             0, 1};
   region.imageExtent = {w, h, 1};
   vkCmdCopyImageToBuffer(static_cast<plume::VulkanCommandList *>(cmd)->vk,
                          static_cast<plume::VulkanTexture *>(host.texture.get())->vk,
@@ -570,59 +573,91 @@ void ProbeHostTextureRegionLocked(VideoState &s, HostTexture &host, const char *
   s.command_list_submitted[cur] = false;
   const auto *src = static_cast<const u8 *>(readback->map());
   if (src) {
-    double mn[4], mx[4], sum[4] = {};
-    u64 nan[4] = {};
-    double lsum = 0.0, lmin = 1e30, lmax = -1e30;
-    u64 lnan = 0;
-    for (int c = 0; c < 4; ++c) {
-      mn[c] = 1e30;
-      mx[c] = -1e30;
-    }
-    for (u32 yy = 0; yy < h; ++yy) {
-      for (u32 xx = 0; xx < w; ++xx) {
-        const u8 *p = src + (u64(yy) * w + xx) * bpp;
-        float v[4];
-        for (int c = 0; c < 4; ++c) {
-          if (half) {
-            u16 raw = 0;
-            std::memcpy(&raw, p + 2 * c, 2);
-            v[c] = HalfToFloat(raw);
-          } else {
-            v[c] = p[c] / 255.0f;
-          }
-          if (std::isnan(v[c])) {
-            ++nan[c];
-            v[c] = 0.0f;
+    if (depth32) {
+      double mn = 1e30, mx = -1e30, sum = 0.0;
+      u64 nan = 0, inf = 0, zero = 0, one = 0;
+      for (u32 yy = 0; yy < h; ++yy) {
+        for (u32 xx = 0; xx < w; ++xx) {
+          const u8 *p = src + (u64(yy) * w + xx) * bpp;
+          float d = 0.0f;
+          std::memcpy(&d, p, 4);
+          if (std::isnan(d)) {
+            ++nan;
             continue;
           }
-          if (std::isinf(v[c]))
+          if (std::isinf(d)) {
+            ++inf;
             continue;
-          mn[c] = std::min<double>(mn[c], v[c]);
-          mx[c] = std::max<double>(mx[c], v[c]);
-          sum[c] += v[c];
+          }
+          if (d == 0.0f)
+            ++zero;
+          if (d == 1.0f)
+            ++one;
+          mn = std::min<double>(mn, d);
+          mx = std::max<double>(mx, d);
+          sum += d;
         }
-        if (luminance) {
-          if (std::isnan(v[0]) || std::isnan(v[1]) || std::isnan(v[2])) {
-            ++lnan;
-          } else {
-            const double lum = 0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2];
-            lsum += lum;
-            lmin = std::min(lmin, lum);
-            lmax = std::max(lmax, lum);
+      }
+      const double n = double(w) * h;
+      EOT_INFO("[pixel-probe] {} fmt={} depth region ({},{}) {}x{} of {}x{}: avg {:.5g} min {:.5g} "
+               "max {:.5g} nan {} inf {} zero {} one {}",
+               label, static_cast<u32>(host.format), x, y, w, h, host.width, host.height,
+               sum / n, mn, mx, nan, inf, zero, one);
+    } else {
+      double mn[4], mx[4], sum[4] = {};
+      u64 nan[4] = {};
+      double lsum = 0.0, lmin = 1e30, lmax = -1e30;
+      u64 lnan = 0;
+      for (int c = 0; c < 4; ++c) {
+        mn[c] = 1e30;
+        mx[c] = -1e30;
+      }
+      for (u32 yy = 0; yy < h; ++yy) {
+        for (u32 xx = 0; xx < w; ++xx) {
+          const u8 *p = src + (u64(yy) * w + xx) * bpp;
+          float v[4];
+          for (int c = 0; c < 4; ++c) {
+            if (half) {
+              u16 raw = 0;
+              std::memcpy(&raw, p + 2 * c, 2);
+              v[c] = HalfToFloat(raw);
+            } else {
+              v[c] = p[c] / 255.0f;
+            }
+            if (std::isnan(v[c])) {
+              ++nan[c];
+              v[c] = 0.0f;
+              continue;
+            }
+            if (std::isinf(v[c]))
+              continue;
+            mn[c] = std::min<double>(mn[c], v[c]);
+            mx[c] = std::max<double>(mx[c], v[c]);
+            sum[c] += v[c];
+          }
+          if (luminance) {
+            if (std::isnan(v[0]) || std::isnan(v[1]) || std::isnan(v[2])) {
+              ++lnan;
+            } else {
+              const double lum = 0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2];
+              lsum += lum;
+              lmin = std::min(lmin, lum);
+              lmax = std::max(lmax, lum);
+            }
           }
         }
       }
+      const double n = double(w) * h;
+      EOT_INFO("[pixel-probe] {} fmt={} region ({},{}) {}x{} of {}x{}: avg rgba ({:.4g} {:.4g} {:.4g} "
+               "{:.4g}) min ({:.4g} {:.4g} {:.4g} {:.4g}) max ({:.4g} {:.4g} {:.4g} {:.4g}) nan {}/{}/{}/{}"
+               "{}",
+               label, static_cast<u32>(host.format), x, y, w, h, host.width, host.height, sum[0] / n,
+               sum[1] / n, sum[2] / n, sum[3] / n, mn[0], mn[1], mn[2], mn[3], mx[0], mx[1], mx[2],
+               mx[3], nan[0], nan[1], nan[2], nan[3],
+               luminance ? std::format(" lum avg {:.4g} min {:.4g} max {:.4g} nan {}", lsum / n, lmin,
+                                       lmax, lnan)
+                          : std::string());
     }
-    const double n = double(w) * h;
-    EOT_INFO("[pixel-probe] {} fmt={} region ({},{}) {}x{} of {}x{}: avg rgba ({:.4g} {:.4g} {:.4g} "
-             "{:.4g}) min ({:.4g} {:.4g} {:.4g} {:.4g}) max ({:.4g} {:.4g} {:.4g} {:.4g}) nan {}/{}/{}/{}"
-             "{}",
-             label, static_cast<u32>(host.format), x, y, w, h, host.width, host.height, sum[0] / n,
-             sum[1] / n, sum[2] / n, sum[3] / n, mn[0], mn[1], mn[2], mn[3], mx[0], mx[1], mx[2],
-             mx[3], nan[0], nan[1], nan[2], nan[3],
-             luminance ? std::format(" lum avg {:.4g} min {:.4g} max {:.4g} nan {}", lsum / n, lmin,
-                                     lmax, lnan)
-                        : std::string());
     readback->unmap();
   }
   ParkBuffer(s, std::move(readback));
@@ -1722,38 +1757,6 @@ bool Video::CreateHostDevice(rex::ui::Window *window) {
     EOT_ERROR("plume createDevice failed");
     return false;
   }
-  {
-    std::filesystem::path root;
-    if (auto *rt = rex::Runtime::instance())
-      root = rt->cache_root();
-    if (root.empty())
-      root = rex::filesystem::GetUserFolder() / "renderer";
-    // WoS port: key the Vulkan pipeline cache by physical device + driver version (and optional
-    // custom driver id) so Adreno/Mali/driver updates and Turnip never read incompatible blobs.
-    // Remove the old unkeyed files once; they were built by arbitrary drivers.
-    std::error_code rm_ec;
-    std::filesystem::remove(root / "pso" / "plume_vk_pipeline_cache.bin", rm_ec);
-    std::filesystem::remove(root / "pso" / "plume_vk_pipeline_cache_v2.bin", rm_ec);
-    u32 cache_vendor = 0, cache_device = 0, cache_driver = 0;
-    const std::string vk_cache_path =
-        VulkanPipelineCachePath(s, root, &cache_vendor, &cache_device, &cache_driver);
-    if (s.device->loadPipelineCache(vk_cache_path)) {
-      std::error_code ec;
-      const auto bytes = std::filesystem::file_size(vk_cache_path, ec);
-      EOT_INFO("[pso] loaded Vulkan VkPipelineCache ({} bytes) from {} (vendor={:#06x} "
-               "device={:#06x} driver={:#010x} custom={})",
-               ec ? 0ull : bytes, vk_cache_path, cache_vendor, cache_device, cache_driver,
-               CustomGpuDriverId().empty() ? "<system>" : CustomGpuDriverId());
-    } else {
-      EOT_INFO("[pso] starting fresh Vulkan VkPipelineCache ({}) (vendor={:#06x} device={:#06x} "
-               "driver={:#010x} custom={})",
-               vk_cache_path, cache_vendor, cache_device, cache_driver,
-               CustomGpuDriverId().empty() ? "<system>" : CustomGpuDriverId());
-    }
-  }
-  s.backend_info = DescribeBackend(s.device.get());
-  ApplyAdreno6xxAutoProfile(s);
-
 #if !defined(EOT_D3D12)
   {
     auto *vk_dev = static_cast<plume::VulkanDevice *>(s.device.get());
@@ -1837,9 +1840,88 @@ bool Video::CreateHostDevice(rex::ui::Window *window) {
                vk_dev->loadStoreOpNoneSupported ? 1 : 0,
                vk_dev->capabilities.uma ? 1 : 0, vrs_ok ? 1 : 0,
                vk_dev->fragmentShadingRateSupported ? 1 : 0, Settings::VrsMode());
+      // WoS port: include every active capability / effective pipeline-affecting setting in
+      // the v4 VkPipelineCache key. Bumping the cache version and keying by these states makes
+      // a poisoned cross-build/driver blob (the stock Adreno 735 v3 cache) unreachable while
+      // custom drivers keep their own keyed caches.
+      u64 caps_key = 1469598103934665603ull;
+      auto mix_key = [&caps_key](u64 v) {
+        caps_key ^= v;
+        caps_key *= 1099511628211ull;
+      };
+      mix_key(vk_dev->loadStoreOpNoneSupported ? 1u : 0u);
+      mix_key(vk_dev->fragmentShadingRateSupported ? 1u : 0u);
+      mix_key(vrs_ok ? 1u : 0u);
+      mix_key(vk_dev->capabilities.uma ? 1u : 0u);
+      mix_key(lazy_mem_ok ? 1u : 0u);
+      mix_key(hdr_r11g11b10_ok ? 1u : 0u);
+      mix_key(HdrR11G11B10Enabled() ? 1u : 0u);
+      mix_key(shadow_d32_ok ? 1u : 0u);
+      mix_key(ShadowD32Enabled() ? 1u : 0u);
+      mix_key(depth_d24s8_ok ? 1u : 0u);
+      mix_key(static_cast<u64>(static_cast<u32>(Settings::VrsMode())));
+      const i32 asked_msaa = Settings::Msaa();
+      u32 effective_msaa = (asked_msaa == 2 || asked_msaa == 4 || asked_msaa == 8)
+                               ? static_cast<u32>(asked_msaa)
+                               : 1u;
+      if (effective_msaa > 1) {
+        const plume::RenderFormat formats[] = {
+            plume::RenderFormat::R16G16B16A16_FLOAT, plume::RenderFormat::R8G8B8A8_UNORM,
+            plume::RenderFormat::R16G16B16A16_UNORM, DepthRenderTargetFormat()};
+        plume::RenderSampleCounts mask = ~0u;
+        for (const plume::RenderFormat f : formats)
+          mask &= s.device->getSampleCountsSupported(f);
+        while (effective_msaa > 1 && !(mask & effective_msaa))
+          effective_msaa >>= 1;
+      }
+      mix_key(effective_msaa);
+      const std::string preset = rex::cvar::GetFlagByName("eot_quality_preset");
+      for (const char ch : preset)
+        mix_key(static_cast<u8>(ch));
+      mix_key(0xFFu);
+      s.pipeline_cache_caps_key = caps_key;
+      EOT_INFO("[gpu] pipeline cache caps key {:#018x} (msaa={} load_store_none={} vrs={}/{} "
+               "preset={})",
+               caps_key, effective_msaa, vk_dev->loadStoreOpNoneSupported ? 1 : 0,
+               Settings::VrsMode(), vk_dev->fragmentShadingRateSupported ? 1 : 0, preset);
     }
   }
 #endif
+
+
+  {
+    std::filesystem::path root;
+    if (auto *rt = rex::Runtime::instance())
+      root = rt->cache_root();
+    if (root.empty())
+      root = rex::filesystem::GetUserFolder() / "renderer";
+    // WoS port: key the Vulkan pipeline cache by physical device + driver version (and optional
+    // custom driver id) so Adreno/Mali/driver updates and Turnip never read incompatible blobs.
+    // Remove the old unkeyed files once; they were built by arbitrary drivers.
+    std::error_code rm_ec;
+    std::filesystem::remove(root / "pso" / "plume_vk_pipeline_cache.bin", rm_ec);
+    std::filesystem::remove(root / "pso" / "plume_vk_pipeline_cache_v2.bin", rm_ec);
+    u32 cache_vendor = 0, cache_device = 0, cache_driver = 0;
+    const std::string vk_cache_path =
+        VulkanPipelineCachePath(s, root, &cache_vendor, &cache_device, &cache_driver);
+    if (s.device->loadPipelineCache(vk_cache_path)) {
+      std::error_code ec;
+      const auto bytes = std::filesystem::file_size(vk_cache_path, ec);
+      EOT_INFO("[pso] loaded Vulkan VkPipelineCache ({} bytes) from {} (vendor={:#06x} "
+               "device={:#06x} driver={:#010x} custom={} caps={:#018x})",
+               ec ? 0ull : bytes, vk_cache_path, cache_vendor, cache_device, cache_driver,
+               CustomGpuDriverId().empty() ? "<system>" : CustomGpuDriverId(),
+               s.pipeline_cache_caps_key);
+    } else {
+      EOT_INFO("[pso] starting fresh Vulkan VkPipelineCache ({}) (vendor={:#06x} device={:#06x} "
+               "driver={:#010x} custom={} caps={:#018x})",
+               vk_cache_path, cache_vendor, cache_device, cache_driver,
+               CustomGpuDriverId().empty() ? "<system>" : CustomGpuDriverId(),
+               s.pipeline_cache_caps_key);
+    }
+  }
+  s.backend_info = DescribeBackend(s.device.get());
+  ApplyAdreno6xxAutoProfile(s);
 
   s.queue = s.device->createCommandQueue(plume::RenderCommandListType::DIRECT);
   for (u32 i = 0; i < kNumFrames; ++i) {
