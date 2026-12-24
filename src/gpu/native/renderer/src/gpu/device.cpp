@@ -151,6 +151,20 @@ bool IsStockAdrenoDevice(plume::RenderDevice *device) {
 #endif
 }
 
+bool IsAffectedStockAdreno618CrashDriver(plume::RenderDevice *device) {
+#if defined(__ANDROID__) && !defined(EOT_D3D12)
+  if (!device || plume::isAndroidCustomDriverActive())
+    return false;
+  auto *vk_dev = static_cast<plume::VulkanDevice *>(device);
+  const auto &props = vk_dev->physicalDeviceProperties;
+  return props.vendorID == 0x5143u && props.deviceID == 0x6010800u &&
+         props.driverVersion == 0x801f6000u;
+#else
+  (void)device;
+  return false;
+#endif
+}
+
 void MarkFirstPresentedFrame() {
   if (g_gpu_first_frame_marker.empty())
     return;

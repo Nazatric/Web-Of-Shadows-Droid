@@ -312,11 +312,11 @@ plume::RenderPipeline *GetOrCreatePipeline(VideoState &s, const PipelineState &s
   }
 #endif
 
-  if (IsStockAdrenoDevice(s.device.get())) {
+  if (IsAffectedStockAdreno618CrashDriver(s.device.get())) {
     static std::atomic<u32> attempts{0};
     const u32 n = attempts.fetch_add(1, std::memory_order_relaxed);
     if (n < 32)
-      EOT_INFO("[pso] stock Adreno build #{} {} vs={:016x} ps={:016x} spec={:#x} (serialized)",
+      EOT_INFO("[pso] stock Adreno 618 build #{} {} vs={:016x} ps={:016x} spec={:#x} (serialized)",
                n + 1, worker ? "worker" : "render", st.vsHash, st.psHash, st.spec);
   }
   EOT_CPU_ZONE("pipeline build");
@@ -326,7 +326,7 @@ plume::RenderPipeline *GetOrCreatePipeline(VideoState &s, const PipelineState &s
   std::unique_lock lock(c.mutex);
   if (!pso) {
     if (pipeline_skipped) {
-      // The stock-Adreno crash guard intentionally refused this pipeline before the driver
+      // The stock Adreno 618 crash guard intentionally refused this pipeline before the driver
       // call. Record it as skipped, not as a fatal creation failure, so it stays silent on
       // later frames and never becomes a false launcher error.
       if (skipped)

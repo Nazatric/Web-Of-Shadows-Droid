@@ -47,12 +47,16 @@
 // - Fix resource pools.
 
 namespace plume {
-    // WoS port: Qualcomm's stock Adreno driver is not safe to drive concurrently through the
-    // shared VkPipelineCache (and GLNext crashes inside vkCreateGraphicsPipelines). Serialize
-    // pipeline/render-pass creation for that driver only; custom drivers (Turnip) stay parallel.
+    // WoS port: Qualcomm's stock Adreno 618 GLNext driver is not safe to drive concurrently
+    // through the shared VkPipelineCache (and crashes inside vkCreateGraphicsPipelines).
+    // Serialize pipeline/render-pass creation for that exact device/driver only; other stock
+    // Adreno devices and custom drivers (Turnip) stay parallel.
     static bool shouldSerializePipelineCreation(const VulkanDevice *device) {
 #if defined(__ANDROID__)
-        return device != nullptr && device->physicalDeviceProperties.vendorID == 0x5143 &&
+        return device != nullptr &&
+               device->physicalDeviceProperties.vendorID == 0x5143 &&
+               device->physicalDeviceProperties.deviceID == 0x6010800 &&
+               device->physicalDeviceProperties.driverVersion == 0x801f6000 &&
                !isAndroidCustomDriverActive();
 #else
         (void)device;
@@ -1819,7 +1823,7 @@ namespace plume {
             }
             const RenderBlendDesc &blend0 = desc.renderTargetBlend[0];
             logVulkanDiagnostic(
-                "[pso] stock Adreno vkCreateGraphicsPipelines BEGIN tag=%s vs=%016llx ps=%016llx spec=%#x "
+                "[pso] stock Adreno 618 vkCreateGraphicsPipelines BEGIN tag=%s vs=%016llx ps=%016llx spec=%#x "
                 "rtCount=%u rt=[%s] depthFmt=0x%X samples=%u topo=%u cull=%u front=%u fill=%u "
                 "depth=%u/%u func=%u bias=%d slope=%.4f clip=%u stencil=%u/%02x/%02x/ref%u "
                 "blend0=%u/%u/%u/%u/%u/%u/%u mask=%#x a2c=%u stages=%u renderPass=%p cache=%p",
@@ -1844,26 +1848,23 @@ namespace plume {
                 reinterpret_cast<void *>(renderPass), reinterpret_cast<void *>(device->pipelineCache));
         }
 
-        // WoS port: Qualcomm's stock Adreno GLNext compiler crashes with a null dereference in
-        // QGLCCompileToIRShader (fault addr 0x10) while compiling specific guest shader pairs
-        // during boot-PSO precache. Refuse only those exact pairs on the stock driver before
-        // the driver call so the rest of boot and the app continue cleanly; custom drivers
-        // never reach this branch. The second pair was observed on Adreno 618
-        // (vendor 0x5143/device 0x6010800/driver 0x801f6000).
+        // WoS port: Qualcomm's stock Adreno 618 GLNext compiler crashes with a null dereference
+        // in QGLCCompileToIRShader (fault addr 0x10) while compiling specific guest shader pairs
+        // during boot-PSO precache. Refuse only those exact pairs on the proven Adreno 618
+        // stock driver (vendor 0x5143/device 0x6010800/driver 0x801f6000) before the driver
+        // call so the rest of boot and the app continue cleanly; other devices and custom
+        // drivers never reach this branch.
         const bool stock_adreno_known_crash_pair =
             stock_adreno_trace &&
             ((desc.debugVertexShaderHash == 0xef2cd75aa587c2aeull &&
               desc.debugPixelShaderHash == 0x4c5f9f58e0ba8aa8ull &&
               desc.debugSpecConstant == 0x2u) ||
-             (device->physicalDeviceProperties.vendorID == 0x5143 &&
-              device->physicalDeviceProperties.deviceID == 0x6010800 &&
-              device->physicalDeviceProperties.driverVersion == 0x801f6000 &&
-              desc.debugVertexShaderHash == 0x03bd25000c20f7b0ull &&
+             (desc.debugVertexShaderHash == 0x03bd25000c20f7b0ull &&
               desc.debugPixelShaderHash == 0xd9c38a796986c833ull &&
               desc.debugSpecConstant == 0u));
         if (stock_adreno_known_crash_pair) {
             logVulkanDiagnostic(
-                "[pso] stock Adreno SKIP vkCreateGraphicsPipelines known GLNext crash pair tag=%s "
+                "[pso] stock Adreno 618 SKIP vkCreateGraphicsPipelines known GLNext crash pair tag=%s "
                 "vs=%016llx ps=%016llx spec=%#x rtCount=%u device=0x%x driver=0x%x",
                 desc.debugTag ? desc.debugTag : "?",
                 static_cast<unsigned long long>(desc.debugVertexShaderHash),
@@ -1879,7 +1880,7 @@ namespace plume {
         if (res != VK_SUCCESS) {
             if (stock_adreno_trace) {
                 logVulkanDiagnostic(
-                    "[pso] stock Adreno vkCreateGraphicsPipelines FAILED result=0x%X tag=%s vs=%016llx "
+                    "[pso] stock Adreno 618 vkCreateGraphicsPipelines FAILED result=0x%X tag=%s vs=%016llx "
                     "ps=%016llx spec=%#x rtCount=%u depthFmt=0x%X samples=%u topo=%u cull=%u front=%u",
                     res, desc.debugTag ? desc.debugTag : "?",
                     static_cast<unsigned long long>(desc.debugVertexShaderHash),
