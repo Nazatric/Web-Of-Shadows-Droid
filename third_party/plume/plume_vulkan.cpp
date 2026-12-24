@@ -4640,6 +4640,14 @@ namespace plume {
 #else
         const bool is_stock_adreno = is_adreno;
 #endif
+        // WoS port: only the proven stock Adreno 618 GLNext crash driver (vendor 0x5143,
+        // device 0x6010800, driver 0x801f6000) keeps explicit depth LOAD/STORE. Other stock
+        // Adreno devices (e.g. Adreno 735) need VK_EXT_load_store_op_none: explicit LOAD/STORE
+        // on UBWC/tile-memory depth attachments renders the gameplay full 16f target black
+        // (verified A/B in device logs: load_store_none=0 -> all-zero probe, =1 -> non-black).
+        const bool is_stock_adreno_618_crash_driver =
+            is_stock_adreno && physicalDeviceProperties.deviceID == 0x6010800 &&
+            physicalDeviceProperties.driverVersion == 0x801f6000;
         fragmentShadingRateSupported =
             !is_adreno && fsrFound && (fsrFeatures.pipelineFragmentShadingRate == VK_TRUE);
         if (fragmentShadingRateSupported) {
@@ -4859,11 +4867,10 @@ namespace plume {
 #   endif
 
         // Fill Vulkan-only capabilities.
-        // WoS port: stock Adreno (0x5143) keeps explicit LOAD/STORE ops; VK_EXT_load_store_op_none
-        // on UBWC/tile-memory attachments can leave undefined/black contents across passes.
-        // Custom drivers (Turnip/PurpleVK) keep the mobile load/store-op-NONE capability.
+        // WoS port: keep VK_EXT_load_store_op_none on stock Adreno except the exact 618 crash
+        // driver; custom drivers (Turnip/PurpleVK) keep it too.
         loadStoreOpNoneSupported =
-            !is_stock_adreno &&
+            !is_stock_adreno_618_crash_driver &&
             supportedOptionalExtensions.find(VK_EXT_LOAD_STORE_OP_NONE_EXTENSION_NAME) != supportedOptionalExtensions.end();
         if (fragmentShadingRateSupported) {
             cmdSetFragmentShadingRateKHR = reinterpret_cast<PFN_vkCmdSetFragmentShadingRateKHR>(

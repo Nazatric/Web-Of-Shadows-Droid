@@ -42,6 +42,7 @@
 #include "gpu/taa.h"
 #include "gpu/textures.h"
 #include "gpu/trace.h"
+#include "gpu/wos_tiling.h"
 
 #if !defined(__PROSPERO__) && !defined(__ANDROID__)
 #include <SDL3/SDL.h>
@@ -60,15 +61,28 @@ namespace eot::gpu {
 
 namespace {
 
+// WoS port: resolve a guest surface using the header words the last draw actually used.
+// Under predicated tiling D3D rewrites the game-thread header after draws; reading it raw maps
+// e.g. 0x82f70e08 to a different (cfmt 3 vs 12) undrawn surface. Resolves call UseDrawWords for
+// the same reason; the pixel probe must too.
+GuestSurface *GetDrawnSurfaceLocked(VideoState &s, u32 surface_va) {
+  if (!surface_va)
+    return nullptr;
+  u32 words[5] = {};
+  if (!ReadSurfaceHeaderWords(surface_va, words))
+    return nullptr;
+  wos_tiling::UseDrawWords(surface_va, words);
+  return GetGuestSurfaceWords(s, surface_va, words);
+}
+
 void RunPixelProbeLocked(VideoState &s, GuestTexture *front) {
   auto probe_surface = [&](u32 va, const char *label, bool full, bool lum) {
-    GuestSurface *surf = GetGuestSurface(s, va);
+    GuestSurface *surf = GetDrawnSurfaceLocked(s, va);
     if (!surf) {
       EOT_INFO("[pixel-probe] {} ({:#x}): surface header unavailable", label, va);
       return;
     }
-    HostTexture *host = surf->host.valid() ? &surf->host
-                                           : (surf->single.valid() ? &surf->single : nullptr);
+    HostTexture *host = SurfaceContentPeek(s, *surf);
     if (!host) {
       EOT_INFO("[pixel-probe] {} ({:#x}): surface has no host image ({}x{} fmt {})", label, va,
                surf->width, surf->height, surf->colorFormat);
@@ -96,11 +110,11 @@ void RunPixelProbeLocked(VideoState &s, GuestTexture *front) {
         (surf->width * surf->height < small->width * small->height))
       small = surf;
   }
-  if (small) {
-    HostTexture *host = small->host.valid() ? &small->host : &small->single;
-    ProbeHostTextureRegionLocked(s, *host, "small16f", 0, 0, 1, 1, true);
+  HostTexture *small_host = small ? SurfaceContentPeek(s, *small) : nullptr;
+  if (small && small_host) {
+    ProbeHostTextureRegionLocked(s, *small_host, "small16f", 0, 0, 1, 1, true);
     EOT_INFO("[pixel-probe] small16f chosen va={:#x} guest {}x{} host {}x{}", small->va,
-             small->width, small->height, host->width, host->height);
+             small->width, small->height, small_host->width, small_host->height);
   } else {
     EOT_INFO("[pixel-probe] small16f: no R16G16B16A16_FLOAT surface found");
   }
@@ -1157,14 +1171,18 @@ void PresentLocked(VideoState &s, u32 front_buffer_texture_va) {
     AdvanceAndWaitReused(s);
   }
   // WoS port: one-shot pixel-probe once the game is actually in 3D gameplay and the gameplay
-  // full 16f target has drawn (never at frame 5 on the 2D start screen). Reads a 4x4 centre of
-  // the gameplay full 16f target, a 1x1 luminance texel of the smallest 16f target, and the full
-  // 8-bit front buffer to prove non-black, finite pixels in the device log.
+  // full 16f target has content (never at frame 5 on the 2D start screen). Resolve the tiled
+  // surface through its draw words so the probe reads the real full 16f target. Reads a 4x4
+  // centre of the gameplay full 16f target, a 1x1 luminance texel of the smallest 16f target,
+  // and the full 8-bit front buffer to prove non-black, finite pixels in the device log.
   if (!s.pixel_probe_done && s.gameplay_active.load(std::memory_order_acquire) &&
       s.guest_frames >= 5) {
-    const GuestSurface *full16f = GetGuestSurface(s, 0x82f70e08u);
-    if (full16f && full16f->drawn && full16f->content == GuestSurface::Content::Drawn) {
+    GuestSurface *full16f = GetDrawnSurfaceLocked(s, 0x82f70e08u);
+    if (full16f && SurfaceContentPeek(s, *full16f)) {
       s.pixel_probe_done = true;
+      EOT_INFO("[pixel-probe] gate: gameplay t{} full16f content={} drawn={} {}x{}", s.guest_frames,
+               static_cast<u32>(full16f->content), full16f->drawn ? 1 : 0, full16f->width,
+               full16f->height);
       RunPixelProbeLocked(s, front);
     }
   }

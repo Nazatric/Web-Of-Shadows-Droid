@@ -1797,12 +1797,6 @@ bool Video::CreateHostDevice(rex::ui::Window *window) {
           break;
         }
       }
-      // WoS port: stock Qualcomm Adreno (0x5143) UBWC/EDRAM combinations can present solid black
-      // when lazily-allocated (tile-memory) images or load/store-op-NONE attachments are used.
-      // Keep the conservative explicit-load/store path on the stock driver only; custom drivers
-      // (Turnip/PurpleVK) keep their mobile lazy-memory / load-store-op-NONE capabilities.
-      if (stock_adreno)
-        lazy_mem_ok = false;
       bool vrs_ok = false;
       {
         uint32_t ext_count = 0;
@@ -1821,12 +1815,21 @@ bool Video::CreateHostDevice(rex::ui::Window *window) {
         }
       }
       SetHardwareFormatCaps(hdr_r11g11b10_ok, shadow_d32_ok);
-      if (stock_adreno)
-        EOT_INFO("[gpu] stock Adreno (vendor {:#06x}): lazy_mem=0 load_store_none=0 (UBWC "
-                 "conservative path)", vk_dev->physicalDeviceProperties.vendorID);
-      else if (is_adreno)
-        EOT_INFO("[gpu] custom Adreno driver active (vendor {:#06x}): keeping mobile lazy_mem / "
-                 "load_store_none capabilities", vk_dev->physicalDeviceProperties.vendorID);
+      if (IsAffectedStockAdreno618CrashDriver(s.device.get())) {
+        EOT_INFO("[gpu] stock Adreno 618 crash driver (vendor {:#06x}): load_store_none=0 "
+                 "(explicit depth LOAD/STORE workaround)",
+                 vk_dev->physicalDeviceProperties.vendorID);
+      } else if (stock_adreno) {
+        EOT_INFO("[gpu] stock Adreno (vendor {:#06x}): keeping mobile capabilities "
+                 "(lazy_mem={} load_store_none={})",
+                 vk_dev->physicalDeviceProperties.vendorID, lazy_mem_ok ? 1 : 0,
+                 vk_dev->loadStoreOpNoneSupported ? 1 : 0);
+      } else if (is_adreno) {
+        EOT_INFO("[gpu] custom Adreno driver active (vendor {:#06x}): keeping mobile capabilities "
+                 "(lazy_mem={} load_store_none={})",
+                 vk_dev->physicalDeviceProperties.vendorID, lazy_mem_ok ? 1 : 0,
+                 vk_dev->loadStoreOpNoneSupported ? 1 : 0);
+      }
       EOT_INFO("[gpu] mobile caps: r11g11b10={} (on={}) shadow_d32={} (on={}) d24s8={} lazy_mem={} "
                "load_store_none={} uma={} vrs={} (pipe={} mode={})",
                hdr_r11g11b10_ok ? 1 : 0, HdrR11G11B10Enabled() ? 1 : 0, shadow_d32_ok ? 1 : 0,
