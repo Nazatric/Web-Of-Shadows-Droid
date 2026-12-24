@@ -315,6 +315,13 @@ rex::Result<void> Port::Init(rex::ui::IUISystem& ui, rex::gpu::IGraphicsSystem* 
   ui.ShowOverlay(touch::kOverlayName, true);
   boot::Mark("touch overlay registered");
   touch::StartPhysicalControllerMonitor();
+#if defined(WOS_ENABLE_NATIVE_RENDERER)
+  if (native_renderer::Enabled()) {
+    // Boot-time [texmods] resync: never start the first guest frame on Touch prompt sheets while
+    // a physical controller is already connected. The overlay re-asserts this every frame after.
+    native_renderer::SetTouchPrompts(!touch::IsPhysicalControllerActive());
+  }
+#endif
 
   // The video mode is the size the title renders at (1280x720 on Android); the window is the
   // phone's panel in its current orientation and is known only once the window is up. The overlay
@@ -328,7 +335,7 @@ rex::Result<void> Port::Init(rex::ui::IUISystem& ui, rex::gpu::IGraphicsSystem* 
 #if defined(__ANDROID__)
   if (!touch::Settings().enabled.Get() && !wos::hid_bridge::LooseGamepad().IsActive()) {
     (void)touch::Settings().enabled.Set(true);
-    if (touch::Controls().PhysicalControllerConnected()) {
+    if (touch::IsPhysicalControllerActive()) {
       REXLOG_INFO("wos: auto-recovered touch controls on Android boot (hidden while the physical "
                   "controller is connected; restored when it disconnects)");
     } else {

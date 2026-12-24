@@ -24,6 +24,28 @@ namespace {
 
 #if defined(WOS_HAVE_SDL3_CONTROLLER_MONITOR)
 
+// An axis event only counts as live input when it is a clear stick move / trigger pull, not tiny
+// sensor noise or stick drift. SDL3 stick axes use -32768..32767; triggers rest near negative full
+// scale in SDL3 (or zero in SDL2-style mappings) and rise when pressed.
+constexpr int32_t kLiveAxisThreshold = 16000;
+constexpr int32_t kLiveTriggerThreshold = 8000;
+
+bool IsSignificantAxisMotion(const SDL_GamepadAxisEvent& event) {
+  const int32_t value = event.value;
+  switch (static_cast<SDL_GamepadAxis>(event.axis)) {
+    case SDL_GAMEPAD_AXIS_LEFTX:
+    case SDL_GAMEPAD_AXIS_LEFTY:
+    case SDL_GAMEPAD_AXIS_RIGHTX:
+    case SDL_GAMEPAD_AXIS_RIGHTY:
+      return value >= kLiveAxisThreshold || value <= -kLiveAxisThreshold;
+    case SDL_GAMEPAD_AXIS_LEFT_TRIGGER:
+    case SDL_GAMEPAD_AXIS_RIGHT_TRIGGER:
+      return value >= kLiveTriggerThreshold;
+    default:
+      return false;
+  }
+}
+
 using SdlHasGamepadFn = bool (*)(void);
 using SdlGetGamepadsFn = SDL_JoystickID* (*)(int*);
 using SdlFreeFn = void (*)(void*);
@@ -33,6 +55,8 @@ using SdlGetGamepadTypeForIDFn = SDL_GamepadType (*)(SDL_JoystickID);
 using SdlGetGamepadNameForIDFn = const char* (*)(SDL_JoystickID);
 using SdlIsGamepadFn = bool (*)(SDL_JoystickID);
 using SdlIsJoystickVirtualFn = bool (*)(SDL_JoystickID);
+using SdlOpenGamepadFn = SDL_Gamepad* (*)(SDL_JoystickID);
+using SdlCloseGamepadFn = void (*)(SDL_Gamepad*);
 
 struct SdlMonitor {
   SdlHasGamepadFn has_gamepad = nullptr;
@@ -44,15 +68,20 @@ struct SdlMonitor {
   SdlGetGamepadNameForIDFn get_name = nullptr;
   SdlIsGamepadFn is_gamepad = nullptr;
   SdlIsJoystickVirtualFn is_virtual = nullptr;
+  SdlOpenGamepadFn open_gamepad = nullptr;
+  SdlCloseGamepadFn close_gamepad = nullptr;
 };
 
 std::mutex g_mutex;
 std::mutex g_lifecycle_mutex;
+std::mutex g_publish_mutex;
 SdlMonitor g_sdl;
 std::vector<SDL_JoystickID> g_gamepads;
 bool g_started = false;
 bool g_watch_installed = false;
 std::atomic<bool> g_active{false};
+std::atomic<bool> g_controller_active{false};
+std::atomic<int32_t> g_controller_sdl_type{0};
 
 const char* GamepadTypeLabel(SDL_GamepadType type) {
   switch (type) {
@@ -79,6 +108,14 @@ const char* GamepadTypeLabel(SDL_GamepadType type) {
   }
 }
 
+ControllerPromptSet PromptSetForGamepadType(SDL_GamepadType type) {
+  // The renderer only ships the game's native Xbox 360 prompt set plus our generated Touch
+  // replacement sheets; no PlayStation/DualSense prompt sheet exists yet. Keep the native Xbox 360
+  // fallback for every pad (including PS3/PS4/PS5) rather than claiming PlayStation prompts.
+  (void)type;
+  return ControllerPromptSet::kXbox360;
+}
+
 void ResolveSdlSymbols() {
   const auto load = [](const char* name) { return dlsym(RTLD_DEFAULT, name); };
   std::lock_guard lock(g_mutex);
@@ -99,6 +136,27 @@ void ResolveSdlSymbols() {
       reinterpret_cast<SdlIsGamepadFn>(load("SDL_IsGamepad"));
   g_sdl.is_virtual =
       reinterpret_cast<SdlIsJoystickVirtualFn>(load("SDL_IsJoystickVirtual"));
+  g_sdl.open_gamepad =
+      reinterpret_cast<SdlOpenGamepadFn>(load("SDL_OpenGamepad"));
+  g_sdl.close_gamepad =
+      reinterpret_cast<SdlCloseGamepadFn>(load("SDL_CloseGamepad"));
+}
+
+bool IsRejectedDeviceName(const char* name) {
+  if (name == nullptr) {
+    return false;
+  }
+  std::string lowered;
+  for (const char* c = name; *c != '\0'; ++c) {
+    lowered += static_cast<char>((*c >= 'A' && *c <= 'Z') ? (*c - 'A' + 'a') : *c);
+  }
+  // The virtual touch HID driver names itself "touch"; Android sensors/accelerometers and generic
+  // virtual pads must never masquerade as a physical controller.
+  return lowered == "touch" || lowered.find("virtual") != std::string::npos ||
+         lowered.find("touch") != std::string::npos ||
+         lowered.find("sensor") != std::string::npos ||
+         lowered.find("accelerometer") != std::string::npos ||
+         lowered.find("gyroscope") != std::string::npos;
 }
 
 bool IsVirtualJoystick(SDL_JoystickID id) {
@@ -109,28 +167,55 @@ bool IsVirtualJoystick(SDL_JoystickID id) {
     is_virtual = g_sdl.is_virtual;
     get_name = g_sdl.get_name;
   }
-  if (is_virtual != nullptr) {
-    return is_virtual(id);
+  if (is_virtual != nullptr && is_virtual(id)) {
+    return true;
   }
-  // Older SDL without SDL_IsJoystickVirtual: the touch HID driver's virtual pad names itself
-  // "touch"; never let it masquerade as a physical controller.
   if (get_name != nullptr) {
-    const char* const name = get_name(id);
-    if (name != nullptr) {
-      std::string lowered;
-      for (const char* c = name; *c != '\0'; ++c) {
-        lowered += static_cast<char>(
-            (*c >= 'A' && *c <= 'Z') ? (*c - 'A' + 'a') : *c);
-      }
-      if (lowered == "touch" || lowered.find("virtual") != std::string::npos) {
-        return true;
-      }
-    }
+    return IsRejectedDeviceName(get_name(id));
   }
   return false;
 }
 
+bool IsVerifiedPhysicalGamepad(SDL_JoystickID id) {
+  SdlIsGamepadFn is_gamepad = nullptr;
+  SdlOpenGamepadFn open_gamepad = nullptr;
+  SdlCloseGamepadFn close_gamepad = nullptr;
+  {
+    std::lock_guard lock(g_mutex);
+    is_gamepad = g_sdl.is_gamepad;
+    open_gamepad = g_sdl.open_gamepad;
+    close_gamepad = g_sdl.close_gamepad;
+  }
+  if (is_gamepad != nullptr) {
+    if (!is_gamepad(id)) {
+      return false;
+    }
+  } else if (open_gamepad != nullptr) {
+    // Fallback for an SDL build without SDL_IsGamepad: only an instance SDL can open as a gamepad
+    // qualifies.
+    SDL_Gamepad* const pad = open_gamepad(id);
+    if (pad == nullptr) {
+      return false;
+    }
+    if (close_gamepad != nullptr) {
+      close_gamepad(pad);
+    }
+  }
+  return !IsVirtualJoystick(id);
+}
+
+bool InsertGamepadLocked(SDL_JoystickID id) {
+  std::lock_guard lock(g_mutex);
+  const auto it = std::lower_bound(g_gamepads.begin(), g_gamepads.end(), id);
+  if (it != g_gamepads.end() && *it == id) {
+    return false;
+  }
+  g_gamepads.insert(it, id);
+  return true;
+}
+
 void PublishState() {
+  std::lock_guard publish_lock(g_publish_mutex);
   SdlGetGamepadTypeForIDFn get_type = nullptr;
   SdlGetGamepadNameForIDFn get_name = nullptr;
   SDL_JoystickID first = 0;
@@ -145,26 +230,24 @@ void PublishState() {
     get_name = g_sdl.get_name;
   }
   if (count == 0) {
+    g_controller_active.store(false, std::memory_order_release);
+    g_controller_sdl_type.store(0, std::memory_order_release);
     Controls().SetPhysicalControllerConnected(false);
     return;
   }
   const SDL_GamepadType type = get_type ? get_type(first) : SDL_GAMEPAD_TYPE_UNKNOWN;
-  const char* const name = get_name ? get_name(first) : nullptr;
-  // Only the native Xbox 360 prompt sheet set exists in the renderer today. This is the hook
-  // where SDL_GetGamepadType() can pick a console-specific sheet if more sets are added; for now
-  // every gamepad falls back to the console's native Xbox 360 prompts (never Touch while plugged).
-  std::string info = GamepadTypeLabel(type);
-  if (name != nullptr && name[0] != '\0') {
-    info += " \"";
-    info += name;
-    info += "\"";
-  }
+  const char* const raw_name = get_name ? get_name(first) : nullptr;
+  std::string name = (raw_name != nullptr && raw_name[0] != '\0') ? raw_name : "gamepad";
   if (count > 1) {
-    info += " (+";
-    info += std::to_string(count - 1);
-    info += " more)";
+    name += " (+";
+    name += std::to_string(count - 1);
+    name += " more)";
   }
-  Controls().SetPhysicalControllerConnected(true, info);
+  const ControllerPromptSet prompt_set = PromptSetForGamepadType(type);
+  g_controller_active.store(true, std::memory_order_release);
+  g_controller_sdl_type.store(static_cast<int32_t>(type), std::memory_order_release);
+  Controls().SetPhysicalControllerConnected(true, name, GamepadTypeLabel(type), prompt_set,
+                                            static_cast<int32_t>(type));
 }
 
 void SyncFromSdl() {
@@ -211,25 +294,12 @@ bool SdlControllerEventWatch(void* /*userdata*/, SDL_Event* event) {
   }
   if (event->type == SDL_EVENT_GAMEPAD_ADDED) {
     const SDL_JoystickID id = event->gdevice.which;
-    SdlIsGamepadFn is_gamepad = nullptr;
-    {
-      std::lock_guard lock(g_mutex);
-      is_gamepad = g_sdl.is_gamepad;
-    }
-    if (is_gamepad != nullptr && !is_gamepad(id)) {
+    if (!IsVerifiedPhysicalGamepad(id)) {
       return true;
     }
-    if (IsVirtualJoystick(id)) {
-      return true;
+    if (InsertGamepadLocked(id)) {
+      PublishState();
     }
-    {
-      std::lock_guard lock(g_mutex);
-      const auto it = std::lower_bound(g_gamepads.begin(), g_gamepads.end(), id);
-      if (it == g_gamepads.end() || *it != id) {
-        g_gamepads.insert(it, id);
-      }
-    }
-    PublishState();
   } else if (event->type == SDL_EVENT_GAMEPAD_REMOVED) {
     const SDL_JoystickID id = event->gdevice.which;
     bool removed = false;
@@ -242,6 +312,20 @@ bool SdlControllerEventWatch(void* /*userdata*/, SDL_Event* event) {
       }
     }
     if (removed) {
+      PublishState();
+    }
+  } else if (event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
+    // Live fallback for controllers whose ADDED event was missed (hotplug while backgrounded,
+    // driver quirk) and for virtual pads that claim to be gamepads: only verified physical pads
+    // count, and only when the monitor has not already tracked them.
+    const SDL_JoystickID id = event->gbutton.which;
+    if (event->gbutton.down && IsVerifiedPhysicalGamepad(id) && InsertGamepadLocked(id)) {
+      PublishState();
+    }
+  } else if (event->type == SDL_EVENT_GAMEPAD_AXIS_MOTION) {
+    const SDL_JoystickID id = event->gaxis.which;
+    if (IsSignificantAxisMotion(event->gaxis) && IsVerifiedPhysicalGamepad(id) &&
+        InsertGamepadLocked(id)) {
       PublishState();
     }
   } else if (event->type == SDL_EVENT_DID_ENTER_FOREGROUND ||
@@ -302,6 +386,23 @@ void StopPhysicalControllerMonitor() {
     remove_watch(&SdlControllerEventWatch, nullptr);
   }
   g_started = false;
+#endif
+}
+
+bool IsPhysicalControllerActive() noexcept {
+#if defined(WOS_HAVE_SDL3_CONTROLLER_MONITOR)
+  return g_controller_active.load(std::memory_order_acquire);
+#else
+  return false;
+#endif
+}
+
+PhysicalControllerSdlType ActivePhysicalControllerType() noexcept {
+#if defined(WOS_HAVE_SDL3_CONTROLLER_MONITOR)
+  return static_cast<PhysicalControllerSdlType>(
+      g_controller_sdl_type.load(std::memory_order_acquire));
+#else
+  return 0;
 #endif
 }
 

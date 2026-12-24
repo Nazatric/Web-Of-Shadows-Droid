@@ -26,6 +26,14 @@ enum class InputModality : uint8_t {
   kController = 1,
 };
 
+/** Native button-prompt family selected for the connected physical controller. */
+enum class ControllerPromptSet : uint8_t {
+  kXbox360 = 0,
+  // Reserved for a future native PlayStation sheet; the renderer currently ships only Xbox 360
+  // originals + generated Touch replacement sheets, so controller_mode selects kXbox360 for PS pads.
+  kPlayStation = 1,
+};
+
 struct PadState {
   uint16_t buttons = 0;
   uint8_t left_trigger = 0;
@@ -229,8 +237,14 @@ class ControlState {
    * touch pointers are ignored in every UI mode, regardless of InputModality. Disconnecting the
    * last controller restores touch controls and touch prompts immediately.
    */
-  void SetPhysicalControllerConnected(bool connected, std::string_view controller = {});
+  void SetPhysicalControllerConnected(
+      bool connected, std::string_view controller_name = {},
+      std::string_view controller_type = {},
+      ControllerPromptSet prompt_set = ControllerPromptSet::kXbox360,
+      int32_t sdl_gamepad_type = 0);
   bool PhysicalControllerConnected() const;
+  ControllerPromptSet PhysicalControllerPromptSet() const;
+  int32_t PhysicalControllerSdlType() const;
   /** [texmods] prompt decision: never Touch prompts while a physical controller is connected. */
   bool WantsTouchPrompts(bool in_menu_ui) const;
 
@@ -351,6 +365,10 @@ class ControlState {
   float height_ = 0.0f;
   bool enabled_ = true;
   bool physical_controller_connected_ = false;
+  ControllerPromptSet physical_controller_prompt_set_ = ControllerPromptSet::kXbox360;
+  int32_t physical_controller_sdl_type_ = 0;
+  std::string physical_controller_name_;
+  std::string physical_controller_type_;
   bool ui_touch_allowed_ = false;
   bool editing_layout_ = false;
   bool overlay_hidden_ = false;

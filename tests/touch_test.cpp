@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <string>
 
+#include "touch/controller_mode.h"
 #include "touch/json.h"
 #include "touch/layout.h"
 #include "touch/log.h"
@@ -1559,6 +1560,8 @@ void TestPhysicalControllerMode() {
   using namespace wos::hooks;
 
   ControlState state;
+  Check(!IsPhysicalControllerActive() && ActivePhysicalControllerType() == 0,
+        "unified physical-controller public API reports inactive on host before monitor");
   constexpr float w = 1280.0f;
   constexpr float h = 720.0f;
   state.SetWindowSize(w, h);
@@ -1580,18 +1583,32 @@ void TestPhysicalControllerMode() {
   const DiagSink previous_diag = Diag();
   Diag() = &CaptureDiag;
   g_last_diag.clear();
-  state.SetPhysicalControllerConnected(true, "Xbox 360 \"Test Pad\"");
-  Check(g_last_diag.find("[input] physical controller connected (Xbox 360 \"Test Pad\") -> "
-                         "hiding touch controls") == 0,
-        "physical controller connect logs the touch-off state transition");
+  Check(state.PhysicalControllerPromptSet() == ControllerPromptSet::kXbox360 &&
+            state.PhysicalControllerSdlType() == 0,
+        "no active controller type/prompt set before connect");
+  state.SetPhysicalControllerConnected(true, "Test Pad", "Xbox 360", ControllerPromptSet::kXbox360,
+                                       1);
+  Check(g_last_diag ==
+            "[input] physical controller connected: name='Test Pad' type=Xbox 360 -> controller "
+            "mode ON (touch hidden, prompts=Xbox 360)",
+        "physical controller connect logs the exact touch-off transition");
   Check(state.PhysicalControllerConnected(), "physical controller connection state stored");
+  Check(state.PhysicalControllerPromptSet() == ControllerPromptSet::kXbox360 &&
+            state.PhysicalControllerSdlType() == 1,
+        "physical controller connection exposes prompt set and SDL type");
   Check(state.Modality() == InputModality::kController,
         "physical controller connect switches modality to controller");
   Check(!state.WantsTouchPrompts(false) && !state.WantsTouchPrompts(true),
         "physical controller connection forbids Touch prompts in every mode");
   g_last_diag.clear();
-  state.SetPhysicalControllerConnected(true, "duplicate event");
+  state.SetPhysicalControllerConnected(true, "Test Pad 2", "PlayStation 5",
+                                       ControllerPromptSet::kPlayStation, 5);
   Check(g_last_diag.empty(), "duplicate controller connect does not repeat the transition log");
+  Check(state.PhysicalControllerPromptSet() == ControllerPromptSet::kPlayStation &&
+            state.PhysicalControllerSdlType() == 5,
+        "duplicate connect keeps metadata/type synced without a transition");
+  Check(!state.WantsTouchPrompts(false) && !state.WantsTouchPrompts(true),
+        "duplicate connect cannot restore Touch prompts");
   state.SetSpecialWheelOpen(true);
   state.SetAlliesOpen(true);
   {
@@ -1667,32 +1684,49 @@ void TestPhysicalControllerMode() {
         "physical controller connection hides Cutscene Skip/Pause pills");
   state.PointerDown(73, 0.50f * w, 0.50f * h, 1305);
   state.PointerUp(73, 1310);
-  Check(state.SnapshotAt(1320).ui_pills.empty() && state.ReadAt(1325).buttons == 0,
+  Check(state.SnapshotAt(1320).ui_pills.empty() &&
+            !state.SnapshotAt(1320).cutscene_hud_visible && state.ReadAt(1325).buttons == 0,
         "physical controller connection ignores Cutscene reveal touch");
 
-  // Gameplay QTE: no illuminated touch QTE button and no pointer response.
+  // Gameplay QTE: no illuminated touch QTE button, custom touch QTE icon, Spider-Sense eye or
+  // pointer response while the physical controller shows the guest's native prompt.
   GuestSnapshot qte = gameplay;
   qte.qte_active = true;
   qte.qte_button_id = guest_addrs::kGameBtnB;
+  qte.spider_sense_active = true;
   state.SetUiContext(GameUiMode::kGameplay, qte, 1400);
   {
     const DrawList qte_hidden = state.SnapshotAt(1400);
-    Check(qte_hidden.items.empty() && !qte_hidden.qte_active,
-          "physical controller connection hides gameplay QTE touch controls and prompt state");
+    Check(qte_hidden.items.empty() && !qte_hidden.qte_active && !qte_hidden.spider_sense_active,
+          "physical controller connection hides gameplay QTE touch controls, custom icons and "
+          "prompt state");
   }
   state.PointerDown(74, 0.82f * w, 0.65f * h, 1405);
   state.PointerUp(74, 1410);
   Check(state.ReadAt(1415).buttons == 0,
         "physical controller connection ignores QTE touch pointer");
 
+  // Story-choice QTE/moral fork overlays are touch-only and must stay absent as well.
+  GuestSnapshot story = gameplay;
+  story.story_choice_active = true;
+  state.SetUiContext(GameUiMode::kGameplay, story, 1450);
+  {
+    const DrawList story_hidden = state.SnapshotAt(1450);
+    Check(story_hidden.items.empty() && !story_hidden.story_choice_active,
+          "physical controller connection hides story-choice touch overlay");
+  }
+
   // Disconnect restores touch controls, input and Touch prompts without restart.
   state.SetUiContext(GameUiMode::kGameplay, gameplay, 1500);
   g_last_diag.clear();
   state.SetPhysicalControllerConnected(false);
-  Check(g_last_diag.find("[input] physical controller disconnected (none remaining) -> "
-                         "restoring touch controls, switching prompts to Touch") == 0,
-        "physical controller disconnect logs the touch-restore state transition");
+  Check(g_last_diag ==
+            "[input] all physical controllers disconnected -> controller mode OFF (touch restored)",
+        "physical controller disconnect logs the exact touch-restore transition");
   Check(!state.PhysicalControllerConnected(), "physical controller disconnect clears state");
+  Check(state.PhysicalControllerPromptSet() == ControllerPromptSet::kXbox360 &&
+            state.PhysicalControllerSdlType() == 0,
+        "physical controller disconnect resets prompt set and SDL type");
   Check(state.Modality() == InputModality::kTouch,
         "physical controller disconnect restores touch modality");
   Check(state.WantsTouchPrompts(false), "physical controller disconnect restores Touch prompts");

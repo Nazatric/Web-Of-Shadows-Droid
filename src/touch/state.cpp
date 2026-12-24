@@ -705,15 +705,32 @@ InputModality ControlState::Modality() const {
   return modality_;
 }
 
-void ControlState::SetPhysicalControllerConnected(bool connected, std::string_view controller) {
+void ControlState::SetPhysicalControllerConnected(bool connected,
+                                                  std::string_view controller_name,
+                                                  std::string_view controller_type,
+                                                  ControllerPromptSet prompt_set,
+                                                  int32_t sdl_gamepad_type) {
   std::string message;
+  bool changed = false;
   {
     std::lock_guard lock(mutex_);
     if (physical_controller_connected_ == connected) {
+      if (connected) {
+        // Same active state (for example a second pad or a replacement of the first): keep the
+        // single source of truth's metadata/type in sync without emitting a duplicate transition.
+        physical_controller_name_ = std::string(controller_name);
+        physical_controller_type_ = std::string(controller_type);
+        physical_controller_prompt_set_ = prompt_set;
+        physical_controller_sdl_type_ = sdl_gamepad_type;
+      }
       return;
     }
     physical_controller_connected_ = connected;
     if (connected) {
+      physical_controller_name_ = std::string(controller_name);
+      physical_controller_type_ = std::string(controller_type);
+      physical_controller_prompt_set_ = prompt_set;
+      physical_controller_sdl_type_ = sdl_gamepad_type;
       modality_ = InputModality::kController;
       last_controller_ms_ = NowMs();
       ClearActiveTouchesLocked();
@@ -724,14 +741,20 @@ void ControlState::SetPhysicalControllerConnected(bool connected, std::string_vi
       special_open_ = false;
       special_hold_mode_ = false;
       allies_open_ = false;
-      message = "[input] physical controller connected (";
-      if (controller.empty()) {
-        message += "gamepad";
-      } else {
-        message += controller;
-      }
-      message += ") -> hiding touch controls, switching prompts to Xbox 360";
+      message = "[input] physical controller connected: name='";
+      message += controller_name.empty() ? "gamepad" : std::string(controller_name);
+      message += "' type=";
+      message += controller_type.empty() ? "unknown" : std::string(controller_type);
+      message += " -> controller mode ON (touch hidden, prompts=";
+      message += prompt_set == ControllerPromptSet::kPlayStation
+                     ? "PlayStation"
+                     : "Xbox 360";
+      message += ")";
     } else {
+      physical_controller_name_.clear();
+      physical_controller_type_.clear();
+      physical_controller_prompt_set_ = ControllerPromptSet::kXbox360;
+      physical_controller_sdl_type_ = 0;
       modality_ = InputModality::kTouch;
       last_touch_ms_ = NowMs();
       ClearActiveTouchesLocked();
@@ -742,17 +765,28 @@ void ControlState::SetPhysicalControllerConnected(bool connected, std::string_vi
       special_open_ = false;
       special_hold_mode_ = false;
       allies_open_ = false;
-      message =
-          "[input] physical controller disconnected (none remaining) -> restoring touch controls, "
-          "switching prompts to Touch";
+      message = "[input] all physical controllers disconnected -> controller mode OFF (touch restored)";
     }
+    changed = true;
   }
-  ReportDiag(message);
+  if (changed) {
+    ReportDiag(message);
+  }
 }
 
 bool ControlState::PhysicalControllerConnected() const {
   std::lock_guard lock(mutex_);
   return physical_controller_connected_;
+}
+
+ControllerPromptSet ControlState::PhysicalControllerPromptSet() const {
+  std::lock_guard lock(mutex_);
+  return physical_controller_prompt_set_;
+}
+
+int32_t ControlState::PhysicalControllerSdlType() const {
+  std::lock_guard lock(mutex_);
+  return physical_controller_sdl_type_;
 }
 
 bool ControlState::WantsTouchPrompts(bool in_menu_ui) const {
@@ -1803,14 +1837,18 @@ DrawList ControlState::SnapshotAt(int64_t now_ms) const {
   list.story_choice_active =
       guest_snapshot_.story_choice_active || (ctx == GameplayContext::kStory);
   if (physical_controller_connected_) {
-    // Touch-hotplug mode: no touch QTE prompt, wheel, drawer or choice ring may even be present
-    // in the snapshot, not merely skipped by the draw loops.
+    // Controller mode: no touch QTE prompt, wheel, drawer, choice ring, tutorial/prompt icon or
+    // cutscene reveal HUD may even be present in the snapshot, not merely skipped by draw loops.
     list.special_open = false;
     list.allies_open = false;
     list.qte_active = false;
     list.qte_in_cutscene = false;
     list.story_choice_active = false;
     list.qte_label = {};
+    list.spider_sense_active = false;
+    list.cutscene_hud_visible = false;
+    list.cutscene_hud_alpha = 0.0f;
+    list.idle_hidden = false;
   }
   list.width = width_;
   list.height = height_;
@@ -1830,7 +1868,7 @@ DrawList ControlState::SnapshotAt(int64_t now_ms) const {
 
   // Idle auto-hide (default 7s, 0 = OFF): fades gameplay touch controls to 0.0 over 350 ms.
   // Never hides during QTE, story choice, editor, held finger, camera drag, radial/allies, or menus.
-  const bool can_auto_hide = auto_hide_seconds_ > 0 &&
+  const bool can_auto_hide = auto_hide_seconds_ > 0 && !physical_controller_connected_ &&
                              ui_mode_ == wos::hooks::GameUiMode::kGameplay &&
                              !editing_layout_ && !list.qte_active && !list.story_choice_active &&
                              !special_open_ && !allies_open_ && active_.empty() &&

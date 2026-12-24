@@ -621,18 +621,15 @@ bool TouchOverlay::Draw(ImGuiIO& io) {
 
 #if defined(WOS_ENABLE_NATIVE_RENDERER)
   if (native_renderer::Enabled()) {
-    static int s_last_touch_prompt = -1;
     const wos::hooks::GameUiMode cur_mode = wos::hooks::CurrentGameUiMode();
     native_renderer::SetGameplayActive(cur_mode == wos::hooks::GameUiMode::kGameplay);
     // NEVER swap gameplay icons on Start Screen or Menus (Main Menu legend must keep clean
-    // D-Pad / A / Y prompts, NEVER Jump Up-Arrow for SELECT!).
+    // D-Pad / A / Y prompts, NEVER Jump Up-Arrow for SELECT!). Re-assert the desired [texmods]
+    // sheet every frame (the renderer logs/evicts only on change) so connecting/disconnecting a
+    // physical controller resyncs the current UI mode immediately, never leaving Touch prompts.
     const bool in_menu_ui = (cur_mode == wos::hooks::GameUiMode::kStartScreen ||
                              cur_mode == wos::hooks::GameUiMode::kMenu);
-    const int want_touch = controls_.WantsTouchPrompts(in_menu_ui) ? 1 : 0;
-    if (want_touch != s_last_touch_prompt) {
-      s_last_touch_prompt = want_touch;
-      native_renderer::SetTouchPrompts(want_touch != 0);
-    }
+    native_renderer::SetTouchPrompts(controls_.WantsTouchPrompts(in_menu_ui));
   }
 #endif
   const bool main_menu_options = wos::hooks::IsMainMenuOptionsOpen();
@@ -673,7 +670,9 @@ bool TouchOverlay::Draw(ImGuiIO& io) {
 
   SyncAspectSettings(wos::hooks::IsMoviePlaying(snapshot));
 
-  const bool edit_mode = Settings().edit_mode.Get();
+  const bool physical_controller_connected = controls_.PhysicalControllerConnected();
+  // Physical controller mode hides 100% of touch visuals, including the touch layout editor.
+  const bool edit_mode = Settings().edit_mode.Get() && !physical_controller_connected;
   controls_.SetEditingLayout(edit_mode);
 
   const wos::hooks::GameUiMode observed_mode = wos::hooks::CurrentGameUiMode();
@@ -688,7 +687,6 @@ bool TouchOverlay::Draw(ImGuiIO& io) {
       observed_mode == wos::hooks::GameUiMode::kStartScreen ||
       observed_mode == wos::hooks::GameUiMode::kMenu ||
       observed_mode == wos::hooks::GameUiMode::kCutscene;
-  const bool physical_controller_connected = controls_.PhysicalControllerConnected();
   const bool touch_enabled = Settings().enabled.Get();
   // Anti-lockout invariant: NEVER kill touch navigation on Start Screen, Menus, Cutscenes, or
   // Port Options even if gameplay touch controls were toggled OFF!
