@@ -239,7 +239,13 @@ struct VideoState {
 
   std::unique_ptr<plume::RenderPipelineLayout> pipeline_layout;
   std::unique_ptr<plume::RenderDescriptorSet> texture_descriptor_set;
+  std::unique_ptr<plume::RenderDescriptorSet> dummy_descriptor_set;
   u32 bindless_texture_count = kBindlessTextureCount;
+  u32 bindless_sampler_count = kBindlessSamplerCount;
+  bool use_dynamic_ssbo = false;
+  u64 ssbo_offset_alignment = 256;
+  const void *bound_ssbo_set = nullptr;
+  u32 bound_ssbo_offsets[3] = {~0u, ~0u, ~0u};
   std::vector<bool> descriptor_slot_used;
   std::vector<u32> descriptor_free_list;
   u32 descriptor_active = 0;
@@ -482,6 +488,14 @@ CreateHostGraphicsPipeline(plume::RenderDevice *device,
 bool BuildPipelineLayout(VideoState &s);
 bool BuildHelperPipelines(VideoState &s);
 bool BuildSwapFramebuffers(VideoState &s);
+#if !defined(EOT_D3D12)
+void GuestSsboCacheResetSlot(VideoState &s, u32 slot);
+void GuestSsboCacheResetAll(VideoState &s);
+bool BindGuestDynamicSsbo(VideoState &s, plume::RenderCommandList *cmd,
+                          const plume::RenderBuffer *b0, u64 o0,
+                          const plume::RenderBuffer *b1, u64 o1,
+                          const plume::RenderBuffer *b2, u64 o2);
+#endif
 plume::RenderPipeline *GetBlitPipeline(VideoState &s, plume::RenderFormat rt_format,
                                        u32 samples = 1);
 plume::RenderPipeline *GetResolveMsaaPipeline(VideoState &s, plume::RenderFormat dst_format,

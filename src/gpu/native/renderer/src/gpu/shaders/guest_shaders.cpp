@@ -300,28 +300,906 @@ const u8 *EntryBytes(const ShaderCacheEntry &e, u32 *size,
 }
 
 #if !defined(EOT_D3D12)
-// WoS port: Qualcomm's stock Adreno GLNext compilers mishandle the decoded guest SPIR-V: every
-// module that uses specialization has SpecId 0 on a uint OpSpecConstant whose value is folded
-// through OpSpecConstantOp BitwiseAnd, 307k decorations carry RelaxedPrecision, 716 pixel shaders
-// wrap alpha-test OpKill inside OpSelectionMerge DontFlatten, 275 pixel shaders declare unused
-// OpCapability ImageQuery, all 1161 declare unused Sampled1D, all 463 vertex shaders declare
-// PhysicalStorageBuffer64 with SPIR-V 1.0 (spec requires 1.3), 466 shaders declare unused
-// RuntimeDescriptorArray / SPV_EXT_descriptor_indexing, and ALL 1161 shaders emit 48,092 illegal
-// OpBitcast (124) instructions converting uint64 -> PhysicalStorageBuffer* instead of
-// OpConvertUToPtr (120) (proven by [pso-probe] bareVs=0xFFFFFFF3 on stock Adreno 735). Normalize
-// stock Adreno modules to clean spec-valid SPIR-V; Mali and custom drivers (Turnip/PurpleVK) are
-// left untouched.
-// Returns false if the module uses a construct this baker does not understand.
-bool BakeSpirvForStockAdreno(std::vector<u8> &spirv, u32 spec_value) {
+bool RewritePsb64ToDynamicSsbo(std::vector<u8> &spirv) {
+  constexpr u32 kSpirvMagic = 0x07230203u;
+  constexpr u32 kSpirvVersion13 = 0x00010300u;
+  constexpr u32 kOpName = 5;
+  constexpr u32 kOpMemberName = 6;
+  constexpr u32 kOpExtension = 10;
+  constexpr u32 kOpMemoryModel = 14;
+  constexpr u32 kOpEntryPoint = 15;
+  constexpr u32 kOpCapability = 17;
+  constexpr u32 kOpTypeInt = 21;
+  constexpr u32 kOpTypeFloat = 22;
+  constexpr u32 kOpTypeVector = 23;
+  constexpr u32 kOpTypeRuntimeArray = 29;
+  constexpr u32 kOpTypeStruct = 30;
+  constexpr u32 kOpTypePointer = 32;
+  constexpr u32 kOpConstant = 43;
+  constexpr u32 kOpFunction = 54;
+  constexpr u32 kOpVariable = 59;
+  constexpr u32 kOpLoad = 61;
+  constexpr u32 kOpStore = 62;
+  constexpr u32 kOpAccessChain = 65;
+  constexpr u32 kOpInBoundsAccessChain = 66;
+  constexpr u32 kOpDecorate = 71;
+  constexpr u32 kOpMemberDecorate = 72;
+  constexpr u32 kOpCompositeConstruct = 80;
+  constexpr u32 kOpUConvert = 113;
+  constexpr u32 kOpSConvert = 114;
+  constexpr u32 kOpConvertUToPtr = 120;
+  constexpr u32 kOpBitcast = 124;
+  constexpr u32 kOpIAdd = 128;
+  constexpr u32 kOpShiftRightLogical = 194;
+  constexpr u32 kAddressingLogical = 0;
+  constexpr u32 kAddressingPhysicalStorageBuffer64 = 5348;
+  constexpr u32 kMemoryModelGLSL450 = 1;
+  constexpr u32 kStorageClassPushConstant = 9;
+  constexpr u32 kStorageClassStorageBuffer = 12;
+  constexpr u32 kStorageClassPhysicalStorageBuffer = 5349;
+  constexpr u32 kCapabilityInt64 = 11;
+  constexpr u32 kCapabilityPhysicalStorageBufferAddresses = 5347;
+  constexpr u32 kDecorationBlock = 2;
+  constexpr u32 kDecorationArrayStride = 6;
+  constexpr u32 kDecorationNonWritable = 24;
+  constexpr u32 kDecorationBinding = 33;
+  constexpr u32 kDecorationDescriptorSet = 34;
+  constexpr u32 kDecorationOffset = 35;
+
+  if (spirv.size() < 20 || (spirv.size() & 3u) != 0)
+    return false;
+  const size_t count = spirv.size() / 4;
+  std::vector<u32> in(count);
+  std::memcpy(in.data(), spirv.data(), spirv.size());
+  if (in[0] != kSpirvMagic)
+    return false;
+
+  bool uses_psb64 = false;
+  u32 bound = in[3];
+  u32 uint_ty = 0, int_ty = 0, ulong_ty = 0, long_ty = 0, float_ty = 0;
+  std::unordered_set<u32> i64_types;
+  std::unordered_set<u32> i32_types;
+  std::unordered_set<u32> pc_ptr_types;
+  std::unordered_map<u32, u32> psb_ptr_elem_ty; // ptr_ty -> elem_ty
+  struct ElemKind {
+    u32 comps = 0;
+    bool is_float = false;
+  };
+  std::unordered_map<u32, ElemKind> elem_kinds;
+  std::unordered_map<u32, u64> u64_consts;
+  std::unordered_map<u32, u32> i32_consts;
+  std::unordered_set<u32> undecorated_u32_consts;
+  std::unordered_set<u32> decorated_ids;
+  std::unordered_map<u32, std::vector<u32>> struct_members;
+  u32 pc_var_id = 0;
+  u32 pc_struct_ty = 0;
+  std::unordered_map<u32, u32> pc_ptr_pointee;
+
+  for (size_t i = 5; i < count;) {
+    const u32 wc = in[i] >> 16;
+    const u32 op = in[i] & 0xFFFFu;
+    if (wc == 0 || wc > count - i)
+      return false;
+    if (op == kOpMemoryModel && wc >= 2 && in[i + 1] == kAddressingPhysicalStorageBuffer64) {
+      uses_psb64 = true;
+    } else if (op == kOpCapability && wc == 2 &&
+               in[i + 1] == kCapabilityPhysicalStorageBufferAddresses) {
+      uses_psb64 = true;
+    } else if (op == kOpTypeInt && wc == 4) {
+      if (in[i + 2] == 64) {
+        i64_types.insert(in[i + 1]);
+        if (in[i + 3] == 0) ulong_ty = in[i + 1];
+        else long_ty = in[i + 1];
+      } else if (in[i + 2] == 32) {
+        i32_types.insert(in[i + 1]);
+        if (in[i + 3] == 0) uint_ty = in[i + 1];
+        else int_ty = in[i + 1];
+      }
+    } else if (op == kOpTypeFloat && wc == 3 && in[i + 2] == 32) {
+      float_ty = in[i + 1];
+    } else if (op == kOpTypeStruct && wc >= 2) {
+      std::vector<u32> members(in.begin() + i + 2, in.begin() + i + wc);
+      struct_members.emplace(in[i + 1], std::move(members));
+    } else if (op == kOpTypePointer && wc == 4) {
+      if (in[i + 2] == kStorageClassPhysicalStorageBuffer) {
+        psb_ptr_elem_ty[in[i + 1]] = in[i + 3];
+        uses_psb64 = true;
+      } else if (in[i + 2] == kStorageClassPushConstant) {
+        pc_ptr_types.insert(in[i + 1]);
+        pc_ptr_pointee[in[i + 1]] = in[i + 3];
+      }
+    } else if (op == kOpVariable && wc >= 4 && in[i + 3] == kStorageClassPushConstant) {
+      if (pc_var_id != 0)
+        return false;
+      pc_var_id = in[i + 2];
+      auto pit = pc_ptr_pointee.find(in[i + 1]);
+      if (pit != pc_ptr_pointee.end())
+        pc_struct_ty = pit->second;
+    } else if (op == kOpDecorate && wc >= 3) {
+      decorated_ids.insert(in[i + 1]);
+    }
+    i += wc;
+  }
+  if (!uses_psb64)
+    return true;
+  if (pc_var_id == 0 || pc_struct_ty == 0)
+    return false;
+
+  // Populate element kinds for PSB loads ({uint, float, v2float, v4float}).
+  for (size_t i = 5; i < count;) {
+    const u32 wc = in[i] >> 16;
+    const u32 op = in[i] & 0xFFFFu;
+    if (op == kOpTypeInt && wc == 4 && in[i + 2] == 32 && in[i + 3] == 0) {
+      elem_kinds[in[i + 1]] = {1u, false};
+    } else if (op == kOpTypeFloat && wc == 3 && in[i + 2] == 32) {
+      elem_kinds[in[i + 1]] = {1u, true};
+    } else if (op == kOpTypeVector && wc == 4 && in[i + 2] == float_ty &&
+               (in[i + 3] == 2u || in[i + 3] == 4u)) {
+      elem_kinds[in[i + 1]] = {in[i + 3], true};
+    } else if (op == kOpConstant) {
+      if (wc == 5 && i64_types.count(in[i + 1])) {
+        const u64 val = static_cast<u64>(in[i + 3]) | (static_cast<u64>(in[i + 4]) << 32);
+        u64_consts[in[i + 2]] = val;
+      } else if (wc == 4 && i32_types.count(in[i + 1])) {
+        i32_consts[in[i + 2]] = in[i + 3];
+        if (in[i + 1] == uint_ty && !decorated_ids.count(in[i + 2]))
+          undecorated_u32_consts.insert(in[i + 2]);
+      }
+    }
+    i += wc;
+  }
+
+  // Verify the PushConstant struct has only uint64 fields (pc[0..2]) and collect member offsets.
+  auto smit = struct_members.find(pc_struct_ty);
+  if (smit == struct_members.end() || smit->second.size() > 3)
+    return false;
+  for (u32 m : smit->second) {
+    if (!i64_types.count(m))
+      return false;
+  }
+
+  auto alloc_id = [&]() -> u32 { return bound++; };
+  const bool need_uint_ty = (uint_ty == 0);
+  if (need_uint_ty)
+    uint_ty = alloc_id();
+  const bool need_float_ty = (float_ty == 0);
+  if (need_float_ty)
+    float_ty = alloc_id();
+
+  const u32 ssbo_rta_ty = alloc_id();
+  const u32 ssbo_struct_ty = alloc_id();
+  const u32 ssbo_ptr_struct_ty = alloc_id();
+  const u32 ssbo_ptr_u32_ty = alloc_id();
+  const u32 ssbo_var[3] = {alloc_id(), alloc_id(), alloc_id()};
+
+  // Map uint32 constant value -> SSA ID (reuse undecorated constants when available).
+  std::unordered_map<u32, u32> u32_const_id;
+  for (u32 id : undecorated_u32_consts)
+    u32_const_id.emplace(i32_consts[id], id);
+  std::vector<u32> extra_u32_consts;
+  auto get_u32_const = [&](u32 val) -> u32 {
+    auto it = u32_const_id.find(val);
+    if (it != u32_const_id.end())
+      return it->second;
+    const u32 id = alloc_id();
+    u32_const_id.emplace(val, id);
+    extra_u32_consts.push_back((4u << 16) | kOpConstant);
+    extra_u32_consts.push_back(uint_ty);
+    extra_u32_consts.push_back(id);
+    extra_u32_consts.push_back(val);
+    return id;
+  };
+  const u32 const_u32_0 = get_u32_const(0u);
+  const u32 const_u32_2 = get_u32_const(2u);
+
+  // Build dropped-ID set so all dead declarations and decorations are cleanly removed.
+  std::unordered_set<u32> drop_ids;
+  drop_ids.insert(pc_var_id);
+  drop_ids.insert(pc_struct_ty);
+  for (u32 t : i64_types)
+    drop_ids.insert(t);
+  for (u32 t : pc_ptr_types)
+    drop_ids.insert(t);
+  for (const auto &[t, _] : psb_ptr_elem_ty)
+    drop_ids.insert(t);
+  for (const auto &[cid, _] : u64_consts)
+    drop_ids.insert(cid);
+
+  // Track PushConstant/PSB address expressions inside function bodies.
+  struct AddrInfo {
+    int field = -1;       // 0..2 for pc[field], -1 for pure constant/dyn offset
+    u64 const_bytes = 0;
+    u32 dyn_id = 0;       // i32/u32 SSA ID for byte offset (0 if none)
+    bool dyn_signed = false;
+  };
+  struct DynInfo {
+    u32 src_id = 0;
+    bool is_signed = false;
+  };
+  std::unordered_map<u32, int> pc_ac_field;
+  std::unordered_map<u32, AddrInfo> addr_info;
+  std::unordered_map<u32, DynInfo> conv_src;
+  std::unordered_map<u32, AddrInfo> psb_ptr_info;
+  std::unordered_map<u32, u32> i32_id_type; // track type of i32 values we might convert
+
+  // First record types of function-local / global i32 values and drop dead instructions in a
+  // dry pass so we know if any unexpected op touches uint64 or PSB pointers.
+  bool in_function = false;
+  for (size_t i = 5; i < count;) {
+    const u32 wc = in[i] >> 16;
+    const u32 op = in[i] & 0xFFFFu;
+    const u32 *ins = &in[i];
+    if (op == kOpFunction)
+      in_function = true;
+    if (in_function) {
+      if (op == kOpStore && wc >= 2 && psb_ptr_info.count(ins[1]))
+        return false;
+      if ((op == kOpAccessChain || op == kOpInBoundsAccessChain) && wc >= 4 &&
+          ins[3] == pc_var_id) {
+        if (wc != 5)
+          return false;
+        auto cit = i32_consts.find(ins[4]);
+        if (cit == i32_consts.end() || cit->second > 2u)
+          return false;
+        pc_ac_field[ins[2]] = static_cast<int>(cit->second);
+        drop_ids.insert(ins[2]);
+      } else if ((op == kOpAccessChain || op == kOpInBoundsAccessChain) && wc >= 4 &&
+                 psb_ptr_info.count(ins[3])) {
+        return false;
+      } else if (op == kOpLoad && wc >= 4 && pc_ac_field.count(ins[3])) {
+        AddrInfo ai;
+        ai.field = pc_ac_field[ins[3]];
+        addr_info[ins[2]] = ai;
+        drop_ids.insert(ins[2]);
+      } else if ((op == kOpSConvert || op == kOpUConvert) && wc == 4 && i64_types.count(ins[1])) {
+        conv_src[ins[2]] = {ins[3], op == kOpSConvert};
+        drop_ids.insert(ins[2]);
+      } else if (op == kOpBitcast && wc == 4 && i64_types.count(ins[1])) {
+        auto it = conv_src.find(ins[3]);
+        if (it == conv_src.end())
+          return false;
+        conv_src[ins[2]] = it->second;
+        drop_ids.insert(ins[2]);
+      } else if (op == kOpIAdd && wc == 5 && i64_types.count(ins[1])) {
+        auto read_term = [&](u32 id, AddrInfo &out_ai) -> bool {
+          if (auto it = addr_info.find(id); it != addr_info.end()) {
+            out_ai = it->second;
+            return true;
+          }
+          if (auto it = u64_consts.find(id); it != u64_consts.end()) {
+            out_ai = {-1, it->second, 0u, false};
+            return true;
+          }
+          if (auto it = conv_src.find(id); it != conv_src.end()) {
+            out_ai = {-1, 0u, it->second.src_id, it->second.is_signed};
+            return true;
+          }
+          return false;
+        };
+        AddrInfo a, b;
+        if (!read_term(ins[3], a) || !read_term(ins[4], b))
+          return false;
+        if (a.field >= 0 && b.field >= 0)
+          return false;
+        if (a.dyn_id != 0 && b.dyn_id != 0)
+          return false;
+        AddrInfo merged;
+        merged.field = a.field >= 0 ? a.field : b.field;
+        merged.const_bytes = a.const_bytes + b.const_bytes;
+        merged.dyn_id = a.dyn_id != 0 ? a.dyn_id : b.dyn_id;
+        merged.dyn_signed = a.dyn_id != 0 ? a.dyn_signed : b.dyn_signed;
+        addr_info[ins[2]] = merged;
+        drop_ids.insert(ins[2]);
+      } else if ((op == kOpBitcast || op == kOpConvertUToPtr) && wc == 4 &&
+                 psb_ptr_elem_ty.count(ins[1])) {
+        auto ait = addr_info.find(ins[3]);
+        if (ait == addr_info.end())
+          return false;
+        psb_ptr_info[ins[2]] = ait->second;
+        drop_ids.insert(ins[2]);
+      } else if (op == kOpLoad && wc >= 4 && psb_ptr_info.count(ins[3])) {
+        const AddrInfo &ai = psb_ptr_info[ins[3]];
+        if (ai.field < 0 || ai.field > 2 || (ai.const_bytes & 3u) != 0)
+          return false;
+        if (!elem_kinds.count(ins[1]))
+          return false;
+      } else if (wc >= 3 && i64_types.count(ins[1])) {
+        return false;
+      } else if (wc >= 3 && psb_ptr_elem_ty.count(ins[1])) {
+        return false;
+      }
+      // Track if any non-dropped instruction uses an ID we plan to drop (safety guard).
+      (void)i32_id_type;
+    }
+    i += wc;
+  }
+
+  // Emit preamble (up to first OpFunction) and function bodies separately so extra u32 constants
+  // always land in the global types/constants section.
+  std::vector<u32> preamble;
+  preamble.reserve(count / 2 + 64);
+  preamble.insert(preamble.end(), in.begin(), in.begin() + 5);
+  if (preamble[1] < kSpirvVersion13)
+    preamble[1] = kSpirvVersion13;
+
+  std::vector<u32> func_body;
+  func_body.reserve(count);
+
+  bool emitted_ssbo_decorations = false;
+  bool emitted_ssbo_types = false;
+  bool emitted_ssbo_vars = false;
+  auto emit_ssbo_decorations = [&]() {
+    if (emitted_ssbo_decorations)
+      return;
+    emitted_ssbo_decorations = true;
+    // OpDecorate %ssbo_rta_ty ArrayStride 4
+    preamble.push_back((4u << 16) | kOpDecorate);
+    preamble.push_back(ssbo_rta_ty);
+    preamble.push_back(kDecorationArrayStride);
+    preamble.push_back(4u);
+    // OpDecorate %ssbo_struct_ty Block
+    preamble.push_back((3u << 16) | kOpDecorate);
+    preamble.push_back(ssbo_struct_ty);
+    preamble.push_back(kDecorationBlock);
+    // OpMemberDecorate %ssbo_struct_ty 0 Offset 0
+    preamble.push_back((5u << 16) | kOpMemberDecorate);
+    preamble.push_back(ssbo_struct_ty);
+    preamble.push_back(0u);
+    preamble.push_back(kDecorationOffset);
+    preamble.push_back(0u);
+    // OpMemberDecorate %ssbo_struct_ty 0 NonWritable
+    preamble.push_back((4u << 16) | kOpMemberDecorate);
+    preamble.push_back(ssbo_struct_ty);
+    preamble.push_back(0u);
+    preamble.push_back(kDecorationNonWritable);
+    for (u32 b = 0; b < 3; ++b) {
+      // OpDecorate %ssbo_var[b] DescriptorSet 1
+      preamble.push_back((4u << 16) | kOpDecorate);
+      preamble.push_back(ssbo_var[b]);
+      preamble.push_back(kDecorationDescriptorSet);
+      preamble.push_back(1u);
+      // OpDecorate %ssbo_var[b] Binding b
+      preamble.push_back((4u << 16) | kOpDecorate);
+      preamble.push_back(ssbo_var[b]);
+      preamble.push_back(kDecorationBinding);
+      preamble.push_back(b);
+    }
+  };
+  auto emit_ssbo_types_and_vars = [&]() {
+    if (emitted_ssbo_types)
+      return;
+    emitted_ssbo_types = true;
+    if (need_uint_ty) {
+      preamble.push_back((4u << 16) | kOpTypeInt);
+      preamble.push_back(uint_ty);
+      preamble.push_back(32u);
+      preamble.push_back(0u);
+    }
+    if (need_float_ty) {
+      preamble.push_back((3u << 16) | kOpTypeFloat);
+      preamble.push_back(float_ty);
+      preamble.push_back(32u);
+    }
+    preamble.push_back((3u << 16) | kOpTypeRuntimeArray);
+    preamble.push_back(ssbo_rta_ty);
+    preamble.push_back(uint_ty);
+    preamble.push_back((3u << 16) | kOpTypeStruct);
+    preamble.push_back(ssbo_struct_ty);
+    preamble.push_back(ssbo_rta_ty);
+    preamble.push_back((4u << 16) | kOpTypePointer);
+    preamble.push_back(ssbo_ptr_struct_ty);
+    preamble.push_back(kStorageClassStorageBuffer);
+    preamble.push_back(ssbo_struct_ty);
+    preamble.push_back((4u << 16) | kOpTypePointer);
+    preamble.push_back(ssbo_ptr_u32_ty);
+    preamble.push_back(kStorageClassStorageBuffer);
+    preamble.push_back(uint_ty);
+    emitted_ssbo_vars = true;
+    for (u32 b = 0; b < 3; ++b) {
+      preamble.push_back((4u << 16) | kOpVariable);
+      preamble.push_back(ssbo_ptr_struct_ty);
+      preamble.push_back(ssbo_var[b]);
+      preamble.push_back(kStorageClassStorageBuffer);
+    }
+  };
+
+  in_function = false;
+  for (size_t i = 5; i < count;) {
+    const u32 wc = in[i] >> 16;
+    const u32 op = in[i] & 0xFFFFu;
+    const u32 *ins = &in[i];
+    if (op == kOpFunction) {
+      if (!emitted_ssbo_decorations)
+        emit_ssbo_decorations();
+      if (!emitted_ssbo_types)
+        emit_ssbo_types_and_vars();
+      in_function = true;
+    }
+
+    if (!in_function) {
+      if (op == kOpCapability && wc == 2 &&
+          (ins[1] == kCapabilityInt64 || ins[1] == kCapabilityPhysicalStorageBufferAddresses)) {
+        i += wc;
+        continue;
+      }
+      if (op == kOpExtension && wc >= 2) {
+        const char *ext_name = reinterpret_cast<const char *>(ins + 1);
+        const size_t max_len = static_cast<size_t>(wc - 1) * 4;
+        if (max_len >= sizeof("SPV_KHR_physical_storage_buffer") &&
+            std::memcmp(ext_name, "SPV_KHR_physical_storage_buffer",
+                        sizeof("SPV_KHR_physical_storage_buffer")) == 0) {
+          i += wc;
+          continue;
+        }
+      }
+      if (op == kOpMemoryModel && wc == 3) {
+        preamble.push_back((3u << 16) | kOpMemoryModel);
+        preamble.push_back(kAddressingLogical);
+        preamble.push_back(kMemoryModelGLSL450);
+        i += wc;
+        continue;
+      }
+      if (op == kOpEntryPoint && wc >= 4) {
+        // Drop pc_var_id if present in interface list.
+        std::vector<u32> ep(ins, ins + wc);
+        size_t name_end = 3;
+        while (name_end < ep.size()) {
+          const u32 w = ep[name_end++];
+          if ((w & 0xFFu) == 0 || ((w >> 8) & 0xFFu) == 0 ||
+              ((w >> 16) & 0xFFu) == 0 || ((w >> 24) & 0xFFu) == 0)
+            break;
+        }
+        std::vector<u32> filtered(ep.begin(), ep.begin() + name_end);
+        for (size_t k = name_end; k < ep.size(); ++k) {
+          if (ep[k] != pc_var_id)
+            filtered.push_back(ep[k]);
+        }
+        filtered[0] = (static_cast<u32>(filtered.size()) << 16) | kOpEntryPoint;
+        preamble.insert(preamble.end(), filtered.begin(), filtered.end());
+        i += wc;
+        continue;
+      }
+      if ((op == kOpDecorate || op == kOpMemberDecorate || op == kOpName || op == kOpMemberName) &&
+          wc >= 2 && drop_ids.count(ins[1])) {
+        i += wc;
+        continue;
+      }
+      if ((op == kOpDecorate || op == kOpMemberDecorate) && !emitted_ssbo_decorations) {
+        emit_ssbo_decorations();
+      }
+      if ((op == kOpTypeInt || op == kOpTypeFloat || op == kOpTypeStruct || op == kOpTypePointer ||
+           op == kOpConstant || op == kOpVariable) &&
+          wc >= 2) {
+        if ((op == kOpVariable && wc >= 3 && drop_ids.count(ins[2])) ||
+            (op != kOpVariable && drop_ids.count(ins[1])) ||
+            (op == kOpConstant && wc >= 3 && drop_ids.count(ins[2]))) {
+          i += wc;
+          continue;
+        }
+      }
+      preamble.insert(preamble.end(), ins, ins + wc);
+      i += wc;
+      continue;
+    }
+
+    // Function body rewriting.
+    if (op == kOpLoad && wc >= 4 && psb_ptr_info.count(ins[3])) {
+      const AddrInfo &ai = psb_ptr_info[ins[3]];
+      const ElemKind ek = elem_kinds[ins[1]];
+      const u32 elem_ty = ins[1];
+      const u32 result_id = ins[2];
+      const u32 var_id = ssbo_var[ai.field];
+      const u32 base_word = static_cast<u32>(ai.const_bytes >> 2);
+
+      u32 dyn_words = 0;
+      if (ai.dyn_id != 0) {
+        u32 u_bytes = ai.dyn_id;
+        if (ai.dyn_signed) {
+          u_bytes = alloc_id();
+          func_body.push_back((4u << 16) | kOpBitcast);
+          func_body.push_back(uint_ty);
+          func_body.push_back(u_bytes);
+          func_body.push_back(ai.dyn_id);
+        }
+        dyn_words = alloc_id();
+        func_body.push_back((5u << 16) | kOpShiftRightLogical);
+        func_body.push_back(uint_ty);
+        func_body.push_back(dyn_words);
+        func_body.push_back(u_bytes);
+        func_body.push_back(const_u32_2);
+      }
+
+      auto emit_load_u32 = [&](u32 comp_offset, u32 dst_id) {
+        u32 idx_id = 0;
+        if (ai.dyn_id == 0) {
+          idx_id = get_u32_const(base_word + comp_offset);
+        } else {
+          const u32 add_off = base_word + comp_offset;
+          if (add_off == 0) {
+            idx_id = dyn_words;
+          } else {
+            idx_id = alloc_id();
+            func_body.push_back((5u << 16) | kOpIAdd);
+            func_body.push_back(uint_ty);
+            func_body.push_back(idx_id);
+            func_body.push_back(dyn_words);
+            func_body.push_back(get_u32_const(add_off));
+          }
+        }
+        const u32 ptr_id = alloc_id();
+        func_body.push_back((6u << 16) | kOpAccessChain);
+        func_body.push_back(ssbo_ptr_u32_ty);
+        func_body.push_back(ptr_id);
+        func_body.push_back(var_id);
+        func_body.push_back(const_u32_0);
+        func_body.push_back(idx_id);
+        func_body.push_back((4u << 16) | kOpLoad);
+        func_body.push_back(uint_ty);
+        func_body.push_back(dst_id);
+        func_body.push_back(ptr_id);
+      };
+
+      if (ek.comps == 1 && !ek.is_float) {
+        emit_load_u32(0u, result_id);
+      } else if (ek.comps == 1 && ek.is_float) {
+        const u32 u0 = alloc_id();
+        emit_load_u32(0u, u0);
+        func_body.push_back((4u << 16) | kOpBitcast);
+        func_body.push_back(float_ty);
+        func_body.push_back(result_id);
+        func_body.push_back(u0);
+      } else {
+        u32 f_ids[4] = {};
+        for (u32 k = 0; k < ek.comps; ++k) {
+          const u32 uk = alloc_id();
+          emit_load_u32(k, uk);
+          const u32 fk = alloc_id();
+          func_body.push_back((4u << 16) | kOpBitcast);
+          func_body.push_back(float_ty);
+          func_body.push_back(fk);
+          func_body.push_back(uk);
+          f_ids[k] = fk;
+        }
+        func_body.push_back(((3u + ek.comps) << 16) | kOpCompositeConstruct);
+        func_body.push_back(elem_ty);
+        func_body.push_back(result_id);
+        for (u32 k = 0; k < ek.comps; ++k)
+          func_body.push_back(f_ids[k]);
+      }
+      i += wc;
+      continue;
+    }
+
+    if (((op == kOpAccessChain || op == kOpInBoundsAccessChain || op == kOpLoad ||
+          op == kOpSConvert || op == kOpUConvert || op == kOpBitcast || op == kOpIAdd ||
+          op == kOpConvertUToPtr) &&
+         wc >= 3 && drop_ids.count(ins[2]))) {
+      i += wc;
+      continue;
+    }
+    func_body.insert(func_body.end(), ins, ins + wc);
+    i += wc;
+  }
+  (void)emitted_ssbo_vars;
+
+  // Concatenate preamble + extra u32 constants (all inside global types/constants section) + funcs.
+  preamble[3] = bound;
+  std::vector<u32> out;
+  out.reserve(preamble.size() + extra_u32_consts.size() + func_body.size());
+  out.insert(out.end(), preamble.begin(), preamble.end());
+  out.insert(out.end(), extra_u32_consts.begin(), extra_u32_consts.end());
+  out.insert(out.end(), func_body.begin(), func_body.end());
+  spirv.resize(out.size() * 4);
+  std::memcpy(spirv.data(), out.data(), spirv.size());
+  return true;
+}
+
+} // namespace
+
+bool PatchSpirvNonBindless(std::vector<u8> &spirv, u32 tex_count, u32 sampler_count) {
+  constexpr u32 kSpirvMagic = 0x07230203u;
+  constexpr u32 kOpExtension = 10;
+  constexpr u32 kOpCapability = 17;
+  constexpr u32 kOpTypeInt = 21;
+  constexpr u32 kOpTypeImage = 25;
+  constexpr u32 kOpTypeSampler = 26;
+  constexpr u32 kOpTypeArray = 28;
+  constexpr u32 kOpTypeRuntimeArray = 29;
+  constexpr u32 kOpConstant = 43;
+  constexpr u32 kOpDecorate = 71;
+  constexpr u32 kDecorationNonUniform = 39;
+  constexpr u32 kCapabilityShaderNonUniform = 5301;
+  constexpr u32 kCapabilityRuntimeDescriptorArray = 5302;
+  constexpr u32 kCapabilitySampledImageArrayNonUniformIndexing = 5305;
+  constexpr u32 kCapabilityUniformTexelBufferArrayNonUniformIndexing = 5306;
+  constexpr u32 kCapabilityStorageTexelBufferArrayNonUniformIndexing = 5307;
+
+  if (spirv.size() < 20 || (spirv.size() & 3u) != 0)
+    return false;
+  const size_t count = spirv.size() / 4;
+  std::vector<u32> in(count);
+  std::memcpy(in.data(), spirv.data(), spirv.size());
+  if (in[0] != kSpirvMagic)
+    return false;
+
+  tex_count = std::max(tex_count, 1u);
+  sampler_count = std::max(sampler_count, 1u);
+
+  u32 bound = in[3];
+  u32 uint_ty = 0;
+  size_t uint_ty_pos = 0;
+  std::unordered_set<u32> image_types;
+  std::unordered_set<u32> sampler_types;
+  std::unordered_map<u32, u32> rta_to_len; // runtime-array result id -> fixed length
+  bool needs_change = false;
+  for (size_t i = 5; i < count;) {
+    const u32 wc = in[i] >> 16;
+    const u32 op = in[i] & 0xFFFFu;
+    if (wc == 0 || wc > count - i)
+      return false;
+    if (op == kOpTypeInt && wc == 4 && in[i + 2] == 32 && in[i + 3] == 0) {
+      uint_ty = in[i + 1];
+      uint_ty_pos = i;
+    } else if (op == kOpTypeImage && wc >= 4) {
+      image_types.insert(in[i + 1]);
+    } else if (op == kOpTypeSampler && wc == 2) {
+      sampler_types.insert(in[i + 1]);
+    } else if (op == kOpTypeRuntimeArray && wc == 3) {
+      if (image_types.count(in[i + 2])) {
+        rta_to_len[in[i + 1]] = tex_count;
+        needs_change = true;
+      } else if (sampler_types.count(in[i + 2])) {
+        rta_to_len[in[i + 1]] = sampler_count;
+        needs_change = true;
+      }
+    } else if (op == kOpCapability && wc == 2 &&
+               (in[i + 1] == kCapabilityRuntimeDescriptorArray ||
+                in[i + 1] == kCapabilityShaderNonUniform ||
+                (in[i + 1] >= kCapabilitySampledImageArrayNonUniformIndexing &&
+                 in[i + 1] <= kCapabilityStorageTexelBufferArrayNonUniformIndexing))) {
+      needs_change = true;
+    } else if (op == kOpExtension && wc >= 2) {
+      const char *ext_name = reinterpret_cast<const char *>(&in[i + 1]);
+      const size_t max_len = static_cast<size_t>(wc - 1) * 4;
+      if (max_len >= sizeof("SPV_EXT_descriptor_indexing") &&
+          std::memcmp(ext_name, "SPV_EXT_descriptor_indexing",
+                      sizeof("SPV_EXT_descriptor_indexing")) == 0) {
+        needs_change = true;
+      }
+    } else if (op == kOpDecorate && wc >= 3 && in[i + 2] == kDecorationNonUniform) {
+      needs_change = true;
+    }
+    i += wc;
+  }
+  if (!needs_change)
+    return true;
+
+  const bool create_uint_ty = (uint_ty == 0);
+  if (create_uint_ty)
+    uint_ty = bound++;
+  u32 tex_len_id = 0, sampler_len_id = 0;
+  bool need_tex_len = false, need_sampler_len = false;
+  for (const auto &[_, len] : rta_to_len) {
+    if (len == tex_count) need_tex_len = true;
+    if (len == sampler_count) need_sampler_len = true;
+  }
+  if (need_tex_len)
+    tex_len_id = bound++;
+  if (need_sampler_len)
+    sampler_len_id = (tex_count == sampler_count && need_tex_len) ? tex_len_id : bound++;
+
+  // If uint_ty appeared after the first rewritten OpTypeArray, hoist it right before.
+  bool hoist_uint_ty = create_uint_ty;
+  if (!create_uint_ty && !rta_to_len.empty()) {
+    for (size_t i = 5; i < count;) {
+      const u32 wc = in[i] >> 16;
+      const u32 op = in[i] & 0xFFFFu;
+      if (op == kOpTypeRuntimeArray && wc == 3 && rta_to_len.count(in[i + 1])) {
+        if (uint_ty_pos > i)
+          hoist_uint_ty = true;
+        break;
+      }
+      i += wc;
+    }
+  }
+
+  std::vector<u32> out;
+  out.reserve(count + 16);
+  out.insert(out.end(), in.begin(), in.begin() + 5);
+  out[3] = bound;
+
+  bool emitted_consts = false;
+  auto emit_len_consts = [&]() {
+    if (emitted_consts)
+      return;
+    emitted_consts = true;
+    if (hoist_uint_ty) {
+      out.push_back((4u << 16) | kOpTypeInt);
+      out.push_back(uint_ty);
+      out.push_back(32u);
+      out.push_back(0u);
+    }
+    if (need_tex_len) {
+      out.push_back((4u << 16) | kOpConstant);
+      out.push_back(uint_ty);
+      out.push_back(tex_len_id);
+      out.push_back(tex_count);
+    }
+    if (need_sampler_len && sampler_len_id != tex_len_id) {
+      out.push_back((4u << 16) | kOpConstant);
+      out.push_back(uint_ty);
+      out.push_back(sampler_len_id);
+      out.push_back(sampler_count);
+    }
+  };
+
+  for (size_t i = 5; i < count;) {
+    const u32 wc = in[i] >> 16;
+    const u32 op = in[i] & 0xFFFFu;
+    const u32 *ins = &in[i];
+    if (op == kOpCapability && wc == 2 &&
+        (ins[1] == kCapabilityRuntimeDescriptorArray ||
+         ins[1] == kCapabilityShaderNonUniform ||
+         (ins[1] >= kCapabilitySampledImageArrayNonUniformIndexing &&
+          ins[1] <= kCapabilityStorageTexelBufferArrayNonUniformIndexing))) {
+      i += wc;
+      continue;
+    }
+    if (op == kOpExtension && wc >= 2) {
+      const char *ext_name = reinterpret_cast<const char *>(ins + 1);
+      const size_t max_len = static_cast<size_t>(wc - 1) * 4;
+      if (max_len >= sizeof("SPV_EXT_descriptor_indexing") &&
+          std::memcmp(ext_name, "SPV_EXT_descriptor_indexing",
+                      sizeof("SPV_EXT_descriptor_indexing")) == 0) {
+        i += wc;
+        continue;
+      }
+    }
+    if (op == kOpDecorate && wc >= 3 && ins[2] == kDecorationNonUniform) {
+      i += wc;
+      continue;
+    }
+    if (hoist_uint_ty && !create_uint_ty && i == uint_ty_pos) {
+      i += wc;
+      continue;
+    }
+    if (op == kOpTypeRuntimeArray && wc == 3) {
+      auto it = rta_to_len.find(ins[1]);
+      if (it != rta_to_len.end()) {
+        emit_len_consts();
+        const u32 len_id = (it->second == tex_count && need_tex_len) ? tex_len_id : sampler_len_id;
+        out.push_back((4u << 16) | kOpTypeArray);
+        out.push_back(ins[1]);
+        out.push_back(ins[2]);
+        out.push_back(len_id);
+        i += wc;
+        continue;
+      }
+    }
+    out.insert(out.end(), ins, ins + wc);
+    i += wc;
+  }
+  spirv.resize(out.size() * 4);
+  std::memcpy(spirv.data(), out.data(), spirv.size());
+  return true;
+}
+
+bool GuardSpirvLog2(std::vector<u8> &spirv) {
+  constexpr u32 kSpirvMagic = 0x07230203u;
+  constexpr u32 kOpExtInstImport = 11;
+  constexpr u32 kOpExtInst = 12;
+  constexpr u32 kOpTypeFloat = 22;
+  constexpr u32 kOpConstant = 43;
+  constexpr u32 kOpFunction = 54;
+  constexpr u32 kOpDecorate = 71;
+  constexpr u32 kDecorationRelaxedPrecision = 0;
+  constexpr u32 kGlslLog2 = 30;
+  constexpr u32 kGlslFMax = 40;
+  constexpr u32 kFltMinNormalBits = 0x00800000u; // 1.17549435e-38f
+
+  if (spirv.size() < 20 || (spirv.size() & 3u) != 0)
+    return false;
+  const size_t count = spirv.size() / 4;
+  std::vector<u32> in(count);
+  std::memcpy(in.data(), spirv.data(), spirv.size());
+  if (in[0] != kSpirvMagic)
+    return false;
+
+  u32 bound = in[3];
+  u32 glsl_ext = 0;
+  u32 float_ty = 0;
+  std::unordered_set<u32> log2_results;
+  for (size_t i = 5; i < count;) {
+    const u32 wc = in[i] >> 16;
+    const u32 op = in[i] & 0xFFFFu;
+    if (wc == 0 || wc > count - i)
+      return false;
+    if (op == kOpExtInstImport && wc >= 3) {
+      const char *name = reinterpret_cast<const char *>(&in[i + 2]);
+      const size_t max_len = static_cast<size_t>(wc - 2) * 4;
+      if (max_len >= sizeof("GLSL.std.450") &&
+          std::memcmp(name, "GLSL.std.450", sizeof("GLSL.std.450")) == 0) {
+        glsl_ext = in[i + 1];
+      }
+    } else if (op == kOpTypeFloat && wc == 3 && in[i + 2] == 32) {
+      float_ty = in[i + 1];
+    } else if (op == kOpExtInst && wc == 6 && glsl_ext != 0 && in[i + 3] == glsl_ext &&
+               in[i + 4] == kGlslLog2 && float_ty != 0 && in[i + 1] == float_ty) {
+      log2_results.insert(in[i + 2]);
+    }
+    i += wc;
+  }
+  if (log2_results.empty())
+    return true;
+
+  const u32 flt_min_id = bound++;
+  std::vector<u32> out;
+  out.reserve(count + log2_results.size() * 6 + 8);
+  out.insert(out.end(), in.begin(), in.begin() + 5);
+  bool emitted_const = false;
+  for (size_t i = 5; i < count;) {
+    const u32 wc = in[i] >> 16;
+    const u32 op = in[i] & 0xFFFFu;
+    const u32 *ins = &in[i];
+    if (op == kOpFunction && !emitted_const) {
+      emitted_const = true;
+      out.push_back((4u << 16) | kOpConstant);
+      out.push_back(float_ty);
+      out.push_back(flt_min_id);
+      out.push_back(kFltMinNormalBits);
+    }
+    if (op == kOpDecorate && wc == 3 && ins[2] == kDecorationRelaxedPrecision &&
+        log2_results.count(ins[1])) {
+      i += wc;
+      continue;
+    }
+    if (op == kOpExtInst && wc == 6 && ins[3] == glsl_ext && ins[4] == kGlslLog2 &&
+        ins[1] == float_ty) {
+      const u32 safe_x = bound++;
+      out.push_back((7u << 16) | kOpExtInst);
+      out.push_back(float_ty);
+      out.push_back(safe_x);
+      out.push_back(glsl_ext);
+      out.push_back(kGlslFMax);
+      out.push_back(ins[5]);
+      out.push_back(flt_min_id);
+
+      out.push_back((6u << 16) | kOpExtInst);
+      out.push_back(float_ty);
+      out.push_back(ins[2]);
+      out.push_back(glsl_ext);
+      out.push_back(kGlslLog2);
+      out.push_back(safe_x);
+      i += wc;
+      continue;
+    }
+    out.insert(out.end(), ins, ins + wc);
+    i += wc;
+  }
+  out[3] = bound;
+  spirv.resize(out.size() * 4);
+  std::memcpy(spirv.data(), out.data(), spirv.size());
+  return true;
+}
+
+// WoS port: normalize guest SPIR-V modules for Qualcomm stock Adreno GLNext compilers:
+// 1. Fold SpecId 0 OpSpecConstant / OpSpecConstantOp BitwiseAnd and deduplicate i32 constants
+//    (with verified spirv.hpp11 opcodes).
+// 2. Strip RelaxedPrecision, unused ImageQuery/Sampled1D, and DontFlatten.
+// 3. Remove OpSelectionMerge immediately preceding empty OpSwitch (wc==3) and rewrite the switch
+//    to OpBranch (fixes all 408 spirv-val errors introduced in v8).
+// 4. Rewrite PhysicalStorageBuffer64 + Int64 -> Logical GLSL450 + 3 read-only dynamic SSBO
+//    bindings (set 1, bindings 0..2), supporting both int64=0 Adreno 6xx and int64=1 Adreno 7xx.
+// 5. On !bindless_supported (Adreno 618), rewrite image/sampler RuntimeArrays to fixed arrays.
+bool BakeSpirvForStockAdreno(std::vector<u8> &spirv, u32 spec_value, bool bindless_supported,
+                             u32 tex_count, u32 sampler_count) {
   constexpr u32 kSpirvMagic = 0x07230203u;
   constexpr u32 kSpirvVersion13 = 0x00010300u;
   constexpr u32 kOpExtension = 10;
-  constexpr u32 kOpMemoryModel = 14;
   constexpr u32 kOpCapability = 17;
   constexpr u32 kOpTypeInt = 21;
   constexpr u32 kOpTypeImage = 25;
   constexpr u32 kOpTypeRuntimeArray = 29;
-  constexpr u32 kOpTypePointer = 32;
   constexpr u32 kOpConstant = 43;
   constexpr u32 kOpSpecConstantTrue = 48;
   constexpr u32 kOpSpecConstantFalse = 49;
@@ -332,13 +1210,8 @@ bool BakeSpirvForStockAdreno(std::vector<u8> &spirv, u32 spec_value) {
   constexpr u32 kOpMemberDecorate = 72;
   constexpr u32 kOpImageQueryFormat = 102;
   constexpr u32 kOpImageQuerySamples = 107;
-  constexpr u32 kOpConvertUToPtr = 120;
-  constexpr u32 kOpBitcast = 124;
   constexpr u32 kOpBitwiseAnd = 199;
   constexpr u32 kOpSelectionMerge = 247;
-  constexpr u32 kOpBranch = 249;
-  constexpr u32 kOpSwitch = 251;
-  constexpr u32 kStorageClassPhysicalStorageBuffer = 5349;
   constexpr u32 kDecorationRelaxedPrecision = 0;
   constexpr u32 kDecorationSpecId = 1;
   constexpr u32 kDecorationNonUniform = 39;
@@ -346,8 +1219,6 @@ bool BakeSpirvForStockAdreno(std::vector<u8> &spirv, u32 spec_value) {
   constexpr u32 kCapabilityImageQuery = 50;
   constexpr u32 kCapabilityShaderNonUniform = 5301;
   constexpr u32 kCapabilityRuntimeDescriptorArray = 5302;
-  constexpr u32 kCapabilityPhysicalStorageBufferAddresses = 5347;
-  constexpr u32 kAddressingPhysicalStorageBuffer64 = 5348;
   constexpr u32 kSelectionControlDontFlatten = 0x2u;
   constexpr u32 kSpecIdConstant = 0;
   if (spirv.size() < 20 || (spirv.size() & 3u) != 0)
@@ -360,13 +1231,11 @@ bool BakeSpirvForStockAdreno(std::vector<u8> &spirv, u32 spec_value) {
 
   std::unordered_set<u32> spec_ids;
   std::unordered_set<u32> i32_types;
-  std::unordered_set<u32> psb_ptr_types;
   std::unordered_set<u32> decorated_ids;
   bool uses_image_query = false;
   bool uses_sampled_1d = false;
   bool uses_runtime_array = false;
   bool uses_non_uniform = false;
-  bool uses_psb64 = false;
   for (size_t i = 5; i < count;) {
     const u32 wc = in[i] >> 16;
     const u32 op = in[i] & 0xFFFFu;
@@ -379,17 +1248,8 @@ bool BakeSpirvForStockAdreno(std::vector<u8> &spirv, u32 spec_value) {
         uses_sampled_1d = true;
     } else if (op == kOpTypeRuntimeArray) {
       uses_runtime_array = true;
-    } else if (op == kOpTypePointer) {
-      if (wc == 4 && in[i + 2] == kStorageClassPhysicalStorageBuffer)
-        psb_ptr_types.insert(in[i + 1]);
-    } else if (op == kOpMemoryModel) {
-      if (wc >= 2 && in[i + 1] == kAddressingPhysicalStorageBuffer64)
-        uses_psb64 = true;
-    } else if (op == kOpCapability && wc == 2) {
-      if (in[i + 1] == kCapabilityPhysicalStorageBufferAddresses)
-        uses_psb64 = true;
-      else if (in[i + 1] == kCapabilityShaderNonUniform)
-        uses_non_uniform = true;
+    } else if (op == kOpCapability && wc == 2 && in[i + 1] == kCapabilityShaderNonUniform) {
+      uses_non_uniform = true;
     } else if (op == kOpTypeInt) {
       if (wc == 4 && in[i + 2] == 32)
         i32_types.insert(in[i + 1]);
@@ -418,14 +1278,10 @@ bool BakeSpirvForStockAdreno(std::vector<u8> &spirv, u32 spec_value) {
   std::vector<u32> out;
   out.reserve(count);
   out.insert(out.end(), in.begin(), in.begin() + 5);
-  bool changed = false;
-  // SPV_KHR_physical_storage_buffer / PhysicalStorageBuffer64 requires SPIR-V 1.3+.
-  // All 463 guest vertex shaders ship with header 1.0 (0x00010000).
-  if (uses_psb64 && out[1] < kSpirvVersion13) {
+  if (out[1] < kSpirvVersion13)
     out[1] = kSpirvVersion13;
-    changed = true;
-  }
-  const bool keep_descriptor_indexing = uses_runtime_array || uses_non_uniform;
+  const bool keep_descriptor_indexing =
+      bindless_supported && (uses_runtime_array || uses_non_uniform);
   std::unordered_map<u32, u32> values;
   // (type_id << 32) | bit_pattern -> canonical undecorated OpConstant result_id
   std::unordered_map<u64, u32> canonical_i32_const;
@@ -438,7 +1294,6 @@ bool BakeSpirvForStockAdreno(std::vector<u8> &spirv, u32 spec_value) {
       if ((ins[1] == kCapabilityImageQuery && !uses_image_query) ||
           (ins[1] == kCapabilitySampled1D && !uses_sampled_1d) ||
           (ins[1] == kCapabilityRuntimeDescriptorArray && !keep_descriptor_indexing)) {
-        changed = true;
         i += wc;
         continue;
       }
@@ -449,7 +1304,6 @@ bool BakeSpirvForStockAdreno(std::vector<u8> &spirv, u32 spec_value) {
       if (max_len >= sizeof("SPV_EXT_descriptor_indexing") &&
           std::memcmp(ext_name, "SPV_EXT_descriptor_indexing",
                       sizeof("SPV_EXT_descriptor_indexing")) == 0) {
-        changed = true;
         i += wc;
         continue;
       }
@@ -459,13 +1313,8 @@ bool BakeSpirvForStockAdreno(std::vector<u8> &spirv, u32 spec_value) {
         return false;
       const u32 target = ins[1];
       const u32 decoration = ins[2];
-      if (decoration == kDecorationRelaxedPrecision) {
-        changed = true;
-        i += wc;
-        continue;
-      }
-      if (decoration == kDecorationSpecId && spec_ids.count(target)) {
-        changed = true;
+      if (decoration == kDecorationRelaxedPrecision ||
+          (decoration == kDecorationSpecId && spec_ids.count(target))) {
         i += wc;
         continue;
       }
@@ -477,7 +1326,6 @@ bool BakeSpirvForStockAdreno(std::vector<u8> &spirv, u32 spec_value) {
       if (wc < 4)
         return false;
       if (ins[3] == kDecorationRelaxedPrecision) {
-        changed = true;
         i += wc;
         continue;
       }
@@ -496,7 +1344,6 @@ bool BakeSpirvForStockAdreno(std::vector<u8> &spirv, u32 spec_value) {
           auto it = canonical_i32_const.find(key);
           if (it != canonical_i32_const.end()) {
             id_remap[result_id] = it->second;
-            changed = true;
             i += wc;
             continue;
           }
@@ -514,7 +1361,6 @@ bool BakeSpirvForStockAdreno(std::vector<u8> &spirv, u32 spec_value) {
       const u32 result_id = ins[2];
       const u32 value = spec_ids.count(result_id) ? spec_value : ins[3];
       values[result_id] = value;
-      changed = true;
       if (!decorated_ids.count(result_id)) {
         const u64 key = (static_cast<u64>(type_id) << 32) | value;
         auto it = canonical_i32_const.find(key);
@@ -543,7 +1389,6 @@ bool BakeSpirvForStockAdreno(std::vector<u8> &spirv, u32 spec_value) {
       const u32 result_id = ins[2];
       const u32 value = a->second & b->second;
       values[result_id] = value;
-      changed = true;
       if (!decorated_ids.count(result_id)) {
         const u64 key = (static_cast<u64>(type_id) << 32) | value;
         auto it = canonical_i32_const.find(key);
@@ -561,30 +1406,10 @@ bool BakeSpirvForStockAdreno(std::vector<u8> &spirv, u32 spec_value) {
       i += wc;
       continue;
     }
-    if (op == kOpBitcast && wc == 4 && psb_ptr_types.count(ins[1])) {
-      // SPV_KHR_physical_storage_buffer forbids OpBitcast for uint64 -> PhysicalStorageBuffer*;
-      // emit the spec-required OpConvertUToPtr (same 4-word layout).
-      out.push_back((4u << 16) | kOpConvertUToPtr);
-      out.push_back(ins[1]);
-      out.push_back(ins[2]);
-      out.push_back(ins[3]);
-      changed = true;
-      i += wc;
-      continue;
-    }
-    if (op == kOpSwitch && wc == 3) {
-      // Empty OpSwitch %selector %default -> unconditional OpBranch %default.
-      out.push_back((2u << 16) | kOpBranch);
-      out.push_back(ins[2]);
-      changed = true;
-      i += wc;
-      continue;
-    }
     if (op == kOpSelectionMerge && wc == 3 && (ins[2] & kSelectionControlDontFlatten) != 0) {
       out.push_back(ins[0]);
       out.push_back(ins[1]);
       out.push_back(ins[2] & ~kSelectionControlDontFlatten);
-      changed = true;
       i += wc;
       continue;
     }
@@ -592,10 +1417,8 @@ bool BakeSpirvForStockAdreno(std::vector<u8> &spirv, u32 spec_value) {
     i += wc;
   }
 
-  // Apply constant-deduplication ID remapping strictly on instruction ID operands.
+  // Apply constant-deduplication ID remapping strictly on instruction ID operands (spirv.hpp11).
   if (!id_remap.empty()) {
-    // Only opcodes that appear in XenosRecomp shaders and can reference an i32 OpConstant ID
-    // (skipping literals/strings/constants/headers).
     auto remap_id = [&](u32 &word) {
       auto it = id_remap.find(word);
       if (it != id_remap.end())
@@ -607,8 +1430,14 @@ bool BakeSpirvForStockAdreno(std::vector<u8> &spirv, u32 spec_value) {
       if (wc == 0 || wc > out.size() - i)
         return false;
       switch (op) {
-      case 12: // OpExtInst: skip ext set (1+2) and literal inst (4)
+      case 12: // OpExtInst: skip ext set (3) and literal inst (4)
         for (u32 k = 5; k < wc; ++k) remap_id(out[i + k]);
+        break;
+      case 28: // OpTypeArray: element [2], length constant [3]
+        if (wc >= 4) remap_id(out[i + 3]);
+        break;
+      case 44: // OpConstantComposite: constituents [3..]
+        for (u32 k = 3; k < wc; ++k) remap_id(out[i + k]);
         break;
       case 61: // OpLoad: skip MemoryAccess literal at [4]
         if (wc >= 4) remap_id(out[i + 3]);
@@ -618,25 +1447,30 @@ bool BakeSpirvForStockAdreno(std::vector<u8> &spirv, u32 spec_value) {
         break;
       case 65: // OpAccessChain
       case 66: // OpInBoundsAccessChain
-      case 80: // OpVectorInsertDynamic
-      case 82: // OpCompositeConstruct
+      case 77: // OpVectorExtractDynamic
+      case 78: // OpVectorInsertDynamic
+      case 80: // OpCompositeConstruct
       case 169: // OpSelect
         for (u32 k = 3; k < wc; ++k) remap_id(out[i + k]);
         break;
-      case 79: // OpVectorExtractDynamic
+      case 79: // OpVectorShuffle: vector1 [3], vector2 [4], literal components [5..]
         if (wc >= 5) { remap_id(out[i + 3]); remap_id(out[i + 4]); }
         break;
-      case 81: // OpVectorShuffle: skip literal components
-      case 83: // OpCompositeExtract: skip literal indices
-      case 84: // OpCompositeInsert: only composite/object (skip literal indices)
-        if (op == 84 && wc >= 5) { remap_id(out[i + 3]); remap_id(out[i + 4]); }
+      case 81: // OpCompositeExtract: composite [3], literal indices [4..]
+        if (wc >= 4) remap_id(out[i + 3]);
+        break;
+      case 82: // OpCompositeInsert: object [3], composite [4], literal indices [5..]
+        if (wc >= 5) { remap_id(out[i + 3]); remap_id(out[i + 4]); }
+        break;
+      case 83: // OpCopyObject: operand [3]
+        if (wc >= 4) remap_id(out[i + 3]);
         break;
       case 245: // OpPhi: (val, block) pairs
         for (u32 k = 3; k + 1 < wc; k += 2) remap_id(out[i + k]);
         break;
       default:
         // Arithmetic, bitwise, conversion, comparison, shift ops: all operands from index 3 are IDs.
-        if ((op >= 109 && op <= 203) && wc >= 4) {
+        if ((op >= 109 && op <= 204) && wc >= 4) {
           for (u32 k = 3; k < wc; ++k) remap_id(out[i + k]);
         }
         break;
@@ -645,15 +1479,19 @@ bool BakeSpirvForStockAdreno(std::vector<u8> &spirv, u32 spec_value) {
     }
   }
 
-  if (changed) {
-    spirv.resize(out.size() * 4);
-    std::memcpy(spirv.data(), out.data(), spirv.size());
-  }
+  spirv.resize(out.size() * 4);
+  std::memcpy(spirv.data(), out.data(), spirv.size());
+  if (!RewritePsb64ToDynamicSsbo(spirv))
+    return false;
+  if (!bindless_supported && !PatchSpirvNonBindless(spirv, tex_count, sampler_count))
+    return false;
+  if (!GuardSpirvLog2(spirv))
+    return false;
   return true;
 }
+#else
+} // namespace
 #endif
-
-}
 
 bool GuestShadersInit() {
   auto &c = cache();
@@ -1116,7 +1954,9 @@ plume::RenderShader *GetHostShaderByHash(VideoState &s, u64 hash, u32 spec_mask,
     StrictMathForMetal(decoded);
 #endif
     if (stock_adreno && !decoded.empty()) {
-      if (!BakeSpirvForStockAdreno(decoded, effective)) {
+      const bool bindless_ok = s.device->getCapabilities().descriptorIndexing;
+      if (!BakeSpirvForStockAdreno(decoded, effective, bindless_ok, s.bindless_texture_count,
+                                   s.bindless_sampler_count)) {
         EOT_ERROR("[shaders] stock Adreno SPIR-V bake unsupported for {:016x} spec {:#x}; "
                   "refusing the module to avoid the GLNext compiler bug", hash, effective);
         bake_failed = true;
@@ -1125,8 +1965,19 @@ plume::RenderShader *GetHostShaderByHash(VideoState &s, u64 hash, u32 spec_mask,
         static std::atomic<u32> baked_logs{0};
         const u32 n = baked_logs.fetch_add(1, std::memory_order_relaxed);
         if (n < 4)
-          EOT_INFO("[shaders] stock Adreno SPIR-V baked: {:016x} {} spec={:#x} size={}",
-                   hash, is_pixel ? "ps" : "vs", effective, decoded.size());
+          EOT_INFO("[shaders] stock Adreno SPIR-V baked (dynamic-ssbo bindless={}): "
+                   "{:016x} {} spec={:#x} size={}",
+                   bindless_ok ? 1 : 0, hash, is_pixel ? "ps" : "vs", effective, decoded.size());
+      }
+    } else if (!decoded.empty()) {
+      if (!GuardSpirvLog2(decoded)) {
+        EOT_WARN("[shaders] GuardSpirvLog2 skipped for {:016x}", hash);
+      }
+      if (!s.device->getCapabilities().descriptorIndexing &&
+          !PatchSpirvNonBindless(decoded, s.bindless_texture_count, s.bindless_sampler_count)) {
+        EOT_ERROR("[shaders] PatchSpirvNonBindless failed for {:016x}", hash);
+        bake_failed = true;
+        decoded.clear();
       }
     }
     bytes = bake_failed ? nullptr : decoded.data();

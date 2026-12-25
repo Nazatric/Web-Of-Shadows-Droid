@@ -45,9 +45,25 @@ plume::RenderShader *GetHostShaderByHash(VideoState &s, u64 hash, u32 spec_mask,
                                          VsVariant variant = VsVariant::Trimmed);
 
 // WoS port: on stock Adreno GLNext drivers the guest SPIR-V modules are baked per
-// specialization value (see guest_shaders.cpp), so pipeline creation must not also pass
-// VkSpecializationInfo. Mali and custom drivers (Turnip/PurpleVK) keep VkSpecializationInfo.
+// specialization value and rewritten from PhysicalStorageBuffer64/Int64 to 3 read-only dynamic
+// SSBO bindings (set 1, bindings 0..2), so pipeline creation must not also pass
+// VkSpecializationInfo or push buffer device addresses. Mali and custom drivers (Turnip/PurpleVK)
+// keep VkSpecializationInfo and PSB64.
 bool HostShaderSpecConstantsBaked(VideoState &s);
+
+// WoS port: rewrite image/sampler OpTypeRuntimeArray declarations to fixed-size OpTypeArray
+// and strip descriptor-indexing capabilities/extensions/NonUniform decorations for drivers with
+// descriptorIndexing == false (e.g. Adreno 618 Vulkan 1.1). Returns false if malformed.
+bool PatchSpirvNonBindless(std::vector<u8> &spirv, u32 tex_count, u32 sampler_count);
+
+// WoS port: guard every GLSL.std.450 Log2(x) call with FMax(x, 1.17549435e-38f) and strip
+// RelaxedPrecision on its result so Log2(0.0) cannot produce undefined fog/pow values on mobile
+// GPUs (observed on Mali-G720 distant tree fog ps=6d386adebe7b698a where ps_c1.y = -0.014).
+bool GuardSpirvLog2(std::vector<u8> &spirv);
+
+// Exposed for standalone spirv-val verification across all 1,161 guest shaders.
+bool BakeSpirvForStockAdreno(std::vector<u8> &spirv, u32 spec_value, bool bindless_supported,
+                             u32 tex_count, u32 sampler_count);
 
 plume::RenderShader *ResolveHostShader(VideoState &s, GuestShader &shader, u32 spec_mask,
                                        VsVariant variant = VsVariant::Trimmed);

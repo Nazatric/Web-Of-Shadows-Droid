@@ -773,7 +773,7 @@ bool UploadFloatFile(VideoState &s, DeviceView dev, u32 offset, u32 stage, u32 r
                  fixed, stage ? "pixel" : "vertex");
     }
   }
-  if (!UploadAllocate(bytes, kConstantBufferAlignment, out))
+  if (!UploadAllocate(bytes, std::max<u64>(kConstantBufferAlignment, s.ssbo_offset_alignment), out))
     return false;
   std::memcpy(out->cpu, dst_c.swapped, bytes);
   dst_c.alloc = *out;
@@ -4335,7 +4335,9 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
       memo->sharedSint == sc.sintTexcoords && memo->sharedBiased == sc.biasedTextures) {
     shared_alloc = memo->shared;
   } else {
-    if (!UploadBytes(&sc, sizeof(sc), kConstantBufferAlignment, &shared_alloc)) {
+    if (!UploadBytes(&sc, sizeof(sc),
+                     std::max<u64>(kConstantBufferAlignment, s.ssbo_offset_alignment),
+                     &shared_alloc)) {
       Dropped("shared constant upload failed", 0x6011);
       return;
     }
@@ -4642,23 +4644,26 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
                    t0 && t0->resolveOwned ? 1u : 0u, sc.texture2DIndices[0],
                    sc.texture2DIndices[0] == s.white_texture_index ? 1u : 0u, sc.biasedTextures);
           if (psh == 0x6d386adebe7b698aull || psh == 0x8eecc55c28d2572dull) {
-            const float c6y = dev.F32(dev::kVsFloatConstants + 16 * 6 + 4);
-            const float p0r = dev.F32(dev::kPsFloatConstants + 0);
-            const float p0g = dev.F32(dev::kPsFloatConstants + 4);
-            const float p0b = dev.F32(dev::kPsFloatConstants + 8);
-            const float p0a = dev.F32(dev::kPsFloatConstants + 12);
-            const float p1r = dev.F32(dev::kPsFloatConstants + 16);
-            const float p1g = dev.F32(dev::kPsFloatConstants + 20);
-            const float p1b = dev.F32(dev::kPsFloatConstants + 24);
-            const float p1a = dev.F32(dev::kPsFloatConstants + 28);
-            u32 tb0 = 0, tb1 = 0;
-            if (t0 && t0->va && mem::gpu_readable(t0->va, 8)) {
-              tb0 = mem::load<u32>(t0->va);
-              tb1 = mem::load<u32>(t0->va + 4);
+            auto fvec = [&](u32 base) {
+              return std::format("({:.7f},{:.7f},{:.7f},{:.7f})", dev.F32(base),
+                                 dev.F32(base + 4), dev.F32(base + 8), dev.F32(base + 12));
+            };
+            u32 tb[4] = {};
+            if (t0 && t0->va && mem::gpu_readable(t0->va, 16)) {
+              for (u32 k = 0; k < 4; ++k)
+                tb[k] = mem::load<u32>(t0->va + k * 4);
             }
-            EOT_INFO("[tree-diag] ps={:016x} vs_c6y={:.2f} ps_c0=({:.3f},{:.3f},{:.3f},{:.3f}) "
-                     "ps_c1=({:.3f},{:.3f},{:.3f},{:.3f}) tex0_raw=({:#010x},{:#010x})",
-                     psh, c6y, p0r, p0g, p0b, p0a, p1r, p1g, p1b, p1a, tb0, tb1);
+            EOT_INFO("[tree-diag] ps={:016x} vs_c4={} vs_c5={} vs_c6={} ps_c0={} ps_c1={} "
+                     "ps_c2={} ps_c3={} ps_c4={} tex0_va={:#x} tex0_raw=({:#010x},{:#010x},{:#010x},{:#010x})",
+                     psh, fvec(dev::kVsFloatConstants + 16 * 4),
+                     fvec(dev::kVsFloatConstants + 16 * 5),
+                     fvec(dev::kVsFloatConstants + 16 * 6),
+                     fvec(dev::kPsFloatConstants + 16 * 0),
+                     fvec(dev::kPsFloatConstants + 16 * 1),
+                     fvec(dev::kPsFloatConstants + 16 * 2),
+                     fvec(dev::kPsFloatConstants + 16 * 3),
+                     fvec(dev::kPsFloatConstants + 16 * 4),
+                     t0 ? t0->va : 0u, tb[0], tb[1], tb[2], tb[3]);
           }
         }
       }
@@ -4828,39 +4833,57 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
     }
   }
 #endif
-  const UploadAlloc *roots[2] = {&pk.vs_consts, &pk.ps_consts};
-  auto bind_root_cbv = [&](u32 r, const UploadAlloc &alloc) {
-#if defined(EOT_D3D12)
-    if (alloc.gpuVa && s.root_cbv_index[r] != ~0u) {
-      static_cast<plume::D3D12CommandList *>(cmd)->d3d->SetGraphicsRootConstantBufferView(
-          s.root_cbv_index[r], alloc.gpuVa);
+#if !defined(EOT_D3D12)
+  if (s.use_dynamic_ssbo) {
+    if (!BindGuestDynamicSsbo(s, cmd, pk.vs_consts.buffer, pk.vs_consts.offset,
+                              pk.ps_consts.buffer, pk.ps_consts.offset,
+                              shared_alloc.buffer, shared_alloc.offset)) {
+      Dropped("dynamic SSBO bind failed", 0x6013);
       return;
     }
-    cmd->setGraphicsRootDescriptor(plume::RenderBufferReference(alloc.buffer, alloc.offset), r);
-#else
-    const u64 address = alloc.gpuVa;
-    cmd->setGraphicsPushConstants(kGuestPushConstantRangeIndex, &address, r * static_cast<u32>(sizeof(u64)),
-                                  static_cast<u32>(sizeof(u64)));
-#endif
-  };
-  for (u32 r = 0; r < 2; ++r) {
-    if (s.bound_root_buffer[r] == roots[r]->buffer && s.bound_root_offset[r] == roots[r]->offset)
-      continue;
-    bind_root_cbv(r, *roots[r]);
-    s.bound_root_buffer[r] = roots[r]->buffer;
-    s.bound_root_offset[r] = roots[r]->offset;
-  }
-#if defined(EOT_D3D12)
-  if (s.bound_spec != spec) {
-    cmd->setGraphicsPushConstants(kSpecPushConstantRangeIndex, &spec, 0, sizeof(spec));
-    s.bound_spec = spec;
-  }
-#endif
-  if (s.bound_root_buffer[2] != shared_alloc.buffer ||
-      s.bound_root_offset[2] != shared_alloc.offset) {
-    bind_root_cbv(2, shared_alloc);
+    s.bound_root_buffer[0] = pk.vs_consts.buffer;
+    s.bound_root_offset[0] = pk.vs_consts.offset;
+    s.bound_root_buffer[1] = pk.ps_consts.buffer;
+    s.bound_root_offset[1] = pk.ps_consts.offset;
     s.bound_root_buffer[2] = shared_alloc.buffer;
     s.bound_root_offset[2] = shared_alloc.offset;
+  } else
+#endif
+  {
+    const UploadAlloc *roots[2] = {&pk.vs_consts, &pk.ps_consts};
+    auto bind_root_cbv = [&](u32 r, const UploadAlloc &alloc) {
+#if defined(EOT_D3D12)
+      if (alloc.gpuVa && s.root_cbv_index[r] != ~0u) {
+        static_cast<plume::D3D12CommandList *>(cmd)->d3d->SetGraphicsRootConstantBufferView(
+            s.root_cbv_index[r], alloc.gpuVa);
+        return;
+      }
+      cmd->setGraphicsRootDescriptor(plume::RenderBufferReference(alloc.buffer, alloc.offset), r);
+#else
+      const u64 address = alloc.gpuVa;
+      cmd->setGraphicsPushConstants(kGuestPushConstantRangeIndex, &address, r * static_cast<u32>(sizeof(u64)),
+                                    static_cast<u32>(sizeof(u64)));
+#endif
+    };
+    for (u32 r = 0; r < 2; ++r) {
+      if (s.bound_root_buffer[r] == roots[r]->buffer && s.bound_root_offset[r] == roots[r]->offset)
+        continue;
+      bind_root_cbv(r, *roots[r]);
+      s.bound_root_buffer[r] = roots[r]->buffer;
+      s.bound_root_offset[r] = roots[r]->offset;
+    }
+#if defined(EOT_D3D12)
+    if (s.bound_spec != spec) {
+      cmd->setGraphicsPushConstants(kSpecPushConstantRangeIndex, &spec, 0, sizeof(spec));
+      s.bound_spec = spec;
+    }
+#endif
+    if (s.bound_root_buffer[2] != shared_alloc.buffer ||
+        s.bound_root_offset[2] != shared_alloc.offset) {
+      bind_root_cbv(2, shared_alloc);
+      s.bound_root_buffer[2] = shared_alloc.buffer;
+      s.bound_root_offset[2] = shared_alloc.offset;
+    }
   }
   lap(s.perf.rec_state_ms);
   auto bind_vertex_views = [&](u32 first, const plume::RenderVertexBufferView *want_views,

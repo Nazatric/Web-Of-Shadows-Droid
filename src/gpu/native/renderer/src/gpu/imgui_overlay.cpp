@@ -24,6 +24,7 @@
 #include "gpu/backend.h"
 #include "gpu/render_thread.h"
 #include "gpu/device.h"
+#include "gpu/shaders/guest_shaders.h"
 #include "gpu/resources.h"
 
 namespace eot::gpu {
@@ -126,7 +127,16 @@ bool OverlayDrawer::EnsureResources(VideoState &s) {
     return false;
 
   vs_ = s.device->createShader(EOT_SHADER_BLOB(imgui_vs), "main", kHostShaderFormat);
-  ps_ = s.device->createShader(EOT_SHADER_BLOB(imgui_ps), "main", kHostShaderFormat);
+#if !defined(EOT_D3D12)
+  if (!s.device->getCapabilities().descriptorIndexing) {
+    std::vector<u8> patched(g_imgui_ps_spirv, g_imgui_ps_spirv + sizeof(g_imgui_ps_spirv));
+    if (PatchSpirvNonBindless(patched, s.bindless_texture_count, s.bindless_sampler_count))
+      ps_ = s.device->createShader(patched.data(), patched.size(), "main", kHostShaderFormat);
+  } else
+#endif
+  {
+    ps_ = s.device->createShader(EOT_SHADER_BLOB(imgui_ps), "main", kHostShaderFormat);
+  }
   if (!vs_ || !ps_) {
     EOT_ERROR("[overlay] createShader failed; overlays will not draw");
     failed_ = true;
@@ -135,20 +145,18 @@ bool OverlayDrawer::EnsureResources(VideoState &s) {
 
   plume::RenderPipelineLayoutBuilder layout_builder;
   layout_builder.begin(false, true);
+  const auto &caps = s.device->getCapabilities();
   plume::RenderDescriptorSetBuilder texture_set;
-  const u32 device_bindless = s.device->getCapabilities().maxBindlessTextures;
-  const u32 bindless_count =
-      device_bindless > 0 ? std::clamp(device_bindless, kNullTextureDescriptorCount + 16u,
-                                       kBindlessTextureCount)
-                          : kBindlessTextureCount;
+  const u32 bindless_count = s.bindless_texture_count;
   texture_set.begin();
   texture_set.addTexture(0, bindless_count);
-  texture_set.end(true, bindless_count);
+  texture_set.end(caps.descriptorIndexing, bindless_count);
   layout_builder.addDescriptorSet(texture_set);
   plume::RenderDescriptorSetBuilder sampler_set;
+  const u32 sampler_count = s.bindless_sampler_count;
   sampler_set.begin();
-  sampler_set.addSampler(0, kBindlessSamplerCount);
-  sampler_set.end(true, kBindlessSamplerCount);
+  sampler_set.addSampler(0, sampler_count);
+  sampler_set.end(caps.descriptorIndexing, sampler_count);
   layout_builder.addDescriptorSet(sampler_set);
   layout_builder.addPushConstant(0, 2, sizeof(Ortho), plume::RenderShaderStageFlag::VERTEX);
 #if defined(EOT_D3D12)

@@ -371,6 +371,7 @@ namespace plume {
         READ_WRITE_STRUCTURED_BUFFER,
         BYTE_ADDRESS_BUFFER,
         READ_WRITE_BYTE_ADDRESS_BUFFER,
+        STORAGE_BUFFER_DYNAMIC,
         ACCELERATION_STRUCTURE
     };
 
@@ -1827,6 +1828,8 @@ namespace plume {
         bool descriptorIndexing = false;
         bool descriptorUpdateAfterBind = false;
         uint32_t maxBindlessTextures = 0;
+        uint32_t maxBindlessSamplers = 0;
+        uint32_t minStorageBufferOffsetAlignment = 256;
         uint32_t scaledVertexFormatMask = 0xFFFu;
         bool scalarBlockLayout = false;
 

@@ -650,6 +650,8 @@ namespace plume {
             return VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         case RenderDescriptorRangeType::READ_WRITE_BYTE_ADDRESS_BUFFER:
             return VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        case RenderDescriptorRangeType::STORAGE_BUFFER_DYNAMIC:
+            return VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
         case RenderDescriptorRangeType::ACCELERATION_STRUCTURE:
             return VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
         default:
@@ -1372,13 +1374,24 @@ namespace plume {
         
         thread_local std::vector<VkDescriptorBindingFlags> bindingFlags;
         VkDescriptorSetLayoutBindingFlagsCreateInfo flagsInfo = {};
-        if (descriptorSetDesc.lastRangeIsBoundless && (descriptorSetDesc.descriptorRangesCount > 0)) {
+        bool allSamplers = (descriptorSetDesc.descriptorRangesCount > 0);
+        for (uint32_t i = 0; i < descriptorSetDesc.descriptorRangesCount; i++) {
+            if (descriptorSetDesc.descriptorRanges[i].type != RenderDescriptorRangeType::SAMPLER) {
+                allSamplers = false;
+                break;
+            }
+        }
+        const bool useUpdateAfterBind = allSamplers
+            ? device->samplerUpdateAfterBindSupported
+            : device->descriptorSampledImageUpdateAfterBindSupported;
+        const bool useBindingFlags =
+            device->descriptorIndexingSupported && descriptorSetDesc.lastRangeIsBoundless &&
+            (descriptorSetDesc.descriptorRangesCount > 0);
+        if (useBindingFlags) {
             bindingFlags.clear();
             bindingFlags.resize(descriptorSetDesc.descriptorRangesCount, 0);
             const VkDescriptorBindingFlags updateAfterBindFlag =
-                device->descriptorSampledImageUpdateAfterBindSupported
-                    ? VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT
-                    : 0;
+                useUpdateAfterBind ? VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT : 0;
             bindingFlags[descriptorSetDesc.descriptorRangesCount - 1] =
                 updateAfterBindFlag | VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
                 VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT;
@@ -1388,13 +1401,20 @@ namespace plume {
             flagsInfo.bindingCount = uint32_t(bindingFlags.size());
 
             setLayoutInfo.pNext = &flagsInfo;
-            if (device->descriptorSampledImageUpdateAfterBindSupported) {
+            if (useUpdateAfterBind) {
                 setLayoutInfo.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
             }
         }
         
         VkResult res = vkCreateDescriptorSetLayout(device->vk, &setLayoutInfo, nullptr, &vk);
         if (res != VK_SUCCESS) {
+            logVulkanDiagnostic(
+                "vkCreateDescriptorSetLayout failed: res=0x%X bindings=%u bindingFlags=%d uab=%d "
+                "firstCount=%u firstType=%u",
+                res, uint32_t(setBindings.size()), useBindingFlags ? 1 : 0,
+                useUpdateAfterBind ? 1 : 0,
+                setBindings.empty() ? 0u : setBindings[0].descriptorCount,
+                setBindings.empty() ? 0u : uint32_t(setBindings[0].descriptorType));
             fprintf(stderr, "vkCreateDescriptorSetLayout failed with error code 0x%X.\n", res);
             return;
         }
@@ -1442,7 +1462,20 @@ namespace plume {
         for (uint32_t i = 0; i < desc.descriptorSetDescsCount; i++) {
             VulkanDescriptorSetLayout *setLayout = new VulkanDescriptorSetLayout(device, desc.descriptorSetDescs[i]);
             descriptorSetLayouts.emplace_back(setLayout);
+            if (setLayout->vk == VK_NULL_HANDLE) {
+                logVulkanDiagnostic(
+                    "vkCreatePipelineLayout aborted: set %u layout is VK_NULL_HANDLE (sets=%u maxSets=%u)",
+                    i, desc.descriptorSetDescsCount, device->maxBoundDescriptorSets);
+                return;
+            }
             setLayoutHandles.emplace_back(setLayout->vk);
+        }
+
+        if (setLayoutHandles.size() > device->maxBoundDescriptorSets) {
+            logVulkanDiagnostic(
+                "vkCreatePipelineLayout aborted: requested %u descriptor sets exceeds device limit %u",
+                uint32_t(setLayoutHandles.size()), device->maxBoundDescriptorSets);
+            return;
         }
 
         layoutInfo.pSetLayouts = !setLayoutHandles.empty() ? setLayoutHandles.data() : nullptr;
@@ -1450,6 +1483,10 @@ namespace plume {
 
         VkResult res = vkCreatePipelineLayout(device->vk, &layoutInfo, nullptr, &vk);
         if (res != VK_SUCCESS) {
+            logVulkanDiagnostic(
+                "vkCreatePipelineLayout failed: res=0x%X sets=%u maxSets=%u pushRanges=%u",
+                res, uint32_t(setLayoutHandles.size()), device->maxBoundDescriptorSets,
+                uint32_t(pushConstantRanges.size()));
             fprintf(stderr, "vkCreatePipelineLayout failed with error code 0x%X.\n", res);
             return;
         }
@@ -1914,34 +1951,6 @@ namespace plume {
                 reinterpret_cast<void *>(renderPass), reinterpret_cast<void *>(device->pipelineCache));
         }
 
-        // WoS port: Qualcomm's stock Adreno GLNext compiler crashes with a null dereference
-        // in QGLCCompileToIRShader (fault addr 0x10) while compiling specific baked guest shader
-        // pairs during boot-PSO precache. Refuse only those exact pairs on the affected stock
-        // GLNext driver build (vendor 0x5143/driver 0x801f6000, seen on 618 and 640) before the
-        // driver call so the rest of boot and the app continue cleanly; newer stock Adreno
-        // builds and custom drivers are untouched.
-        const bool stock_adreno_known_crash_pair =
-            stock_adreno_trace &&
-            ((desc.debugVertexShaderHash == 0xef2cd75aa587c2aeull &&
-              desc.debugPixelShaderHash == 0x4c5f9f58e0ba8aa8ull &&
-              desc.debugSpecConstant == 0x2u) ||
-             (desc.debugVertexShaderHash == 0x03bd25000c20f7b0ull &&
-              desc.debugPixelShaderHash == 0xd9c38a796986c833ull &&
-              desc.debugSpecConstant == 0u));
-        if (stock_adreno_known_crash_pair) {
-            logVulkanDiagnostic(
-                "[pso] stock Adreno GLNext SKIP vkCreateGraphicsPipelines known crash pair tag=%s "
-                "vs=%016llx ps=%016llx spec=%#x rtCount=%u device=0x%x driver=0x%x",
-                desc.debugTag ? desc.debugTag : "?",
-                static_cast<unsigned long long>(desc.debugVertexShaderHash),
-                static_cast<unsigned long long>(desc.debugPixelShaderHash),
-                desc.debugSpecConstant, desc.renderTargetCount,
-                device->physicalDeviceProperties.deviceID,
-                device->physicalDeviceProperties.driverVersion);
-            stockAdrenoCrashSkipped = true;
-            return;
-        }
-
         const VkPipelineCache activeCache =
             device->pipelineCacheDisabled.load(std::memory_order_acquire)
                 ? VK_NULL_HANDLE
@@ -2356,8 +2365,26 @@ namespace plume {
         }
 
         setLayout = new VulkanDescriptorSetLayout(device, desc);
+        if (setLayout->vk == VK_NULL_HANDLE) {
+            logVulkanDiagnostic("VulkanDescriptorSet aborted: setLayout->vk is VK_NULL_HANDLE");
+            return;
+        }
 
-        descriptorPool = createDescriptorPool(device, typeCounts, desc.lastRangeIsBoundless);
+        bool allSamplers = (desc.descriptorRangesCount > 0);
+        for (uint32_t i = 0; i < desc.descriptorRangesCount; i++) {
+            if (desc.descriptorRanges[i].type != RenderDescriptorRangeType::SAMPLER) {
+                allSamplers = false;
+                break;
+            }
+        }
+        const bool useUpdateAfterBind = allSamplers
+            ? device->samplerUpdateAfterBindSupported
+            : device->descriptorSampledImageUpdateAfterBindSupported;
+        const bool useBindingFlags =
+            device->descriptorIndexingSupported && desc.lastRangeIsBoundless &&
+            (desc.descriptorRangesCount > 0);
+
+        descriptorPool = createDescriptorPool(device, typeCounts, useBindingFlags && useUpdateAfterBind);
         if (descriptorPool == VK_NULL_HANDLE) {
             return;
         }
@@ -2369,7 +2396,7 @@ namespace plume {
         allocateInfo.descriptorSetCount = 1;
 
         VkDescriptorSetVariableDescriptorCountAllocateInfo countInfo = {};
-        if (desc.lastRangeIsBoundless) {
+        if (useBindingFlags) {
             countInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO;
             countInfo.pDescriptorCounts = &boundlessRangeSize;
             countInfo.descriptorSetCount = 1;
@@ -2378,6 +2405,9 @@ namespace plume {
 
         VkResult res = vkAllocateDescriptorSets(device->vk, &allocateInfo, &vk);
         if (res != VK_SUCCESS) {
+            logVulkanDiagnostic(
+                "vkAllocateDescriptorSets failed: res=0x%X bindingFlags=%d uab=%d boundlessSize=%u",
+                res, useBindingFlags ? 1 : 0, useUpdateAfterBind ? 1 : 0, boundlessRangeSize);
             fprintf(stderr, "vkAllocateDescriptorSets failed with error code 0x%X.\n", res);
             return;
         }
@@ -2504,7 +2534,7 @@ namespace plume {
         poolInfo.pPoolSizes = !poolSizes.empty() ? poolSizes.data() : nullptr;
         poolInfo.poolSizeCount = uint32_t(poolSizes.size());
 
-        if (lastRangeIsBoundless && device->descriptorSampledImageUpdateAfterBindSupported) {
+        if (lastRangeIsBoundless) {
             poolInfo.flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT;
         }
 
@@ -2513,6 +2543,8 @@ namespace plume {
             return descriptorPool;
         }
         else {
+            logVulkanDiagnostic("vkCreateDescriptorPool failed: res=0x%X uab=%d poolSizes=%u",
+                                res, lastRangeIsBoundless ? 1 : 0, uint32_t(poolSizes.size()));
             fprintf(stderr, "vkCreateDescriptorPool failed with error code 0x%X.\n", res);
             return VK_NULL_HANDLE;
         }
@@ -4792,7 +4824,7 @@ namespace plume {
             createDeviceChain = &accelerationStructureFeatures;
         }
 
-        const bool descriptorIndexingSupported = indexingFeatures.descriptorBindingPartiallyBound && indexingFeatures.descriptorBindingVariableDescriptorCount && indexingFeatures.runtimeDescriptorArray;
+        descriptorIndexingSupported = indexingFeatures.descriptorBindingPartiallyBound && indexingFeatures.descriptorBindingVariableDescriptorCount && indexingFeatures.runtimeDescriptorArray;
         descriptorSampledImageUpdateAfterBindSupported =
             descriptorIndexingSupported && (indexingFeatures.descriptorBindingSampledImageUpdateAfterBind == VK_TRUE);
         if (descriptorIndexingSupported) {
@@ -4801,16 +4833,21 @@ namespace plume {
         }
 
         // WoS port: query descriptor indexing limits so devices with lower bindless caps
-        // (e.g. stock Adreno 613) clamp the 4 sampled-image descriptor sets instead of failing
-        // every guest-draw vkCreateGraphicsPipelines call.
+        // (e.g. stock Adreno 613/618 and older Mali-G77) clamp descriptor sets safely instead of
+        // crashing in vkCreatePipelineLayout or failing every guest-draw vkCreateGraphicsPipelines.
         VkPhysicalDeviceDescriptorIndexingProperties indexingProperties = {};
         indexingProperties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES;
-        if (descriptorIndexingFound) {
+        if (descriptorIndexingFound || physicalDeviceProperties.apiVersion >= VK_API_VERSION_1_2) {
             VkPhysicalDeviceProperties2 deviceProperties2 = {};
             deviceProperties2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
             deviceProperties2.pNext = &indexingProperties;
             vkGetPhysicalDeviceProperties2(physicalDevice, &deviceProperties2);
         }
+        maxBoundDescriptorSets = physicalDeviceProperties.limits.maxBoundDescriptorSets;
+        samplerUpdateAfterBindSupported =
+            descriptorSampledImageUpdateAfterBindSupported &&
+            indexingProperties.maxDescriptorSetUpdateAfterBindSamplers >= 32u &&
+            indexingProperties.maxPerStageDescriptorUpdateAfterBindSamplers >= 32u;
 
         // WoS port: probe VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT for the 12 optional *_USCALED /
         // *_SSCALED formats used by fix58 integer vertex fetches.
@@ -5067,8 +5104,7 @@ namespace plume {
         capabilities.resolveModes = false;
         capabilities.descriptorIndexing = descriptorIndexingSupported;
         capabilities.descriptorUpdateAfterBind = descriptorSampledImageUpdateAfterBindSupported;
-        // Guest pipeline layout declares 4 bindless sampled-image descriptor sets (sets 0, 1, 2, 4).
-        // Clamp per-set count so 4 * maxBindlessTextures never exceeds the per-stage limit.
+        // Guest pipeline layout uses 4 sets: 0=tex, 1=dynamic SSBOs (or 1-slot dummy), 2=tex, 3=samplers.
         if (descriptorIndexingSupported) {
             const uint32_t perStageLimit = descriptorSampledImageUpdateAfterBindSupported &&
                                                    indexingProperties.maxPerStageDescriptorUpdateAfterBindSampledImages > 0
@@ -5078,9 +5114,34 @@ namespace plume {
                                                  indexingProperties.maxDescriptorSetUpdateAfterBindSampledImages > 0
                                              ? indexingProperties.maxDescriptorSetUpdateAfterBindSampledImages
                                              : physicalDeviceProperties.limits.maxDescriptorSetSampledImages;
-            uint32_t safePerSet = std::min(perSetLimit, perStageLimit / 4u);
+            const uint32_t safePerSet = std::min(perSetLimit, perStageLimit / 2u);
             capabilities.maxBindlessTextures = safePerSet > 0 ? safePerSet : 1u;
+        } else {
+            const uint32_t perStageLimit = physicalDeviceProperties.limits.maxPerStageDescriptorSampledImages;
+            const uint32_t perSetLimit = physicalDeviceProperties.limits.maxDescriptorSetSampledImages;
+            const uint32_t safePerSet = std::min(perSetLimit, perStageLimit / 2u);
+            capabilities.maxBindlessTextures = std::min(safePerSet, 4096u);
+            if (capabilities.maxBindlessTextures == 0) {
+                capabilities.maxBindlessTextures = 1u;
+            }
         }
+        {
+            const uint32_t samplerSetLimit =
+                samplerUpdateAfterBindSupported && indexingProperties.maxDescriptorSetUpdateAfterBindSamplers > 0
+                    ? indexingProperties.maxDescriptorSetUpdateAfterBindSamplers
+                    : physicalDeviceProperties.limits.maxDescriptorSetSamplers;
+            const uint32_t samplerStageLimit =
+                samplerUpdateAfterBindSupported && indexingProperties.maxPerStageDescriptorUpdateAfterBindSamplers > 0
+                    ? indexingProperties.maxPerStageDescriptorUpdateAfterBindSamplers
+                    : physicalDeviceProperties.limits.maxPerStageDescriptorSamplers;
+            const uint32_t safeSamplers = std::min(samplerSetLimit, samplerStageLimit);
+            capabilities.maxBindlessSamplers = std::min(safeSamplers, 512u);
+            if (capabilities.maxBindlessSamplers == 0) {
+                capabilities.maxBindlessSamplers = 1u;
+            }
+        }
+        capabilities.minStorageBufferOffsetAlignment = static_cast<uint32_t>(
+            std::max<VkDeviceSize>(1, physicalDeviceProperties.limits.minStorageBufferOffsetAlignment));
         capabilities.scalarBlockLayout = scalarBlockLayoutSupported;
         capabilities.scaledVertexFormatMask = scaledVertexFormatMask;
         capabilities.bufferDeviceAddress = bufferDeviceAddressSupported;
@@ -5121,6 +5182,29 @@ namespace plume {
             nullBuffer = createBuffer(RenderBufferDesc::DefaultBuffer(16, RenderBufferFlag::VERTEX));
         }
 
+#if defined(__ANDROID__)
+        logVulkanDiagnostic(
+            "[vk-caps] vendor=0x%x device=0x%x driver=0x%x api=%u.%u maxSets=%u "
+            "maxSampled=%u/%u maxSamplers=%u/%u maxUabSamplers=%u/%u "
+            "maxDynSSBO=%u maxSSBORange=%u minSSBOAlign=%u descIdx=%d uab=%d samplerUab=%d",
+            physicalDeviceProperties.vendorID, physicalDeviceProperties.deviceID,
+            physicalDeviceProperties.driverVersion,
+            VK_VERSION_MAJOR(physicalDeviceProperties.apiVersion),
+            VK_VERSION_MINOR(physicalDeviceProperties.apiVersion),
+            maxBoundDescriptorSets,
+            physicalDeviceProperties.limits.maxDescriptorSetSampledImages,
+            physicalDeviceProperties.limits.maxPerStageDescriptorSampledImages,
+            physicalDeviceProperties.limits.maxDescriptorSetSamplers,
+            physicalDeviceProperties.limits.maxPerStageDescriptorSamplers,
+            indexingProperties.maxDescriptorSetUpdateAfterBindSamplers,
+            indexingProperties.maxPerStageDescriptorUpdateAfterBindSamplers,
+            physicalDeviceProperties.limits.maxDescriptorSetStorageBuffersDynamic,
+            physicalDeviceProperties.limits.maxStorageBufferRange,
+            capabilities.minStorageBufferOffsetAlignment,
+            descriptorIndexingSupported ? 1 : 0,
+            descriptorSampledImageUpdateAfterBindSupported ? 1 : 0,
+            samplerUpdateAfterBindSupported ? 1 : 0);
+#endif
         if (is_adreno) {
             bool anyHostCoherent = false;
             for (uint32_t i = 0; i < memoryProps->memoryTypeCount; i++) {
@@ -5197,7 +5281,8 @@ namespace plume {
     }
 
     std::unique_ptr<RenderDescriptorSet> VulkanDevice::createDescriptorSet(const RenderDescriptorSetDesc &desc) {
-        return std::make_unique<VulkanDescriptorSet>(this, desc);
+        std::unique_ptr<VulkanDescriptorSet> set = std::make_unique<VulkanDescriptorSet>(this, desc);
+        return (set->vk != VK_NULL_HANDLE) ? std::move(set) : nullptr;
     }
 
     std::unique_ptr<RenderShader> VulkanDevice::createShader(const void *data, uint64_t size, const char *entryPointName, RenderShaderFormat format) {
@@ -5241,7 +5326,8 @@ namespace plume {
     }
 
     std::unique_ptr<RenderPipelineLayout> VulkanDevice::createPipelineLayout(const RenderPipelineLayoutDesc &desc) {
-        return std::make_unique<VulkanPipelineLayout>(this, desc);
+        std::unique_ptr<VulkanPipelineLayout> layout = std::make_unique<VulkanPipelineLayout>(this, desc);
+        return (layout->vk != VK_NULL_HANDLE) ? std::move(layout) : nullptr;
     }
 
     std::unique_ptr<RenderCommandFence> VulkanDevice::createCommandFence() {
@@ -5687,12 +5773,19 @@ namespace plume {
             return;
         }
 
+        uint32_t desiredApiVersion = VK_API_VERSION_1_2;
+        if (vkEnumerateInstanceVersion != nullptr) {
+            uint32_t instanceVersion = VK_API_VERSION_1_0;
+            if (vkEnumerateInstanceVersion(&instanceVersion) == VK_SUCCESS) {
+                desiredApiVersion = std::min(instanceVersion, VK_API_VERSION_1_2);
+            }
+        }
         appInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
         appInfo.pApplicationName = "plume";
         appInfo.applicationVersion = VK_MAKE_VERSION(1, 0, 0);
         appInfo.pEngineName = "plume";
         appInfo.engineVersion = VK_MAKE_VERSION(1, 0, 0);
-        appInfo.apiVersion = VK_API_VERSION_1_2;
+        appInfo.apiVersion = desiredApiVersion;
 
         VkInstanceCreateInfo createInfo = {};
         createInfo.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;

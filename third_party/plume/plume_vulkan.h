@@ -194,8 +194,6 @@ namespace plume {
     struct VulkanGraphicsPipeline : VulkanPipeline {
         VkPipeline vk = VK_NULL_HANDLE;
         VkRenderPass renderPass = VK_NULL_HANDLE;
-        // WoS port: set when the stock-Adreno crash guard intentionally refused this pipeline.
-        bool stockAdrenoCrashSkipped = false;
 
         VulkanGraphicsPipeline(VulkanDevice *device, const RenderGraphicsPipelineDesc &desc);
         ~VulkanGraphicsPipeline() override;
@@ -444,7 +442,10 @@ namespace plume {
         std::unique_ptr<RenderBuffer> nullBuffer;
         bool loadStoreOpNoneSupported = false;
         bool nullDescriptorSupported = false;
+        bool descriptorIndexingSupported = false;
         bool descriptorSampledImageUpdateAfterBindSupported = false;
+        bool samplerUpdateAfterBindSupported = false;
+        uint32_t maxBoundDescriptorSets = 4;
         bool depthClampSupported = false;
         bool fragmentShadingRateSupported = false;
         uint32_t scaledVertexFormatMask = 0;

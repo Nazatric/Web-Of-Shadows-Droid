@@ -59,6 +59,7 @@ inline constexpr uint32_t kMovieStateOffset = 0x04u;
 inline constexpr uint32_t kCutsceneMgrPlayingOffset = 0x0Cu;
 inline constexpr uint32_t kVideoGlobalsWidescreenOffset = 0x0Au;
 
+inline constexpr uint32_t kFrontEndHeroSpecialOffset = 0x0B8u;   // IGO3DSpecialMeterWidget* (0x82633508)
 inline constexpr uint32_t kFrontEndDialogOffset = 0x0E8u;
 inline constexpr uint32_t kFrontEndHeroHealthOffset = 0x0D8u;    // IGO3DHeroHealthWidget*
 inline constexpr uint32_t kFrontEndHeroPortraitOffset = 0x0DCu;  // IGO3DHeroPortraitWidget*
@@ -265,7 +266,7 @@ struct HudWidgetTransform {
 
 struct HudWidgetsConfig {
   HudWidgetTransform minimap{0.095f, 0.175f, 0.95f};  // Default: Top-Left (clear of left thumb)
-  HudWidgetTransform health{0.285f, 0.105f, 1.00f};   // Default: Beside Minimap (clear of Jump/Dodge)
+  HudWidgetTransform health{0.795f, 0.870f, 1.00f};   // Default: Native bottom-right (portrait/health/special)
   HudWidgetTransform boss_bar{0.500f, 0.088f, 1.00f}; // Default: Top-Center (clear of Minimap & FPS)
 };
 

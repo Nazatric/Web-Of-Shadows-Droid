@@ -1828,6 +1828,32 @@ void TestUpgradesPreviewMovieAndControllerLock() {
         "Pointer tap does not break physical controller lock or flip prompts to Touch");
 }
 
+void TestHudHealthMigration() {
+  // Regression for Poco X7 Pro (036.log): saved {0.255, 0.100} and old default {0.285, 0.105}
+  // were skipped by the old exact {0.238, 0.095} migration and projected to (-353.20, 804.40).
+  const std::string legacy_poco = R"({"version":7,"hud_widgets":{"health":{"x":0.255,"y":0.100,"scale":1.0}}})";
+  const auto migrated_poco = wos::touch::LayoutFromJson(legacy_poco);
+  Check(migrated_poco.has_value() &&
+            std::fabs(migrated_poco->hud_health.x - 0.795f) < 0.001f &&
+            std::fabs(migrated_poco->hud_health.y - 0.870f) < 0.001f,
+        "legacy top-left hud_health (0.255, 0.100) migrates to (0.795, 0.870)");
+
+  const std::string legacy_default = R"({"version":7,"hud_widgets":{"health":{"x":0.285,"y":0.105,"scale":1.1}}})";
+  const auto migrated_def = wos::touch::LayoutFromJson(legacy_default);
+  Check(migrated_def.has_value() &&
+            std::fabs(migrated_def->hud_health.x - 0.795f) < 0.001f &&
+            std::fabs(migrated_def->hud_health.y - 0.870f) < 0.001f &&
+            std::fabs(migrated_def->hud_health.scale - 1.1f) < 0.001f,
+        "legacy default hud_health (0.285, 0.105) migrates while preserving scale");
+
+  const std::string valid_bottom = R"({"version":7,"hud_widgets":{"health":{"x":0.74,"y":0.84,"scale":0.95}}})";
+  const auto kept = wos::touch::LayoutFromJson(valid_bottom);
+  Check(kept.has_value() &&
+            std::fabs(kept->hud_health.x - 0.74f) < 0.001f &&
+            std::fabs(kept->hud_health.y - 0.84f) < 0.001f,
+        "custom bottom-right hud_health position is preserved");
+}
+
 }  // namespace
 
 int main() {
@@ -1841,6 +1867,7 @@ int main() {
   TestPolishAndQol();
   TestPhysicalControllerMode();
   TestUpgradesPreviewMovieAndControllerLock();
+  TestHudHealthMigration();
   if (g_failures != 0) {
     std::fprintf(stderr, "%d failure(s)\n", g_failures);
     return EXIT_FAILURE;

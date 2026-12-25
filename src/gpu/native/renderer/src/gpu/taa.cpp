@@ -15,6 +15,7 @@
 #include "gpu/gpu_timing.h"
 #include "gpu/resources.h"
 #include "gpu/settings.h"
+#include "gpu/shaders/guest_shaders.h"
 #include "gpu/surfaces.h"
 #include "gpu/textures.h"
 
@@ -228,7 +229,16 @@ bool EnsureShader(VideoState &s, State &st, plume::RenderFormat format) {
   if (st.shaderFailed)
     return false;
   if (!st.ps) {
-    st.ps = s.device->createShader(EOT_SHADER_BLOB(taa_ps), "main", kHostShaderFormat);
+#if !defined(EOT_D3D12)
+    if (!s.device->getCapabilities().descriptorIndexing) {
+      std::vector<u8> patched(g_taa_ps_spirv, g_taa_ps_spirv + sizeof(g_taa_ps_spirv));
+      if (PatchSpirvNonBindless(patched, s.bindless_texture_count, s.bindless_sampler_count))
+        st.ps = s.device->createShader(patched.data(), patched.size(), "main", kHostShaderFormat);
+    } else
+#endif
+    {
+      st.ps = s.device->createShader(EOT_SHADER_BLOB(taa_ps), "main", kHostShaderFormat);
+    }
     if (!st.ps) {
       st.shaderFailed = true;
       EOT_ERROR("[taa] createShader failed; temporal anti-aliasing off");
@@ -792,18 +802,26 @@ bool EnsureResolvePipeline(VideoState &s, u32 samples) {
   if (r.resolvePso[tier])
     return true;
   if (!r.resolvePs[tier]) {
+    auto create_res_ps = [&](const void *data, size_t size) {
+#if !defined(EOT_D3D12)
+      if (!s.device->getCapabilities().descriptorIndexing) {
+        std::vector<u8> patched(static_cast<const u8 *>(data), static_cast<const u8 *>(data) + size);
+        if (!PatchSpirvNonBindless(patched, s.bindless_texture_count, s.bindless_sampler_count))
+          return std::unique_ptr<plume::RenderShader>{};
+        return s.device->createShader(patched.data(), patched.size(), "main", kHostShaderFormat);
+      }
+#endif
+      return s.device->createShader(data, size, "main", kHostShaderFormat);
+    };
     switch (tier) {
     case 0:
-      r.resolvePs[tier] = s.device->createShader(EOT_SHADER_BLOB(velocity_resolve_2x_ps), "main",
-                                                 kHostShaderFormat);
+      r.resolvePs[tier] = create_res_ps(EOT_SHADER_BLOB(velocity_resolve_2x_ps));
       break;
     case 1:
-      r.resolvePs[tier] = s.device->createShader(EOT_SHADER_BLOB(velocity_resolve_4x_ps), "main",
-                                                 kHostShaderFormat);
+      r.resolvePs[tier] = create_res_ps(EOT_SHADER_BLOB(velocity_resolve_4x_ps));
       break;
     default:
-      r.resolvePs[tier] = s.device->createShader(EOT_SHADER_BLOB(velocity_resolve_8x_ps), "main",
-                                                 kHostShaderFormat);
+      r.resolvePs[tier] = create_res_ps(EOT_SHADER_BLOB(velocity_resolve_8x_ps));
       break;
     }
     if (!r.resolvePs[tier]) {

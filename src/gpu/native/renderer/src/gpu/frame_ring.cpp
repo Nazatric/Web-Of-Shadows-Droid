@@ -77,10 +77,10 @@ void BeginCommandList(VideoState &s) {
   }
   s.command_list->setGraphicsPipelineLayout(s.pipeline_layout.get());
   s.command_list->setGraphicsDescriptorSet(s.texture_descriptor_set.get(), 0);
-  s.command_list->setGraphicsDescriptorSet(s.texture_descriptor_set.get(), 1);
+  if (!s.use_dynamic_ssbo && s.dummy_descriptor_set)
+    s.command_list->setGraphicsDescriptorSet(s.dummy_descriptor_set.get(), 1);
   s.command_list->setGraphicsDescriptorSet(s.texture_descriptor_set.get(), 2);
   s.command_list->setGraphicsDescriptorSet(s.sampler_descriptor_set.get(), 3);
-  s.command_list->setGraphicsDescriptorSet(s.texture_descriptor_set.get(), 4);
   s.command_list_open = true;
   // Resolve copies queued before this list opened (see gpu/resolve.cpp) are recorded here.
   FlushPendingResolveCopies(s);
@@ -98,6 +98,8 @@ void BeginCommandList(VideoState &s) {
     s.bound_root_buffer[i] = nullptr;
     s.bound_root_offset[i] = 0;
   }
+  s.bound_ssbo_set = nullptr;
+  s.bound_ssbo_offsets[0] = s.bound_ssbo_offsets[1] = s.bound_ssbo_offsets[2] = ~0u;
   s.bound_spec = ~0u;
 }
 
@@ -120,6 +122,8 @@ void SubmitOpenListLocked(VideoState &s) {
     s.bound_root_buffer[i] = nullptr;
     s.bound_root_offset[i] = 0;
   }
+  s.bound_ssbo_set = nullptr;
+  s.bound_ssbo_offsets[0] = s.bound_ssbo_offsets[1] = s.bound_ssbo_offsets[2] = ~0u;
   s.bound_spec = ~0u;
   // WoS port: flush persistently mapped upload/velocity buffers before the GPU reads them.
   // On non-coherent host memory (stock Adreno) unflushed writes stay invisible to the GPU
@@ -335,6 +339,7 @@ namespace eot::gpu {
 namespace {
 
 constexpr u64 kChunkSize = 32ull * 1024 * 1024;
+constexpr u64 kGuestSsboTailGuard = 4096u;
 
 struct Chunk {
   std::unique_ptr<plume::RenderBuffer> buffer;
@@ -359,6 +364,8 @@ bool MakeChunk(Chunk &chunk, u64 size) {
   plume::RenderBufferDesc desc = plume::RenderBufferDesc::UploadBuffer(size);
   desc.flags = plume::RenderBufferFlag::VERTEX | plume::RenderBufferFlag::INDEX |
                plume::RenderBufferFlag::CONSTANT;
+  if (s.use_dynamic_ssbo)
+    desc.flags |= plume::RenderBufferFlag::STORAGE;
   chunk.buffer = CreateHostBuffer(s.device.get(), desc, "upload-ring");
   if (!chunk.buffer)
     return false;
@@ -374,7 +381,7 @@ bool MakeChunk(Chunk &chunk, u64 size) {
   chunk.gpuVa = static_cast<plume::D3D12Buffer *>(chunk.buffer.get())->d3d->GetGPUVirtualAddress();
 #else
   chunk.gpuVa = chunk.buffer->getDeviceAddress();
-  if (!chunk.gpuVa) {
+  if (!chunk.gpuVa && !s.use_dynamic_ssbo) {
     EOT_ERROR("upload ring: the device gave the chunk no buffer device address (VK_KHR_buffer_device_address)");
     chunk.buffer->unmap();
     chunk.buffer.reset();
@@ -409,9 +416,14 @@ void UploadRingResetFrame(u32 slot) {
   auto &chunks = r.chunks[slot];
   for (size_t i = 0; i < chunks.size(); ++i)
     chunks[i].used = 0;
-  while (chunks.size() > 4) {
-    chunks.back().buffer->unmap();
-    chunks.pop_back();
+  if (chunks.size() > 4) {
+#if !defined(EOT_D3D12)
+    GuestSsboCacheResetSlot(state(), slot);
+#endif
+    while (chunks.size() > 4) {
+      chunks.back().buffer->unmap();
+      chunks.pop_back();
+    }
   }
   r.frame_bytes[slot] = 0;
 }
@@ -424,13 +436,14 @@ bool UploadAllocate(u64 size, u64 alignment, UploadAlloc *out) {
   auto &r = ring();
   if (alignment == 0)
     alignment = 1;
+  const u64 tail_guard = s.use_dynamic_ssbo ? kGuestSsboTailGuard : 0u;
   std::lock_guard lock(g_ring_mutex);
   const u32 slot = s.recording_slot();
   auto &chunks = r.chunks[slot];
   for (u32 attempt = 0; attempt < 2; ++attempt) {
     for (auto &c : chunks) {
       const u64 start = (c.used + alignment - 1) / alignment * alignment;
-      if (start + size <= c.capacity) {
+      if (start + size + tail_guard <= c.capacity) {
         out->buffer = c.buffer.get();
         out->offset = start;
         out->cpu = c.cpu + start;
@@ -442,7 +455,7 @@ bool UploadAllocate(u64 size, u64 alignment, UploadAlloc *out) {
       }
     }
     Chunk c;
-    const u64 want = size + alignment > kChunkSize ? size + alignment : kChunkSize;
+    const u64 want = size + alignment + tail_guard > kChunkSize ? size + alignment + tail_guard : kChunkSize;
     if (!MakeChunk(c, want))
       return false;
     chunks.push_back(std::move(c));

@@ -84,6 +84,10 @@ namespace plume {
             return addRange(RenderDescriptorRange(RenderDescriptorRangeType::READ_WRITE_BYTE_ADDRESS_BUFFER, binding, count, nullptr));
         }
 
+        uint32_t addStorageBufferDynamic(uint32_t binding, uint32_t count = 1) {
+            return addRange(RenderDescriptorRange(RenderDescriptorRangeType::STORAGE_BUFFER_DYNAMIC, binding, count, nullptr));
+        }
+
         uint32_t addAccelerationStructure(uint32_t binding, uint32_t count = 1) {
             return addRange(RenderDescriptorRange(RenderDescriptorRangeType::ACCELERATION_STRUCTURE, binding, count, nullptr));
         }

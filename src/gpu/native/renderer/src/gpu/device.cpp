@@ -70,6 +70,7 @@ extern "C" int ps5_pthread_setaffinity_np(pthread_t thread, size_t size, const v
 #include "gpu/render_thread.h"
 #include "gpu/format.h"
 #include "gpu/settings.h"
+#include "gpu/shaders/guest_shaders.h"
 #include "platform/display.h"
 #if defined(__APPLE__)
 #include "platform/moltenvk.h"
@@ -216,10 +217,9 @@ std::string VulkanPipelineCachePath(VideoState &s, const std::filesystem::path &
     *device_out = device;
   if (driver_out)
     *driver_out = driver;
-  // Stock Adreno now bakes guest specialization constants and strips RelaxedPrecision before
-  // driver compilation; use a fresh cache namespace so pre-bake entries cannot poison it while
-  // Mali/custom drivers keep their existing v4 cache.
-  const char *cache_version = IsStockAdrenoDevice(s.device.get()) ? "v8" : "v4";
+  // Stock Adreno v9: Logical GLSL450 + 3 read-only dynamic SSBOs + OpSelectionMerge/OpSwitch fix +
+  // fixed arrays when bindless=0. Mali/custom v5: GuardSpirvLog2 for Log2(0.0) UB.
+  const char *cache_version = IsStockAdrenoDevice(s.device.get()) ? "v9" : "v5";
   std::string name = std::format("plume_vk_pipeline_cache_{}_{:04x}_{:04x}_{:08x}_{:016x}",
                                  cache_version, vendor, device, driver, s.pipeline_cache_caps_key);
   const std::string &custom = CustomGpuDriverId();
@@ -1283,14 +1283,6 @@ CreateHostGraphicsPipeline(plume::RenderDevice *device,
   plume::RenderGraphicsPipelineDesc traced = desc;
   traced.debugTag = tag ? tag : "?";
   auto pipeline = device->createGraphicsPipeline(traced);
-#if !defined(EOT_D3D12)
-  if (pipeline &&
-      static_cast<plume::VulkanGraphicsPipeline *>(pipeline.get())->stockAdrenoCrashSkipped) {
-    if (skipped)
-      *skipped = true;
-    return nullptr;
-  }
-#endif
   if (!pipeline
 #if defined(EOT_D3D12)
       || static_cast<plume::D3D12GraphicsPipeline *>(pipeline.get())->d3d == nullptr
@@ -1336,28 +1328,196 @@ bool BuildSwapFramebuffers(VideoState &s) {
   return true;
 }
 
+#if !defined(EOT_D3D12)
+namespace {
+
+constexpr u32 kGuestSsboBindingRange = 4096u;
+
+struct SsboKey {
+  VkBuffer b0 = VK_NULL_HANDLE;
+  VkBuffer b1 = VK_NULL_HANDLE;
+  VkBuffer b2 = VK_NULL_HANDLE;
+  bool operator==(const SsboKey &o) const {
+    return b0 == o.b0 && b1 == o.b1 && b2 == o.b2;
+  }
+};
+struct SsboKeyHash {
+  size_t operator()(const SsboKey &k) const {
+    const u64 a = reinterpret_cast<uintptr_t>(k.b0);
+    const u64 b = reinterpret_cast<uintptr_t>(k.b1);
+    const u64 c = reinterpret_cast<uintptr_t>(k.b2);
+    return static_cast<size_t>(a ^ (b * 0x9E3779B97F4A7C15ull) ^ (c * 0xBF58476D1CE4E5B9ull));
+  }
+};
+
+struct GuestSsboSlotCache {
+  VkDescriptorPool pool = VK_NULL_HANDLE;
+  std::unordered_map<SsboKey, VkDescriptorSet, SsboKeyHash> sets;
+  u32 capacity = 0;
+};
+GuestSsboSlotCache g_ssbo_cache[kNumFrames];
+
+std::unique_ptr<plume::RenderShader> CreateHostShaderPatched(VideoState &s, const void *data,
+                                                             size_t size, const char *entry,
+                                                             const char *name) {
+  if (!s.device->getCapabilities().descriptorIndexing && data && size) {
+    std::vector<u8> patched(static_cast<const u8 *>(data), static_cast<const u8 *>(data) + size);
+    if (!PatchSpirvNonBindless(patched, s.bindless_texture_count, s.bindless_sampler_count)) {
+      EOT_ERROR("[gpu] PatchSpirvNonBindless failed for host shader {}", name ? name : "?");
+      return nullptr;
+    }
+    return s.device->createShader(patched.data(), patched.size(), entry, kHostShaderFormat);
+  }
+  return s.device->createShader(data, size, entry, kHostShaderFormat);
+}
+
+} // namespace
+
+void GuestSsboCacheResetSlot(VideoState &s, u32 slot) {
+  if (slot >= kNumFrames)
+    return;
+  auto &c = g_ssbo_cache[slot];
+  if (c.pool != VK_NULL_HANDLE && s.device) {
+    auto *vk_dev = static_cast<plume::VulkanDevice *>(s.device.get());
+    if (vk_dev && vk_dev->vk != VK_NULL_HANDLE)
+      vkDestroyDescriptorPool(vk_dev->vk, c.pool, nullptr);
+  }
+  c.pool = VK_NULL_HANDLE;
+  c.sets.clear();
+  c.capacity = 0;
+  s.bound_ssbo_set = nullptr;
+  s.bound_ssbo_offsets[0] = s.bound_ssbo_offsets[1] = s.bound_ssbo_offsets[2] = ~0u;
+}
+
+void GuestSsboCacheResetAll(VideoState &s) {
+  for (u32 i = 0; i < kNumFrames; ++i)
+    GuestSsboCacheResetSlot(s, i);
+}
+
+bool BindGuestDynamicSsbo(VideoState &s, plume::RenderCommandList *cmd,
+                          const plume::RenderBuffer *b0, u64 o0,
+                          const plume::RenderBuffer *b1, u64 o1,
+                          const plume::RenderBuffer *b2, u64 o2) {
+  if (!cmd || !s.device || !s.pipeline_layout || !b0 || !b1 || !b2)
+    return false;
+  auto *vk_dev = static_cast<plume::VulkanDevice *>(s.device.get());
+  auto *vk_layout = static_cast<plume::VulkanPipelineLayout *>(s.pipeline_layout.get());
+  auto *vk_cmd = static_cast<plume::VulkanCommandList *>(cmd);
+  if (!vk_dev || !vk_layout || vk_layout->vk == VK_NULL_HANDLE ||
+      vk_layout->descriptorSetLayouts.size() < 2)
+    return false;
+  const u32 slot = s.recording_slot();
+  auto &c = g_ssbo_cache[slot];
+  const SsboKey key{
+      static_cast<const plume::VulkanBuffer *>(b0)->vk,
+      static_cast<const plume::VulkanBuffer *>(b1)->vk,
+      static_cast<const plume::VulkanBuffer *>(b2)->vk,
+  };
+  VkDescriptorSet dset = VK_NULL_HANDLE;
+  if (auto it = c.sets.find(key); it != c.sets.end()) {
+    dset = it->second;
+  } else {
+    if (c.pool == VK_NULL_HANDLE) {
+      constexpr u32 kMaxSetsPerSlot = 64;
+      VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, kMaxSetsPerSlot * 3};
+      VkDescriptorPoolCreateInfo pci = {};
+      pci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+      pci.maxSets = kMaxSetsPerSlot;
+      pci.poolSizeCount = 1;
+      pci.pPoolSizes = &ps;
+      if (vkCreateDescriptorPool(vk_dev->vk, &pci, nullptr, &c.pool) != VK_SUCCESS) {
+        EOT_ERROR("[gpu] dynamic SSBO vkCreateDescriptorPool failed");
+        return false;
+      }
+      c.capacity = kMaxSetsPerSlot;
+    }
+    if (c.sets.size() >= c.capacity) {
+      EOT_ERROR("[gpu] dynamic SSBO descriptor pool exhausted (slot {} cap {})", slot, c.capacity);
+      return false;
+    }
+    VkDescriptorSetLayout dsl = vk_layout->descriptorSetLayouts[1]->vk;
+    VkDescriptorSetAllocateInfo ai = {};
+    ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    ai.descriptorPool = c.pool;
+    ai.descriptorSetCount = 1;
+    ai.pSetLayouts = &dsl;
+    if (vkAllocateDescriptorSets(vk_dev->vk, &ai, &dset) != VK_SUCCESS || dset == VK_NULL_HANDLE) {
+      EOT_ERROR("[gpu] dynamic SSBO vkAllocateDescriptorSets failed");
+      return false;
+    }
+    VkDescriptorBufferInfo bis[3] = {
+        {key.b0, 0, kGuestSsboBindingRange},
+        {key.b1, 0, kGuestSsboBindingRange},
+        {key.b2, 0, kGuestSsboBindingRange},
+    };
+    VkWriteDescriptorSet writes[3] = {};
+    for (u32 b = 0; b < 3; ++b) {
+      writes[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+      writes[b].dstSet = dset;
+      writes[b].dstBinding = b;
+      writes[b].descriptorCount = 1;
+      writes[b].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
+      writes[b].pBufferInfo = &bis[b];
+    }
+    vkUpdateDescriptorSets(vk_dev->vk, 3, writes, 0, nullptr);
+    c.sets.emplace(key, dset);
+  }
+  const u32 dyn[3] = {static_cast<u32>(o0), static_cast<u32>(o1), static_cast<u32>(o2)};
+  if (s.bound_ssbo_set == dset && s.bound_ssbo_offsets[0] == dyn[0] &&
+      s.bound_ssbo_offsets[1] == dyn[1] && s.bound_ssbo_offsets[2] == dyn[2]) {
+    return true;
+  }
+  vkCmdBindDescriptorSets(vk_cmd->vk, VK_PIPELINE_BIND_POINT_GRAPHICS, vk_layout->vk, 1, 1, &dset,
+                          3, dyn);
+  s.bound_ssbo_set = dset;
+  s.bound_ssbo_offsets[0] = dyn[0];
+  s.bound_ssbo_offsets[1] = dyn[1];
+  s.bound_ssbo_offsets[2] = dyn[2];
+  return true;
+}
+#endif
+
 bool BuildPipelineLayout(VideoState &s) {
   plume::RenderPipelineLayoutBuilder layout_builder;
   layout_builder.begin(false, true);
 
-  const u32 device_bindless = s.device->getCapabilities().maxBindlessTextures;
+#if !defined(EOT_D3D12)
+  s.use_dynamic_ssbo = IsStockAdrenoDevice(s.device.get());
+#else
+  s.use_dynamic_ssbo = false;
+#endif
+  const auto &caps = s.device->getCapabilities();
+  s.ssbo_offset_alignment = std::max<u64>(256u, caps.minStorageBufferOffsetAlignment);
+
+  const u32 device_bindless = caps.maxBindlessTextures;
+  const u32 max_tex_cap = caps.descriptorIndexing ? kBindlessTextureCount : 4096u;
   s.bindless_texture_count =
-      device_bindless > 0 ? std::clamp(device_bindless, kNullTextureDescriptorCount + 16u,
-                                       kBindlessTextureCount)
-                          : kBindlessTextureCount;
+      device_bindless > 0 ? std::min(device_bindless, max_tex_cap) : max_tex_cap;
+  if (s.bindless_texture_count < kNullTextureDescriptorCount + 4u) {
+    EOT_ERROR("[gpu] device texture descriptor limit too small: {}", s.bindless_texture_count);
+    return false;
+  }
   if (s.bindless_texture_count < kBindlessTextureCount) {
-    EOT_WARN("[gpu] clamping bindless texture heap from {} to {} slots (device limit {})",
-             kBindlessTextureCount, s.bindless_texture_count, device_bindless);
+    EOT_WARN("[gpu] clamping texture heap from {} to {} slots (device limit {}, bindless={})",
+             kBindlessTextureCount, s.bindless_texture_count, device_bindless,
+             caps.descriptorIndexing ? 1 : 0);
+  }
+  const u32 device_samplers = caps.maxBindlessSamplers;
+  s.bindless_sampler_count =
+      device_samplers > 0 ? std::min(device_samplers, kBindlessSamplerCount) : kBindlessSamplerCount;
+  if (s.bindless_sampler_count < kReservedSamplerCount) {
+    EOT_ERROR("[gpu] device sampler descriptor limit too small: {}", s.bindless_sampler_count);
+    return false;
   }
 
   plume::RenderDescriptorSetBuilder tex_set_builder;
   tex_set_builder.begin();
   tex_set_builder.addTexture(0, s.bindless_texture_count);
-  tex_set_builder.end(true, s.bindless_texture_count);
+  tex_set_builder.end(caps.descriptorIndexing, s.bindless_texture_count);
 
   s.texture_descriptor_set = tex_set_builder.create(s.device.get());
   if (!s.texture_descriptor_set) {
-    EOT_ERROR("createDescriptorSet for the bindless texture heap failed");
+    EOT_ERROR("createDescriptorSet for the texture heap failed");
     return false;
   }
   for (auto &graveyard : s.descriptor_graveyard)
@@ -1375,6 +1535,15 @@ bool BuildPipelineLayout(VideoState &s) {
   s.descriptor_recycled = 0;
   if (!BuildNullTextureDescriptors(s))
     return false;
+  // On non-bindless drivers (e.g. Adreno 618 Vulkan 1.1) fill every unused slot with the null 2D
+  // view so no descriptor in the fixed-size array is ever left uninitialized.
+  if (!caps.descriptorIndexing) {
+    for (u32 i = kNullTextureDescriptorCount; i < s.bindless_texture_count; ++i) {
+      s.texture_descriptor_set->setTexture(i, s.null_textures[kNullTexture2DDescriptorIndex].get(),
+                                           plume::RenderTextureLayout::SHADER_READ,
+                                           s.null_texture_views[kNullTexture2DDescriptorIndex].get());
+    }
+  }
   // WoS port (fix101): opaque white, sampled in place of a resolve target whose memory a
   // later resolve of another format has since overwritten (see BindTexturesAndSamplers)
   {
@@ -1395,20 +1564,50 @@ bool BuildPipelineLayout(VideoState &s) {
     }
   }
 
+  // Exact 4-set pipeline layout (fits maxBoundDescriptorSets == 4 on Adreno 618 & Mali-G77):
+  //   set 0 = texture heap (2D / Cube / 3D / MSAA)
+  //   set 1 = 3 read-only dynamic SSBOs on stock Adreno, or 1-slot null dummy texture elsewhere
+  //   set 2 = texture heap (Cube descriptors in guest shaders)
+  //   set 3 = sampler heap
+  // Dead set 4 (never referenced by any Vulkan guest or host shader) has been removed.
   layout_builder.addDescriptorSet(tex_set_builder);
-  layout_builder.addDescriptorSet(tex_set_builder);
+
+  plume::RenderDescriptorSetBuilder ssbo_set_builder;
+  plume::RenderDescriptorSetBuilder dummy_set_builder;
+  if (s.use_dynamic_ssbo) {
+    ssbo_set_builder.begin();
+    ssbo_set_builder.addStorageBufferDynamic(0, 1);
+    ssbo_set_builder.addStorageBufferDynamic(1, 1);
+    ssbo_set_builder.addStorageBufferDynamic(2, 1);
+    ssbo_set_builder.end(false, 0);
+    layout_builder.addDescriptorSet(ssbo_set_builder);
+  } else {
+    dummy_set_builder.begin();
+    dummy_set_builder.addTexture(0, 1);
+    dummy_set_builder.end(false, 0);
+    s.dummy_descriptor_set = dummy_set_builder.create(s.device.get());
+    if (!s.dummy_descriptor_set) {
+      EOT_ERROR("createDescriptorSet for the dummy set 1 failed");
+      return false;
+    }
+    s.dummy_descriptor_set->setTexture(0, s.null_textures[kNullTexture2DDescriptorIndex].get(),
+                                       plume::RenderTextureLayout::SHADER_READ,
+                                       s.null_texture_views[kNullTexture2DDescriptorIndex].get());
+    layout_builder.addDescriptorSet(dummy_set_builder);
+  }
+
   layout_builder.addDescriptorSet(tex_set_builder);
 
   plume::RenderDescriptorSetBuilder sampler_set_builder;
   sampler_set_builder.begin();
-  sampler_set_builder.addSampler(0, kBindlessSamplerCount);
-  sampler_set_builder.end(true, kBindlessSamplerCount);
+  sampler_set_builder.addSampler(0, s.bindless_sampler_count);
+  sampler_set_builder.end(caps.descriptorIndexing, s.bindless_sampler_count);
   s.sampler_descriptor_set = sampler_set_builder.create(s.device.get());
   if (!s.sampler_descriptor_set) {
-    EOT_ERROR("createDescriptorSet for the bindless sampler heap failed");
+    EOT_ERROR("createDescriptorSet for the sampler heap failed");
     return false;
   }
-  s.sampler_descriptor_used.assign(kBindlessSamplerCount, false);
+  s.sampler_descriptor_used.assign(s.bindless_sampler_count, false);
 
   plume::RenderSamplerDesc linear;
   linear.minFilter = plume::RenderFilter::LINEAR;
@@ -1429,11 +1628,14 @@ bool BuildPipelineLayout(VideoState &s) {
   }
   s.sampler_descriptor_set->setSampler(kSamplerLinearClamp, s.linear_sampler.get());
   s.sampler_descriptor_set->setSampler(kSamplerPointClamp, s.point_sampler.get());
+  if (!caps.descriptorIndexing) {
+    for (u32 i = kReservedSamplerCount; i < s.bindless_sampler_count; ++i)
+      s.sampler_descriptor_set->setSampler(i, s.linear_sampler.get());
+  }
   for (u32 i = 0; i < kReservedSamplerCount; ++i)
     s.sampler_descriptor_used[i] = true;
 
   layout_builder.addDescriptorSet(sampler_set_builder);
-  layout_builder.addDescriptorSet(tex_set_builder);
 
 #if defined(EOT_D3D12)
   layout_builder.addRootDescriptor(0, 4, plume::RenderRootDescriptorType::CONSTANT_BUFFER);
@@ -1470,13 +1672,20 @@ bool BuildPipelineLayout(VideoState &s) {
 }
 
 bool BuildHelperPipelines(VideoState &s) {
-  s.copy_vs = s.device->createShader(EOT_SHADER_BLOB(copy_vs), "main", kHostShaderFormat);
-  s.blit_ps = s.device->createShader(EOT_SHADER_BLOB(blit_ps), "main", kHostShaderFormat);
-  s.copy_depth_ps =
-      s.device->createShader(EOT_SHADER_BLOB(copy_depth_ps), "main", kHostShaderFormat);
 #if !defined(EOT_D3D12)
-  s.copy_depth_f24_ps =
-      s.device->createShader(EOT_SHADER_BLOB(copy_depth_f24_ps), "main", kHostShaderFormat);
+  auto make_shader = [&](const void *data, size_t size, const char *name) {
+    return CreateHostShaderPatched(s, data, size, "main", name);
+  };
+#else
+  auto make_shader = [&](const void *data, size_t size, const char *) {
+    return s.device->createShader(data, size, "main", kHostShaderFormat);
+  };
+#endif
+  s.copy_vs = make_shader(EOT_SHADER_BLOB(copy_vs), "copy_vs");
+  s.blit_ps = make_shader(EOT_SHADER_BLOB(blit_ps), "blit_ps");
+  s.copy_depth_ps = make_shader(EOT_SHADER_BLOB(copy_depth_ps), "copy_depth_ps");
+#if !defined(EOT_D3D12)
+  s.copy_depth_f24_ps = make_shader(EOT_SHADER_BLOB(copy_depth_f24_ps), "copy_depth_f24_ps");
 #endif
   if (!s.copy_vs || !s.blit_ps || !s.copy_depth_ps) {
     EOT_ERROR("createShader for the host helper passes failed (copy_vs={} blit_ps={} copy_depth_ps={} "
@@ -1485,18 +1694,12 @@ bool BuildHelperPipelines(VideoState &s) {
               s.copy_depth_f24_ps ? 1 : 0);
     return false;
   }
-  s.resolve_msaa_color_ps[0] =
-      s.device->createShader(EOT_SHADER_BLOB(resolve_msaa_color_2x_ps), "main", kHostShaderFormat);
-  s.resolve_msaa_color_ps[1] =
-      s.device->createShader(EOT_SHADER_BLOB(resolve_msaa_color_4x_ps), "main", kHostShaderFormat);
-  s.resolve_msaa_color_ps[2] =
-      s.device->createShader(EOT_SHADER_BLOB(resolve_msaa_color_8x_ps), "main", kHostShaderFormat);
-  s.resolve_msaa_depth_ps[0] =
-      s.device->createShader(EOT_SHADER_BLOB(resolve_msaa_depth_2x_ps), "main", kHostShaderFormat);
-  s.resolve_msaa_depth_ps[1] =
-      s.device->createShader(EOT_SHADER_BLOB(resolve_msaa_depth_4x_ps), "main", kHostShaderFormat);
-  s.resolve_msaa_depth_ps[2] =
-      s.device->createShader(EOT_SHADER_BLOB(resolve_msaa_depth_8x_ps), "main", kHostShaderFormat);
+  s.resolve_msaa_color_ps[0] = make_shader(EOT_SHADER_BLOB(resolve_msaa_color_2x_ps), "resolve_msaa_color_2x_ps");
+  s.resolve_msaa_color_ps[1] = make_shader(EOT_SHADER_BLOB(resolve_msaa_color_4x_ps), "resolve_msaa_color_4x_ps");
+  s.resolve_msaa_color_ps[2] = make_shader(EOT_SHADER_BLOB(resolve_msaa_color_8x_ps), "resolve_msaa_color_8x_ps");
+  s.resolve_msaa_depth_ps[0] = make_shader(EOT_SHADER_BLOB(resolve_msaa_depth_2x_ps), "resolve_msaa_depth_2x_ps");
+  s.resolve_msaa_depth_ps[1] = make_shader(EOT_SHADER_BLOB(resolve_msaa_depth_4x_ps), "resolve_msaa_depth_4x_ps");
+  s.resolve_msaa_depth_ps[2] = make_shader(EOT_SHADER_BLOB(resolve_msaa_depth_8x_ps), "resolve_msaa_depth_8x_ps");
   for (u32 i = 0; i < 3; ++i) {
     if (!s.resolve_msaa_color_ps[i] || !s.resolve_msaa_depth_ps[i]) {
       EOT_ERROR("createShader for the multisample resolve passes failed");
@@ -2118,6 +2321,9 @@ void Video::Shutdown() {
       }
     }
   }
+#if !defined(EOT_D3D12)
+  GuestSsboCacheResetAll(s);
+#endif
   s.swap_framebuffers.clear();
   s.render_semaphores.clear();
   s.swap_chain.reset();
@@ -2161,6 +2367,9 @@ void Video::SuspendSurface() {
       }
     }
   }
+#if !defined(EOT_D3D12)
+  GuestSsboCacheResetAll(s);
+#endif
   s.swap_framebuffers.clear();
   s.render_semaphores.clear();
   s.swap_chain.reset();
@@ -2253,6 +2462,9 @@ void Video::ResumeSurface(rex::ui::Window *window) {
     EOT_WARN("[gpu] ResumeSurface skipped: native window null");
     return;
   }
+#if !defined(EOT_D3D12)
+  GuestSsboCacheResetAll(s);
+#endif
   s.swap_framebuffers.clear();
   s.render_semaphores.clear();
   s.swap_chain.reset();

@@ -20,7 +20,7 @@ index 3ebd7b9..08bb708 100644
      AND CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|ARM64"
    )
 -    list(APPEND flags -march=armv8-a)
-+    list(APPEND flags -march=armv8.2-a)
++    list(APPEND flags -march=armv8-a -mno-outline-atomics)
 +    if (ANDROID)
 +      list(APPEND flags -ffunction-sections -fdata-sections
 +           $<$<OR:$<CONFIG:RELEASE>,$<CONFIG:RELWITHDEBINFO>>:-O3>

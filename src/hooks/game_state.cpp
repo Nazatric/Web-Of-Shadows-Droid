@@ -992,7 +992,7 @@ void SyncGuestHudWidgets(const HudWidgetsConfig& cfg) noexcept {
   // 2. Delta-from-baseline transform on IGO3DWidget root nodes (pos_x/pos_y/scale + dirty_gen).
   //    Original defaults in 1280x720 space:
   //      - RadarWidget (fe+0x108):        (0.140, 0.813)
-  //      - HeroHealth/Portrait (D8/DC):   (0.795, 0.870)
+  //      - HeroHealth/Portrait/Special (D8/DC/B8): (0.795, 0.870)
   //      - BossMeterSystem (fe+0xE4):     (0.180, 0.120)
   //    Each node's initial (base_x, base_y, base_scale) is captured & logged ONCE per session.
   struct NodeBaseline {
@@ -1049,8 +1049,15 @@ void SyncGuestHudWidgets(const HudWidgetsConfig& cfg) noexcept {
     if (!slot) {
       return;
     }
-    const float tx = slot->base_x + dx_norm * 1280.0f;
-    const float ty = slot->base_y - dy_norm * 720.0f;
+    // Clamp final transformed coordinates to safe visible widget bounds (relative to each node's
+    // native baseline so valid off-center nodes are never clipped, while bad configs cannot throw
+    // hero_health / hero_portrait / hero_special off to (-353, 804)).
+    const float min_x = std::min(slot->base_x, 40.0f);
+    const float max_x = std::max(slot->base_x, 580.0f);
+    const float min_y = std::min(slot->base_y, 10.0f);
+    const float max_y = std::max(slot->base_y, 440.0f);
+    const float tx = std::clamp(slot->base_x + dx_norm * 1280.0f, min_x, max_x);
+    const float ty = std::clamp(slot->base_y - dy_norm * 720.0f, min_y, max_y);
     const float ts = slot->base_scale * std::clamp(scale_mul, 0.60f, 1.60f);
     if (std::fabs(tx - slot->last_x) < 0.25f && std::fabs(ty - slot->last_y) < 0.25f &&
         std::fabs(ts - slot->last_scale) < 0.005f) {
@@ -1071,18 +1078,10 @@ void SyncGuestHudWidgets(const HudWidgetsConfig& cfg) noexcept {
   if (const auto fe = TryLoadU32(*mem, guest_addrs::kIGOSystemFrontEnd);
       fe && IsPlausibleGuestPtr(*fe)) {
     std::lock_guard lock(s_hud_mutex);
-    if (const auto hh = TryLoadU32(*mem, *fe + guest_addrs::kFrontEndHeroHealthOffset)) {
-      apply_widget_node("hero_health", *hh, cfg.health.x - 0.795f, cfg.health.y - 0.870f,
-                        cfg.health.scale);
-    }
-    if (const auto hp = TryLoadU32(*mem, *fe + guest_addrs::kFrontEndHeroPortraitOffset)) {
-      apply_widget_node("hero_portrait", *hp, cfg.health.x - 0.795f, cfg.health.y - 0.870f,
-                        cfg.health.scale);
-    }
     static bool s_fe_hud_dumped = false;
     if (!s_fe_hud_dumped) {
       s_fe_hud_dumped = true;
-      for (uint32_t off = 0x0D0u; off <= 0x0F4u; off += 4u) {
+      auto dump_fe_offset = [&](uint32_t off) {
         if (const auto wptr = TryLoadU32(*mem, *fe + off); wptr && IsPlausibleGuestPtr(*wptr)) {
           if (const auto nptr = TryLoadU32(*mem, *wptr + guest_addrs::kWidgetNodeOffset);
               nptr && IsPlausibleGuestPtr(*nptr)) {
@@ -1096,7 +1095,23 @@ void SyncGuestHudWidgets(const HudWidgetsConfig& cfg) noexcept {
             }
           }
         }
+      };
+      dump_fe_offset(guest_addrs::kFrontEndHeroSpecialOffset);
+      for (uint32_t off = 0x0D0u; off <= 0x0F4u; off += 4u) {
+        dump_fe_offset(off);
       }
+    }
+    if (const auto hs = TryLoadU32(*mem, *fe + guest_addrs::kFrontEndHeroSpecialOffset)) {
+      apply_widget_node("hero_special", *hs, cfg.health.x - 0.795f, cfg.health.y - 0.870f,
+                        cfg.health.scale);
+    }
+    if (const auto hh = TryLoadU32(*mem, *fe + guest_addrs::kFrontEndHeroHealthOffset)) {
+      apply_widget_node("hero_health", *hh, cfg.health.x - 0.795f, cfg.health.y - 0.870f,
+                        cfg.health.scale);
+    }
+    if (const auto hp = TryLoadU32(*mem, *fe + guest_addrs::kFrontEndHeroPortraitOffset)) {
+      apply_widget_node("hero_portrait", *hp, cfg.health.x - 0.795f, cfg.health.y - 0.870f,
+                        cfg.health.scale);
     }
     if (const auto radar = TryLoadU32(*mem, *fe + guest_addrs::kFrontEndRadarOffset)) {
       apply_widget_node("radar", *radar, mm_cx - 0.140f, mm_cy - 0.813f, mm_scale);
