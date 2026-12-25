@@ -1862,10 +1862,9 @@ bool DrawActionRow(const char* id, const char* label, const char* button_text, i
   const bool in_ctrl = f.mouse.x >= c0.x && f.mouse.x <= c1.x && f.mouse.y >= c0.y &&
                        f.mouse.y <= c1.y;
   bool activated = f.clicked;
-  if (f.selected && (nav_confirm || nav_delta_x != 0)) {
-    activated = true;
-  }
-  if (f.horiz_dragging && f.horiz_steps != 0) {
+  // Action buttons (SAVE, RESTART, QUIT, CLOSE, CUSTOMIZE LAYOUT) only activate on explicit
+  // confirm (A/Enter) or click/tap — never from horizontal stick/D-pad adjustment.
+  if (f.selected && nav_confirm) {
     activated = true;
   }
   ImDrawList& dl = *ImGui::GetWindowDrawList();
@@ -2103,19 +2102,19 @@ TouchOverlay::NavInput TouchOverlay::PollOptionsNav(const ImGuiIO& io) {
 
   uint16_t mask = 0;
   if ((btns & kDPadUp) != 0 || lg.thumb_ly > 14000 || ImGui::IsKeyDown(ImGuiKey_UpArrow) ||
-      ImGui::IsKeyDown(ImGuiKey_GamepadDpadUp)) {
+      ImGui::IsKeyDown(ImGuiKey_GamepadDpadUp) || ImGui::IsKeyDown(ImGuiKey_GamepadLStickUp)) {
     mask |= 1u << 0;
   }
   if ((btns & kDPadDown) != 0 || lg.thumb_ly < -14000 || ImGui::IsKeyDown(ImGuiKey_DownArrow) ||
-      ImGui::IsKeyDown(ImGuiKey_GamepadDpadDown)) {
+      ImGui::IsKeyDown(ImGuiKey_GamepadDpadDown) || ImGui::IsKeyDown(ImGuiKey_GamepadLStickDown)) {
     mask |= 1u << 1;
   }
   if ((btns & kDPadLeft) != 0 || lg.thumb_lx < -14000 || ImGui::IsKeyDown(ImGuiKey_LeftArrow) ||
-      ImGui::IsKeyDown(ImGuiKey_GamepadDpadLeft)) {
+      ImGui::IsKeyDown(ImGuiKey_GamepadDpadLeft) || ImGui::IsKeyDown(ImGuiKey_GamepadLStickLeft)) {
     mask |= 1u << 2;
   }
   if ((btns & kDPadRight) != 0 || lg.thumb_lx > 14000 || ImGui::IsKeyDown(ImGuiKey_RightArrow) ||
-      ImGui::IsKeyDown(ImGuiKey_GamepadDpadRight)) {
+      ImGui::IsKeyDown(ImGuiKey_GamepadDpadRight) || ImGui::IsKeyDown(ImGuiKey_GamepadLStickRight)) {
     mask |= 1u << 3;
   }
   if ((btns & kA) != 0 || ImGui::IsKeyDown(ImGuiKey_Enter) ||
@@ -3462,7 +3461,7 @@ void TouchOverlay::DrawOptionsHub(ImGuiIO& io, bool in_options_menu) {
     return;
   }
   if (nav.delta_y != 0 && row_count_ > 0) {
-    selected_row_ = std::clamp(selected_row_ + nav.delta_y, 0, row_count_ - 1);
+    selected_row_ = WrapIndex(selected_row_, nav.delta_y, row_count_);
   }
   const bool follow_selection = selected_row_ != prev_row || active_section_ != prev_section;
   if (follow_selection) {
@@ -3743,9 +3742,26 @@ void TouchOverlay::DrawOptionsHub(ImGuiIO& io, bool in_options_menu) {
     g_pending_row_scroll = false;
     // Touch scrolling can push the previously focused row off-screen: re-anchor focus to the
     // nearest visible row so the description strip never shows stale off-screen text.
-    if (!g_selected_row_visible && g_visible_row_max >= 0) {
+    if (!g_selected_row_visible && g_visible_row_max >= 0 && g_rows_swipe.active) {
       selected_row_ = std::clamp(selected_row_, g_visible_row_min, g_visible_row_max);
       selected_row_ = std::clamp(selected_row_, 0, row_count_ - 1);
+    }
+    // Right Stick Y independently scrolls long option panes without moving selection.
+    const auto lg_scroll = wos::hid_bridge::LooseGamepad().Read();
+    float rstick_y = 0.0f;
+    if (std::abs(lg_scroll.thumb_ry) > 10000) {
+      rstick_y = -static_cast<float>(lg_scroll.thumb_ry) / 32767.0f;
+    } else if (ImGui::IsKeyDown(ImGuiKey_GamepadRStickDown)) {
+      rstick_y = 1.0f;
+    } else if (ImGui::IsKeyDown(ImGuiKey_GamepadRStickUp)) {
+      rstick_y = -1.0f;
+    }
+    if (rstick_y != 0.0f && ImGui::GetScrollMaxY() > 1.0f) {
+      const float dt = std::clamp(io.DeltaTime, 0.001f, 0.1f);
+      const float next_y =
+          std::clamp(ImGui::GetScrollY() + rstick_y * 420.0f * dt, 0.0f, ImGui::GetScrollMaxY());
+      ImGui::SetScrollY(next_y);
+      last_pointer_ms_ = now_ms - 100000;
     }
     const float rows_scroll_y = ImGui::GetScrollY();
     const float rows_max_scroll = ImGui::GetScrollMaxY();
