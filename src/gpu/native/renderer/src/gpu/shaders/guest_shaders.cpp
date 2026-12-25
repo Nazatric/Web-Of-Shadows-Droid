@@ -300,12 +300,13 @@ const u8 *EntryBytes(const ShaderCacheEntry &e, u32 *size,
 }
 
 #if !defined(EOT_D3D12)
-// WoS port: Qualcomm's stock Adreno 618 GLNext compiler crashes (null deref in QGLCCompileToIRShader)
-// on the decoded guest SPIR-V: every module that uses specialization has SpecId 0 on a uint
-// OpSpecConstant whose value is folded through OpSpecConstantOp BitwiseAnd, and 307k decorations
-// carry RelaxedPrecision. Resolve specialization at module creation and drop the relaxation
-// decorations so the affected stock Adreno 618 driver receives plain SPIR-V; other stock Adreno
-// devices (e.g. 750) and custom drivers (Turnip) are left untouched.
+// WoS port: Qualcomm's stock Adreno GLNext compilers mishandle the decoded guest SPIR-V: every
+// module that uses specialization has SpecId 0 on a uint OpSpecConstant whose value is folded
+// through OpSpecConstantOp BitwiseAnd, and 307k decorations carry RelaxedPrecision. This has
+// crashed QGLCCompileToIRShader on stock 618 and 640 (driver 0x801f6000) and rejected every
+// guest PSO on stock 613 (driver 0x8026705d). Resolve specialization at module creation and drop
+// the relaxation decorations so every stock Adreno driver receives plain SPIR-V; Mali and
+// custom drivers (Turnip/PurpleVK) are left untouched.
 // Returns false if the module uses a construct this baker does not understand.
 bool BakeSpirvForStockAdreno(std::vector<u8> &spirv, u32 spec_value) {
   constexpr u32 kSpirvMagic = 0x07230203u;
@@ -880,10 +881,10 @@ plume::RenderShader *GetHostShaderByHash(VideoState &s, u64 hash, u32 spec_mask,
     return nullptr;
   if (is_pixel && variant != VsVariant::Velocity)
     variant = VsVariant::Trimmed;
-  const bool stock_adreno = IsAffectedStockAdreno618CrashDriver(s.device.get());
-  // On the affected stock Adreno 618 driver the specialization is baked into the module, so the
-  // host-module cache must distinguish each value the shader actually uses. Other drivers keep
-  // one module and pass VkSpecializationInfo at pipeline creation.
+  const bool stock_adreno = IsStockAdrenoDevice(s.device.get());
+  // On stock Adreno the specialization is baked into the module, so the host-module cache must
+  // distinguish each value the shader actually uses. Mali and custom drivers keep one module
+  // and pass VkSpecializationInfo at pipeline creation.
   const u32 effective = stock_adreno ? (spec_mask & entry->specConstantsMask) : 0;
   const u64 salt = (u64(effective) << 3) | (u64(variant) << 1) | 1u;
   const u64 key = hash ^ (salt * 0x9E3779B97F4A7C15ull) ^ (is_pixel ? 1u : 0u);
@@ -909,15 +910,15 @@ plume::RenderShader *GetHostShaderByHash(VideoState &s, u64 hash, u32 spec_mask,
 #endif
     if (stock_adreno && !decoded.empty()) {
       if (!BakeSpirvForStockAdreno(decoded, effective)) {
-        EOT_ERROR("[shaders] stock Adreno 618 SPIR-V bake unsupported for {:016x} spec {:#x}; "
-                  "refusing the module to avoid the GLNext compiler crash", hash, effective);
+        EOT_ERROR("[shaders] stock Adreno SPIR-V bake unsupported for {:016x} spec {:#x}; "
+                  "refusing the module to avoid the GLNext compiler bug", hash, effective);
         bake_failed = true;
         decoded.clear();
       } else {
         static std::atomic<u32> baked_logs{0};
         const u32 n = baked_logs.fetch_add(1, std::memory_order_relaxed);
         if (n < 4)
-          EOT_INFO("[shaders] stock Adreno 618 SPIR-V baked: {:016x} {} spec={:#x} size={}",
+          EOT_INFO("[shaders] stock Adreno SPIR-V baked: {:016x} {} spec={:#x} size={}",
                    hash, is_pixel ? "ps" : "vs", effective, decoded.size());
       }
     }
@@ -944,7 +945,7 @@ bool HostShaderSpecConstantsBaked(VideoState &s) {
   (void)s;
   return false;
 #else
-  return IsAffectedStockAdreno618CrashDriver(s.device.get());
+  return IsStockAdrenoDevice(s.device.get());
 #endif
 }
 

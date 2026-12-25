@@ -44,9 +44,9 @@ plume::RenderShader *GetHostShaderByHash(VideoState &s, u64 hash, u32 spec_mask,
                                          bool worker = false,
                                          VsVariant variant = VsVariant::Trimmed);
 
-// WoS port: on the affected stock Adreno 618 driver the guest SPIR-V modules are baked per
+// WoS port: on stock Adreno GLNext drivers the guest SPIR-V modules are baked per
 // specialization value (see guest_shaders.cpp), so pipeline creation must not also pass
-// VkSpecializationInfo. Other drivers keep VkSpecializationInfo.
+// VkSpecializationInfo. Mali and custom drivers (Turnip/PurpleVK) keep VkSpecializationInfo.
 bool HostShaderSpecConstantsBaked(VideoState &s);
 
 plume::RenderShader *ResolveHostShader(VideoState &s, GuestShader &shader, u32 spec_mask,

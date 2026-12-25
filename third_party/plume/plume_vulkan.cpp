@@ -47,15 +47,33 @@
 // - Fix resource pools.
 
 namespace plume {
-    // WoS port: Qualcomm's stock Adreno 618 GLNext driver is not safe to drive concurrently
-    // through the shared VkPipelineCache (and crashes inside vkCreateGraphicsPipelines).
-    // Serialize pipeline/render-pass creation for that exact device/driver only; other stock
-    // Adreno devices and custom drivers (Turnip) stay parallel.
-    static bool shouldSerializePipelineCreation(const VulkanDevice *device) {
+    static bool isStockAdrenoVulkanDevice(const VulkanDevice *device) {
 #if defined(__ANDROID__)
         return device != nullptr &&
                device->physicalDeviceProperties.vendorID == 0x5143 &&
-               device->physicalDeviceProperties.deviceID == 0x6010800 &&
+               !isAndroidCustomDriverActive();
+#else
+        (void)device;
+        return false;
+#endif
+    }
+
+    // WoS port: Qualcomm's stock Adreno GLNext driver is not safe to drive concurrently
+    // through the shared VkPipelineCache (observed crashing or failing creation on stock
+    // 618/640/613). Serialize pipeline/render-pass creation for every stock Android Adreno
+    // device; custom drivers (Turnip/PurpleVK) and Mali stay parallel.
+    static bool shouldSerializePipelineCreation(const VulkanDevice *device) {
+        return isStockAdrenoVulkanDevice(device);
+    }
+
+    // Older stock Adreno GLNext driver build 0x801f6000 (seen on 618 and 640) still crashes in
+    // QGLCCompileToIRShader on two exact baked shader pairs even after specialization baking and
+    // RelaxedPrecision stripping. Skip only those pairs on that driver build; newer stock Adreno
+    // builds and custom drivers still create them.
+    static bool isAffectedStockAdrenoGLNextCrashDriver(const VulkanDevice *device) {
+#if defined(__ANDROID__)
+        return device != nullptr &&
+               device->physicalDeviceProperties.vendorID == 0x5143 &&
                device->physicalDeviceProperties.driverVersion == 0x801f6000 &&
                !isAndroidCustomDriverActive();
 #else
@@ -1848,7 +1866,8 @@ namespace plume {
         pipelineInfo.layout = pipelineLayout->vk;
         pipelineInfo.renderPass = renderPass;
 
-        const bool stock_adreno_trace = shouldSerializePipelineCreation(device);
+        const bool stock_adreno = shouldSerializePipelineCreation(device);
+        const bool stock_adreno_trace = isAffectedStockAdrenoGLNextCrashDriver(device);
         if (stock_adreno_trace) {
             char formats[128] = {};
             size_t pos = 0;
@@ -1858,7 +1877,7 @@ namespace plume {
             }
             const RenderBlendDesc &blend0 = desc.renderTargetBlend[0];
             logVulkanDiagnostic(
-                "[pso] stock Adreno 618 vkCreateGraphicsPipelines BEGIN tag=%s vs=%016llx ps=%016llx spec=%#x "
+                "[pso] stock Adreno GLNext vkCreateGraphicsPipelines BEGIN tag=%s vs=%016llx ps=%016llx spec=%#x "
                 "rtCount=%u rt=[%s] depthFmt=0x%X samples=%u topo=%u cull=%u front=%u fill=%u "
                 "depth=%u/%u func=%u bias=%d slope=%.4f clip=%u stencil=%u/%02x/%02x/ref%u "
                 "blend0=%u/%u/%u/%u/%u/%u/%u mask=%#x a2c=%u stages=%u renderPass=%p cache=%p",
@@ -1883,12 +1902,12 @@ namespace plume {
                 reinterpret_cast<void *>(renderPass), reinterpret_cast<void *>(device->pipelineCache));
         }
 
-        // WoS port: Qualcomm's stock Adreno 618 GLNext compiler crashes with a null dereference
-        // in QGLCCompileToIRShader (fault addr 0x10) while compiling specific guest shader pairs
-        // during boot-PSO precache. Refuse only those exact pairs on the proven Adreno 618
-        // stock driver (vendor 0x5143/device 0x6010800/driver 0x801f6000) before the driver
-        // call so the rest of boot and the app continue cleanly; other devices and custom
-        // drivers never reach this branch.
+        // WoS port: Qualcomm's stock Adreno GLNext compiler crashes with a null dereference
+        // in QGLCCompileToIRShader (fault addr 0x10) while compiling specific baked guest shader
+        // pairs during boot-PSO precache. Refuse only those exact pairs on the affected stock
+        // GLNext driver build (vendor 0x5143/driver 0x801f6000, seen on 618 and 640) before the
+        // driver call so the rest of boot and the app continue cleanly; newer stock Adreno
+        // builds and custom drivers are untouched.
         const bool stock_adreno_known_crash_pair =
             stock_adreno_trace &&
             ((desc.debugVertexShaderHash == 0xef2cd75aa587c2aeull &&
@@ -1899,7 +1918,7 @@ namespace plume {
               desc.debugSpecConstant == 0u));
         if (stock_adreno_known_crash_pair) {
             logVulkanDiagnostic(
-                "[pso] stock Adreno 618 SKIP vkCreateGraphicsPipelines known GLNext crash pair tag=%s "
+                "[pso] stock Adreno GLNext SKIP vkCreateGraphicsPipelines known crash pair tag=%s "
                 "vs=%016llx ps=%016llx spec=%#x rtCount=%u device=0x%x driver=0x%x",
                 desc.debugTag ? desc.debugTag : "?",
                 static_cast<unsigned long long>(desc.debugVertexShaderHash),
@@ -1913,18 +1932,24 @@ namespace plume {
 
         VkResult res = vkCreateGraphicsPipelines(device->vk, device->pipelineCache, 1, &pipelineInfo, nullptr, &vk);
         if (res != VK_SUCCESS) {
-            if (stock_adreno_trace) {
-                logVulkanDiagnostic(
-                    "[pso] stock Adreno 618 vkCreateGraphicsPipelines FAILED result=0x%X tag=%s vs=%016llx "
-                    "ps=%016llx spec=%#x rtCount=%u depthFmt=0x%X samples=%u topo=%u cull=%u front=%u",
-                    res, desc.debugTag ? desc.debugTag : "?",
-                    static_cast<unsigned long long>(desc.debugVertexShaderHash),
-                    static_cast<unsigned long long>(desc.debugPixelShaderHash),
-                    desc.debugSpecConstant, desc.renderTargetCount,
-                    static_cast<uint32_t>(toVk(desc.depthTargetFormat)),
-                    static_cast<uint32_t>(desc.multisampling.sampleCount),
-                    static_cast<uint32_t>(desc.primitiveTopology),
-                    static_cast<uint32_t>(desc.cullMode), static_cast<uint32_t>(desc.frontFace));
+            if (stock_adreno) {
+                static std::atomic<uint32_t> stock_failure_logs{0};
+                if (stock_failure_logs.fetch_add(1, std::memory_order_relaxed) < 16) {
+                    logVulkanDiagnostic(
+                        "[pso] stock Adreno vkCreateGraphicsPipelines FAILED result=0x%X tag=%s vs=%016llx "
+                        "ps=%016llx spec=%#x rtCount=%u depthFmt=0x%X samples=%u topo=%u cull=%u front=%u "
+                        "device=0x%x driver=0x%x",
+                        res, desc.debugTag ? desc.debugTag : "?",
+                        static_cast<unsigned long long>(desc.debugVertexShaderHash),
+                        static_cast<unsigned long long>(desc.debugPixelShaderHash),
+                        desc.debugSpecConstant, desc.renderTargetCount,
+                        static_cast<uint32_t>(toVk(desc.depthTargetFormat)),
+                        static_cast<uint32_t>(desc.multisampling.sampleCount),
+                        static_cast<uint32_t>(desc.primitiveTopology),
+                        static_cast<uint32_t>(desc.cullMode), static_cast<uint32_t>(desc.frontFace),
+                        device->physicalDeviceProperties.deviceID,
+                        device->physicalDeviceProperties.driverVersion);
+                }
             }
             char formats[128] = {};
             size_t pos = 0;
@@ -2031,6 +2056,18 @@ namespace plume {
             fprintf(stderr, "vkCreateRenderPass failed with error code 0x%X (rtCount %u formats [%s] depthFmt 0x%X samples %u).\n",
                     res, renderTargetCount, formats, static_cast<uint32_t>(depthTargetFormat),
                     static_cast<uint32_t>(sampleCount));
+            if (isStockAdrenoVulkanDevice(device)) {
+                static std::atomic<uint32_t> render_pass_logs{0};
+                if (render_pass_logs.fetch_add(1, std::memory_order_relaxed) < 8) {
+                    logVulkanDiagnostic(
+                        "[pso] stock Adreno vkCreateRenderPass FAILED result=0x%X rtCount=%u "
+                        "rt=[%s] depthFmt=0x%X samples=%u device=0x%x driver=0x%x",
+                        res, renderTargetCount, formats, static_cast<uint32_t>(depthTargetFormat),
+                        static_cast<uint32_t>(sampleCount),
+                        device->physicalDeviceProperties.deviceID,
+                        device->physicalDeviceProperties.driverVersion);
+                }
+            }
             return VK_NULL_HANDLE;
         }
     }

@@ -539,12 +539,12 @@ void ProbeHostTextureRegionLocked(VideoState &s, HostTexture &host, const char *
 void SetCustomGpuDriverId(const std::string &id,
                           const std::string &ready_marker_path = std::string());
 // WoS port: true only for Qualcomm's stock system Vulkan driver on Android (vendor 0x5143 and no
-// custom driver loaded). Used to distinguish stock vs custom Adreno capabilities in device logs.
+// custom driver loaded). Used for stock-Adreno GLNext SPIR-V baking, serialized pipeline
+// creation, pipeline-cache isolation and capability logs; Mali and custom drivers are excluded.
 bool IsStockAdrenoDevice(plume::RenderDevice *device);
 // WoS port: true only for the proven stock Adreno 618 device/driver (vendor 0x5143, device
-// 0x6010800, driver 0x801f6000, no custom driver). Used to route shaders, pipeline creation and
-// the explicit depth LOAD/STORE workaround around the GLNext compiler crash without touching
-// other stock-Adreno devices (e.g. 735/750).
+// 0x6010800, driver 0x801f6000, no custom driver). Keeps the explicit depth LOAD/STORE
+// workaround for that exact GLNext driver.
 bool IsAffectedStockAdreno618CrashDriver(plume::RenderDevice *device);
 void MarkFirstPresentedFrame();
 const std::string &CustomGpuDriverId();

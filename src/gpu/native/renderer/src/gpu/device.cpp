@@ -216,8 +216,12 @@ std::string VulkanPipelineCachePath(VideoState &s, const std::filesystem::path &
     *device_out = device;
   if (driver_out)
     *driver_out = driver;
-  std::string name = std::format("plume_vk_pipeline_cache_v4_{:04x}_{:04x}_{:08x}_{:016x}",
-                                 vendor, device, driver, s.pipeline_cache_caps_key);
+  // Stock Adreno now bakes guest specialization constants and strips RelaxedPrecision before
+  // driver compilation; use a fresh cache namespace so pre-bake entries cannot poison it while
+  // Mali/custom drivers keep their existing v4 cache.
+  const char *cache_version = IsStockAdrenoDevice(s.device.get()) ? "v5" : "v4";
+  std::string name = std::format("plume_vk_pipeline_cache_{}_{:04x}_{:04x}_{:08x}_{:016x}",
+                                 cache_version, vendor, device, driver, s.pipeline_cache_caps_key);
   const std::string &custom = CustomGpuDriverId();
   if (!custom.empty())
     name += "_" + custom;
