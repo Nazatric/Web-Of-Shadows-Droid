@@ -27,6 +27,7 @@
 #include "hooks/game_state_model.h"
 #include "hooks/menu_options_hooks.h"
 #include "touch/atlas.h"
+#include "touch/controller_mode.h"
 #include "touch/controls.h"
 #include "touch/layout.h"
 #include "touch/settings.h"
