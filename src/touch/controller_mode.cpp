@@ -84,6 +84,7 @@ std::vector<SDL_JoystickID> g_gamepads;
 bool g_started = false;
 bool g_watch_installed = false;
 std::atomic<bool> g_active{false};
+std::atomic<bool> g_loose_controller_active{false};
 std::atomic<bool> g_controller_active{false};
 std::atomic<int32_t> g_controller_sdl_type{0};
 
@@ -255,6 +256,14 @@ void PublishState() {
     get_product = g_sdl.get_product;
   }
   if (count == 0) {
+    if (g_loose_controller_active.load(std::memory_order_acquire)) {
+      g_controller_active.store(true, std::memory_order_release);
+      g_controller_sdl_type.store(0, std::memory_order_release);
+      Controls().SetPhysicalControllerConnected(true, "Android controller bridge",
+                                                "Android gamepad",
+                                                ControllerPromptSet::kXbox360, 0, 0, 0);
+      return;
+    }
     g_controller_active.store(false, std::memory_order_release);
     g_controller_sdl_type.store(0, std::memory_order_release);
     Controls().SetPhysicalControllerConnected(false);
@@ -446,6 +455,17 @@ void SyncPhysicalControllerMonitor() {
     }
   }
   SyncFromSdl();
+#endif
+}
+
+void SetLooseGamepadConnected(bool connected) {
+#if defined(WOS_HAVE_SDL3_CONTROLLER_MONITOR)
+  const bool prev = g_loose_controller_active.exchange(connected, std::memory_order_acq_rel);
+  if (prev != connected) {
+    PublishState();
+  }
+#else
+  (void)connected;
 #endif
 }
 

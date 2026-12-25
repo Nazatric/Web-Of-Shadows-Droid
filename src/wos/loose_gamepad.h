@@ -47,13 +47,16 @@ class LooseGamepadState {
   void OnAxes(float lx, float ly, float rx, float ry, float lt, float rt, float hx,
               float hy) noexcept;
   void ReleaseAll() noexcept;
+  void Disconnect() noexcept;
 
   bool IsActive() const noexcept { return active_.load(std::memory_order_acquire); }
+  bool HasRealInput() const noexcept { return has_real_input_.load(std::memory_order_acquire); }
   LoosePadReading Read() const noexcept;
 
  private:
   mutable std::mutex mutex_;
   std::atomic<bool> active_{false};
+  std::atomic<bool> has_real_input_{false};
   uint16_t key_buttons_ = 0;
   uint16_t hat_buttons_ = 0;
   bool digital_lt_ = false;

@@ -557,6 +557,10 @@ void SetCustomGpuDriverId(const std::string &id,
 // custom driver loaded). Used for stock-Adreno GLNext SPIR-V baking, serialized pipeline
 // creation, pipeline-cache isolation and capability logs; Mali and custom drivers are excluded.
 bool IsStockAdrenoDevice(plume::RenderDevice *device);
+// WoS port: true for devices that use Logical GLSL450 + 3 read-only dynamic SSBOs instead of
+// PhysicalStorageBuffer64 (stock Qualcomm Adreno, Imagination PowerVR 0x1010, or any device
+// lacking bufferDeviceAddress or shaderInt64).
+bool UsesDynamicSsboPath(plume::RenderDevice *device);
 // WoS port: true only for the proven stock Adreno 618 device/driver (vendor 0x5143, device
 // 0x6010800, driver 0x801f6000, no custom driver). Keeps the explicit depth LOAD/STORE
 // workaround for that exact GLNext driver.

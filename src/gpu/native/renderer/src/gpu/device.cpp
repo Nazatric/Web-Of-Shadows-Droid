@@ -152,6 +152,24 @@ bool IsStockAdrenoDevice(plume::RenderDevice *device) {
 #endif
 }
 
+bool UsesDynamicSsboPath(plume::RenderDevice *device) {
+#if defined(__ANDROID__) && !defined(EOT_D3D12)
+  if (!device)
+    return false;
+  const auto &caps = device->getCapabilities();
+  const u32 vendor = static_cast<u32>(device->getDescription().vendor);
+  // Stock Adreno GLNext compilers fail on PSB64/OpBitcast/spec constants; Imagination PowerVR
+  // (0x1010, e.g. Dimensity 7025 BXM-8-256) and any driver missing bufferDeviceAddress or
+  // shaderInt64 cannot run PSB64 shaders at all. Route all of them through the validated
+  // Logical GLSL450 + 3 read-only dynamic SSBO path (with fixed arrays when bindless=0).
+  return IsStockAdrenoDevice(device) || vendor == 0x1010u ||
+         !caps.bufferDeviceAddress || !caps.shaderInt64;
+#else
+  (void)device;
+  return false;
+#endif
+}
+
 bool IsAffectedStockAdreno618CrashDriver(plume::RenderDevice *device) {
 #if defined(__ANDROID__) && !defined(EOT_D3D12)
   if (!device || plume::isAndroidCustomDriverActive())
@@ -217,9 +235,10 @@ std::string VulkanPipelineCachePath(VideoState &s, const std::filesystem::path &
     *device_out = device;
   if (driver_out)
     *driver_out = driver;
-  // Stock Adreno v9: Logical GLSL450 + 3 read-only dynamic SSBOs + OpSelectionMerge/OpSwitch fix +
-  // fixed arrays when bindless=0. Mali/custom v5: GuardSpirvLog2 for Log2(0.0) UB.
-  const char *cache_version = IsStockAdrenoDevice(s.device.get()) ? "v9" : "v5";
+  // Dynamic-SSBO v9: Logical GLSL450 + 3 read-only dynamic SSBOs + OpSelectionMerge/OpSwitch fix +
+  // fixed arrays when bindless=0 (stock Adreno, PowerVR 0x1010, or missing BDA/Int64).
+  // PSB64 v5: GuardSpirvLog2 for Log2(0.0) UB (Mali/custom drivers with full BDA+Int64).
+  const char *cache_version = UsesDynamicSsboPath(s.device.get()) ? "v9" : "v5";
   std::string name = std::format("plume_vk_pipeline_cache_{}_{:04x}_{:04x}_{:08x}_{:016x}",
                                  cache_version, vendor, device, driver, s.pipeline_cache_caps_key);
   const std::string &custom = CustomGpuDriverId();
@@ -1482,7 +1501,20 @@ bool BuildPipelineLayout(VideoState &s) {
   layout_builder.begin(false, true);
 
 #if !defined(EOT_D3D12)
-  s.use_dynamic_ssbo = IsStockAdrenoDevice(s.device.get());
+  s.use_dynamic_ssbo = UsesDynamicSsboPath(s.device.get());
+  if (s.use_dynamic_ssbo) {
+    auto *vk_dev = static_cast<plume::VulkanDevice *>(s.device.get());
+    const auto &caps = s.device->getCapabilities();
+    EOT_INFO("[gpu] using dynamic-SSBO shader path (vendor=0x{:x} stock_adreno={} bda={} int64={} "
+             "bindless={})",
+             static_cast<u32>(s.device->getDescription().vendor),
+             IsStockAdrenoDevice(s.device.get()) ? 1 : 0, caps.bufferDeviceAddress ? 1 : 0,
+             caps.shaderInt64 ? 1 : 0, caps.descriptorIndexing ? 1 : 0);
+    if (vk_dev && vk_dev->physicalDeviceProperties.limits.maxDescriptorSetStorageBuffersDynamic < 3u) {
+      EOT_ERROR("[gpu] device maxDescriptorSetStorageBuffersDynamic={} < 3; dynamic SSBO path may fail",
+                vk_dev->physicalDeviceProperties.limits.maxDescriptorSetStorageBuffersDynamic);
+    }
+  }
 #else
   s.use_dynamic_ssbo = false;
 #endif

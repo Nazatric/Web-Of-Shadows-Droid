@@ -1854,6 +1854,29 @@ void TestHudHealthMigration() {
         "custom bottom-right hud_health position is preserved");
 }
 
+void TestPromptSwitchingAndControllerLock() {
+  wos::touch::ControlState state;
+  state.SetEnabled(true);
+  state.SetWindowSize(2400.0f, 1080.0f);
+  // Touch mode: gameplay, cutscenes & loading tips use Touch prompts (in_menu_ui = false);
+  // Start Screen / Menus keep Xbox 360 glyphs (in_menu_ui = true).
+  Check(state.WantsTouchPrompts(false), "Touch mode uses Touch prompts in gameplay/QTE/loading");
+  Check(!state.WantsTouchPrompts(true), "Touch mode keeps Xbox 360 prompts on Start/Menus");
+
+  // Physical controller mode (SDL3 or Android loose bridge): ALWAYS forces Xbox 360 prompts,
+  // even across gameplay, QTEs, loading tips, and pointer taps.
+  state.SetPhysicalControllerConnected(true, "Android controller bridge", "Android gamepad",
+                                       wos::touch::ControllerPromptSet::kXbox360, 0, 0, 0);
+  state.PointerDown(1, 300.0f, 300.0f, 100);
+  state.PointerUp(1, 110);
+  Check(!state.WantsTouchPrompts(false), "Physical controller forces Xbox 360 prompts in gameplay/QTE");
+  Check(!state.WantsTouchPrompts(true), "Physical controller forces Xbox 360 prompts in menus");
+
+  // Disconnecting restores Touch prompts immediately.
+  state.SetPhysicalControllerConnected(false);
+  Check(state.WantsTouchPrompts(false), "Disconnecting controller restores Touch prompts");
+}
+
 }  // namespace
 
 int main() {
@@ -1868,6 +1891,7 @@ int main() {
   TestPhysicalControllerMode();
   TestUpgradesPreviewMovieAndControllerLock();
   TestHudHealthMigration();
+  TestPromptSwitchingAndControllerLock();
   if (g_failures != 0) {
     std::fprintf(stderr, "%d failure(s)\n", g_failures);
     return EXIT_FAILURE;

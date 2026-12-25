@@ -29,6 +29,9 @@ void StopPhysicalControllerMonitor();
 /** Re-enumerates SDL3 gamepads (safe to call periodically when no controller is tracked yet). */
 void SyncPhysicalControllerMonitor();
 
+/** Reports activity from the Android JNI loose-gamepad bridge so SDL3 polls keep it active. */
+void SetLooseGamepadConnected(bool connected);
+
 /** Single thread-safe source of truth: true while a real physical gamepad is connected/active. */
 bool IsPhysicalControllerActive() noexcept;
 

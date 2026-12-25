@@ -71,19 +71,33 @@ uint8_t FloatToTrigger(float v) noexcept {
 void LooseGamepadState::OnKey(int32_t key_code, bool down) noexcept {
   std::lock_guard lock(mutex_);
   active_.store(true, std::memory_order_release);
-  if (key_code == kKeyButtonL2) {
-    digital_lt_ = down;
-    return;
-  }
-  if (key_code == kKeyButtonR2) {
-    digital_rt_ = down;
-    return;
+  if (down) {
+    if (key_code == kKeyButtonL2) {
+      has_real_input_.store(true, std::memory_order_release);
+      digital_lt_ = true;
+      return;
+    }
+    if (key_code == kKeyButtonR2) {
+      has_real_input_.store(true, std::memory_order_release);
+      digital_rt_ = true;
+      return;
+    }
+  } else {
+    if (key_code == kKeyButtonL2) {
+      digital_lt_ = false;
+      return;
+    }
+    if (key_code == kKeyButtonR2) {
+      digital_rt_ = false;
+      return;
+    }
   }
   const uint16_t bit = ButtonForKeyCode(key_code);
   if (bit == 0) {
     return;
   }
   if (down) {
+    has_real_input_.store(true, std::memory_order_release);
     key_buttons_ = static_cast<uint16_t>(key_buttons_ | bit);
   } else {
     key_buttons_ = static_cast<uint16_t>(key_buttons_ & ~bit);
@@ -107,10 +121,30 @@ void LooseGamepadState::OnAxes(float lx, float ly, float rx, float ry, float lt,
   if (hy <= -0.5f) hat |= kPadDPadUp;
   if (hy >= 0.5f) hat |= kPadDPadDown;
   hat_buttons_ = hat;
+  if (hat != 0 || std::fabs(lx) >= 0.5f || std::fabs(ly) >= 0.5f || std::fabs(rx) >= 0.5f ||
+      std::fabs(ry) >= 0.5f || lt >= 0.3f || rt >= 0.3f) {
+    has_real_input_.store(true, std::memory_order_release);
+  }
 }
 
 void LooseGamepadState::ReleaseAll() noexcept {
   std::lock_guard lock(mutex_);
+  key_buttons_ = 0;
+  hat_buttons_ = 0;
+  digital_lt_ = false;
+  digital_rt_ = false;
+  analog_lt_ = 0;
+  analog_rt_ = 0;
+  thumb_lx_ = 0;
+  thumb_ly_ = 0;
+  thumb_rx_ = 0;
+  thumb_ry_ = 0;
+}
+
+void LooseGamepadState::Disconnect() noexcept {
+  std::lock_guard lock(mutex_);
+  active_.store(false, std::memory_order_release);
+  has_real_input_.store(false, std::memory_order_release);
   key_buttons_ = 0;
   hat_buttons_ = 0;
   digital_lt_ = false;
@@ -161,6 +195,11 @@ JNIEXPORT void JNICALL Java_io_github_nazatric_wos_MainActivity_nativeLooseAxes(
 JNIEXPORT void JNICALL Java_io_github_nazatric_wos_MainActivity_nativeLooseRelease(JNIEnv*,
                                                                                   jclass) {
   wos::hid_bridge::LooseGamepad().ReleaseAll();
+}
+
+JNIEXPORT void JNICALL Java_io_github_nazatric_wos_MainActivity_nativeLooseDisconnect(JNIEnv*,
+                                                                                     jclass) {
+  wos::hid_bridge::LooseGamepad().Disconnect();
 }
 
 }  // extern "C"

@@ -637,6 +637,9 @@ void TouchOverlay::SyncAspectSettings(bool movie_playing) {
 }
 
 bool TouchOverlay::Draw(ImGuiIO& io) {
+  // Promote Android JNI loose controllers (e.g. MIUI/OEM bridges invisible to SDL3) into the
+  // single physical-controller truth so touch controls hide and ALL button prompts lock to Xbox.
+  SetLooseGamepadConnected(wos::hid_bridge::LooseGamepad().HasRealInput());
   // Retry SDL3 gamepad enumeration periodically while no physical controller is tracked yet
   // (covers controllers opened by rexhid-sdl3 after StartPhysicalControllerMonitor() ran at boot).
   if (!controls_.PhysicalControllerConnected()) {
@@ -656,12 +659,11 @@ bool TouchOverlay::Draw(ImGuiIO& io) {
   if (native_renderer::Enabled()) {
     const wos::hooks::GameUiMode cur_mode = wos::hooks::CurrentGameUiMode();
     native_renderer::SetGameplayActive(cur_mode == wos::hooks::GameUiMode::kGameplay);
-    // NEVER swap gameplay icons on Start Screen, Menus, Upgrades, or Loading transitions (and
-    // NEVER show Touch prompts while a physical controller is active). Re-assert every frame
-    // (the renderer logs/evicts only on change).
+    // Keep Xbox 360 glyphs on Start Screen & Menus (where Touch mode uses A/B/LB/RB pills).
+    // Keep Touch glyphs on Gameplay, Cutscenes, AND Loading tips when playing with touch;
+    // Physical Controller mode always forces Xbox 360 across every screen and QTE.
     const bool in_menu_ui = (cur_mode == wos::hooks::GameUiMode::kStartScreen ||
-                             cur_mode == wos::hooks::GameUiMode::kMenu ||
-                             cur_mode == wos::hooks::GameUiMode::kLoading);
+                             cur_mode == wos::hooks::GameUiMode::kMenu);
     native_renderer::SetTouchPrompts(controls_.WantsTouchPrompts(in_menu_ui));
   }
 #endif

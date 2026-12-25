@@ -3,6 +3,7 @@ package io.github.nazatric.wos;
 import android.content.Context;
 import android.content.pm.ActivityInfo;
 import android.graphics.Rect;
+import android.hardware.input.InputManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.VibrationEffect;
@@ -43,17 +44,44 @@ import java.util.Arrays;
  */
 public class MainActivity extends SDLActivity {
     private boolean nativeBridgeReady;
+    private InputManager inputManager;
+    private int lastLooseDeviceId = -1;
+    private final InputManager.InputDeviceListener looseDeviceListener =
+            new InputManager.InputDeviceListener() {
+                @Override
+                public void onInputDeviceAdded(int deviceId) {}
+
+                @Override
+                public void onInputDeviceChanged(int deviceId) {}
+
+                @Override
+                public void onInputDeviceRemoved(int deviceId) {
+                    if (deviceId == lastLooseDeviceId && nativeBridgeReady && !mBrokenLibraries) {
+                        lastLooseDeviceId = -1;
+                        try {
+                            nativeLooseDisconnect();
+                        } catch (UnsatisfiedLinkError ignored) {
+                            nativeBridgeReady = false;
+                        }
+                    }
+                }
+            };
 
     private static native void nativeLooseKey(int keyCode, boolean down);
     private static native void nativeLooseAxes(float lx, float ly, float rx, float ry, float lt,
                                                float rt, float hx, float hy);
     private static native void nativeLooseRelease();
+    private static native void nativeLooseDisconnect();
     private native void nativeRegisterHaptics();
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_USER_LANDSCAPE);
+        inputManager = (InputManager) getSystemService(Context.INPUT_SERVICE);
+        if (inputManager != null) {
+            inputManager.registerInputDeviceListener(looseDeviceListener, null);
+        }
         enterImmersiveMode();
         updateGestureExclusion();
         if (Build.VERSION.SDK_INT >= 26) {
@@ -73,6 +101,15 @@ public class MainActivity extends SDLActivity {
     protected void onPause() {
         releaseLooseGamepad();
         super.onPause();
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (inputManager != null) {
+            inputManager.unregisterInputDeviceListener(looseDeviceListener);
+            inputManager = null;
+        }
+        super.onDestroy();
     }
 
     @Override
@@ -137,6 +174,7 @@ public class MainActivity extends SDLActivity {
                 || (e.getKeyCode() >= KeyEvent.KEYCODE_DPAD_UP
                     && e.getKeyCode() <= KeyEvent.KEYCODE_DPAD_RIGHT);
         if (pad && isLooseGamepad(e, InputDevice.SOURCE_GAMEPAD | InputDevice.SOURCE_JOYSTICK)) {
+            lastLooseDeviceId = e.getDeviceId();
             if (e.getRepeatCount() == 0) {
                 try {
                     nativeLooseKey(e.getKeyCode(), e.getAction() == KeyEvent.ACTION_DOWN);
@@ -153,6 +191,7 @@ public class MainActivity extends SDLActivity {
     public boolean dispatchGenericMotionEvent(MotionEvent e) {
         if (isLooseGamepad(e, InputDevice.SOURCE_JOYSTICK)
                 && e.getActionMasked() == MotionEvent.ACTION_MOVE) {
+            lastLooseDeviceId = e.getDeviceId();
             try {
                 nativeLooseAxes(
                         e.getAxisValue(MotionEvent.AXIS_X),

@@ -460,10 +460,11 @@ TextureMods &texture_mods() {
   });
   return m;
 }
-std::atomic<bool> g_touch_prompts{true};
+std::atomic<bool> g_touch_prompts{false};
 std::atomic<bool> g_prompt_evict_pending{false};
 std::mutex g_prompt_tex_lock;
 std::unordered_set<u32> g_prompt_tex_vas;
+std::unordered_set<u32> g_prompt_base_addrs;
 
 // The replacement for a texture about to be uploaded, or null. *bytes = its size.
 std::shared_ptr<const std::vector<u8>> TextureModFor(u32 tex_va, u32 base, u32 mip_address,
@@ -490,13 +491,24 @@ std::shared_ptr<const std::vector<u8>> TextureModFor(u32 tex_va, u32 base, u32 m
     {
       std::lock_guard lock(g_prompt_tex_lock);
       g_prompt_tex_vas.insert(tex_va);
+      g_prompt_base_addrs.insert(base);
     }
-    if (g_touch_prompts.load(std::memory_order_acquire)) {
+    const bool want_touch = g_touch_prompts.load(std::memory_order_acquire);
+    static std::atomic<u32> prompt_logs{0};
+    if (want_touch) {
       if (const TouchPromptSheet *sheet = FindTouchPromptSheet(hash, size)) {
+        if (prompt_logs.fetch_add(1, std::memory_order_relaxed) < 24) {
+          EOT_INFO("[texmods] prompt sheet {:016x} ({}x{} va={:#x} base={:#x} size={}) -> Touch",
+                   hash, InfoWidth(info), InfoHeight(info), tex_va, base, size);
+        }
         auto buf = std::make_shared<std::vector<u8>>(sheet->data, sheet->data + sheet->size);
         *bytes = sheet->size;
         return buf;
       }
+    }
+    if (prompt_logs.fetch_add(1, std::memory_order_relaxed) < 24) {
+      EOT_INFO("[texmods] prompt sheet {:016x} ({}x{} va={:#x} base={:#x} size={}) -> Xbox 360",
+               hash, InfoWidth(info), InfoHeight(info), tex_va, base, size);
     }
     // Controller mode: fall through to disk mods (if any) or return null for original Xbox 360.
   }
@@ -904,16 +916,36 @@ void EvictStaleGuestTextures(VideoState &s) {
   g_texture_grave[g_grave_index].clear();
   bool evicted = false;
   if (g_prompt_evict_pending.exchange(false, std::memory_order_acq_rel)) {
-    std::vector<u32> prompt_vas;
+    std::unordered_set<u32> prompt_vas;
+    std::unordered_set<u32> prompt_bases;
     {
       std::lock_guard lock(g_prompt_tex_lock);
-      prompt_vas.assign(g_prompt_tex_vas.begin(), g_prompt_tex_vas.end());
+      prompt_vas = g_prompt_tex_vas;
+      prompt_bases = g_prompt_base_addrs;
     }
-    for (u32 va : prompt_vas) {
-      const auto it = s.textures.find(va);
-      if (it == s.textures.end() || !it->second || it->second->resolveOwned ||
-          !ReadyToRetire(s, it->second))
+    std::unordered_set<const GuestTexture *> prompt_ptrs;
+    for (const auto &kv : s.textures) {
+      if (!kv.second || kv.second->resolveOwned)
         continue;
+      if (prompt_vas.count(kv.first) || prompt_bases.count(kv.second->baseAddress))
+        prompt_ptrs.insert(kv.second.get());
+    }
+    u32 prompt_evicted = 0;
+    bool retry_needed = false;
+    for (auto it = s.textures.begin(); it != s.textures.end();) {
+      const bool match = it->second && !it->second->resolveOwned &&
+                         (prompt_vas.count(it->first) ||
+                          prompt_bases.count(it->second->baseAddress) ||
+                          prompt_ptrs.count(it->second.get()));
+      if (!match) {
+        ++it;
+        continue;
+      }
+      if (!ReadyToRetire(s, it->second)) {
+        retry_needed = true;
+        ++it;
+        continue;
+      }
       if (it->second.use_count() == 1) {
         TextureReleaseBorrower(s, *it->second);
         FlushAliasDependents(s, *it->second);
@@ -921,9 +953,18 @@ void EvictStaleGuestTextures(VideoState &s) {
       }
       BuryGuestTexture(it->second);
       infos().erase(it->first);
-      s.textures.erase(it);
+      it = s.textures.erase(it);
       s.perf.textures_evicted++;
+      prompt_evicted++;
       evicted = true;
+    }
+    if (retry_needed)
+      g_prompt_evict_pending.store(true, std::memory_order_release);
+    static std::atomic<u32> evict_logs{0};
+    if ((prompt_evicted > 0 || retry_needed) && evict_logs.fetch_add(1, std::memory_order_relaxed) < 24) {
+      EOT_INFO("[texmods] prompt evict: {} texture(s) cleared (retry={}, target={})",
+               prompt_evicted, retry_needed ? 1 : 0,
+               g_touch_prompts.load(std::memory_order_acquire) ? "Touch" : "Xbox 360");
     }
   }
   {

@@ -1835,6 +1835,7 @@ namespace plume {
 
         // Buffers.
         bool bufferDeviceAddress = false;
+        bool shaderInt64 = false;
         
         // Samplers.
         bool samplerMirrorClampToEdge = false;

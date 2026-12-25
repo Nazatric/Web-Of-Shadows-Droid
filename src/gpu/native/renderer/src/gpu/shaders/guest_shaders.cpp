@@ -1926,11 +1926,12 @@ plume::RenderShader *GetHostShaderByHash(VideoState &s, u64 hash, u32 spec_mask,
     return nullptr;
   if (is_pixel && variant != VsVariant::Velocity)
     variant = VsVariant::Trimmed;
-  const bool stock_adreno = IsStockAdrenoDevice(s.device.get());
-  // On stock Adreno the specialization is baked into the module, so the host-module cache must
-  // distinguish each value the shader actually uses. Mali and custom drivers keep one module
-  // and pass VkSpecializationInfo at pipeline creation.
-  const u32 effective = stock_adreno ? (spec_mask & entry->specConstantsMask) : 0;
+  const bool use_dynamic_ssbo = UsesDynamicSsboPath(s.device.get());
+  // On the dynamic-SSBO path (stock Adreno, PowerVR 0x1010, or missing BDA/Int64) the
+  // specialization is baked into the module, so the host-module cache must distinguish each
+  // value the shader actually uses. Mali and custom drivers keep one module and pass
+  // VkSpecializationInfo at pipeline creation.
+  const u32 effective = use_dynamic_ssbo ? (spec_mask & entry->specConstantsMask) : 0;
   const u64 salt = (u64(effective) << 3) | (u64(variant) << 1) | 1u;
   const u64 key = hash ^ (salt * 0x9E3779B97F4A7C15ull) ^ (is_pixel ? 1u : 0u);
   {
@@ -1953,19 +1954,19 @@ plume::RenderShader *GetHostShaderByHash(VideoState &s, u64 hash, u32 spec_mask,
 #if defined(EOT_MVK)
     StrictMathForMetal(decoded);
 #endif
-    if (stock_adreno && !decoded.empty()) {
+    if (use_dynamic_ssbo && !decoded.empty()) {
       const bool bindless_ok = s.device->getCapabilities().descriptorIndexing;
       if (!BakeSpirvForStockAdreno(decoded, effective, bindless_ok, s.bindless_texture_count,
                                    s.bindless_sampler_count)) {
-        EOT_ERROR("[shaders] stock Adreno SPIR-V bake unsupported for {:016x} spec {:#x}; "
-                  "refusing the module to avoid the GLNext compiler bug", hash, effective);
+        EOT_ERROR("[shaders] dynamic-SSBO SPIR-V bake unsupported for {:016x} spec {:#x}; "
+                  "refusing the module", hash, effective);
         bake_failed = true;
         decoded.clear();
       } else {
         static std::atomic<u32> baked_logs{0};
         const u32 n = baked_logs.fetch_add(1, std::memory_order_relaxed);
         if (n < 4)
-          EOT_INFO("[shaders] stock Adreno SPIR-V baked (dynamic-ssbo bindless={}): "
+          EOT_INFO("[shaders] dynamic-SSBO SPIR-V baked (bindless={}): "
                    "{:016x} {} spec={:#x} size={}",
                    bindless_ok ? 1 : 0, hash, is_pixel ? "ps" : "vs", effective, decoded.size());
       }
@@ -2003,7 +2004,7 @@ bool HostShaderSpecConstantsBaked(VideoState &s) {
   (void)s;
   return false;
 #else
-  return IsStockAdrenoDevice(s.device.get());
+  return UsesDynamicSsboPath(s.device.get());
 #endif
 }
 

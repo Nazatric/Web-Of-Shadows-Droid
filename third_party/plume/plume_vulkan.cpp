@@ -909,7 +909,7 @@ namespace plume {
         nameInfo.pObjectName = name.c_str();
         VkResult res = vkSetDebugUtilsObjectNameEXT(device, &nameInfo);
         if (res != VK_SUCCESS) {
-            fprintf(stderr, "vkSetDebugUtilsObjectNameEXT failed with error code 0x%X.\n", res);
+            logVulkanDiagnostic("vkSetDebugUtilsObjectNameEXT failed with error code 0x%X.", res);
             return;
         }
 #   endif
@@ -1030,7 +1030,7 @@ namespace plume {
         }
 
         if (res != VK_SUCCESS) {
-            fprintf(stderr, "vmaCreateBuffer failed with error code 0x%X.\n", res);
+            logVulkanDiagnostic("vmaCreateBuffer failed with error code 0x%X.", res);
             return;
         }
         VkMemoryPropertyFlags memoryProperties = 0;
@@ -1048,7 +1048,7 @@ namespace plume {
         void *data = nullptr;
         VkResult res = vmaMapMemory(device->allocator, allocation, &data);
         if (res != VK_SUCCESS) {
-            fprintf(stderr, "vmaMapMemory failed with error code 0x%X.\n", res);
+            logVulkanDiagnostic("vmaMapMemory failed with error code 0x%X.", res);
             return nullptr;
         }
         // WoS port: readback buffers can land in cached, non-coherent memory. Invalidate before
@@ -1129,7 +1129,7 @@ namespace plume {
 
         VkResult res = vkCreateBufferView(buffer->device->vk, &createInfo, nullptr, &vk);
         if (res != VK_SUCCESS) {
-            fprintf(stderr, "vkCreateBufferView failed with error code 0x%X.\n", res);
+            logVulkanDiagnostic("vkCreateBufferView failed with error code 0x%X.", res);
             return;
         }
     }
@@ -1189,7 +1189,7 @@ namespace plume {
 
         VkResult res = vmaCreateImage(device->allocator, &imageInfo, &createInfo, &vk, &allocation, &allocationInfo);
         if (res != VK_SUCCESS) {
-            fprintf(stderr, "vmaCreateImage failed with error code 0x%X.\n", res);
+            logVulkanDiagnostic("vmaCreateImage failed with error code 0x%X.", res);
             return;
         }
 
@@ -1229,7 +1229,7 @@ namespace plume {
         
         VkResult res = vkCreateImageView(device->vk, &viewInfo, nullptr, &imageView);
         if (res != VK_SUCCESS) {
-            fprintf(stderr, "vkCreateImageView failed with error code 0x%X.\n", res);
+            logVulkanDiagnostic("vkCreateImageView failed with error code 0x%X.", res);
             return;
         }
     }
@@ -1280,7 +1280,7 @@ namespace plume {
 
         VkResult res = vkCreateImageView(texture->device->vk, &viewInfo, nullptr, &vk);
         if (res != VK_SUCCESS) {
-            fprintf(stderr, "vkCreateImageView failed with error code 0x%X.\n", res);
+            logVulkanDiagnostic("vkCreateImageView failed with error code 0x%X.", res);
             return;
         }
     }
@@ -1310,7 +1310,7 @@ namespace plume {
 
         VkResult res = vkCreateAccelerationStructureKHR(device->vk, &createInfo, nullptr, &vk);
         if (res != VK_SUCCESS) {
-            fprintf(stderr, "vkCreateAccelerationStructureKHR failed with error code 0x%X.\n", res);
+            logVulkanDiagnostic("vkCreateAccelerationStructureKHR failed with error code 0x%X.", res);
             return;
         }
     }
@@ -1415,7 +1415,7 @@ namespace plume {
                 useUpdateAfterBind ? 1 : 0,
                 setBindings.empty() ? 0u : setBindings[0].descriptorCount,
                 setBindings.empty() ? 0u : uint32_t(setBindings[0].descriptorType));
-            fprintf(stderr, "vkCreateDescriptorSetLayout failed with error code 0x%X.\n", res);
+            logVulkanDiagnostic("vkCreateDescriptorSetLayout failed with error code 0x%X.", res);
             return;
         }
     }
@@ -1487,7 +1487,7 @@ namespace plume {
                 "vkCreatePipelineLayout failed: res=0x%X sets=%u maxSets=%u pushRanges=%u",
                 res, uint32_t(setLayoutHandles.size()), device->maxBoundDescriptorSets,
                 uint32_t(pushConstantRanges.size()));
-            fprintf(stderr, "vkCreatePipelineLayout failed with error code 0x%X.\n", res);
+            logVulkanDiagnostic("vkCreatePipelineLayout failed with error code 0x%X.", res);
             return;
         }
     }
@@ -1521,7 +1521,7 @@ namespace plume {
         shaderInfo.codeSize = size;
         VkResult res = vkCreateShaderModule(device->vk, &shaderInfo, nullptr, &vk);
         if (res != VK_SUCCESS) {
-            fprintf(stderr, "vkCreateShaderModule failed with error code 0x%X (size %llu, entryPoint \"%s\", vendor 0x%04X device 0x%04X driver 0x%08X).\n",
+            logVulkanDiagnostic("vkCreateShaderModule failed with error code 0x%X (size %llu, entryPoint \"%s\", vendor 0x%04X device 0x%04X driver 0x%08X).",
                     res, static_cast<unsigned long long>(size), entryPointName ? entryPointName : "main",
                     device->physicalDeviceProperties.vendorID, device->physicalDeviceProperties.deviceID,
                     device->physicalDeviceProperties.driverVersion);
@@ -1566,7 +1566,7 @@ namespace plume {
 
         VkResult res = vkCreateSampler(device->vk, &samplerInfo, nullptr, &vk);
         if (res != VK_SUCCESS) {
-            fprintf(stderr, "vkCreateSampler failed with error code 0x%X.\n", res);
+            logVulkanDiagnostic("vkCreateSampler failed with error code 0x%X.", res);
             return;
         }
     }
@@ -1622,7 +1622,7 @@ namespace plume {
 
         VkResult res = vkCreateComputePipelines(device->vk, device->pipelineCache, 1, &pipelineInfo, nullptr, &vk);
         if (res != VK_SUCCESS) {
-            fprintf(stderr, "vkCreateComputePipelines failed with error code 0x%X (entryPoint \"%s\", vendor 0x%04X device 0x%04X driver 0x%08X, cache %p).\n",
+            logVulkanDiagnostic("vkCreateComputePipelines failed with error code 0x%X (entryPoint \"%s\", vendor 0x%04X device 0x%04X driver 0x%08X, cache %p).",
                     res, computeShader->entryPointName.c_str(), device->physicalDeviceProperties.vendorID,
                     device->physicalDeviceProperties.deviceID, device->physicalDeviceProperties.driverVersion,
                     reinterpret_cast<void *>(device->pipelineCache));
@@ -2080,7 +2080,7 @@ namespace plume {
             for (uint32_t i = 0; i < desc.renderTargetCount && pos + 12 < sizeof(formats); i++) {
                 pos += snprintf(formats + pos, sizeof(formats) - pos, "%s0x%X", i ? "," : "", static_cast<uint32_t>(renderTargetFormats[i]));
             }
-            fprintf(stderr, "vkCreateGraphicsPipelines failed with error code 0x%X (rtCount %u formats [%s] depthFmt 0x%X samples %u stages %u (vs %p ps %p) layout %p renderPass %p cache %p; vendor 0x%04X device 0x%04X driver 0x%08X).\n",
+            logVulkanDiagnostic("vkCreateGraphicsPipelines failed with error code 0x%X (rtCount %u formats [%s] depthFmt 0x%X samples %u stages %u (vs %p ps %p) layout %p renderPass %p cache %p; vendor 0x%04X device 0x%04X driver 0x%08X).",
                     res, desc.renderTargetCount, formats, static_cast<uint32_t>(toVk(desc.depthTargetFormat)),
                     static_cast<uint32_t>(desc.multisampling.sampleCount), static_cast<uint32_t>(stages.size()),
                     desc.vertexShader, desc.pixelShader, reinterpret_cast<void *>(pipelineLayout->vk),
@@ -2177,7 +2177,7 @@ namespace plume {
                 pos += snprintf(formats + pos, sizeof(formats) - pos, "%s0x%X", i ? "," : "",
                                 static_cast<uint32_t>(renderTargetFormat[i]));
             }
-            fprintf(stderr, "vkCreateRenderPass failed with error code 0x%X (rtCount %u formats [%s] depthFmt 0x%X samples %u).\n",
+            logVulkanDiagnostic("vkCreateRenderPass failed with error code 0x%X (rtCount %u formats [%s] depthFmt 0x%X samples %u).",
                     res, renderTargetCount, formats, static_cast<uint32_t>(depthTargetFormat),
                     static_cast<uint32_t>(sampleCount));
             if (isStockAdrenoVulkanDevice(device)) {
@@ -2313,7 +2313,7 @@ namespace plume {
 
         VkResult res = vkCreateRayTracingPipelinesKHR(device->vk, nullptr, nullptr, 1, &pipelineInfo, nullptr, &vk);
         if (res != VK_SUCCESS) {
-            fprintf(stderr, "vkCreateRayTracingPipelinesKHR failed with error code 0x%X.\n", res);
+            logVulkanDiagnostic("vkCreateRayTracingPipelinesKHR failed with error code 0x%X.", res);
             return;
         }
 
@@ -2408,7 +2408,7 @@ namespace plume {
             logVulkanDiagnostic(
                 "vkAllocateDescriptorSets failed: res=0x%X bindingFlags=%d uab=%d boundlessSize=%u",
                 res, useBindingFlags ? 1 : 0, useUpdateAfterBind ? 1 : 0, boundlessRangeSize);
-            fprintf(stderr, "vkAllocateDescriptorSets failed with error code 0x%X.\n", res);
+            logVulkanDiagnostic("vkAllocateDescriptorSets failed with error code 0x%X.", res);
             return;
         }
     }
@@ -2545,7 +2545,7 @@ namespace plume {
         else {
             logVulkanDiagnostic("vkCreateDescriptorPool failed: res=0x%X uab=%d poolSizes=%u",
                                 res, lastRangeIsBoundless ? 1 : 0, uint32_t(poolSizes.size()));
-            fprintf(stderr, "vkCreateDescriptorPool failed with error code 0x%X.\n", res);
+            logVulkanDiagnostic("vkCreateDescriptorPool failed with error code 0x%X.", res);
             return VK_NULL_HANDLE;
         }
     }
@@ -2641,7 +2641,7 @@ namespace plume {
             createInfo.imageExtent = mode.parameters.visibleRegion;
             const VkResult res = vkCreateDisplayPlaneSurfaceKHR(instance, &createInfo, nullptr, surface);
             if (res != VK_SUCCESS) {
-                fprintf(stderr, "vkCreateDisplayPlaneSurfaceKHR failed with error code 0x%X.\n", res);
+                logVulkanDiagnostic("vkCreateDisplayPlaneSurfaceKHR failed with error code 0x%X.", res);
                 return false;
             }
             window.width = mode.parameters.visibleRegion.width;
@@ -2674,7 +2674,7 @@ namespace plume {
         VulkanInterface *renderInterface = commandQueue->device->renderInterface;
         res = vkCreateWin32SurfaceKHR(renderInterface->instance, &surfaceCreateInfo, nullptr, &surface);
         if (res != VK_SUCCESS) {
-            fprintf(stderr, "vkCreateWin32SurfaceKHR failed with error code 0x%X.\n", res);
+            logVulkanDiagnostic("vkCreateWin32SurfaceKHR failed with error code 0x%X.", res);
             return;
         }
 #   elif defined(__PROSPERO__)
@@ -2686,7 +2686,7 @@ namespace plume {
 #   elif defined(PLUME_SDL_VULKAN_ENABLED)
         VulkanInterface *renderInterface = commandQueue->device->renderInterface;
         if (!SDL_Vulkan_CreateSurface(desc.renderWindow, renderInterface->instance, nullptr, &surface)) {
-            fprintf(stderr, "SDL_Vulkan_CreateSurface failed with error %s.\n", SDL_GetError());
+            logVulkanDiagnostic("SDL_Vulkan_CreateSurface failed with error %s.", SDL_GetError());
             return;
         }
 #   elif defined(__ANDROID__)
@@ -2698,7 +2698,7 @@ namespace plume {
         VulkanInterface *renderInterface = commandQueue->device->renderInterface;
         res = vkCreateAndroidSurfaceKHR(renderInterface->instance, &surfaceCreateInfo, nullptr, &surface);
         if (res != VK_SUCCESS) {
-            fprintf(stderr, "vkCreateAndroidSurfaceKHR failed with error code 0x%X.\n", res);
+            logVulkanDiagnostic("vkCreateAndroidSurfaceKHR failed with error code 0x%X.", res);
             return;
         }
 #   elif defined(__linux__)
@@ -2712,7 +2712,7 @@ namespace plume {
         VulkanInterface *renderInterface = commandQueue->device->renderInterface;
         res = vkCreateXlibSurfaceKHR(renderInterface->instance, &surfaceCreateInfo, nullptr, &surface);
         if (res != VK_SUCCESS) {
-            fprintf(stderr, "vkCreateXlibSurfaceKHR failed with error code 0x%X.\n", res);
+            logVulkanDiagnostic("vkCreateXlibSurfaceKHR failed with error code 0x%X.", res);
             return;
         }
 #   elif defined(__APPLE__)
@@ -2728,7 +2728,7 @@ namespace plume {
         VulkanInterface *renderInterface = commandQueue->device->renderInterface;
         res = vkCreateMetalSurfaceEXT(renderInterface->instance, &surfaceCreateInfo, nullptr, &surface);
         if (res != VK_SUCCESS) {
-            fprintf(stderr, "vkCreateMetalSurfaceEXT failed with error code 0x%X.\n", res);
+            logVulkanDiagnostic("vkCreateMetalSurfaceEXT failed with error code 0x%X.", res);
             return;
         }
 #   endif
@@ -2737,12 +2737,12 @@ namespace plume {
         VkPhysicalDevice physicalDevice = commandQueue->device->physicalDevice;
         res = vkGetPhysicalDeviceSurfaceSupportKHR(physicalDevice, commandQueue->familyIndex, surface, &presentSupported);
         if (res != VK_SUCCESS) {
-            fprintf(stderr, "vkGetPhysicalDeviceSurfaceSupportKHR failed with error code 0x%X.\n", res);
+            logVulkanDiagnostic("vkGetPhysicalDeviceSurfaceSupportKHR failed with error code 0x%X.", res);
             return;
         }
 
         if (!presentSupported) {
-            fprintf(stderr, "Command queue does not support present.\n");
+            logVulkanDiagnostic("Command queue does not support present.");
             return;
         }
 
@@ -2757,7 +2757,7 @@ namespace plume {
             pickedAlphaFlag = VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
         }
         else {
-            fprintf(stderr, "No known supported alpha compositing mode\n");
+            logVulkanDiagnostic("No known supported alpha compositing mode");
             return;
         }
 
@@ -2815,7 +2815,7 @@ namespace plume {
         }
 
         if (compatibleSurfaceFormats.empty()) {
-            fprintf(stderr, "No compatible surface formats were found.\n");
+            logVulkanDiagnostic("No compatible surface formats were found.");
             return;
         }
 
@@ -2847,7 +2847,7 @@ namespace plume {
             pickedAlphaFlag = VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
         }
         else {
-            fprintf(stderr, "No supported alpha compositing mode was found.\n");
+            logVulkanDiagnostic("No supported alpha compositing mode was found.");
             return;
         }
 
@@ -2970,12 +2970,12 @@ namespace plume {
         // if volk only loaded core 1.2 tables. Also null-check vkCreateSwapchainKHR /
         // vkGetPhysicalDeviceSurfaceCapabilitiesKHR before calling.
         if (vkCreateSwapchainKHR == nullptr || vkGetSwapchainImagesKHR == nullptr) {
-            fprintf(stderr, "Vulkan swapchain extension functions missing.\n");
+            logVulkanDiagnostic("Vulkan swapchain extension functions missing.");
             return false;
         }
         VkResult res = vkCreateSwapchainKHR(commandQueue->device->vk, &createInfo, nullptr, &vk);
         if (res != VK_SUCCESS) {
-            fprintf(stderr, "vkCreateSwapchainKHR failed with error code 0x%X.\n", res);
+            logVulkanDiagnostic("vkCreateSwapchainKHR failed with error code 0x%X.", res);
             return false;
         }
 
@@ -2993,7 +2993,7 @@ namespace plume {
         vkGetSwapchainImagesKHR(commandQueue->device->vk, vk, &retrievedImageCount, nullptr);
         if (retrievedImageCount < desc.textureCount) {
             releaseSwapChain();
-            fprintf(stderr, "Image count differs from the texture count.\n");
+            logVulkanDiagnostic("Image count differs from the texture count.");
             return false;
         }
 
@@ -3003,7 +3003,7 @@ namespace plume {
         res = vkGetSwapchainImagesKHR(commandQueue->device->vk, vk, &desc.textureCount, images.data());
         if (res != VK_SUCCESS) {
             releaseSwapChain();
-            fprintf(stderr, "vkGetSwapchainImagesKHR failed with error code 0x%X.\n", res);
+            logVulkanDiagnostic("vkGetSwapchainImagesKHR failed with error code 0x%X.", res);
             return false;
         }
 
@@ -3077,7 +3077,7 @@ namespace plume {
         VkRefreshCycleDurationGOOGLE refreshCycle = {};
         VkResult res = vkGetRefreshCycleDurationGOOGLE(commandQueue->device->vk, vk, &refreshCycle);
         if (res != VK_SUCCESS) {
-            fprintf(stderr, "vkGetRefreshCycleDurationGOOGLE failed with error code 0x%X.\n", res);
+            logVulkanDiagnostic("vkGetRefreshCycleDurationGOOGLE failed with error code 0x%X.", res);
             return 0;
         }
 
@@ -3260,7 +3260,7 @@ namespace plume {
 
         res = vkCreateRenderPass(device->vk, &passInfo, nullptr, &renderPass);
         if (res != VK_SUCCESS) {
-            fprintf(stderr, "vkCreateRenderPass failed with error code 0x%X.\n", res);
+            logVulkanDiagnostic("vkCreateRenderPass failed with error code 0x%X.", res);
             return;
         }
 
@@ -3303,7 +3303,7 @@ namespace plume {
 
         res = vkCreateFramebuffer(device->vk, &fbInfo, nullptr, &vk);
         if (res != VK_SUCCESS) {
-            fprintf(stderr, "vkCreateFramebuffer failed with error code 0x%X.\n", res);
+            logVulkanDiagnostic("vkCreateFramebuffer failed with error code 0x%X.", res);
             return;
         }
     }
@@ -3361,7 +3361,7 @@ namespace plume {
         
         VkResult res = vkCreateQueryPool(device->vk, &createInfo, nullptr, &vk);
         if (res != VK_SUCCESS) {
-            fprintf(stderr, "vkCreateQueryPool failed with error code 0x%X.\n", res);
+            logVulkanDiagnostic("vkCreateQueryPool failed with error code 0x%X.", res);
             return;
         }
         
@@ -3375,7 +3375,7 @@ namespace plume {
     void VulkanQueryPool::queryResults() {
 	    VkResult res = vkGetQueryPoolResults(device->vk, vk, 0, uint32_t(results.size()), sizeof(uint64_t) * results.size(), results.data(), sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
         if (res != VK_SUCCESS) {
-            fprintf(stderr, "vkGetQueryPoolResults failed with error code 0x%X.\n", res);
+            logVulkanDiagnostic("vkGetQueryPoolResults failed with error code 0x%X.", res);
             return;
         }
 
@@ -3438,7 +3438,7 @@ namespace plume {
 
         VkResult res = vkCreateCommandPool(queue->device->vk, &poolInfo, nullptr, &commandPool);
         if (res != VK_SUCCESS) {
-            fprintf(stderr, "vkCreateCommandPool failed with error code 0x%X.\n", res);
+            logVulkanDiagnostic("vkCreateCommandPool failed with error code 0x%X.", res);
             commandPool = VK_NULL_HANDLE;
             return false;
         }
@@ -3451,7 +3451,7 @@ namespace plume {
 
         res = vkAllocateCommandBuffers(queue->device->vk, &allocateInfo, &vk);
         if (res != VK_SUCCESS) {
-            fprintf(stderr, "vkAllocateCommandBuffers failed with error code 0x%X.\n", res);
+            logVulkanDiagnostic("vkAllocateCommandBuffers failed with error code 0x%X.", res);
             vkDestroyCommandPool(queue->device->vk, commandPool, nullptr);
             commandPool = VK_NULL_HANDLE;
             vk = VK_NULL_HANDLE;
@@ -3520,7 +3520,7 @@ namespace plume {
 
         VkResult res = vkBeginCommandBuffer(vk, &beginInfo);
         if (res != VK_SUCCESS) {
-            fprintf(stderr, "vkBeginCommandBuffer failed with error code 0x%X.\n", res);
+            logVulkanDiagnostic("vkBeginCommandBuffer failed with error code 0x%X.", res);
             return;
         }
     }
@@ -3530,7 +3530,7 @@ namespace plume {
 
         VkResult res = vkEndCommandBuffer(vk);
         if (res != VK_SUCCESS) {
-            fprintf(stderr, "vkEndCommandBuffer failed with error code 0x%X.\n", res);
+            logVulkanDiagnostic("vkEndCommandBuffer failed with error code 0x%X.", res);
             return;
         }
 
@@ -4392,7 +4392,7 @@ namespace plume {
 
         VkResult res = vkCreateFence(device->vk, &fenceInfo, nullptr, &vk);
         if (res != VK_SUCCESS) {
-            fprintf(stderr, "vkCreateFence failed with error code 0x%X.\n", res);
+            logVulkanDiagnostic("vkCreateFence failed with error code 0x%X.", res);
             return;
         }
     }
@@ -4415,7 +4415,7 @@ namespace plume {
 
         VkResult res = vkCreateSemaphore(device->vk, &semaphoreInfo, nullptr, &vk);
         if (res != VK_SUCCESS) {
-            fprintf(stderr, "vkCreateSemaphore failed with error code 0x%X.\n", res);
+            logVulkanDiagnostic("vkCreateSemaphore failed with error code 0x%X.", res);
             return;
         }
     }
@@ -4509,7 +4509,7 @@ namespace plume {
         }
 
         if (res != VK_SUCCESS) {
-            fprintf(stderr, "vkQueueSubmit failed with error code 0x%X.\n", res);
+            logVulkanDiagnostic("vkQueueSubmit failed with error code 0x%X.", res);
             return;
         }
     }
@@ -4520,7 +4520,7 @@ namespace plume {
         VulkanCommandFence *interfaceFence = static_cast<VulkanCommandFence *>(fence);
         VkResult res = vkWaitForFences(device->vk, 1, &interfaceFence->vk, VK_TRUE, UINT64_MAX);
         if (res != VK_SUCCESS) {
-            fprintf(stderr, "vkWaitForFences failed with error code 0x%X.\n", res);
+            logVulkanDiagnostic("vkWaitForFences failed with error code 0x%X.", res);
             return;
         }
 
@@ -4553,7 +4553,7 @@ namespace plume {
         uint32_t memoryTypeIndex = 0;
         VkResult res = vmaFindMemoryTypeIndex(device->allocator, UINT32_MAX, &memoryInfo, &memoryTypeIndex);
         if (res != VK_SUCCESS) {
-            fprintf(stderr, "vmaFindMemoryTypeIndex failed with error code 0x%X.\n", res);
+            logVulkanDiagnostic("vmaFindMemoryTypeIndex failed with error code 0x%X.", res);
             return;
         }
 
@@ -4565,7 +4565,7 @@ namespace plume {
 
         res = vmaCreatePool(device->allocator, &createInfo, &vk);
         if (res != VK_SUCCESS) {
-            fprintf(stderr, "vmaCreatePool failed with error code 0x%X.\n", res);
+            logVulkanDiagnostic("vmaCreatePool failed with error code 0x%X.", res);
             return;
         }
     }
@@ -4625,7 +4625,7 @@ namespace plume {
         uint32_t deviceCount = 0;
         vkEnumeratePhysicalDevices(renderInterface->instance, &deviceCount, nullptr);
         if (deviceCount == 0) {
-            fprintf(stderr, "Unable to find devices that support Vulkan.\n");
+            logVulkanDiagnostic("Unable to find devices that support Vulkan.");
             return;
         }
         
@@ -4670,7 +4670,7 @@ namespace plume {
         }
 
         if (physicalDevice == VK_NULL_HANDLE) {
-            fprintf(stderr, "Unable to find a device with the required features.\n");
+            logVulkanDiagnostic("Unable to find a device with the required features.");
             return;
         }
 
@@ -4702,10 +4702,10 @@ namespace plume {
         
         if (!missingRequiredExtensions.empty()) {
             for (const std::string &extension : missingRequiredExtensions) {
-                fprintf(stderr, "Missing required extension: %s.\n", extension.c_str());
+                logVulkanDiagnostic("Missing required extension: %s.", extension.c_str());
             }
 
-            fprintf(stderr, "Unable to create device. Required extensions are missing.\n");
+            logVulkanDiagnostic("Unable to create device. Required extensions are missing.");
             return;
         }
 
@@ -5016,7 +5016,7 @@ namespace plume {
 
         VkResult res = vkCreateDevice(physicalDevice, &createInfo, nullptr, &vk);
         if (res != VK_SUCCESS) {
-            fprintf(stderr, "vkCreateDevice failed with error code 0x%X.\n", res);
+            logVulkanDiagnostic("vkCreateDevice failed with error code 0x%X.", res);
             return;
         }
 
@@ -5065,7 +5065,7 @@ namespace plume {
 
         res = vmaCreateAllocator(&allocatorInfo, &allocator);
         if (res != VK_SUCCESS) {
-            fprintf(stderr, "vmaCreateAllocator failed with error code 0x%X.\n", res);
+            logVulkanDiagnostic("vmaCreateAllocator failed with error code 0x%X.", res);
             release();
             return;
         }
@@ -5145,6 +5145,7 @@ namespace plume {
         capabilities.scalarBlockLayout = scalarBlockLayoutSupported;
         capabilities.scaledVertexFormatMask = scaledVertexFormatMask;
         capabilities.bufferDeviceAddress = bufferDeviceAddressSupported;
+        capabilities.shaderInt64 = (deviceFeatures.features.shaderInt64 == VK_TRUE);
         capabilities.samplerMirrorClampToEdge = supportedOptionalExtensions.find(VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME) != supportedOptionalExtensions.end();
         capabilities.presentWait = presentWaitSupported;
         capabilities.displayTiming = supportedOptionalExtensions.find(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME) != supportedOptionalExtensions.end();
@@ -5186,7 +5187,8 @@ namespace plume {
         logVulkanDiagnostic(
             "[vk-caps] vendor=0x%x device=0x%x driver=0x%x api=%u.%u maxSets=%u "
             "maxSampled=%u/%u maxSamplers=%u/%u maxUabSamplers=%u/%u "
-            "maxDynSSBO=%u maxSSBORange=%u minSSBOAlign=%u descIdx=%d uab=%d samplerUab=%d",
+            "maxDynSSBO=%u maxSSBORange=%u minSSBOAlign=%u descIdx=%d uab=%d samplerUab=%d "
+            "bda=%d int64=%d dynIdx=%d scalar=%d",
             physicalDeviceProperties.vendorID, physicalDeviceProperties.deviceID,
             physicalDeviceProperties.driverVersion,
             VK_VERSION_MAJOR(physicalDeviceProperties.apiVersion),
@@ -5203,7 +5205,11 @@ namespace plume {
             capabilities.minStorageBufferOffsetAlignment,
             descriptorIndexingSupported ? 1 : 0,
             descriptorSampledImageUpdateAfterBindSupported ? 1 : 0,
-            samplerUpdateAfterBindSupported ? 1 : 0);
+            samplerUpdateAfterBindSupported ? 1 : 0,
+            bufferDeviceAddressSupported ? 1 : 0,
+            capabilities.shaderInt64 ? 1 : 0,
+            deviceFeatures.features.shaderSampledImageArrayDynamicIndexing ? 1 : 0,
+            scalarBlockLayoutSupported ? 1 : 0);
 #endif
         if (is_adreno) {
             bool anyHostCoherent = false;
@@ -5253,7 +5259,9 @@ namespace plume {
 
         VkPipelineCacheCreateInfo cacheInfo = {};
         cacheInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
-        if (vkCreatePipelineCache(vk, &cacheInfo, nullptr, &pipelineCache) != VK_SUCCESS) {
+        VkResult cacheRes = vkCreatePipelineCache(vk, &cacheInfo, nullptr, &pipelineCache);
+        if (cacheRes != VK_SUCCESS) {
+            logVulkanDiagnostic("vkCreatePipelineCache failed with error code 0x%X.", cacheRes);
             pipelineCache = VK_NULL_HANDLE;
         }
     }
@@ -5487,7 +5495,7 @@ namespace plume {
         groupHandles.resize(raytracingPipeline->groupCount * handleSize, 0);
         VkResult res = vkGetRayTracingShaderGroupHandlesKHR(vk, raytracingPipeline->vk, 0, raytracingPipeline->groupCount, groupHandles.size(), groupHandles.data());
         if (res != VK_SUCCESS) {
-            fprintf(stderr, "vkGetRayTracingShaderGroupHandlesKHR failed with error code 0x%X.\n", res);
+            logVulkanDiagnostic("vkGetRayTracingShaderGroupHandlesKHR failed with error code 0x%X.", res);
             return;
         }
         
@@ -5769,7 +5777,7 @@ namespace plume {
 #       endif
 #   endif
         if (res != VK_SUCCESS) {
-            fprintf(stderr, "volkInitialize failed with error code 0x%X.\n", res);
+            logVulkanDiagnostic("volkInitialize failed with error code 0x%X.", res);
             return;
         }
 
@@ -5823,7 +5831,7 @@ namespace plume {
                 }
             }
             else {
-                fprintf(stderr, "SDL_Vulkan_GetInstanceExtensions failed with error %s.\n", SDL_GetError());
+                logVulkanDiagnostic("SDL_Vulkan_GetInstanceExtensions failed with error %s.", SDL_GetError());
             }
         }
 #   endif
@@ -5845,10 +5853,10 @@ namespace plume {
 
         if (!missingRequiredExtensions.empty()) {
             for (const std::string &extension : missingRequiredExtensions) {
-                fprintf(stderr, "Missing required extension: %s.\n", extension.c_str());
+                logVulkanDiagnostic("Missing required extension: %s.", extension.c_str());
             }
 
-            fprintf(stderr, "Unable to create instance. Required extensions are missing.\n");
+            logVulkanDiagnostic("Unable to create instance. Required extensions are missing.");
             return;
         }
 
@@ -5885,7 +5893,7 @@ namespace plume {
         
         res = vkCreateInstance(&createInfo, nullptr, &instance);
         if (res != VK_SUCCESS) {
-            fprintf(stderr, "vkCreateInstance failed with error code 0x%X.\n", res);
+            logVulkanDiagnostic("vkCreateInstance failed with error code 0x%X.", res);
             return;
         }
 

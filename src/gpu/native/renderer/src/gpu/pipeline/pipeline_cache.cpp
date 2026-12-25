@@ -335,11 +335,11 @@ plume::RenderPipeline *GetOrCreatePipeline(VideoState &s, const PipelineState &s
   }
 #endif
 
-  if (IsStockAdrenoDevice(s.device.get())) {
+  if (UsesDynamicSsboPath(s.device.get())) {
     static std::atomic<u32> attempts{0};
     const u32 n = attempts.fetch_add(1, std::memory_order_relaxed);
     if (n < 32)
-      EOT_INFO("[pso] stock Adreno build #{} {} vs={:016x} ps={:016x} spec={:#x} (serialized)",
+      EOT_INFO("[pso] dynamic-SSBO build #{} {} vs={:016x} ps={:016x} spec={:#x}",
                n + 1, worker ? "worker" : "render", st.vsHash, st.psHash, st.spec);
   }
   EOT_CPU_ZONE("pipeline build");

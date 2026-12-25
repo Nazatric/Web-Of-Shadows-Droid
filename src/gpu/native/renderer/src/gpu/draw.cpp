@@ -2768,6 +2768,30 @@ static bool BuildVertexViews(VideoState &s, DrawPacket &pk, const InputLayout *l
           }
         }
       }
+      if (inst_n && (vs_hash == 0x244b6e2fc5cadb00ull || vs_hash == 0xe5320f0f17bdb04full) &&
+          count > 0 && S < 2) {
+        static u32 vtx_logged = 0;
+        if (vtx_logged < 4) {
+          ++vtx_logged;
+          std::string s_hex;
+          const u32 nrec = static_cast<u32>(std::min<u64>(count, 2u));
+          for (u32 r = 0; r < nrec; ++r) {
+            const u8 *rp = va.cpu + r * out_stride;
+            s_hex += std::format(" r{}[", r);
+            const u32 nf = std::min<u32>(out_stride / 4u, 16u);
+            for (u32 fi = 0; fi < nf; ++fi) {
+              u32 raw = 0;
+              std::memcpy(&raw, rp + fi * 4u, 4);
+              f32 fv = 0.0f;
+              std::memcpy(&fv, &raw, 4);
+              s_hex += std::format("{}{:08x}({:.3g})", fi ? " " : "", raw, fv);
+            }
+            s_hex += "]";
+          }
+          EOT_INFO("[tree-vtx] vs={:016x} s{} perInst={} lo={} hi={} inst_n={} stride={}->{}{}",
+                   vs_hash, S, per_instance ? 1 : 0, lo, hi, inst_n, stride, out_stride, s_hex);
+        }
+      }
       s.perf.vertex_bytes += bytes;
       pk.views[S] = plume::RenderVertexBufferView(plume::RenderBufferReference(va.buffer, va.offset),
                                                   static_cast<u32>(bytes));
@@ -4617,16 +4641,25 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
           targets.samples == 1;
       const bool is_inst =
           vsh == 0x244b6e2fc5cadb00ull || vsh == 0xe5320f0f17bdb04full ||
-          psh == 0x6d386adebe7b698aull;
+          psh == 0x6d386adebe7b698aull || psh == 0x8eecc55c28d2572dull;
       if (is_small8z || is_inst) {
         static u64 seen_k[24];
+        static u64 seen_frame[24];
         static u32 s8_n = 0, inst_n = 0, total_n = 0;
+        const u64 cur_frame = s.guest_frames + 1;
         const u64 key = vsh ^ (psh * 0x9E3779B97F4A7C15ull) ^
                         (u64(targets.width) << 16) ^ u64(targets.height);
         bool hit = false;
-        for (u32 i = 0; i < total_n; ++i)
-          hit |= seen_k[i] == key;
-        if (!hit && total_n < 24 && ((is_small8z && s8_n < 16) || (is_inst && inst_n < 8))) {
+        for (u32 i = 0; i < total_n; ++i) {
+          if (seen_k[i] == key) {
+            if (is_inst && cur_frame < seen_frame[i] + 120u)
+              hit = true;
+            else if (!is_inst)
+              hit = true;
+          }
+        }
+        if (!hit && total_n < 24 && ((is_small8z && s8_n < 16) || (is_inst && inst_n < 12))) {
+          seen_frame[total_n] = cur_frame;
           seen_k[total_n++] = key;
           if (is_small8z) ++s8_n;
           if (is_inst) ++inst_n;
@@ -4634,36 +4667,50 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
           const u32 alpha_test = (dev.U32(dev::kColorControl) & 0x8u) ? 1u : 0u;
           const u32 blend0 = dev.U32(dev::kBlendControl0);
           EOT_INFO("[lod-diag] {} t{} rt={:#x} {}x{} fmt={} vs={:016x} ps={:016x} n={} "
-                   "atest={} blend0={:#010x} tex0=[va={:#x} fmt={} {}x{} res={} idx={} white={}] "
+                   "atest={} a2c={} blEn={} blend0={:#010x} tex0=[va={:#x} base={:#x} fmt={} "
+                   "hostFmt={} {}x{} mips={} tiled={} gam={} up={}/{} res={} idx={} smp={} white={}] "
                    "biased={:#x}",
-                   is_inst ? "inst" : "s8z", s.guest_frames + 1,
+                   is_inst ? "inst" : "s8z", cur_frame,
                    targets.color[0] ? targets.color[0]->va : 0u, targets.width, targets.height,
                    color0_fmt, vsh, psh, pk.indexed ? pk.index_count : pk.vertexCount, alpha_test,
-                   blend0, t0 ? t0->va : 0u, t0 ? static_cast<u32>(t0->format) : 0u,
+                   st.alphaToCoverage ? 1u : 0u, st.blend[0].blendEnabled ? 1u : 0u, blend0,
+                   t0 ? t0->va : 0u, t0 ? t0->baseAddress : 0u,
+                   t0 ? static_cast<u32>(t0->format) : 0u,
+                   t0 ? static_cast<u32>(t0->host.format) : 0u,
                    t0 ? t0->width : 0u, t0 ? t0->height : 0u,
+                   t0 ? t0->host.mipLevels : 0u, t0 && t0->tiled ? 1u : 0u,
+                   t0 && t0->gammaSigned ? 1u : 0u,
+                   t0 && t0->uploaded ? 1u : 0u, t0 && t0->uploadFailed ? 1u : 0u,
                    t0 && t0->resolveOwned ? 1u : 0u, sc.texture2DIndices[0],
+                   sc.samplerIndices[0],
                    sc.texture2DIndices[0] == s.white_texture_index ? 1u : 0u, sc.biasedTextures);
           if (psh == 0x6d386adebe7b698aull || psh == 0x8eecc55c28d2572dull) {
-            auto fvec = [&](u32 base) {
-              return std::format("({:.7f},{:.7f},{:.7f},{:.7f})", dev.F32(base),
-                                 dev.F32(base + 4), dev.F32(base + 8), dev.F32(base + 12));
+            auto uploaded_fvec = [](const UploadAlloc &ua, u32 reg) {
+              if (!ua.cpu || (u64(reg) + 1u) * 16u > ua.size)
+                return std::string("(n/a)");
+              float f[4] = {};
+              std::memcpy(f, ua.cpu + reg * 16u, 16);
+              return std::format("({:.5f},{:.5f},{:.5f},{:.5f})", f[0], f[1], f[2], f[3]);
             };
             u32 tb[4] = {};
-            if (t0 && t0->va && mem::gpu_readable(t0->va, 16)) {
+            if (t0 && t0->baseAddress && mem::gpu_readable(t0->baseAddress, 16)) {
               for (u32 k = 0; k < 4; ++k)
-                tb[k] = mem::load<u32>(t0->va + k * 4);
+                tb[k] = mem::load<u32>(t0->baseAddress + k * 4);
             }
-            EOT_INFO("[tree-diag] ps={:016x} vs_c4={} vs_c5={} vs_c6={} ps_c0={} ps_c1={} "
-                     "ps_c2={} ps_c3={} ps_c4={} tex0_va={:#x} tex0_raw=({:#010x},{:#010x},{:#010x},{:#010x})",
-                     psh, fvec(dev::kVsFloatConstants + 16 * 4),
-                     fvec(dev::kVsFloatConstants + 16 * 5),
-                     fvec(dev::kVsFloatConstants + 16 * 6),
-                     fvec(dev::kPsFloatConstants + 16 * 0),
-                     fvec(dev::kPsFloatConstants + 16 * 1),
-                     fvec(dev::kPsFloatConstants + 16 * 2),
-                     fvec(dev::kPsFloatConstants + 16 * 3),
-                     fvec(dev::kPsFloatConstants + 16 * 4),
-                     t0 ? t0->va : 0u, tb[0], tb[1], tb[2], tb[3]);
+            EOT_INFO("[tree-diag] ps={:016x} lo={} hi={} hbv={} instN={} vs_c4={} vs_c5={} vs_c6={} "
+                     "ps_c0={} ps_c1={} ps_c2={} ps_c3={} ps_c4={} bool={:#x}/{:#x} "
+                     "swpPos={:#x} swpTex={:#x} aref={:.4f} base={:#x} fc=[{:08x} {:08x} {:08x} {:08x} {:08x} {:08x}] "
+                     "tex0_px=({:#010x},{:#010x},{:#010x},{:#010x})",
+                     psh, pk.dLo, pk.dHi, pk.host_base_vertex, pk.dInstN,
+                     uploaded_fvec(pk.vs_consts, 4), uploaded_fvec(pk.vs_consts, 5),
+                     uploaded_fvec(pk.vs_consts, 6), uploaded_fvec(pk.ps_consts, 0),
+                     uploaded_fvec(pk.ps_consts, 1), uploaded_fvec(pk.ps_consts, 2),
+                     uploaded_fvec(pk.ps_consts, 3), uploaded_fvec(pk.ps_consts, 4),
+                     sc.booleans[0], sc.booleans[4], sc.swappedPositions, sc.swappedTexcoords,
+                     sc.alphaThreshold, t0 ? t0->baseAddress : 0u,
+                     t0 ? t0->fetch[0] : 0u, t0 ? t0->fetch[1] : 0u, t0 ? t0->fetch[2] : 0u,
+                     t0 ? t0->fetch[3] : 0u, t0 ? t0->fetch[4] : 0u, t0 ? t0->fetch[5] : 0u,
+                     tb[0], tb[1], tb[2], tb[3]);
           }
         }
       }
