@@ -36,7 +36,7 @@ constexpr u32 kNumFrames = 2;
 // below recycles retired slots in O(1).
 constexpr u32 kBindlessTextureCount = 12288;
 constexpr u32 kBindlessSamplerCount = 512;
-constexpr i64 kLiveTargetsSettleNs = 120 * 1000 * 1000;  // debounce slider/preset changes
+constexpr i64 kLiveTargetsSettleNs = 450 * 1000 * 1000;  // debounce slider/preset changes
 
 constexpr u32 kSamplerLinearClamp = 0;
 constexpr u32 kSamplerPointClamp = 1;
@@ -274,9 +274,11 @@ struct VideoState {
 
   std::unique_ptr<plume::RenderShader> copy_vs;
   std::unique_ptr<plume::RenderShader> blit_ps;
+  std::unique_ptr<plume::RenderShader> blit_fast_ps;
   std::unique_ptr<plume::RenderShader> copy_depth_ps;
   std::unique_ptr<plume::RenderShader> copy_depth_f24_ps;  // WoS port (fix67)
   std::unordered_map<u64, std::unique_ptr<plume::RenderPipeline>> blit_pipelines;
+  std::unordered_map<u64, std::unique_ptr<plume::RenderPipeline>> blit_fast_pipelines;
   std::unordered_map<u64, std::unique_ptr<plume::RenderPipeline>> depth_copy_pipelines;
   u32 host_msaa_samples = 1;
   u32 display_refresh_hz = 60;
@@ -498,6 +500,8 @@ bool BindGuestDynamicSsbo(VideoState &s, plume::RenderCommandList *cmd,
 #endif
 plume::RenderPipeline *GetBlitPipeline(VideoState &s, plume::RenderFormat rt_format,
                                        u32 samples = 1);
+plume::RenderPipeline *GetFastBlitPipeline(VideoState &s, plume::RenderFormat rt_format,
+                                           u32 samples = 1);
 plume::RenderPipeline *GetResolveMsaaPipeline(VideoState &s, plume::RenderFormat dst_format,
                                               u32 src_samples, bool depth);
 plume::RenderPipeline *GetDepthCopyPipeline(VideoState &s, plume::RenderFormat ds_format,
@@ -509,6 +513,7 @@ u32 BindStencilSRVLocked(VideoState &s, HostTexture &host);
 void BeginCommandList(VideoState &s);
 void SubmitOpenListLocked(VideoState &s);
 void AdvanceAndWaitReused(VideoState &s);
+void WaitAllSubmittedFramesLocked(VideoState &s);
 void ParkTexture(VideoState &s, std::unique_ptr<plume::RenderTexture> t);
 void ParkView(VideoState &s, std::unique_ptr<plume::RenderTextureView> v);
 void ParkFramebuffer(VideoState &s, std::unique_ptr<plume::RenderFramebuffer> f);

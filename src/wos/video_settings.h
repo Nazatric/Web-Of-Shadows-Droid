@@ -57,15 +57,14 @@ class VideoSettings final : public rex::SettingOwner {
               rex::Allowed("off", "fxaa", "taa"));
   REX_SETTING(int32_t, shadow_map_size, 0,
               "Shadow map resolution for Native Vulkan (0=auto, 1024, 2048, 4096)",
-              rex::Range(0, 4096));
+              rex::Range(0, 4096), rex::kRequiresRestart);
   REX_SETTING(bool, shadow_d32, false,
-              "Use 32-bit float depth for shadow maps (higher precision, more bandwidth)");
-  REX_SETTING(int32_t, vrs_mode,
-#if defined(__ANDROID__)
-              1,
-#else
-              0,
-#endif
+              "Use 32-bit float depth for shadow maps (higher precision, more bandwidth)",
+              rex::kRequiresRestart);
+  REX_SETTING(bool, hdr_r11g11b10, false,
+              "Use 32-bit R11G11B10F for 7e3 HDR color targets (cfmt 3/12) to halve bandwidth",
+              rex::kRequiresRestart);
+  REX_SETTING(int32_t, vrs_mode, 0,
               "Variable Rate Shading mode on supported GPUs "
               "(0=off, 1=vfx 2x2 blended, 2=balanced 2x1/2x2, 3=max 2x2)",
               rex::Range(0, 3));

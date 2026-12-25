@@ -1686,7 +1686,8 @@ u32 RebuildResolveMirrorsForLiveScale(VideoState &s) {
       ky = std::max(1.0f, t->mirrorScaleY * (new_by / t->mirrorBaseScaleY));
     }
     const plume::RenderFormat want =
-        was_depth && old_fmt != plume::RenderFormat::UNKNOWN
+        (was_depth || old_fmt == plume::RenderFormat::R11G11B10_FLOAT) &&
+                old_fmt != plume::RenderFormat::UNKNOWN
             ? old_fmt
             : ResolveDestinationFormat(t->format, was_depth);
     if (want == plume::RenderFormat::UNKNOWN)
@@ -1708,7 +1709,10 @@ u32 RebuildResolveMirrorsForLiveScale(VideoState &s) {
     t->contentSerial++;
     s.mirror_generation++;
     if (!EnsureResolveMirror(s, *t, was_depth, ky,
-                             was_depth ? old_fmt : plume::RenderFormat::UNKNOWN, kx) ||
+                             (was_depth || old_fmt == plume::RenderFormat::R11G11B10_FLOAT)
+                                 ? old_fmt
+                                 : plume::RenderFormat::UNKNOWN,
+                             kx) ||
         !t->host.texture)
       continue;
     rebuilt++;

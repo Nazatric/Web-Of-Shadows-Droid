@@ -284,7 +284,7 @@ if (WOS_ENABLE_NATIVE_RENDERER)
   file(GLOB wos_renderer_hlsli "${wos_renderer_hlsl}/*.hlsli")
   set(wos_renderer_shader_headers)
   foreach (shader
-           copy_vs:vs_6_0 imgui_vs:vs_6_0 blit_ps:ps_6_0 copy_depth_ps:ps_6_0
+           copy_vs:vs_6_0 imgui_vs:vs_6_0 blit_ps:ps_6_0 blit_fast_ps:ps_6_0 copy_depth_ps:ps_6_0
            copy_depth_f24_ps:ps_6_0 imgui_ps:ps_6_0 taa_ps:ps_6_0
            velocity_resolve_2x_ps:ps_6_0 velocity_resolve_4x_ps:ps_6_0 velocity_resolve_8x_ps:ps_6_0
            resolve_msaa_color_2x_ps:ps_6_0 resolve_msaa_color_4x_ps:ps_6_0 resolve_msaa_color_8x_ps:ps_6_0

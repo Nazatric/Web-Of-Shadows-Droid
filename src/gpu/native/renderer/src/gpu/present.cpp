@@ -977,10 +977,17 @@ void PresentLocked(VideoState &s, u32 front_buffer_texture_va) {
     return;
   FlushPendingResolveCopies(s);
   if (s.resolve_mirrors_stale) {
+    // Wait for all submitted frame slots before parking/rebuilding mirrors and framebuffers so
+    // no in-flight GPU command buffer can reference retired images during live setting changes.
+    SubmitOpenListLocked(s);
+    WaitAllSubmittedFramesLocked(s);
     const u32 rebuilt = RebuildResolveMirrorsForLiveScale(s);
     s.resolve_mirrors_stale = false;
     EOT_INFO("[mirrors] rebuilt {} stale resolve mirrors for live scale {:.3f}x ({}x{})",
              rebuilt, RenderScaleFactor(), InternalRenderWidth(), InternalRenderHeight());
+    BeginCommandList(s);
+    if (!s.command_list_open)
+      return;
   }
 
   const u32 cur = s.recording_slot();
@@ -1076,9 +1083,6 @@ void PresentLocked(VideoState &s, u32 front_buffer_texture_va) {
                          static_cast<i32>(fit_y + fit_h));
     cmd->setScissors(&sc, 1);
     cmd->setViewports(&vp, 1);
-    plume::RenderPipeline *pso = GetBlitPipeline(s, s.swap_chain->getFormat());
-    cmd->setPipeline(pso);
-    s.bound_pipeline = nullptr;
     CopyPushConstants pc;
     pc.resourceDescriptorIndex = src_index;
     pc.resourceDescriptorIndex2 = lut_index != kInvalidDescriptorIndex ? lut_index : 0u;
@@ -1097,6 +1101,15 @@ void PresentLocked(VideoState &s, u32 front_buffer_texture_va) {
     pc.rect[1] = 0.0f;
     pc.rect[2] = 1.0f;
     pc.rect[3] = 1.0f;
+    const bool use_fast_blit =
+        pc.extra[0] == 0.0f && pc.extra[3] == 0.0f && pc.colorAdjust[3] == 0.0f;
+    plume::RenderPipeline *pso = use_fast_blit
+                                     ? GetFastBlitPipeline(s, s.swap_chain->getFormat())
+                                     : GetBlitPipeline(s, s.swap_chain->getFormat());
+    cmd->setPipeline(pso);
+    s.bound_pipeline = nullptr;
+    if (!uncovered)
+      cmd->discardOnNextPass();
     cmd->setGraphicsPushConstants(kCopyPushConstantRangeIndex, &pc, kCopyPushConstantByteOffset,
                                   sizeof(pc));
     cmd->drawInstanced(3, 1, 0, 0);

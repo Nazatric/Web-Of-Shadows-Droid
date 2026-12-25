@@ -159,6 +159,23 @@ void AdvanceAndWaitReused(VideoState &s) {
   UploadRingResetFrame(slot);
 }
 
+void WaitAllSubmittedFramesLocked(VideoState &s) {
+  if (!s.queue)
+    return;
+  for (u32 slot = 0; slot < kNumFrames; ++slot) {
+    if (!s.command_list_submitted[slot])
+      continue;
+    s.queue->waitForCommandFence(s.fences[slot].get());
+    s.command_list_submitted[slot] = false;
+    GpuTimingCollect(s, slot);
+    s.view_graveyard[slot].clear();
+    s.framebuffer_graveyard[slot].clear();
+    s.texture_graveyard[slot].clear();
+    s.buffer_graveyard[slot].clear();
+    DrainDescriptorSlotsLocked(s, slot);
+  }
+}
+
 void ParkTexture(VideoState &s, std::unique_ptr<plume::RenderTexture> t) {
   if (!t)
     return;

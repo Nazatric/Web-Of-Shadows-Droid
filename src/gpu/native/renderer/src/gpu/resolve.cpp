@@ -304,9 +304,13 @@ static void ClearResolveDestination(VideoState &s, const ResolvePacket &pk) {
   FlushPendingResolveCopies(s);
   GuestSurface *surf = pk.srcVa ? GetGuestSurfaceWords(s, pk.srcVa, pk.srcWords) : nullptr;
   GuestTexture *dest = pk.destVa ? GetGuestTexture(s, pk.destVa, false) : nullptr;
-  if (!surf || !dest || surf->isDepth ||
-      !EnsureResolveMirror(s, *dest, false, surf->scale, plume::RenderFormat::UNKNOWN,
-                           surf->scaleX) ||
+  if (!surf || !dest || surf->isDepth)
+    return;
+  const plume::RenderFormat mirror_fmt =
+      surf->host.format == plume::RenderFormat::R11G11B10_FLOAT
+          ? surf->host.format
+          : plume::RenderFormat::UNKNOWN;
+  if (!EnsureResolveMirror(s, *dest, false, surf->scale, mirror_fmt, surf->scaleX) ||
       !dest->host.renderable)
     return;
   for (u32 m = 0; m < dest->host.mipLevels; ++m) {
@@ -751,12 +755,15 @@ void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
         cmd->discardOnNextPass();
       s.bound_draw_targets_valid = false;
       const plume::RenderFormat color_fmt = target.host.format;
+      const u32 store_swizzle = depth_source ? 0u : ResolveStoreSwizzle(target.fetch[3]);
+      const bool use_fast_blit = !ms_src && !depth_source && !clampFixed && store_swizzle == 0u;
       plume::RenderPipeline *pso =
           ms_src ? GetResolveMsaaPipeline(s, depth_source ? target.host.format : color_fmt,
                                           src_host->sampleCount, depth_source)
           : depth_source ? GetDepthCopyPipeline(s, target.host.format, 1,
                                                  Float24DepthResolve(*surf))
-                         : GetBlitPipeline(s, color_fmt);
+          : use_fast_blit ? GetFastBlitPipeline(s, color_fmt)
+                          : GetBlitPipeline(s, color_fmt);
       if (!pso)
         return false;
       if (level != 0 || !covers_image || !whole_host)
@@ -782,7 +789,7 @@ void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
       resolve_dynamic_valid = true;
       CopyPushConstants pc;
       pc.resourceDescriptorIndex = BindTextureSRVLocked(s, *src_host);
-      pc.resourceDescriptorIndex2 = depth_source ? 0u : ResolveStoreSwizzle(target.fetch[3]);
+      pc.resourceDescriptorIndex2 = store_swizzle;
       pc.param0 = scale;
       pc.param1 = 0.0f;
       pc.extra[2] = clamp7e3 ? 1.0f : (clampFixed ? 2.0f : 0.0f);
@@ -1078,7 +1085,9 @@ void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
           continue;
         if (t->resolveProvisional &&
             (!EnsureResolveMirror(s, *t, depth_source, surf->scale,
-                                  depth_source ? surf->host.format : plume::RenderFormat::UNKNOWN,
+                                  (depth_source || surf->host.format == plume::RenderFormat::R11G11B10_FLOAT)
+                                      ? surf->host.format
+                                      : plume::RenderFormat::UNKNOWN,
                                   surf->scaleX) ||
              !t->host.texture || !t->host.renderable || t->host.isDepth != depth_source))
           continue;

@@ -156,15 +156,13 @@ bool ResolveTargets(VideoState &s, DeviceView dev, Targets &t) {
     t.height = t.depth->height;
   }
   // WoS port (fix49): Web of Shadows draws its alpha-tested shadow casters (trees, fences)
-  // with the 1280x720 colour target 82f70cf8 still bound next to the 1024x1024 shadow map.
-  // The colour target renders at the main scale (1.5), the shadow map at ShadowMapTargetScale
-  // (2): taking the colour target's scale drew those casters into 75% of the shadow map (and
-  // clipped to the colour target's size) - tree shadows floated away from the trees while
-  // depth-only casters (characters) were right. That colour output is never resolved or
-  // sampled; such draws go depth-only at the shadow map's scale (the pixel shader still runs
-  // for alpha test).
+  // with the 1024x1024 colour target 82f70cf8 still bound next to the 1024x1024 shadow map.
+  // That colour output is never resolved or sampled; keeping it bound wasted TBDR colour
+  // bandwidth and, when shadow_map_size=1024 (scale 1 == scale 1), bypassed this drop and
+  // correlated with Mali-G720 GROUP_ERROR_FATAL (0x20d003c3) + NaN full16f frames (main.112).
+  // Always draw shadow-map passes depth-only (the pixel shader still runs for alpha test).
   if (t.colorCount && t.depth && t.depth->isDepth && t.depth->width == 1024 &&
-      t.depth->height == 1024 && t.depth->scale != t.color[0]->scale) {
+      t.depth->height == 1024) {
     static u64 dropped = 0;
     if (dropped++ == 0)
       EOT_INFO("[shadow] colour target {}x{} (scale {}) bound with the shadow map {}x{} (scale {}): "
@@ -245,15 +243,13 @@ bool ResolveTargetsFromWords(VideoState &s, const TargetWords &tw, Targets &t) {
     t.height = t.depth->height;
   }
   // WoS port (fix49): Web of Shadows draws its alpha-tested shadow casters (trees, fences)
-  // with the 1280x720 colour target 82f70cf8 still bound next to the 1024x1024 shadow map.
-  // The colour target renders at the main scale (1.5), the shadow map at ShadowMapTargetScale
-  // (2): taking the colour target's scale drew those casters into 75% of the shadow map (and
-  // clipped to the colour target's size) - tree shadows floated away from the trees while
-  // depth-only casters (characters) were right. That colour output is never resolved or
-  // sampled; such draws go depth-only at the shadow map's scale (the pixel shader still runs
-  // for alpha test).
+  // with the 1024x1024 colour target 82f70cf8 still bound next to the 1024x1024 shadow map.
+  // That colour output is never resolved or sampled; keeping it bound wasted TBDR colour
+  // bandwidth and, when shadow_map_size=1024 (scale 1 == scale 1), bypassed this drop and
+  // correlated with Mali-G720 GROUP_ERROR_FATAL (0x20d003c3) + NaN full16f frames (main.112).
+  // Always draw shadow-map passes depth-only (the pixel shader still runs for alpha test).
   if (t.colorCount && t.depth && t.depth->isDepth && t.depth->width == 1024 &&
-      t.depth->height == 1024 && t.depth->scale != t.color[0]->scale) {
+      t.depth->height == 1024) {
     static u64 dropped = 0;
     if (dropped++ == 0)
       EOT_INFO("[shadow] colour target {}x{} (scale {}) bound with the shadow map {}x{} (scale {}): "
@@ -4750,6 +4746,13 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
                  targets.colorCount, targets.depth != nullptr, targets.samples, targets.additive,
                  vsh, psh, rt0, color0_fmt, static_cast<u32>(pk.topology),
                  pk.indexed ? pk.index_count : pk.vertexCount, pk.rectList ? " rectlist" : "");
+        if (psh == 0x539fc9f00bfb0b9cull) {
+          EOT_INFO("[full8-diag] ps=539fc9f00bfb0b9c biased={:#x} sint={:#x} packed={:#x} "
+                   "t0={} t1={} t2={} s0={} s1={} s2={}",
+                   sc.biasedTextures, sc.sintTexcoords, sc.packedDec3,
+                   sc.texture2DIndices[0], sc.texture2DIndices[1], sc.texture2DIndices[2],
+                   sc.samplerIndices[0], sc.samplerIndices[1], sc.samplerIndices[2]);
+        }
       }
     }
     if (targets.width == kGuestRenderWidth && targets.height == kGuestRenderHeight &&

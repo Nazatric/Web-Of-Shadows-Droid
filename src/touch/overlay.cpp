@@ -2734,24 +2734,33 @@ void TouchOverlay::DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool na
           (void)Video().host_aa.Set("off");
           (void)Video().anisotropy.Set(1);
 #if defined(__ANDROID__)
-          (void)Video().vrs_mode.Set(2);
+          const int32_t prev_shadow = Video().shadow_map_size.Get();
+          (void)Video().vrs_mode.Set(0);
           (void)Video().shadow_map_size.Set(1024);
+          if (prev_shadow != 1024)
+            restart_needed_ = true;
 #endif
         } else if (idx == 1) {  // CONSOLE (Xbox 360 baseline)
           (void)Video().msaa.Set(2);
           (void)Video().host_aa.Set("off");
           (void)Video().anisotropy.Set(2);
 #if defined(__ANDROID__)
-          (void)Video().vrs_mode.Set(1);
+          const int32_t prev_shadow = Video().shadow_map_size.Get();
+          (void)Video().vrs_mode.Set(0);
           (void)Video().shadow_map_size.Set(1024);
+          if (prev_shadow != 1024)
+            restart_needed_ = true;
 #endif
         } else {  // HIGH
           (void)Video().msaa.Set(4);
           (void)Video().host_aa.Set("fxaa");
           (void)Video().anisotropy.Set(16);
 #if defined(__ANDROID__)
-          (void)Video().vrs_mode.Set(1);
+          const int32_t prev_shadow = Video().shadow_map_size.Get();
+          (void)Video().vrs_mode.Set(0);
           (void)Video().shadow_map_size.Set(2048);
+          if (prev_shadow != 2048)
+            restart_needed_ = true;
 #endif
         }
 #if defined(WOS_ENABLE_NATIVE_RENDERER)
@@ -3022,26 +3031,31 @@ void TouchOverlay::DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool na
         break;
       }
     }
-    if (const int step = DrawChoiceRow("##v_shadow_res", "SHADOW RESOLUTION",
+    if (const int step = DrawChoiceRow("##v_shadow_res", "SHADOW RESOLUTION *",
                                        kShadowResLabels[sh_idx], row_cursor, selected_row_,
                                        nav_delta_x, nav_confirm, is_focused,
-                                       "Shadow map tile resolution (higher is sharper, uses more VRAM).");
+                                       "Shadow map tile resolution; applies on restart.");
         step != 0) {
       sh_idx = WrapIndex(sh_idx, step, 4);
       (void)Video().shadow_map_size.Set(kShadowResValues[sh_idx]);
-#if defined(WOS_ENABLE_NATIVE_RENDERER)
-      native_renderer::SyncSettings();
-#endif
+      restart_needed_ = true;
       SaveAllSettingsToConfig();
     }
 
-    if (DrawToggleRow("##v_shadow_d32", "32-BIT SHADOW DEPTH", Video().shadow_d32.Get(),
+    if (DrawToggleRow("##v_shadow_d32", "32-BIT SHADOW DEPTH *", Video().shadow_d32.Get(),
                       row_cursor, selected_row_, nav_delta_x, nav_confirm, is_focused,
-                      "Use 32-bit float depth precision for shadow maps when supported.")) {
+                      "Use 32-bit float depth for shadow maps when supported; applies on restart.")) {
       (void)Video().shadow_d32.Set(!Video().shadow_d32.Get());
-#if defined(WOS_ENABLE_NATIVE_RENDERER)
-      native_renderer::SyncSettings();
-#endif
+      restart_needed_ = true;
+      SaveAllSettingsToConfig();
+    }
+
+    if (DrawToggleRow("##v_hdr_r11g11b10", "32-BIT HDR (R11G11B10F) *",
+                      Video().hdr_r11g11b10.Get(), row_cursor, selected_row_, nav_delta_x,
+                      nav_confirm, is_focused,
+                      "Halves HDR color target bandwidth (cfmt 3/12 only); applies on restart.")) {
+      (void)Video().hdr_r11g11b10.Set(!Video().hdr_r11g11b10.Get());
+      restart_needed_ = true;
       SaveAllSettingsToConfig();
     }
 
@@ -3051,7 +3065,7 @@ void TouchOverlay::DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool na
     if (const int step = DrawChoiceRow("##v_vrs", "VARIABLE RATE SHADING", kVrsLabels[cur_vrs],
                                        row_cursor, selected_row_, nav_delta_x, nav_confirm,
                                        is_focused,
-                                       "Reduces pixel shading rate on supported GPUs (VFX 2x2 cuts fire/particle cost).");
+                                       "Reduces shading rate (warning: 2x2 softens/pixelates glows and halos).");
         step != 0) {
       const int next_vrs = WrapIndex(cur_vrs, step, 4);
       (void)Video().vrs_mode.Set(kVrsValues[next_vrs]);

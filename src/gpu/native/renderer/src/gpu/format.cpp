@@ -48,8 +48,8 @@ plume::RenderFormat ConvertColorRenderTargetFormat(u32 f) {
     return F::R16G16B16A16_UNORM;
   case xe::ColorRenderTargetFormat::k_2_10_10_10_FLOAT:
   case xe::ColorRenderTargetFormat::k_2_10_10_10_FLOAT_AS_16_16_16_16:
-  case xe::ColorRenderTargetFormat::k_16_16_16_16_FLOAT:
     return HdrR11G11B10Enabled() ? F::R11G11B10_FLOAT : F::R16G16B16A16_FLOAT;
+  case xe::ColorRenderTargetFormat::k_16_16_16_16_FLOAT:
   case xe::ColorRenderTargetFormat::k_16_16_16_16:
     return F::R16G16B16A16_FLOAT;
   case xe::ColorRenderTargetFormat::k_16_16:

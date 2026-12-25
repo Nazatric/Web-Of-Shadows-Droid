@@ -67,20 +67,15 @@ REXCVAR_DEFINE_DOUBLE(eot_taa_feedback, 0.8, "Renderer/Graphics", "TAA history s
 REXCVAR_DEFINE_BOOL(eot_resolve_clamp_7e3, false, "Renderer/Graphics",
                     "Force [0, 31.875] HelperBlit clamp on 7e3 (cfmt 3/12) resolves");
 REXCVAR_DEFINE_BOOL(wos_hdr_r11g11b10, false, "WoS",
-                    "Use 32-bit R11G11B10_FLOAT instead of 64-bit RGBA16F for float HDR targets "
-                    "(default OFF: WoS crushed 3D scene black on Mali-G720 in main.69)");
+                    "Use 32-bit R11G11B10_FLOAT instead of 64-bit RGBA16F for 7e3 HDR targets "
+                    "(cfmt 3/12 only; keeps cfmt 7 RGBA16F alpha intact)")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_BOOL(wos_shadow_d32, false, "WoS",
-                    "Use 32-bit D32_FLOAT instead of D32_FLOAT_S8_UINT for shadow depth "
-                    "(default OFF pending isolated testing after main.69)");
-#if defined(__ANDROID__)
-REXCVAR_DEFINE_INT32(wos_vrs_mode, 1, "WoS",
-                     "Hardware VRS mode on full 16f+z world draws when supported "
-                     "(0=OFF, 1=VFX 2x2 blended, 2=BALANCED 2x1 opaque / 2x2 blended, 3=MAX 2x2)")
-#else
+                    "Use 32-bit D32_FLOAT instead of D32_FLOAT_S8_UINT for shadow depth")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_INT32(wos_vrs_mode, 0, "WoS",
                      "Hardware VRS mode on full 16f+z world draws when supported "
-                     "(0=OFF, 1=VFX 2x2 blended, 2=BALANCED 2x1 opaque / 2x2 blended, 3=MAX 2x2)")
-#endif
+                     "(0=OFF, 1=VFX 2x2 blended, 2=BALANCED 2x1/2x2, 3=MAX 2x2)")
     .range(0, 3);
 REXCVAR_DEFINE_BOOL(eot_motion_vectors, false, "Renderer/Graphics", "Per-object motion vectors");
 REXCVAR_DEFINE_BOOL(eot_bloom, true, "Renderer/Graphics", "Glow around bright lights");
@@ -358,7 +353,7 @@ constexpr Gate kGates[] = {
     {"wos_upscale", "bilinear", "bilinear", "bicubic", "bicubic"},
     {"wos_anisotropy", "1", "4", "8", "16"},
     {"eot_shadow_map_size", "1024", "1024", "2048", "2048"},
-    {"wos_vrs_mode", "2", "1", "1", "0"},
+    {"wos_vrs_mode", "0", "0", "0", "0"},
     {"eot_host_aa", "off", "off", "off", eot::gpu::kHostAaAvailable ? "taa" : "off"},
     {"eot_motion_vectors", "false", "false", "false", "true"},
 };

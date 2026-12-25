@@ -91,6 +91,7 @@ extern "C" int ps5_pthread_setaffinity_np(pthread_t thread, size_t size, const v
 #include "shaders/derive_depth_stencil_8x_ps.hlsl.dxil.h"
 #else
 #include "shaders/blit_ps.hlsl.spirv.h"
+#include "shaders/blit_fast_ps.hlsl.spirv.h"
 #include "shaders/copy_depth_ps.hlsl.spirv.h"
 #include "shaders/copy_depth_f24_ps.hlsl.spirv.h"
 #include "shaders/copy_vs.hlsl.spirv.h"
@@ -1717,6 +1718,9 @@ bool BuildHelperPipelines(VideoState &s) {
 #endif
   s.copy_vs = make_shader(EOT_SHADER_BLOB(copy_vs), "copy_vs");
   s.blit_ps = make_shader(EOT_SHADER_BLOB(blit_ps), "blit_ps");
+#if !defined(EOT_D3D12)
+  s.blit_fast_ps = make_shader(EOT_SHADER_BLOB(blit_fast_ps), "blit_fast_ps");
+#endif
   s.copy_depth_ps = make_shader(EOT_SHADER_BLOB(copy_depth_ps), "copy_depth_ps");
 #if !defined(EOT_D3D12)
   s.copy_depth_f24_ps = make_shader(EOT_SHADER_BLOB(copy_depth_f24_ps), "copy_depth_f24_ps");
@@ -1760,7 +1764,11 @@ bool BuildHelperPipelines(VideoState &s) {
     EOT_INFO("[gpu] pixel shader stencil reference: {}", s.stencil_ref_supported ? "supported" : "not supported");
   }
 #endif
-  return GetBlitPipeline(s, s.swap_chain ? s.swap_chain->getFormat() : plume::RenderFormat::B8G8R8A8_UNORM) != nullptr;
+  const auto swap_fmt =
+      s.swap_chain ? s.swap_chain->getFormat() : plume::RenderFormat::B8G8R8A8_UNORM;
+  if (s.blit_fast_ps)
+    (void)GetFastBlitPipeline(s, swap_fmt);
+  return GetBlitPipeline(s, swap_fmt) != nullptr;
 }
 
 plume::RenderPipeline *GetDeriveDepthStencilPipeline(VideoState &s, plume::RenderFormat ds_format,
@@ -1867,6 +1875,38 @@ plume::RenderPipeline *GetBlitPipeline(VideoState &s, plume::RenderFormat rt_for
   }
   auto *raw = pso.get();
   s.blit_pipelines.emplace(key, std::move(pso));
+  return raw;
+}
+
+plume::RenderPipeline *GetFastBlitPipeline(VideoState &s, plume::RenderFormat rt_format,
+                                           u32 samples) {
+  if (!s.blit_fast_ps)
+    return GetBlitPipeline(s, rt_format, samples);
+  samples = std::max(samples, 1u);
+  const u64 key = static_cast<u64>(rt_format) | (static_cast<u64>(samples) << 32);
+  auto it = s.blit_fast_pipelines.find(key);
+  if (it != s.blit_fast_pipelines.end())
+    return it->second.get();
+  plume::RenderGraphicsPipelineDesc desc;
+  desc.pipelineLayout = s.pipeline_layout.get();
+  desc.vertexShader = s.copy_vs.get();
+  desc.pixelShader = s.blit_fast_ps.get();
+  desc.depthFunction = plume::RenderComparisonFunction::ALWAYS;
+  desc.depthEnabled = false;
+  desc.depthWriteEnabled = false;
+  desc.primitiveTopology = plume::RenderPrimitiveTopology::TRIANGLE_LIST;
+  desc.cullMode = plume::RenderCullMode::NONE;
+  desc.renderTargetCount = 1;
+  desc.renderTargetFormat[0] = rt_format;
+  desc.renderTargetBlend[0] = plume::RenderBlendDesc::Copy();
+  desc.depthTargetFormat = plume::RenderFormat::UNKNOWN;
+  desc.multisampling.sampleCount = static_cast<plume::RenderSampleCounts>(samples);
+  auto pso = CreateHostGraphicsPipeline(s.device.get(), desc,
+                                        samples > 1 ? "blit-fast-broadcast" : "blit-fast");
+  if (!pso)
+    return GetBlitPipeline(s, rt_format, samples);
+  auto *raw = pso.get();
+  s.blit_fast_pipelines.emplace(key, std::move(pso));
   return raw;
 }
 
