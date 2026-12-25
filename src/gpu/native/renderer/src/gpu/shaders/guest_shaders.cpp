@@ -1184,10 +1184,10 @@ bool GuardSpirvLog2(std::vector<u8> &spirv) {
 
 // WoS port: normalize guest SPIR-V modules for Qualcomm stock Adreno GLNext compilers:
 // 1. Fold SpecId 0 OpSpecConstant / OpSpecConstantOp BitwiseAnd and deduplicate i32 constants
-//    (with verified spirv.hpp11 opcodes).
+//    (with verified spirv.hpp11 opcodes, including OpBranchConditional/OpSwitch/OpReturnValue).
 // 2. Strip RelaxedPrecision, unused ImageQuery/Sampled1D, and DontFlatten.
-// 3. Remove OpSelectionMerge immediately preceding empty OpSwitch (wc==3) and rewrite the switch
-//    to OpBranch (fixes all 408 spirv-val errors introduced in v8).
+// 3. Keep OpSelectionMerge + empty OpSwitch (wc==3) intact with remapped selector so structured
+//    CFG stays valid across all shaders (verified by spirv-val vulkan1.1 & vulkan1.3 and QGLC).
 // 4. Rewrite PhysicalStorageBuffer64 + Int64 -> Logical GLSL450 + 3 read-only dynamic SSBO
 //    bindings (set 1, bindings 0..2), supporting both int64=0 Adreno 6xx and int64=1 Adreno 7xx.
 // 5. On !bindless_supported (Adreno 618), rewrite image/sampler RuntimeArrays to fixed arrays.
@@ -1467,6 +1467,11 @@ bool BakeSpirvForStockAdreno(std::vector<u8> &spirv, u32 spec_value, bool bindle
         break;
       case 245: // OpPhi: (val, block) pairs
         for (u32 k = 3; k + 1 < wc; k += 2) remap_id(out[i + k]);
+        break;
+      case 250: // OpBranchConditional: condition [1]
+      case 251: // OpSwitch: selector [1]
+      case 254: // OpReturnValue: value [1]
+        if (wc >= 2) remap_id(out[i + 1]);
         break;
       default:
         // Arithmetic, bitwise, conversion, comparison, shift ops: all operands from index 3 are IDs.

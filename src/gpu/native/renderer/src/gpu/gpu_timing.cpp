@@ -144,6 +144,16 @@ void GpuTimingFrameBegin(VideoState &s, plume::RenderCommandList *cmd, u32 slot)
     g_supported = false;
     return;
   }
+#if defined(__ANDROID__) && !defined(EOT_D3D12)
+  // Imagination PowerVR drivers (0x1010, e.g. Dimensity 7020/7025 BXM-8-256) spuriously return
+  // VK_ERROR_DEVICE_LOST (0xfffffffc) from vkGetQueryPoolResults on timestamp pools even though
+  // rendering continues normally (observed in 006.log & 007.log). Skip GPU timestamp queries there.
+  if (static_cast<u32>(s.device->getDescription().vendor) == 0x1010u) {
+    EOT_INFO("[gpu-timing] disabled on PowerVR (vendor 0x1010) to avoid spurious query failures");
+    g_supported = false;
+    return;
+  }
+#endif
   auto &st = g_slots[slot];
   if (!st.pool) {
     st.pool = s.device->createQueryPool(kQueryCount);

@@ -659,11 +659,16 @@ bool TouchOverlay::Draw(ImGuiIO& io) {
   if (native_renderer::Enabled()) {
     const wos::hooks::GameUiMode cur_mode = wos::hooks::CurrentGameUiMode();
     native_renderer::SetGameplayActive(cur_mode == wos::hooks::GameUiMode::kGameplay);
-    // Keep Xbox 360 glyphs on Start Screen & Menus (where Touch mode uses A/B/LB/RB pills).
-    // Keep Touch glyphs on Gameplay, Cutscenes, AND Loading tips when playing with touch;
-    // Physical Controller mode always forces Xbox 360 across every screen and QTE.
-    const bool in_menu_ui = (cur_mode == wos::hooks::GameUiMode::kStartScreen ||
-                             cur_mode == wos::hooks::GameUiMode::kMenu);
+    // Keep Xbox 360 glyphs on Start Screen & full Menus (Pause / Main Menu, where Touch mode
+    // uses A/B/LB/RB pills). Keep Touch glyphs on Gameplay, Cutscenes, Loading tips, AND in-game
+    // tutorial/hint dialogs (dialog_visible without Pause/Main Menu) to avoid evicting and
+    // re-uploading both 256x256 prompt sheets whenever a hint modal opens or closes.
+    const bool in_game_dialog =
+        cur_mode == wos::hooks::GameUiMode::kMenu && snapshot.dialog_visible &&
+        !snapshot.pause_widget_visible && !snapshot.main_menu_visible;
+    const bool in_menu_ui =
+        cur_mode == wos::hooks::GameUiMode::kStartScreen ||
+        (cur_mode == wos::hooks::GameUiMode::kMenu && !in_game_dialog);
     native_renderer::SetTouchPrompts(controls_.WantsTouchPrompts(in_menu_ui));
   }
 #endif

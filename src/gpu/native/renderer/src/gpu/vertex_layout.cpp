@@ -423,11 +423,36 @@ const InputLayout *BuildInputLayout(u64 vs_hash, const std::vector<VertexInput> 
   }
   if (!ok)
     return nullptr;
+  // Do not mark a 4-row instancing matrix stream (POSITION1..4 on a stream distinct from
+  // POSITION0) as a morph stream; keeping morphStreams clear enables deferVertices + vertex
+  // mirrors for instanced LOD trees (vs 244b6e2f / e5320f0f).
+  {
+    u32 pos_rows[16] = {};
+    u32 pos0_stream = 16;
+    for (const auto &e : layout->elements) {
+      if (!e.semanticName || e.slotIndex >= 16 || std::string_view(e.semanticName) != "POSITION")
+        continue;
+      const u32 idx = e.semanticIndex & 0xFFu;
+      if (idx == 0)
+        pos0_stream = e.slotIndex;
+      else if (idx >= 1 && idx <= 4)
+        pos_rows[e.slotIndex] |= 1u << idx;
+    }
+    if (pos0_stream < 16) {
+      for (u32 sidx = 0; sidx < 16; ++sidx) {
+        if (sidx != pos0_stream && pos_rows[sidx] == 0x1Eu)
+          layout->morphStreams &= ~(1u << sidx);
+      }
+    }
+  }
   {
     // WoS port (fix38): the first layouts built, so a wrong vertex format shows in the log
     static u32 logged = 0;
-    if (logged < 96) {
-      ++logged;
+    const bool force_tree_log =
+        vs_hash == 0x244b6e2fc5cadb00ull || vs_hash == 0xe5320f0f17bdb04full;
+    if (logged < 96 || force_tree_log) {
+      if (logged < 96)
+        ++logged;
       std::string desc;
       for (const auto &e : layout->elements)
         desc += std::format(" [{}{} s{} +{} fmt {}]", e.semanticName ? e.semanticName : "?",

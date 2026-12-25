@@ -745,26 +745,23 @@ bool UploadFloatFile(VideoState &s, DeviceView dev, u32 offset, u32 stage, u32 r
   }
 
   ConstFileCache &dst_c = way_arr[victim];
-  // Always byte-swap & sanitize 0xBE in L1/L2 cached scratch memory, then issue a single
-  // write-only streaming memcpy into write-combined staging (never read-modify-write WC).
+  // Always byte-swap & sanitize 0xBE in L1/L2 cached scratch memory (fused into one pass), then
+  // issue a single write-only streaming memcpy into write-combined staging.
   std::memcpy(dst_c.bytes, src, bytes);
-  rex::memory::copy_and_swap_32_unaligned(dst_c.swapped, reinterpret_cast<const u32 *>(src),
-                                          regs * 4);
   static const bool kZeroBe = wos_stack_garbage_zero();
   if (kZeroBe) {
-    auto *w64 = reinterpret_cast<u64 *>(dst_c.swapped);
     u32 fixed = 0;
-    const u32 n64 = regs * 2;
-    for (u32 i = 0; i < n64; ++i) {
-      const u64 q = w64[i];
-      const u32 lo = static_cast<u32>(q);
-      const u32 hi = static_cast<u32>(q >> 32);
-      if (__builtin_expect(lo == 0xBEBEBEBEu || hi == 0xBEBEBEBEu, 0)) {
-        const u32 nlo = lo == 0xBEBEBEBEu ? 0u : lo;
-        const u32 nhi = hi == 0xBEBEBEBEu ? 0u : hi;
-        fixed += (lo == 0xBEBEBEBEu ? 1u : 0u) + (hi == 0xBEBEBEBEu ? 1u : 0u);
-        w64[i] = static_cast<u64>(nlo) | (static_cast<u64>(nhi) << 32);
+    const u32 n32 = regs * 4;
+    auto *out32 = reinterpret_cast<u32 *>(dst_c.swapped);
+    for (u32 i = 0; i < n32; ++i) {
+      u32 raw = 0;
+      std::memcpy(&raw, src + i * 4, 4);
+      u32 swapped = __builtin_bswap32(raw);
+      if (__builtin_expect(swapped == 0xBEBEBEBEu, 0)) {
+        swapped = 0u;
+        ++fixed;
       }
+      out32[i] = swapped;
     }
     if (fixed) {
       static std::atomic<u32> logged{0};
@@ -772,6 +769,9 @@ bool UploadFloatFile(VideoState &s, DeviceView dev, u32 offset, u32 stage, u32 r
         EOT_INFO("[draw] fix100: {} {} constant dword(s) were the 0xBE stack fill -> 0",
                  fixed, stage ? "pixel" : "vertex");
     }
+  } else {
+    rex::memory::copy_and_swap_32_unaligned(dst_c.swapped, reinterpret_cast<const u32 *>(src),
+                                            regs * 4);
   }
   if (!UploadAllocate(bytes, std::max<u64>(kConstantBufferAlignment, s.ssbo_offset_alignment), out))
     return false;
@@ -2136,30 +2136,147 @@ void BindTexturesAndSamplers(VideoState &s, DeviceView dev, u32 texture_mask,
       kSamplerLinearClamp,             kSamplerLinearClamp,             kSamplerLinearClamp,             kSamplerLinearClamp,
   };
   static_assert(offsetof(SharedConstants, samplerIndices) - offsetof(SharedConstants, texture2DIndices) == 64 * sizeof(u32));
-  std::memcpy(sc.texture2DIndices, kDefaultTexAndSamplers, sizeof(kDefaultTexAndSamplers));
   const u64 generation = s.texture_generation.load(std::memory_order_relaxed);
+  const u32 masked_tex = texture_mask & 0xFFFFu;
+  static const bool no_shadow_maps = wos_debug_no_shadow_maps();
+  static const u32 null_slots = static_cast<u32>(wos_debug_null_slots());
+  static const bool white_stale = wos_stale_alias_white();
+  const bool is_bloom_ps =
+      ps_hash == 0x2773a0f76e1bfd30ull || ps_hash == 0x6811817f35e83fecull ||
+      ps_hash == 0x06ec6133c7103323ull || ps_hash == 0x539fc9f00bfb0b9cull;
+  const u8 *texobj_base = dev.Bytes(dev::kTextureObject0, 16u * 4u);
+  const u8 *fc_table = dev.Bytes(dev::kFetchConstants, 16u * 24u);
+
+  // Consecutive-draw texture binding memo: skips memcpy(320), memset(128), per-slot page-table
+  // lookups, and kTextureSlotWays scans when consecutive draws share identical active bindings.
+  struct LastBindMemo {
+    bool valid = false;
+    u32 mask = 0;
+    u64 generation = 0;
+    u64 frame = 0;
+    u32 sampler_policy = 0;
+    bool is_bloom_ps = false;
+    bool refresh_copies = false;
+    u64 vs_hash = 0;
+    bool has_cube = false;
+    u32 tex_va[16] = {};
+    u64 fc[16][3] = {};
+    u32 resource_gen[16] = {};
+    GuestTexture *textures[16] = {};
+    u32 indices[80] = {};
+    u32 biased = 0;
+    u32 sint_hi = 0;
+    u32 cube0_index = kInvalidDescriptorIndex;
+    u32 cube0_sampler = 0;
+  };
+  static LastBindMemo last_bind;
+  if (masked_tex == 0u) {
+    std::memcpy(sc.texture2DIndices, kDefaultTexAndSamplers, sizeof(kDefaultTexAndSamplers));
+    std::memset(s.draw_bound_textures, 0, sizeof(s.draw_bound_textures));
+    return;
+  }
+  if (last_bind.valid && !no_shadow_maps && !null_slots &&
+      last_bind.mask == masked_tex && last_bind.generation == generation &&
+      last_bind.frame == s.guest_frames && last_bind.sampler_policy == sampler_policy &&
+      last_bind.is_bloom_ps == is_bloom_ps && last_bind.refresh_copies == refresh_copies &&
+      (!last_bind.has_cube || last_bind.vs_hash == vs_hash)) {
+    bool ok = true;
+    u32 bind_reqs = 0;
+    for (u32 tm = masked_tex; tm && ok; tm &= tm - 1) {
+      const u32 slot = static_cast<u32>(std::countr_zero(tm));
+      u32 cur_va = 0;
+      if (texobj_base)
+        cur_va = rex::memory::load_and_swap<u32>(texobj_base + 4 * slot);
+      else
+        cur_va = dev.U32(dev::kTextureObject0 + 4 * slot);
+      const u8 *fc_raw =
+          fc_table ? (fc_table + 24 * slot) : dev.Bytes(dev::kFetchConstants + 24 * slot, 24);
+      if (!fc_raw || (fc_raw[3] & 3) != 2) {
+        ok = (last_bind.textures[slot] == nullptr);
+        continue;
+      }
+      u64 q0, q1, q2;
+      std::memcpy(&q0, fc_raw, 8);
+      std::memcpy(&q1, fc_raw + 8, 8);
+      std::memcpy(&q2, fc_raw + 16, 8);
+      if (cur_va != last_bind.tex_va[slot] || q0 != last_bind.fc[slot][0] ||
+          q1 != last_bind.fc[slot][1] || q2 != last_bind.fc[slot][2]) {
+        ok = false;
+        break;
+      }
+      GuestTexture *gt = last_bind.textures[slot];
+      if (!gt || gt->bindingGeneration != last_bind.resource_gen[slot] || gt->aliasPending ||
+          (refresh_copies && gt->lastResolve) ||
+          (gt->contentHash && gt->contentCheckFrame != s.guest_frames) ||
+          (gt->resolveOwned && white_stale && gt->width <= 512 && gt->height <= 512 &&
+           gt->dimension != xe::DataDimension::k3D && gt->dimension != xe::DataDimension::kCube) ||
+          gt->host.layout != plume::RenderTextureLayout::SHADER_READ) {
+        ok = false;
+        break;
+      }
+      ++bind_reqs;
+    }
+    if (ok) {
+      std::memcpy(sc.texture2DIndices, last_bind.indices, sizeof(last_bind.indices));
+      std::memcpy(s.draw_bound_textures, last_bind.textures, sizeof(last_bind.textures));
+      sc.biasedTextures |= last_bind.biased;
+      sc.sintTexcoords |= last_bind.sint_hi;
+      if (last_bind.cube0_index != kInvalidDescriptorIndex) {
+        s.frame_cube0_index = last_bind.cube0_index;
+        s.frame_cube0_sampler = last_bind.cube0_sampler;
+        s.frame_cube0_frame = s.guest_frames;
+      }
+      for (u32 tm = masked_tex; tm; tm &= tm - 1) {
+        const u32 slot = static_cast<u32>(std::countr_zero(tm));
+        if (GuestTexture *gt = last_bind.textures[slot]) {
+          gt->lastUseFrame = s.guest_frames;
+          gt->lastSampledFrame = s.guest_frames;
+          gt->perfSamples++;
+        }
+      }
+      s.perf.texture_bind_requests += bind_reqs;
+      s.perf.texture_bind_hits += bind_reqs;
+      return;
+    }
+  }
+
+  std::memcpy(sc.texture2DIndices, kDefaultTexAndSamplers, sizeof(kDefaultTexAndSamplers));
   std::memset(s.draw_bound_textures, 0, sizeof(s.draw_bound_textures));
   static u8 slot_mru[16] = {};
   bool copied_while_binding = false;
-  for (u32 tm = texture_mask & 0xFFFFu; tm; tm &= tm - 1) {
+  u32 memo_raw_va[16] = {};
+  u64 memo_fc[16][3] = {};
+  u32 memo_res_gen[16] = {};
+  u32 memo_biased = 0;
+  u32 memo_sint_hi = 0;
+  bool memo_can_store = !no_shadow_maps && !null_slots;
+  bool memo_has_cube = false;
+  u32 memo_cube0_index = kInvalidDescriptorIndex;
+  u32 memo_cube0_sampler = 0;
+  for (u32 tm = masked_tex; tm; tm &= tm - 1) {
     const u32 slot = static_cast<u32>(std::countr_zero(tm));
-    u32 tex_va = dev.U32(dev::kTextureObject0 + 4 * slot);
-    const u8 *fc_raw = dev.Bytes(dev::kFetchConstants + 24 * slot, 24);
+    u32 tex_va = texobj_base ? rex::memory::load_and_swap<u32>(texobj_base + 4 * slot)
+                             : dev.U32(dev::kTextureObject0 + 4 * slot);
+    const u32 raw_tex_va = tex_va;
+    const u8 *fc_raw =
+        fc_table ? (fc_table + 24 * slot) : dev.Bytes(dev::kFetchConstants + 24 * slot, 24);
     if (!fc_raw || (fc_raw[3] & 3) != 2)
       continue;
+    memo_raw_va[slot] = raw_tex_va;
+    std::memcpy(&memo_fc[slot][0], fc_raw, 8);
+    std::memcpy(&memo_fc[slot][1], fc_raw + 8, 8);
+    std::memcpy(&memo_fc[slot][2], fc_raw + 16, 8);
     // WoS port (fix68): diagnostic - wos_debug_no_shadow_maps leaves every depth-format texture
     // (k_24_8 / k_24_8_FLOAT: the shadow maps) unbound, i.e. nothing is in shadow
     {
-      static const bool no_shadow_maps = wos_debug_no_shadow_maps();
       const u32 fmt = (u32(fc_raw[4]) << 24 | u32(fc_raw[5]) << 16 | u32(fc_raw[6]) << 8 | fc_raw[7]) & 0x3F;
       if (no_shadow_maps && (fmt == 22 || fmt == 23))
         continue;
-      static const u32 null_slots = static_cast<u32>(wos_debug_null_slots());
       if (null_slots & (1u << slot)) {
         // only in draws that bind a cube map somewhere (fetch dword5 dimension 3)
         bool cube = false;
         for (u32 c = 0; c < 16 && !cube; ++c) {
-          const u8 *f = dev.Bytes(dev::kFetchConstants + 24 * c, 24);
+          const u8 *f = fc_table ? (fc_table + 24 * c) : dev.Bytes(dev::kFetchConstants + 24 * c, 24);
           cube = f && (f[3] & 3) == 2 && ((f[22] >> 1) & 3) == 3;
         }
         if (cube)
@@ -2348,8 +2465,8 @@ void BindTexturesAndSamplers(VideoState &s, DeviceView dev, u32 texture_mask,
         dimension != static_cast<u8>(xe::DataDimension::k3D) &&
         dimension != static_cast<u8>(xe::DataDimension::kCube) &&
         gt->width <= 512 && gt->height <= 512) {
-      static const bool white_stale = wos_stale_alias_white();
       if (white_stale) {
+        memo_can_store = false;
         auto it = s.resolve_writes.find(gt->baseAddress);
         if (it != s.resolve_writes.end() && it->second.first > gt->resolveWriteSeq &&
             it->second.second != static_cast<u32>(gt->format)) {
@@ -2364,16 +2481,20 @@ void BindTexturesAndSamplers(VideoState &s, DeviceView dev, u32 texture_mask,
         }
       }
     }
+    memo_res_gen[slot] = gt->bindingGeneration;
     switch (static_cast<xe::DataDimension>(dimension)) {
     case xe::DataDimension::k3D:
       sc.texture3DIndices[slot] = index;
       break;
     case xe::DataDimension::kCube: {
+      memo_has_cube = true;
       sc.textureCubeIndices[slot] = index;
       if (slot == 0) {
         s.frame_cube0_index = index;
         s.frame_cube0_sampler = sampler;
         s.frame_cube0_frame = s.guest_frames;
+        memo_cube0_index = index;
+        memo_cube0_sampler = sampler;
       }
       // WoS port: one-time descriptor dump for every shader that binds a cube map, so a device
       // log proves which cube each VS samples and whether it is an uploaded archive cube or a
@@ -2418,17 +2539,45 @@ void BindTexturesAndSamplers(VideoState &s, DeviceView dev, u32 texture_mask,
       break;
     }
     sc.samplerIndices[slot] = sampler;
-    if (biased_bits & 1)
+    if (biased_bits & 1) {
       sc.biasedTextures |= 1u << slot;
-    if (biased_bits & 2)
+      memo_biased |= 1u << slot;
+    }
+    if (biased_bits & 2) {
       sc.biasedTextures |= 1u << (16 + slot);
-    if (biased_bits & 4)
+      memo_biased |= 1u << (16 + slot);
+    }
+    if (biased_bits & 4) {
       sc.sintTexcoords |= 1u << (16 + slot);
+      memo_sint_hi |= 1u << (16 + slot);
+    }
   }
   if (copied_while_binding)
     for (u32 slot = 0; slot < 16; ++slot)
       if (GuestTexture *bound = s.draw_bound_textures[slot])
         TransitionLocked(s, bound->host, plume::RenderTextureLayout::SHADER_READ);
+  if (memo_can_store && !copied_while_binding) {
+    last_bind.valid = true;
+    last_bind.mask = masked_tex;
+    last_bind.generation = s.texture_generation.load(std::memory_order_relaxed);
+    last_bind.frame = s.guest_frames;
+    last_bind.sampler_policy = sampler_policy;
+    last_bind.is_bloom_ps = is_bloom_ps;
+    last_bind.refresh_copies = refresh_copies;
+    last_bind.vs_hash = vs_hash;
+    last_bind.has_cube = memo_has_cube;
+    std::memcpy(last_bind.tex_va, memo_raw_va, sizeof(memo_raw_va));
+    std::memcpy(last_bind.fc, memo_fc, sizeof(memo_fc));
+    std::memcpy(last_bind.resource_gen, memo_res_gen, sizeof(memo_res_gen));
+    std::memcpy(last_bind.textures, s.draw_bound_textures, sizeof(last_bind.textures));
+    std::memcpy(last_bind.indices, sc.texture2DIndices, sizeof(last_bind.indices));
+    last_bind.biased = memo_biased;
+    last_bind.sint_hi = memo_sint_hi;
+    last_bind.cube0_index = memo_cube0_index;
+    last_bind.cube0_sampler = memo_cube0_sampler;
+  } else {
+    last_bind.valid = false;
+  }
 }
 
 bool UploadZeroBuffer(VideoState &s, UploadAlloc *out) {
@@ -2778,7 +2927,7 @@ static bool BuildVertexViews(VideoState &s, DrawPacket &pk, const InputLayout *l
           for (u32 r = 0; r < nrec; ++r) {
             const u8 *rp = va.cpu + r * out_stride;
             s_hex += std::format(" r{}[", r);
-            const u32 nf = std::min<u32>(out_stride / 4u, 16u);
+            const u32 nf = std::min<u32>(out_stride / 4u, 20u);
             for (u32 fi = 0; fi < nf; ++fi) {
               u32 raw = 0;
               std::memcpy(&raw, rp + fi * 4u, 4);
@@ -3720,11 +3869,11 @@ bool CaptureDraw(VideoState &s, u32 device_va, u32 prim, GeometryPlan &geom,
   const bool defer_this = defer_on && RenderThreadActive() && !geom.rectList && !geom.stream0OverrideVa &&
                           !layout->morphStreams && !pk.velocity;
   pk.deferVertices = defer_this;
+  pk.dLo = lo;
+  pk.dHi = hi;
+  pk.dInstMask = inst_mask;
+  pk.dInstN = inst_n;
   if (defer_this) {
-    pk.dLo = lo;
-    pk.dHi = hi;
-    pk.dInstMask = inst_mask;
-    pk.dInstN = inst_n;
     for (u32 S = 0; S <= max_slot; ++S) {
       DrawPacket::DeferredStream &d = pk.dStreams[S];
       const StreamInfo &si = streams[S];
@@ -4693,14 +4842,67 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
               return std::format("({:.5f},{:.5f},{:.5f},{:.5f})", f[0], f[1], f[2], f[3]);
             };
             u32 tb[4] = {};
-            if (t0 && t0->baseAddress && mem::gpu_readable(t0->baseAddress, 16)) {
-              for (u32 k = 0; k < 4; ++k)
-                tb[k] = mem::load<u32>(t0->baseAddress + k * 4);
+            u32 mip0_nz = 0, mip0_total = 0, dxt_pt = 0, dxt_op = 0, first_nz_off = ~0u;
+            u32 first_nz[2] = {};
+            u64 sum_r = 0, sum_g = 0, sum_b = 0, sum_cnt = 0;
+            if (t0 && t0->baseAddress) {
+              const u32 bytes = (t0->width && t0->height && static_cast<u32>(t0->format) == 18u)
+                                    ? std::min<u32>(2048u, ((t0->width + 3u) / 4u) * ((t0->height + 3u) / 4u) * 8u)
+                                    : 16u;
+              if (mem::gpu_readable(t0->baseAddress, bytes)) {
+                for (u32 k = 0; k < 4; ++k)
+                  tb[k] = mem::load<u32>(t0->baseAddress + k * 4);
+                mip0_total = bytes;
+                const u8 *raw = mem::gpu<const u8>(t0->baseAddress);
+                if (raw) {
+                  for (u32 i = 0; i < bytes; ++i)
+                    mip0_nz += raw[i] != 0u ? 1u : 0u;
+                  if (static_cast<u32>(t0->format) == 18u) {
+                    const u32 nblk = bytes / 8u;
+                    for (u32 b = 0; b < nblk; ++b) {
+                      const u8 *bp = raw + b * 8u;
+                      // Xbox 360 DXT1 with endian=1 (8-in-16 swap)
+                      const u16 c0 = static_cast<u16>((u16(bp[0]) << 8) | bp[1]);
+                      const u16 c1 = static_cast<u16>((u16(bp[2]) << 8) | bp[3]);
+                      u32 w0 = 0, w1 = 0;
+                      std::memcpy(&w0, bp, 4);
+                      std::memcpy(&w1, bp + 4, 4);
+                      if (first_nz_off == ~0u && (w0 || w1)) {
+                        first_nz_off = b * 8u;
+                        first_nz[0] = w0;
+                        first_nz[1] = w1;
+                      }
+                      if (c0 <= c1)
+                        ++dxt_pt;
+                      else
+                        ++dxt_op;
+                      if (c0 || c1) {
+                        const u32 r0 = ((c0 >> 11) & 31u) * 255u / 31u;
+                        const u32 g0 = ((c0 >> 5) & 63u) * 255u / 63u;
+                        const u32 b0 = (c0 & 31u) * 255u / 31u;
+                        sum_r += r0;
+                        sum_g += g0;
+                        sum_b += b0;
+                        ++sum_cnt;
+                      }
+                    }
+                  }
+                }
+              }
+            }
+            const u32 mip1_addr = t0 ? (t0->fetch[5] & 0xFFFFF000u) : 0u;
+            u32 m1_nz = 0;
+            if (mip1_addr && mem::gpu_readable(mip1_addr, 512u)) {
+              if (const u8 *m1p = mem::gpu<const u8>(mip1_addr)) {
+                for (u32 i = 0; i < 512u; ++i)
+                  m1_nz += m1p[i] != 0u ? 1u : 0u;
+              }
             }
             EOT_INFO("[tree-diag] ps={:016x} lo={} hi={} hbv={} instN={} vs_c4={} vs_c5={} vs_c6={} "
                      "ps_c0={} ps_c1={} ps_c2={} ps_c3={} ps_c4={} bool={:#x}/{:#x} "
                      "swpPos={:#x} swpTex={:#x} aref={:.4f} base={:#x} fc=[{:08x} {:08x} {:08x} {:08x} {:08x} {:08x}] "
-                     "tex0_px=({:#010x},{:#010x},{:#010x},{:#010x})",
+                     "tex0_px=({:#010x},{:#010x},{:#010x},{:#010x}) mip0_nz={}/{} dxt_op/pt={}/{} first_nz@{:#x}=({:#010x},{:#010x}) "
+                     "avg_c0=({},{},{}) mip1_nz={}/512",
                      psh, pk.dLo, pk.dHi, pk.host_base_vertex, pk.dInstN,
                      uploaded_fvec(pk.vs_consts, 4), uploaded_fvec(pk.vs_consts, 5),
                      uploaded_fvec(pk.vs_consts, 6), uploaded_fvec(pk.ps_consts, 0),
@@ -4710,7 +4912,11 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
                      sc.alphaThreshold, t0 ? t0->baseAddress : 0u,
                      t0 ? t0->fetch[0] : 0u, t0 ? t0->fetch[1] : 0u, t0 ? t0->fetch[2] : 0u,
                      t0 ? t0->fetch[3] : 0u, t0 ? t0->fetch[4] : 0u, t0 ? t0->fetch[5] : 0u,
-                     tb[0], tb[1], tb[2], tb[3]);
+                     tb[0], tb[1], tb[2], tb[3], mip0_nz, mip0_total, dxt_op, dxt_pt,
+                     first_nz_off, first_nz[0], first_nz[1],
+                     sum_cnt ? (sum_r / sum_cnt) : 0ull,
+                     sum_cnt ? (sum_g / sum_cnt) : 0ull,
+                     sum_cnt ? (sum_b / sum_cnt) : 0ull, m1_nz);
           }
         }
       }

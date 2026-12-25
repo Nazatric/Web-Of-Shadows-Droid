@@ -199,6 +199,7 @@ bool HandleResize(VideoState &s) {
 
   s.swap_framebuffers.clear();
   s.render_semaphores.clear();
+  static u32 s_android_resize_failures = 0;
   if (!s.swap_chain->resize()) {
     const bool nonzero_size = s.swap_chain->getWidth() && s.swap_chain->getHeight();
     if (nonzero_size)
@@ -243,12 +244,23 @@ bool HandleResize(VideoState &s) {
       EOT_WARN("[present] recovered from ResizeBuffers failure with a fresh swap chain");
       return true;
     }
+#elif defined(__ANDROID__)
+    // Avoid spinning vkCreateSwapchainKHR every 25 ms on VK_ERROR_SURFACE_LOST_KHR (0xC4653600)
+    // or VK_ERROR_NATIVE_WINDOW_IN_USE_KHR (0xC46535FF) during exit/pause (002.log).
+    if (!nonzero_size || ++s_android_resize_failures >= 2) {
+      EOT_WARN("[present] swap-chain resize failed (surface lost / in use); suspending until resumed");
+      s_android_resize_failures = 0;
+      s.surface_suspended.store(true, std::memory_order_release);
+    } else {
+      s.resize_requested.store(true, std::memory_order_release);
+    }
 #else
     if (nonzero_size)
       s.resize_requested.store(true, std::memory_order_release);
 #endif
     return false;
   }
+  s_android_resize_failures = 0;
   if (s.swap_chain->isEmpty()) {
     s.resize_requested.store(true, std::memory_order_release);
     return false;

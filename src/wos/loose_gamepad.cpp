@@ -121,8 +121,8 @@ void LooseGamepadState::OnAxes(float lx, float ly, float rx, float ry, float lt,
   if (hy <= -0.5f) hat |= kPadDPadUp;
   if (hy >= 0.5f) hat |= kPadDPadDown;
   hat_buttons_ = hat;
-  if (hat != 0 || std::fabs(lx) >= 0.5f || std::fabs(ly) >= 0.5f || std::fabs(rx) >= 0.5f ||
-      std::fabs(ry) >= 0.5f || lt >= 0.3f || rt >= 0.3f) {
+  if (hat != 0 || std::fabs(lx) >= 0.35f || std::fabs(ly) >= 0.35f || std::fabs(rx) >= 0.35f ||
+      std::fabs(ry) >= 0.35f || lt >= 0.25f || rt >= 0.25f) {
     has_real_input_.store(true, std::memory_order_release);
   }
 }

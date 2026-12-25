@@ -235,10 +235,11 @@ std::string VulkanPipelineCachePath(VideoState &s, const std::filesystem::path &
     *device_out = device;
   if (driver_out)
     *driver_out = driver;
-  // Dynamic-SSBO v9: Logical GLSL450 + 3 read-only dynamic SSBOs + OpSelectionMerge/OpSwitch fix +
-  // fixed arrays when bindless=0 (stock Adreno, PowerVR 0x1010, or missing BDA/Int64).
+  // Dynamic-SSBO v10: Logical GLSL450 + 3 read-only dynamic SSBOs + OpSwitch/OpBranchConditional/
+  // OpReturnValue ID remap (fixes 312 spec=0 dangling-ID failures) + fixed arrays when bindless=0
+  // (stock Adreno, PowerVR 0x1010, or missing BDA/Int64).
   // PSB64 v5: GuardSpirvLog2 for Log2(0.0) UB (Mali/custom drivers with full BDA+Int64).
-  const char *cache_version = UsesDynamicSsboPath(s.device.get()) ? "v9" : "v5";
+  const char *cache_version = UsesDynamicSsboPath(s.device.get()) ? "v10" : "v5";
   std::string name = std::format("plume_vk_pipeline_cache_{}_{:04x}_{:04x}_{:08x}_{:016x}",
                                  cache_version, vendor, device, driver, s.pipeline_cache_caps_key);
   const std::string &custom = CustomGpuDriverId();
