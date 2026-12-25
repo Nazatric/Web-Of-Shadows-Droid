@@ -263,17 +263,40 @@ plume::RenderPipeline *GetOrCreatePipeline(VideoState &s, const PipelineState &s
   desc.pixelShader = st.ps;
 
   std::vector<plume::RenderInputSlot> slots;
+  std::vector<plume::RenderInputElement> fallback_elements;
   if (st.layout) {
+    const u32 scaled_mask = s.device->getCapabilities().scaledVertexFormatMask;
+    ScaledStreamPlan scaled_plan;
+    const bool use_scaled_fallback =
+        BuildScaledFallbackPlan(*st.layout, st.strides, scaled_mask, &scaled_plan);
     for (u32 slot = 0; slot < 16; ++slot) {
-      if (st.layout->streamMask & (1u << slot))
-        slots.emplace_back(slot, st.strides[slot]);
+      if (st.layout->streamMask & (1u << slot)) {
+        const u32 stride =
+            (use_scaled_fallback && (scaled_plan.fallbackMask & (1u << slot)))
+                ? scaled_plan.expandedStride[slot]
+                : st.strides[slot];
+        slots.emplace_back(slot, stride);
+      }
     }
     if (st.layout->needsSyntheticSlot)
       slots.emplace_back(kSyntheticVertexSlot, 0u);
     desc.inputSlots = slots.data();
     desc.inputSlotsCount = static_cast<u32>(slots.size());
-    desc.inputElements = st.layout->elements.data();
-    desc.inputElementsCount = static_cast<u32>(st.layout->elements.size());
+    if (use_scaled_fallback) {
+      fallback_elements = st.layout->elements;
+      for (size_t i = 0; i < fallback_elements.size(); ++i) {
+        if (scaled_plan.dstOffsets[i] != ~0u) {
+          fallback_elements[i].format = ScaledFallbackFloatFormat(fallback_elements[i].format);
+          fallback_elements[i].alignedByteOffset = scaled_plan.dstOffsets[i];
+          fallback_elements[i].semanticIndex &= ~0x100u;
+        }
+      }
+      desc.inputElements = fallback_elements.data();
+      desc.inputElementsCount = static_cast<u32>(fallback_elements.size());
+    } else {
+      desc.inputElements = st.layout->elements.data();
+      desc.inputElementsCount = static_cast<u32>(st.layout->elements.size());
+    }
   }
 
   desc.primitiveTopology = st.topology;

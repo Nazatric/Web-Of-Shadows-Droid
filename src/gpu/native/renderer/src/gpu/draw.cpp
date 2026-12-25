@@ -2606,8 +2606,57 @@ static bool BuildVertexViews(VideoState &s, DrawPacket &pk, const InputLayout *l
   std::unique_lock<std::mutex> mirror_lock(mirror_mutex, std::defer_lock);
   if (wos_defer_vertices_cached())
     mirror_lock.lock();
+  const u32 scaled_mask = s.device ? s.device->getCapabilities().scaledVertexFormatMask : 0xFFFu;
+  u32 in_strides[16] = {};
+  for (u32 S = 0; S <= pk.max_slot; ++S)
+    in_strides[S] = streams[S].stride;
+  ScaledStreamPlan scaled_plan;
+  const bool has_scaled_fallback =
+      layout && BuildScaledFallbackPlan(*layout, in_strides, scaled_mask, &scaled_plan);
+  auto convert_scaled_stream = [&](u32 S, const u8 *src_be, u64 count, UploadAlloc *out_va) -> bool {
+    const u32 orig_stride = scaled_plan.origStride[S];
+    const u32 exp_stride = scaled_plan.expandedStride[S];
+    const u64 out_bytes = count * exp_stride;
+    if (out_bytes > 64ull * 1024 * 1024 || !UploadAllocate(out_bytes, 16, out_va))
+      return false;
+    for (u64 v = 0; v < count; ++v) {
+      u8 *dst = out_va->cpu + v * exp_stride;
+      CopyVertexBytes(dst, src_be + v * orig_stride, orig_stride);
+      if (exp_stride > orig_stride)
+        std::memset(dst + orig_stride, 0, exp_stride - orig_stride);
+      for (size_t i = 0; i < layout->elements.size(); ++i) {
+        const u32 doff = scaled_plan.dstOffsets[i];
+        if (doff == ~0u || layout->elements[i].slotIndex != S)
+          continue;
+        const auto fmt = layout->elements[i].format;
+        const u8 *src_le = dst + layout->elements[i].alignedByteOffset;
+        float out_f[4] = {};
+        u32 lanes = 0;
+        switch (fmt) {
+        case plume::RenderFormat::R8_UINT: lanes = 1; out_f[0] = static_cast<float>(src_le[0]); break;
+        case plume::RenderFormat::R8_SINT: lanes = 1; out_f[0] = static_cast<float>(static_cast<i8>(src_le[0])); break;
+        case plume::RenderFormat::R8G8_UINT: lanes = 2; for (u32 k = 0; k < 2; ++k) out_f[k] = static_cast<float>(src_le[k]); break;
+        case plume::RenderFormat::R8G8_SINT: lanes = 2; for (u32 k = 0; k < 2; ++k) out_f[k] = static_cast<float>(static_cast<i8>(src_le[k])); break;
+        case plume::RenderFormat::R8G8B8A8_UINT: lanes = 4; for (u32 k = 0; k < 4; ++k) out_f[k] = static_cast<float>(src_le[k]); break;
+        case plume::RenderFormat::R8G8B8A8_SINT: lanes = 4; for (u32 k = 0; k < 4; ++k) out_f[k] = static_cast<float>(static_cast<i8>(src_le[k])); break;
+        case plume::RenderFormat::R16_UINT: { lanes = 1; u16 x = 0; std::memcpy(&x, src_le, 2); out_f[0] = static_cast<float>(x); break; }
+        case plume::RenderFormat::R16_SINT: { lanes = 1; i16 x = 0; std::memcpy(&x, src_le, 2); out_f[0] = static_cast<float>(x); break; }
+        case plume::RenderFormat::R16G16_UINT: lanes = 2; for (u32 k = 0; k < 2; ++k) { u16 x = 0; std::memcpy(&x, src_le + k * 2, 2); out_f[k] = static_cast<float>(x); } break;
+        case plume::RenderFormat::R16G16_SINT: lanes = 2; for (u32 k = 0; k < 2; ++k) { i16 x = 0; std::memcpy(&x, src_le + k * 2, 2); out_f[k] = static_cast<float>(x); } break;
+        case plume::RenderFormat::R16G16B16A16_UINT: lanes = 4; for (u32 k = 0; k < 4; ++k) { u16 x = 0; std::memcpy(&x, src_le + k * 2, 2); out_f[k] = static_cast<float>(x); } break;
+        case plume::RenderFormat::R16G16B16A16_SINT: lanes = 4; for (u32 k = 0; k < 4; ++k) { i16 x = 0; std::memcpy(&x, src_le + k * 2, 2); out_f[k] = static_cast<float>(x); } break;
+        default: break;
+        }
+        if (lanes && doff + lanes * 4u <= exp_stride)
+          std::memcpy(dst + doff, out_f, lanes * 4u);
+      }
+    }
+    return true;
+  };
   for (u32 S = 0; S <= pk.max_slot; ++S) {
-    pk.slots[S] = plume::RenderInputSlot(S, streams[S].stride);
+    const bool scale_fb = has_scaled_fallback && (scaled_plan.fallbackMask & (1u << S)) != 0u;
+    pk.slots[S] = plume::RenderInputSlot(S, scale_fb ? scaled_plan.expandedStride[S]
+                                                     : streams[S].stride);
     if (!(layout->streamMask & (1u << S))) {
       pk.views[S] = plume::RenderVertexBufferView(
           plume::RenderBufferReference(pk.zero.buffer, pk.zero.offset), 4096);
@@ -2617,7 +2666,48 @@ static bool BuildVertexViews(VideoState &s, DrawPacket &pk, const InputLayout *l
     const StreamInfo &st_info = streams[S];
     UploadAlloc va;
     if (rect_list) {
-      if (!UploadBytes(rect->vertices[S].data(), rect->vertices[S].size(), 16, &va)) {
+      if (scale_fb && st_info.stride) {
+        const u64 vcount = rect->vertices[S].size() / st_info.stride;
+        const u32 orig_stride = scaled_plan.origStride[S];
+        const u32 exp_stride = scaled_plan.expandedStride[S];
+        if (!UploadAllocate(vcount * exp_stride, 16, &va)) {
+          Dropped("upload ring exhausted (vertices)", 0x600D);
+          return false;
+        }
+        const u8 *src_base = rect->vertices[S].data();
+        for (u64 v = 0; v < vcount; ++v) {
+          u8 *dst = va.cpu + v * exp_stride;
+          std::memcpy(dst, src_base + v * orig_stride, orig_stride);
+          if (exp_stride > orig_stride)
+            std::memset(dst + orig_stride, 0, exp_stride - orig_stride);
+          for (size_t i = 0; i < layout->elements.size(); ++i) {
+            const u32 doff = scaled_plan.dstOffsets[i];
+            if (doff == ~0u || layout->elements[i].slotIndex != S)
+              continue;
+            const auto fmt = layout->elements[i].format;
+            const u8 *src_le = dst + layout->elements[i].alignedByteOffset;
+            float out_f[4] = {};
+            u32 lanes = 0;
+            switch (fmt) {
+            case plume::RenderFormat::R8_UINT: lanes = 1; out_f[0] = static_cast<float>(src_le[0]); break;
+            case plume::RenderFormat::R8_SINT: lanes = 1; out_f[0] = static_cast<float>(static_cast<i8>(src_le[0])); break;
+            case plume::RenderFormat::R8G8_UINT: lanes = 2; for (u32 k = 0; k < 2; ++k) out_f[k] = static_cast<float>(src_le[k]); break;
+            case plume::RenderFormat::R8G8_SINT: lanes = 2; for (u32 k = 0; k < 2; ++k) out_f[k] = static_cast<float>(static_cast<i8>(src_le[k])); break;
+            case plume::RenderFormat::R8G8B8A8_UINT: lanes = 4; for (u32 k = 0; k < 4; ++k) out_f[k] = static_cast<float>(src_le[k]); break;
+            case plume::RenderFormat::R8G8B8A8_SINT: lanes = 4; for (u32 k = 0; k < 4; ++k) out_f[k] = static_cast<float>(static_cast<i8>(src_le[k])); break;
+            case plume::RenderFormat::R16_UINT: { lanes = 1; u16 x = 0; std::memcpy(&x, src_le, 2); out_f[0] = static_cast<float>(x); break; }
+            case plume::RenderFormat::R16_SINT: { lanes = 1; i16 x = 0; std::memcpy(&x, src_le, 2); out_f[0] = static_cast<float>(x); break; }
+            case plume::RenderFormat::R16G16_UINT: lanes = 2; for (u32 k = 0; k < 2; ++k) { u16 x = 0; std::memcpy(&x, src_le + k * 2, 2); out_f[k] = static_cast<float>(x); } break;
+            case plume::RenderFormat::R16G16_SINT: lanes = 2; for (u32 k = 0; k < 2; ++k) { i16 x = 0; std::memcpy(&x, src_le + k * 2, 2); out_f[k] = static_cast<float>(x); } break;
+            case plume::RenderFormat::R16G16B16A16_UINT: lanes = 4; for (u32 k = 0; k < 4; ++k) { u16 x = 0; std::memcpy(&x, src_le + k * 2, 2); out_f[k] = static_cast<float>(x); } break;
+            case plume::RenderFormat::R16G16B16A16_SINT: lanes = 4; for (u32 k = 0; k < 4; ++k) { i16 x = 0; std::memcpy(&x, src_le + k * 2, 2); out_f[k] = static_cast<float>(x); } break;
+            default: break;
+            }
+            if (lanes && doff + lanes * 4u <= exp_stride)
+              std::memcpy(dst + doff, out_f, lanes * 4u);
+          }
+        }
+      } else if (!UploadBytes(rect->vertices[S].data(), rect->vertices[S].size(), 16, &va)) {
         Dropped("upload ring exhausted (vertices)", 0x600D);
         return false;
       }
@@ -2630,7 +2720,8 @@ static bool BuildVertexViews(VideoState &s, DrawPacket &pk, const InputLayout *l
       const bool per_instance = (inst_mask >> S) & 1u;
       const u32 stride = st_info.stride;
       const u64 count = u64(hi) - lo + 1;
-      const u64 bytes = count * stride;
+      const u32 out_stride = scale_fb ? scaled_plan.expandedStride[S] : stride;
+      const u64 bytes = count * out_stride;
       if (bytes > 64ull * 1024 * 1024 || !UploadAllocate(bytes, 16, &va)) {
         Dropped("upload ring exhausted (instanced vertices)", 0x600D);
         return false;
@@ -2641,11 +2732,41 @@ static bool BuildVertexViews(VideoState &s, DrawPacket &pk, const InputLayout *l
         const u64 h = u64(lo) + j;
         const u64 inst = h / inst_n;
         const u64 e = per_instance ? inst : h - inst * inst_n;
-        u8 *dst = va.cpu + j * stride;
+        u8 *dst = va.cpu + j * out_stride;
         if (e < avail)
           CopyVertexBytes(dst, st_info.data + e * stride, stride);
         else
           std::memset(dst, 0, stride);
+        if (scale_fb) {
+          if (out_stride > stride)
+            std::memset(dst + stride, 0, out_stride - stride);
+          for (size_t i = 0; i < layout->elements.size(); ++i) {
+            const u32 doff = scaled_plan.dstOffsets[i];
+            if (doff == ~0u || layout->elements[i].slotIndex != S)
+              continue;
+            const auto fmt = layout->elements[i].format;
+            const u8 *src_le = dst + layout->elements[i].alignedByteOffset;
+            float out_f[4] = {};
+            u32 lanes = 0;
+            switch (fmt) {
+            case plume::RenderFormat::R8_UINT: lanes = 1; out_f[0] = static_cast<float>(src_le[0]); break;
+            case plume::RenderFormat::R8_SINT: lanes = 1; out_f[0] = static_cast<float>(static_cast<i8>(src_le[0])); break;
+            case plume::RenderFormat::R8G8_UINT: lanes = 2; for (u32 k = 0; k < 2; ++k) out_f[k] = static_cast<float>(src_le[k]); break;
+            case plume::RenderFormat::R8G8_SINT: lanes = 2; for (u32 k = 0; k < 2; ++k) out_f[k] = static_cast<float>(static_cast<i8>(src_le[k])); break;
+            case plume::RenderFormat::R8G8B8A8_UINT: lanes = 4; for (u32 k = 0; k < 4; ++k) out_f[k] = static_cast<float>(src_le[k]); break;
+            case plume::RenderFormat::R8G8B8A8_SINT: lanes = 4; for (u32 k = 0; k < 4; ++k) out_f[k] = static_cast<float>(static_cast<i8>(src_le[k])); break;
+            case plume::RenderFormat::R16_UINT: { lanes = 1; u16 x = 0; std::memcpy(&x, src_le, 2); out_f[0] = static_cast<float>(x); break; }
+            case plume::RenderFormat::R16_SINT: { lanes = 1; i16 x = 0; std::memcpy(&x, src_le, 2); out_f[0] = static_cast<float>(x); break; }
+            case plume::RenderFormat::R16G16_UINT: lanes = 2; for (u32 k = 0; k < 2; ++k) { u16 x = 0; std::memcpy(&x, src_le + k * 2, 2); out_f[k] = static_cast<float>(x); } break;
+            case plume::RenderFormat::R16G16_SINT: lanes = 2; for (u32 k = 0; k < 2; ++k) { i16 x = 0; std::memcpy(&x, src_le + k * 2, 2); out_f[k] = static_cast<float>(x); } break;
+            case plume::RenderFormat::R16G16B16A16_UINT: lanes = 4; for (u32 k = 0; k < 4; ++k) { u16 x = 0; std::memcpy(&x, src_le + k * 2, 2); out_f[k] = static_cast<float>(x); } break;
+            case plume::RenderFormat::R16G16B16A16_SINT: lanes = 4; for (u32 k = 0; k < 4; ++k) { i16 x = 0; std::memcpy(&x, src_le + k * 2, 2); out_f[k] = static_cast<float>(x); } break;
+            default: break;
+            }
+            if (lanes && doff + lanes * 4u <= out_stride)
+              std::memcpy(dst + doff, out_f, lanes * 4u);
+          }
+        }
       }
       s.perf.vertex_bytes += bytes;
       pk.views[S] = plume::RenderVertexBufferView(plume::RenderBufferReference(va.buffer, va.offset),
@@ -2697,6 +2818,17 @@ static bool BuildVertexViews(VideoState &s, DrawPacket &pk, const InputLayout *l
     const bool morph = (layout->morphStreams >> S) & 1u;
     if (morph)
       NoteMorphStream(s, st_info, first, bytes);
+    if (scale_fb && st_info.stride) {
+      const u64 vcount = bytes / st_info.stride;
+      if (!convert_scaled_stream(S, st_info.data + first, vcount, &va)) {
+        Dropped("upload ring exhausted (scaled fallback vertices)", 0x600D);
+        return false;
+      }
+      s.perf.vertex_bytes += va.size;
+      pk.views[S] = plume::RenderVertexBufferView(
+          plume::RenderBufferReference(va.buffer, va.offset), static_cast<u32>(va.size));
+      continue;
+    }
     if (const VertexMirror *mirror = morph ? nullptr : GetVertexMirror(s, st_info, first, bytes)) {
       auto &pool = vertex_mirrors().pool;
       const u64 epoch = pool.flushEpoch.load(std::memory_order_acquire);

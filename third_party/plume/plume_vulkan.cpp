@@ -1942,7 +1942,110 @@ namespace plume {
             return;
         }
 
-        VkResult res = vkCreateGraphicsPipelines(device->vk, device->pipelineCache, 1, &pipelineInfo, nullptr, &vk);
+        const VkPipelineCache activeCache =
+            device->pipelineCacheDisabled.load(std::memory_order_acquire)
+                ? VK_NULL_HANDLE
+                : device->pipelineCache;
+        VkResult res = vkCreateGraphicsPipelines(device->vk, activeCache, 1, &pipelineInfo, nullptr, &vk);
+        if (res != VK_SUCCESS && stock_adreno && !stock_adreno_trace &&
+            desc.debugTag != nullptr && std::strcmp(desc.debugTag, "guest-draw") == 0) {
+            // One-time A/B isolation probe for Qualcomm stock Adreno drivers returning
+            // VK_ERROR_UNKNOWN (0xFFFFFFF3) on guest-draw pipelines. Runs at most once per
+            // process and auto-disables VkPipelineCache if nullCache succeeds.
+            if (!device->guestPsoProbeDone.exchange(true, std::memory_order_acq_rel)) {
+                VkResult rNullCache = vkCreateGraphicsPipelines(device->vk, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &vk);
+                if (rNullCache == VK_SUCCESS) {
+                    device->pipelineCacheDisabled.store(true, std::memory_order_release);
+                    logVulkanDiagnostic(
+                        "[pso-probe] vs=%016llx ps=%016llx nullCache=0x0 -> auto-disabled VkPipelineCache!",
+                        static_cast<unsigned long long>(desc.debugVertexShaderHash),
+                        static_cast<unsigned long long>(desc.debugPixelShaderHash));
+                    device->pipelineCacheCreations.fetch_add(1, std::memory_order_relaxed);
+                    return;
+                }
+
+                VkGraphicsPipelineCreateInfo probeInfo = pipelineInfo;
+                VkPipeline tmp = VK_NULL_HANDLE;
+
+                // Probe 2: flat raster/depth/blend state
+                VkPipelineRasterizationStateCreateInfo flatRast = rasterization;
+                flatRast.depthClampEnable = VK_FALSE;
+                flatRast.cullMode = VK_CULL_MODE_NONE;
+                flatRast.depthBiasEnable = VK_FALSE;
+                VkPipelineDepthStencilStateCreateInfo flatDs = depthStencil;
+                flatDs.depthTestEnable = VK_FALSE;
+                flatDs.depthWriteEnable = VK_FALSE;
+                flatDs.stencilTestEnable = VK_FALSE;
+                std::vector<VkPipelineColorBlendAttachmentState> flatAtt(colorBlendAttachments.size());
+                for (size_t i = 0; i < flatAtt.size(); ++i) {
+                    flatAtt[i].colorWriteMask = 0xF;
+                }
+                VkPipelineColorBlendStateCreateInfo flatBlend = colorBlend;
+                flatBlend.logicOpEnable = VK_FALSE;
+                flatBlend.pAttachments = flatAtt.empty() ? nullptr : flatAtt.data();
+                probeInfo.pRasterizationState = &flatRast;
+                probeInfo.pDepthStencilState = &flatDs;
+                probeInfo.pColorBlendState = &flatBlend;
+                VkResult rFlat = vkCreateGraphicsPipelines(device->vk, VK_NULL_HANDLE, 1, &probeInfo, nullptr, &tmp);
+                if (tmp != VK_NULL_HANDLE) { vkDestroyPipeline(device->vk, tmp, nullptr); tmp = VK_NULL_HANDLE; }
+
+                // Probe 3: empty vertex input state
+                VkPipelineVertexInputStateCreateInfo emptyVtx = {};
+                emptyVtx.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+                probeInfo = pipelineInfo;
+                probeInfo.pVertexInputState = &emptyVtx;
+                VkResult rNoVtx = vkCreateGraphicsPipelines(device->vk, VK_NULL_HANDLE, 1, &probeInfo, nullptr, &tmp);
+                if (tmp != VK_NULL_HANDLE) { vkDestroyPipeline(device->vk, tmp, nullptr); tmp = VK_NULL_HANDLE; }
+
+                // Probe 4: VS-only with rasterizerDiscardEnable
+                VkPipelineRasterizationStateCreateInfo discRast = flatRast;
+                discRast.rasterizerDiscardEnable = VK_TRUE;
+                probeInfo = pipelineInfo;
+                probeInfo.stageCount = stages.empty() ? 0u : 1u;
+                probeInfo.pRasterizationState = &discRast;
+                probeInfo.pColorBlendState = nullptr;
+                probeInfo.pDepthStencilState = nullptr;
+                VkResult rVsOnly = vkCreateGraphicsPipelines(device->vk, VK_NULL_HANDLE, 1, &probeInfo, nullptr, &tmp);
+                if (tmp != VK_NULL_HANDLE) { vkDestroyPipeline(device->vk, tmp, nullptr); tmp = VK_NULL_HANDLE; }
+
+                // Probe 5: empty pipeline layout (0 sets, 0 push constants)
+                VkResult rEmptyLayout = VK_ERROR_UNKNOWN;
+                VkPipelineLayoutCreateInfo emptyLi = {};
+                emptyLi.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+                VkPipelineLayout emptyPl = VK_NULL_HANDLE;
+                if (vkCreatePipelineLayout(device->vk, &emptyLi, nullptr, &emptyPl) == VK_SUCCESS) {
+                    probeInfo = pipelineInfo;
+                    probeInfo.layout = emptyPl;
+                    rEmptyLayout = vkCreateGraphicsPipelines(device->vk, VK_NULL_HANDLE, 1, &probeInfo, nullptr, &tmp);
+                    if (tmp != VK_NULL_HANDLE) { vkDestroyPipeline(device->vk, tmp, nullptr); tmp = VK_NULL_HANDLE; }
+                    vkDestroyPipelineLayout(device->vk, emptyPl, nullptr);
+                }
+
+                // Probe 6: VS stage compiled via empty layout + discard + empty vertex input
+                VkResult rBareVs = VK_ERROR_UNKNOWN;
+                if (vkCreatePipelineLayout(device->vk, &emptyLi, nullptr, &emptyPl) == VK_SUCCESS) {
+                    probeInfo = pipelineInfo;
+                    probeInfo.layout = emptyPl;
+                    probeInfo.stageCount = stages.empty() ? 0u : 1u;
+                    probeInfo.pVertexInputState = &emptyVtx;
+                    probeInfo.pRasterizationState = &discRast;
+                    probeInfo.pColorBlendState = nullptr;
+                    probeInfo.pDepthStencilState = nullptr;
+                    rBareVs = vkCreateGraphicsPipelines(device->vk, VK_NULL_HANDLE, 1, &probeInfo, nullptr, &tmp);
+                    if (tmp != VK_NULL_HANDLE) { vkDestroyPipeline(device->vk, tmp, nullptr); tmp = VK_NULL_HANDLE; }
+                    vkDestroyPipelineLayout(device->vk, emptyPl, nullptr);
+                }
+
+                logVulkanDiagnostic(
+                    "[pso-probe] vs=%016llx ps=%016llx nullCache=0x%X flatState=0x%X noVtx=0x%X "
+                    "vsOnly=0x%X emptyLayout=0x%X bareVs=0x%X stages=%u vtxAttrs=%u",
+                    static_cast<unsigned long long>(desc.debugVertexShaderHash),
+                    static_cast<unsigned long long>(desc.debugPixelShaderHash),
+                    rNullCache, rFlat, rNoVtx, rVsOnly, rEmptyLayout, rBareVs,
+                    static_cast<uint32_t>(stages.size()),
+                    static_cast<uint32_t>(vertexAttributes.size()));
+            }
+        }
         if (res != VK_SUCCESS) {
             if (stock_adreno) {
                 static std::atomic<uint32_t> stock_failure_logs{0};
@@ -4624,7 +4727,8 @@ namespace plume {
         }
 
         VkPhysicalDeviceBufferDeviceAddressFeatures bufferDeviceAddressFeatures = {};
-        const bool bufferDeviceAddressFound = supportedOptionalExtensions.find(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME) != supportedOptionalExtensions.end();
+        const bool bufferDeviceAddressExtFound = supportedOptionalExtensions.find(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME) != supportedOptionalExtensions.end();
+        const bool bufferDeviceAddressFound = bufferDeviceAddressExtFound || (physicalDeviceProperties.apiVersion >= VK_API_VERSION_1_2);
         if (bufferDeviceAddressFound) {
             bufferDeviceAddressFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES;
             bufferDeviceAddressFeatures.pNext = featuresChain;
@@ -4978,6 +5082,7 @@ namespace plume {
             capabilities.maxBindlessTextures = safePerSet > 0 ? safePerSet : 1u;
         }
         capabilities.scalarBlockLayout = scalarBlockLayoutSupported;
+        capabilities.scaledVertexFormatMask = scaledVertexFormatMask;
         capabilities.bufferDeviceAddress = bufferDeviceAddressSupported;
         capabilities.samplerMirrorClampToEdge = supportedOptionalExtensions.find(VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME) != supportedOptionalExtensions.end();
         capabilities.presentWait = presentWaitSupported;
@@ -5046,6 +5151,20 @@ namespace plume {
                 depthClipCtrl ? 1 : 0, fragmentShadingRateSupported ? 1 : 0,
                 nullDescriptorSupported ? 1 : 0, scalarBlockLayoutSupported ? 1 : 0,
                 scaledVertexFormatMask);
+            logVulkanDiagnostic(
+                "[adreno-diag] api=%u.%u maxSets=%u maxPerStageRes=%u maxPush=%u bda=%d bdaExt=%d "
+                "int64=%d dynIdx=%d depthClamp=%d indepBlend=%d",
+                VK_VERSION_MAJOR(physicalDeviceProperties.apiVersion),
+                VK_VERSION_MINOR(physicalDeviceProperties.apiVersion),
+                physicalDeviceProperties.limits.maxBoundDescriptorSets,
+                physicalDeviceProperties.limits.maxPerStageResources,
+                physicalDeviceProperties.limits.maxPushConstantsSize,
+                bufferDeviceAddressSupported ? 1 : 0,
+                bufferDeviceAddressExtFound ? 1 : 0,
+                deviceFeatures.features.shaderInt64 ? 1 : 0,
+                deviceFeatures.features.shaderSampledImageArrayDynamicIndexing ? 1 : 0,
+                depthClampSupported ? 1 : 0,
+                deviceFeatures.features.independentBlend ? 1 : 0);
         }
 
         VkPipelineCacheCreateInfo cacheInfo = {};

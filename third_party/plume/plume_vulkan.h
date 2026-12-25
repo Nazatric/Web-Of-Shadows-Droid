@@ -448,6 +448,8 @@ namespace plume {
         bool depthClampSupported = false;
         bool fragmentShadingRateSupported = false;
         uint32_t scaledVertexFormatMask = 0;
+        std::atomic<bool> pipelineCacheDisabled{false};
+        std::atomic<bool> guestPsoProbeDone{false};
         PFN_vkCmdSetFragmentShadingRateKHR cmdSetFragmentShadingRateKHR = nullptr;
         bool supportsScaledVertexFormat(VkFormat format) const;
         VkPipelineCache pipelineCache = VK_NULL_HANDLE;

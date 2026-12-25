@@ -303,16 +303,21 @@ const u8 *EntryBytes(const ShaderCacheEntry &e, u32 *size,
 // WoS port: Qualcomm's stock Adreno GLNext compilers mishandle the decoded guest SPIR-V: every
 // module that uses specialization has SpecId 0 on a uint OpSpecConstant whose value is folded
 // through OpSpecConstantOp BitwiseAnd, 307k decorations carry RelaxedPrecision, 716 pixel shaders
-// wrap alpha-test OpKill inside OpSelectionMerge DontFlatten, and 275 pixel shaders declare
-// OpCapability ImageQuery without using any OpImageQuery* instruction. This has crashed
-// QGLCCompileToIRShader on stock 618 and 640 (driver 0x801f6000) and rejected every guest PSO on
-// stock 613 (driver 0x8026705d). Normalize stock Adreno modules to plain SPIR-V; Mali and custom
-// drivers (Turnip/PurpleVK) are left untouched.
+// wrap alpha-test OpKill inside OpSelectionMerge DontFlatten, 275 pixel shaders declare unused
+// OpCapability ImageQuery, all 1161 declare unused Sampled1D, all 463 vertex shaders declare
+// PhysicalStorageBuffer64 with SPIR-V 1.0 (spec requires 1.3), and 466 shaders declare unused
+// RuntimeDescriptorArray / SPV_EXT_descriptor_indexing. Normalize stock Adreno modules to clean
+// spec-valid SPIR-V; Mali and custom drivers (Turnip/PurpleVK) are left untouched.
 // Returns false if the module uses a construct this baker does not understand.
 bool BakeSpirvForStockAdreno(std::vector<u8> &spirv, u32 spec_value) {
   constexpr u32 kSpirvMagic = 0x07230203u;
+  constexpr u32 kSpirvVersion13 = 0x00010300u;
+  constexpr u32 kOpExtension = 10;
+  constexpr u32 kOpMemoryModel = 14;
   constexpr u32 kOpCapability = 17;
   constexpr u32 kOpTypeInt = 21;
+  constexpr u32 kOpTypeImage = 25;
+  constexpr u32 kOpTypeRuntimeArray = 29;
   constexpr u32 kOpConstant = 43;
   constexpr u32 kOpSpecConstantTrue = 48;
   constexpr u32 kOpSpecConstantFalse = 49;
@@ -327,7 +332,13 @@ bool BakeSpirvForStockAdreno(std::vector<u8> &spirv, u32 spec_value) {
   constexpr u32 kOpSelectionMerge = 247;
   constexpr u32 kDecorationRelaxedPrecision = 0;
   constexpr u32 kDecorationSpecId = 1;
+  constexpr u32 kDecorationNonUniform = 39;
+  constexpr u32 kCapabilitySampled1D = 43;
   constexpr u32 kCapabilityImageQuery = 50;
+  constexpr u32 kCapabilityShaderNonUniform = 5301;
+  constexpr u32 kCapabilityRuntimeDescriptorArray = 5302;
+  constexpr u32 kCapabilityPhysicalStorageBufferAddresses = 5347;
+  constexpr u32 kAddressingPhysicalStorageBuffer64 = 5348;
   constexpr u32 kSelectionControlDontFlatten = 0x2u;
   constexpr u32 kSpecIdConstant = 0;
   if (spirv.size() < 20 || (spirv.size() & 3u) != 0)
@@ -342,6 +353,10 @@ bool BakeSpirvForStockAdreno(std::vector<u8> &spirv, u32 spec_value) {
   std::unordered_set<u32> i32_types;
   std::unordered_set<u32> decorated_ids;
   bool uses_image_query = false;
+  bool uses_sampled_1d = false;
+  bool uses_runtime_array = false;
+  bool uses_non_uniform = false;
+  bool uses_psb64 = false;
   for (size_t i = 5; i < count;) {
     const u32 wc = in[i] >> 16;
     const u32 op = in[i] & 0xFFFFu;
@@ -349,6 +364,19 @@ bool BakeSpirvForStockAdreno(std::vector<u8> &spirv, u32 spec_value) {
       return false;
     if (op >= kOpImageQueryFormat && op <= kOpImageQuerySamples) {
       uses_image_query = true;
+    } else if (op == kOpTypeImage) {
+      if (wc >= 4 && in[i + 3] == 0) // Dim == 1D
+        uses_sampled_1d = true;
+    } else if (op == kOpTypeRuntimeArray) {
+      uses_runtime_array = true;
+    } else if (op == kOpMemoryModel) {
+      if (wc >= 2 && in[i + 1] == kAddressingPhysicalStorageBuffer64)
+        uses_psb64 = true;
+    } else if (op == kOpCapability && wc == 2) {
+      if (in[i + 1] == kCapabilityPhysicalStorageBufferAddresses)
+        uses_psb64 = true;
+      else if (in[i + 1] == kCapabilityShaderNonUniform)
+        uses_non_uniform = true;
     } else if (op == kOpTypeInt) {
       if (wc == 4 && in[i + 2] == 32)
         i32_types.insert(in[i + 1]);
@@ -361,8 +389,11 @@ bool BakeSpirvForStockAdreno(std::vector<u8> &spirv, u32 spec_value) {
         if (wc != 4 || in[i + 3] != kSpecIdConstant)
           return false;
         spec_ids.insert(target);
-      } else if (dec != kDecorationRelaxedPrecision) {
-        decorated_ids.insert(target);
+      } else {
+        if (dec == kDecorationNonUniform)
+          uses_non_uniform = true;
+        if (dec != kDecorationRelaxedPrecision)
+          decorated_ids.insert(target);
       }
     } else if (op == kOpSpecConstantTrue || op == kOpSpecConstantFalse ||
                op == kOpSpecConstantComposite) {
@@ -374,19 +405,41 @@ bool BakeSpirvForStockAdreno(std::vector<u8> &spirv, u32 spec_value) {
   std::vector<u32> out;
   out.reserve(count);
   out.insert(out.end(), in.begin(), in.begin() + 5);
+  bool changed = false;
+  // SPV_KHR_physical_storage_buffer / PhysicalStorageBuffer64 requires SPIR-V 1.3+.
+  // All 463 guest vertex shaders ship with header 1.0 (0x00010000).
+  if (uses_psb64 && out[1] < kSpirvVersion13) {
+    out[1] = kSpirvVersion13;
+    changed = true;
+  }
+  const bool keep_descriptor_indexing = uses_runtime_array || uses_non_uniform;
   std::unordered_map<u32, u32> values;
   // (type_id << 32) | bit_pattern -> canonical undecorated OpConstant result_id
   std::unordered_map<u64, u32> canonical_i32_const;
   std::unordered_map<u32, u32> id_remap;
-  bool changed = false;
   for (size_t i = 5; i < count;) {
     const u32 wc = in[i] >> 16;
     const u32 op = in[i] & 0xFFFFu;
     const u32 *ins = &in[i];
-    if (op == kOpCapability && wc == 2 && ins[1] == kCapabilityImageQuery && !uses_image_query) {
-      changed = true;
-      i += wc;
-      continue;
+    if (op == kOpCapability && wc == 2) {
+      if ((ins[1] == kCapabilityImageQuery && !uses_image_query) ||
+          (ins[1] == kCapabilitySampled1D && !uses_sampled_1d) ||
+          (ins[1] == kCapabilityRuntimeDescriptorArray && !keep_descriptor_indexing)) {
+        changed = true;
+        i += wc;
+        continue;
+      }
+    }
+    if (op == kOpExtension && wc >= 2 && !keep_descriptor_indexing) {
+      const char *ext_name = reinterpret_cast<const char *>(ins + 1);
+      const size_t max_len = static_cast<size_t>(wc - 1) * 4;
+      if (max_len >= sizeof("SPV_EXT_descriptor_indexing") &&
+          std::memcmp(ext_name, "SPV_EXT_descriptor_indexing",
+                      sizeof("SPV_EXT_descriptor_indexing")) == 0) {
+        changed = true;
+        i += wc;
+        continue;
+      }
     }
     if (op == kOpDecorate) {
       if (wc < 3)
