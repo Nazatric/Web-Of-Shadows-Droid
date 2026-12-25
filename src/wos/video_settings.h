@@ -27,19 +27,29 @@ class VideoSettings final : public rex::SettingOwner {
               "Show guest state, load gates and cache paths in the options menu; off for players");
   REX_SETTING(std::string, perf_preset,
 #if defined(__ANDROID__)
-              "performance",
+              "fast",
 #else
-              "quality",
+              "high",
 #endif
-              "Graphics performance preset: performance, balanced, or quality",
-              rex::Allowed("performance", "balanced", "quality"));
-  REX_SETTING(double, render_scale, 1.0,
+              "Graphics preset: fast, console, high (legacy: performance, balanced, quality)",
+              rex::Allowed("fast", "console", "high", "performance", "balanced", "quality"));
+  REX_SETTING(double, render_scale,
+#if defined(__ANDROID__)
+              0.70,
+#else
+              1.0,
+#endif
               "Internal render scale multiplier (0.5..2.0, or 0.0 for panel native)",
               rex::Range(0.0, 2.0));
   REX_SETTING(int32_t, msaa, 0,
               "Multisample anti-aliasing sample count for Native Vulkan (0, 2, 4)",
               rex::Range(0, 8));
-  REX_SETTING(int32_t, anisotropy, 2,
+  REX_SETTING(int32_t, anisotropy,
+#if defined(__ANDROID__)
+              1,
+#else
+              2,
+#endif
               "Anisotropic filtering override for Native Vulkan (0=auto, 1=off, 2..16)",
               rex::Range(0, 16));
   REX_SETTING(std::string, host_aa, "off",
@@ -56,6 +66,14 @@ class VideoSettings final : public rex::SettingOwner {
 };
 
 VideoSettings& Video();
+
+/** Maps legacy preset names to canonical fast / console / high values. */
+inline constexpr std::string_view NormalizePerfPreset(std::string_view value) noexcept {
+  if (value == "performance") return "fast";
+  if (value == "balanced") return "console";
+  if (value == "quality") return "high";
+  return value;
+}
 
 /** Registers the active graphics system for live FPS / frame-time telemetry in Options. */
 void SetActiveGraphicsSystem(rex::gpu::IGraphicsSystem* graphics) noexcept;

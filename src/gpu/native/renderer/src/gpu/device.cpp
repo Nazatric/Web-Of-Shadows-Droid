@@ -311,8 +311,9 @@ void ApplyAdreno6xxAutoProfile(VideoState &s) {
   const double scale = Settings::RenderScale();
   if (std::abs(scale - 1.0) > 0.005)
     return;  // player already picked a resolution scale
-  if (rex::cvar::GetFlagByName("wos.perf_preset") != "performance")
-    return;
+  const std::string preset = rex::cvar::GetFlagByName("wos.perf_preset");
+  if (preset != "fast" && preset != "performance")
+    return;  // legacy "performance" maps to canonical "fast"
   const char *desired = "0.75";
   if (auto set = REX_SETTINGS().SetText("wos.render_scale", desired); !set) {
     EOT_WARN("[gpu] Adreno 6xx auto profile: could not set wos.render_scale={}: {}",
