@@ -4641,6 +4641,25 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
                    t0 ? t0->width : 0u, t0 ? t0->height : 0u,
                    t0 && t0->resolveOwned ? 1u : 0u, sc.texture2DIndices[0],
                    sc.texture2DIndices[0] == s.white_texture_index ? 1u : 0u, sc.biasedTextures);
+          if (psh == 0x6d386adebe7b698aull || psh == 0x8eecc55c28d2572dull) {
+            const float c6y = dev.F32(dev::kVsFloatConstants + 16 * 6 + 4);
+            const float p0r = dev.F32(dev::kPsFloatConstants + 0);
+            const float p0g = dev.F32(dev::kPsFloatConstants + 4);
+            const float p0b = dev.F32(dev::kPsFloatConstants + 8);
+            const float p0a = dev.F32(dev::kPsFloatConstants + 12);
+            const float p1r = dev.F32(dev::kPsFloatConstants + 16);
+            const float p1g = dev.F32(dev::kPsFloatConstants + 20);
+            const float p1b = dev.F32(dev::kPsFloatConstants + 24);
+            const float p1a = dev.F32(dev::kPsFloatConstants + 28);
+            u32 tb0 = 0, tb1 = 0;
+            if (t0 && t0->va && mem::gpu_readable(t0->va, 8)) {
+              tb0 = mem::load<u32>(t0->va);
+              tb1 = mem::load<u32>(t0->va + 4);
+            }
+            EOT_INFO("[tree-diag] ps={:016x} vs_c6y={:.2f} ps_c0=({:.3f},{:.3f},{:.3f},{:.3f}) "
+                     "ps_c1=({:.3f},{:.3f},{:.3f},{:.3f}) tex0_raw=({:#010x},{:#010x})",
+                     psh, c6y, p0r, p0g, p0b, p0a, p1r, p1g, p1b, p1a, tb0, tb1);
+          }
         }
       }
     }

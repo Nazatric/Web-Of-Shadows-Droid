@@ -305,9 +305,12 @@ const u8 *EntryBytes(const ShaderCacheEntry &e, u32 *size,
 // through OpSpecConstantOp BitwiseAnd, 307k decorations carry RelaxedPrecision, 716 pixel shaders
 // wrap alpha-test OpKill inside OpSelectionMerge DontFlatten, 275 pixel shaders declare unused
 // OpCapability ImageQuery, all 1161 declare unused Sampled1D, all 463 vertex shaders declare
-// PhysicalStorageBuffer64 with SPIR-V 1.0 (spec requires 1.3), and 466 shaders declare unused
-// RuntimeDescriptorArray / SPV_EXT_descriptor_indexing. Normalize stock Adreno modules to clean
-// spec-valid SPIR-V; Mali and custom drivers (Turnip/PurpleVK) are left untouched.
+// PhysicalStorageBuffer64 with SPIR-V 1.0 (spec requires 1.3), 466 shaders declare unused
+// RuntimeDescriptorArray / SPV_EXT_descriptor_indexing, and ALL 1161 shaders emit 48,092 illegal
+// OpBitcast (124) instructions converting uint64 -> PhysicalStorageBuffer* instead of
+// OpConvertUToPtr (120) (proven by [pso-probe] bareVs=0xFFFFFFF3 on stock Adreno 735). Normalize
+// stock Adreno modules to clean spec-valid SPIR-V; Mali and custom drivers (Turnip/PurpleVK) are
+// left untouched.
 // Returns false if the module uses a construct this baker does not understand.
 bool BakeSpirvForStockAdreno(std::vector<u8> &spirv, u32 spec_value) {
   constexpr u32 kSpirvMagic = 0x07230203u;
@@ -318,6 +321,7 @@ bool BakeSpirvForStockAdreno(std::vector<u8> &spirv, u32 spec_value) {
   constexpr u32 kOpTypeInt = 21;
   constexpr u32 kOpTypeImage = 25;
   constexpr u32 kOpTypeRuntimeArray = 29;
+  constexpr u32 kOpTypePointer = 32;
   constexpr u32 kOpConstant = 43;
   constexpr u32 kOpSpecConstantTrue = 48;
   constexpr u32 kOpSpecConstantFalse = 49;
@@ -328,8 +332,13 @@ bool BakeSpirvForStockAdreno(std::vector<u8> &spirv, u32 spec_value) {
   constexpr u32 kOpMemberDecorate = 72;
   constexpr u32 kOpImageQueryFormat = 102;
   constexpr u32 kOpImageQuerySamples = 107;
+  constexpr u32 kOpConvertUToPtr = 120;
+  constexpr u32 kOpBitcast = 124;
   constexpr u32 kOpBitwiseAnd = 199;
   constexpr u32 kOpSelectionMerge = 247;
+  constexpr u32 kOpBranch = 249;
+  constexpr u32 kOpSwitch = 251;
+  constexpr u32 kStorageClassPhysicalStorageBuffer = 5349;
   constexpr u32 kDecorationRelaxedPrecision = 0;
   constexpr u32 kDecorationSpecId = 1;
   constexpr u32 kDecorationNonUniform = 39;
@@ -351,6 +360,7 @@ bool BakeSpirvForStockAdreno(std::vector<u8> &spirv, u32 spec_value) {
 
   std::unordered_set<u32> spec_ids;
   std::unordered_set<u32> i32_types;
+  std::unordered_set<u32> psb_ptr_types;
   std::unordered_set<u32> decorated_ids;
   bool uses_image_query = false;
   bool uses_sampled_1d = false;
@@ -369,6 +379,9 @@ bool BakeSpirvForStockAdreno(std::vector<u8> &spirv, u32 spec_value) {
         uses_sampled_1d = true;
     } else if (op == kOpTypeRuntimeArray) {
       uses_runtime_array = true;
+    } else if (op == kOpTypePointer) {
+      if (wc == 4 && in[i + 2] == kStorageClassPhysicalStorageBuffer)
+        psb_ptr_types.insert(in[i + 1]);
     } else if (op == kOpMemoryModel) {
       if (wc >= 2 && in[i + 1] == kAddressingPhysicalStorageBuffer64)
         uses_psb64 = true;
@@ -545,6 +558,25 @@ bool BakeSpirvForStockAdreno(std::vector<u8> &spirv, u32 spec_value) {
       out.push_back(type_id);
       out.push_back(result_id);
       out.push_back(value);
+      i += wc;
+      continue;
+    }
+    if (op == kOpBitcast && wc == 4 && psb_ptr_types.count(ins[1])) {
+      // SPV_KHR_physical_storage_buffer forbids OpBitcast for uint64 -> PhysicalStorageBuffer*;
+      // emit the spec-required OpConvertUToPtr (same 4-word layout).
+      out.push_back((4u << 16) | kOpConvertUToPtr);
+      out.push_back(ins[1]);
+      out.push_back(ins[2]);
+      out.push_back(ins[3]);
+      changed = true;
+      i += wc;
+      continue;
+    }
+    if (op == kOpSwitch && wc == 3) {
+      // Empty OpSwitch %selector %default -> unconditional OpBranch %default.
+      out.push_back((2u << 16) | kOpBranch);
+      out.push_back(ins[2]);
+      changed = true;
       i += wc;
       continue;
     }

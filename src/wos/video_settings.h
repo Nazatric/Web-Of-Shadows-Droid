@@ -55,6 +55,19 @@ class VideoSettings final : public rex::SettingOwner {
   REX_SETTING(std::string, host_aa, "off",
               "Post-process anti-aliasing for Native Vulkan: off or fxaa",
               rex::Allowed("off", "fxaa", "taa"));
+  REX_SETTING(int32_t, shadow_map_size, 0,
+              "Shadow map resolution for Native Vulkan (0=auto, 1024, 2048, 4096)",
+              rex::Range(0, 4096));
+  REX_SETTING(bool, shadow_d32, false,
+              "Use 32-bit float depth for shadow maps (higher precision, more bandwidth)");
+  REX_SETTING(int32_t, vrs_mode, 0,
+              "Variable Rate Shading mode on supported GPUs (0=off, 1=balanced, 2=performance)",
+              rex::Range(0, 2));
+  REX_SETTING(int32_t, pip_scale, 50,
+              "Picture-in-picture mirror resolution percent (25..100)",
+              rex::Range(25, 100));
+  REX_SETTING(bool, motion_blur, true,
+              "Enable camera/object motion blur pass");
   REX_SETTING(std::string, renderer,
 #if defined(__ANDROID__)
               "native_vulkan",

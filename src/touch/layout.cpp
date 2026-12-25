@@ -334,6 +334,13 @@ std::optional<Layout> LayoutFromJson(std::string_view text) {
     };
     decode_hud(hud["minimap"], layout.hud_minimap);
     decode_hud(hud["health"], layout.hud_health);
+    // Migrate the old broken off-screen default (0.238, 0.095) back to the verified visible
+    // baseline (0.795, 0.870) so hero_health and hero_portrait never vanish off-screen.
+    if (std::fabs(layout.hud_health.x - 0.238f) < 0.005f &&
+        std::fabs(layout.hud_health.y - 0.095f) < 0.005f) {
+      layout.hud_health.x = 0.795f;
+      layout.hud_health.y = 0.870f;
+    }
     decode_hud(hud["boss_bar"], layout.hud_boss_bar);
     decode_hud(hud["fps"], layout.hud_fps);
   }

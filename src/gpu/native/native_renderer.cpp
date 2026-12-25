@@ -200,6 +200,17 @@ void ApplyLiveEotTargetsAndTuning(bool mark_dirty) {
   const std::string aa_mode = wos::Video().host_aa.Get();
   rex::cvar::SetFlagByName("eot_host_aa", aa_mode == "taa" ? "fxaa" : aa_mode);
 
+  const int32_t shadow_size = wos::Video().shadow_map_size.Get();
+  const int32_t clean_shadow =
+      (shadow_size == 1024 || shadow_size == 2048 || shadow_size == 4096) ? shadow_size : 0;
+  rex::cvar::SetFlagByName("eot_shadow_map_size", std::to_string(clean_shadow));
+  rex::cvar::SetFlagByName("wos_shadow_d32", wos::Video().shadow_d32.Get() ? "true" : "false");
+  rex::cvar::SetFlagByName("wos_vrs_mode",
+                           std::to_string(std::clamp(wos::Video().vrs_mode.Get(), 0, 2)));
+  rex::cvar::SetFlagByName("eot_pip_scale",
+                           std::to_string(std::clamp(wos::Video().pip_scale.Get(), 25, 100)));
+  rex::cvar::SetFlagByName("eot_motion_blur", wos::Video().motion_blur.Get() ? "true" : "false");
+
   const std::string cur_aspect = wos::Video().aspect_mode.Get();
   const bool aspect_changed =
       !last_aspect_mode.empty() && ((cur_aspect == "16:9") != (last_aspect_mode == "16:9"));

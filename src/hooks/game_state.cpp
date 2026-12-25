@@ -1079,6 +1079,25 @@ void SyncGuestHudWidgets(const HudWidgetsConfig& cfg) noexcept {
       apply_widget_node("hero_portrait", *hp, cfg.health.x - 0.795f, cfg.health.y - 0.870f,
                         cfg.health.scale);
     }
+    static bool s_fe_hud_dumped = false;
+    if (!s_fe_hud_dumped) {
+      s_fe_hud_dumped = true;
+      for (uint32_t off = 0x0D0u; off <= 0x0F4u; off += 4u) {
+        if (const auto wptr = TryLoadU32(*mem, *fe + off); wptr && IsPlausibleGuestPtr(*wptr)) {
+          if (const auto nptr = TryLoadU32(*mem, *wptr + guest_addrs::kWidgetNodeOffset);
+              nptr && IsPlausibleGuestPtr(*nptr)) {
+            const auto bx = mem->Load<rex::be_f32>(*nptr + guest_addrs::kWidgetNodePosXOffset);
+            const auto by = mem->Load<rex::be_f32>(*nptr + guest_addrs::kWidgetNodePosYOffset);
+            const auto bs = mem->Load<rex::be_f32>(*nptr + guest_addrs::kWidgetNodeScaleOffset);
+            if (bx && by && bs) {
+              REXLOG_INFO("wos: fe+0x{:03X} widget=0x{:08X} node=0x{:08X} base=({:.2f},{:.2f}) scale={:.3f}",
+                          off, *wptr, *nptr, static_cast<float>(*bx), static_cast<float>(*by),
+                          static_cast<float>(*bs));
+            }
+          }
+        }
+      }
+    }
     if (const auto radar = TryLoadU32(*mem, *fe + guest_addrs::kFrontEndRadarOffset)) {
       apply_widget_node("radar", *radar, mm_cx - 0.140f, mm_cy - 0.813f, mm_scale);
     }

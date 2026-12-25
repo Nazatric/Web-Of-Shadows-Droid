@@ -2699,45 +2699,38 @@ void TouchOverlay::DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool na
     const std::string n_post = Video().host_aa.Get();
 
     auto live_matches = [&](int idx) {
+      // Presets never modify resolution; match only quality/filtering/AA knobs.
       if (native_active) {
         if (idx == 0) {  // FAST
-          return std::abs(n_scale - 0.70) < 0.005 && n_msaa == 0 && n_post == "off" &&
-                 n_aniso == 1;
+          return n_msaa == 0 && n_post == "off" && n_aniso == 1;
         }
         if (idx == 1) {  // CONSOLE
-          return std::abs(n_scale - 1.0) < 0.005 && n_msaa == 2 && n_post == "off" &&
-                 n_aniso == 2;
+          return n_msaa == 2 && n_post == "off" && n_aniso == 2;
         }
-        return std::abs(n_scale - 1.5) < 0.005 && n_msaa == 4 && n_post == "fxaa" &&
-               n_aniso == 16;  // HIGH
+        return n_msaa == 4 && n_post == "fxaa" && n_aniso == 16;  // HIGH
       }
       if (idx == 0) {
-        return x_res_x == "1" && x_res_y == "1" && x_msaa2 == "false" && x_gamma == "false" &&
-               x_post == "none" && x_aniso == "0";
+        return x_msaa2 == "false" && x_gamma == "false" && x_post == "none" && x_aniso == "0";
       }
       if (idx == 1) {
-        return x_res_x == "1" && x_res_y == "1" && x_msaa2 == "true" && x_gamma == "false" &&
-               x_post == "none" && x_aniso == "2";
+        return x_msaa2 == "true" && x_gamma == "false" && x_post == "none" && x_aniso == "2";
       }
-      return x_res_x == "2" && x_res_y == "2" && x_msaa2 == "true" && x_gamma == "true" &&
-             x_post == "fxaa" && x_aniso == "5";
+      return x_msaa2 == "true" && x_gamma == "true" && x_post == "fxaa" && x_aniso == "5";
     };
 
     auto apply_preset = [&](int idx, bool save_now) {
       (void)WriteSettingText("wos.perf_preset", kPresetValues[idx]);
+      // Presets intentionally preserve the player's chosen internal resolution.
       if (native_active) {
         if (idx == 0) {  // FAST
-          (void)Video().render_scale.Set(0.70);
           (void)Video().msaa.Set(0);
           (void)Video().host_aa.Set("off");
           (void)Video().anisotropy.Set(1);
         } else if (idx == 1) {  // CONSOLE (Xbox 360 baseline)
-          (void)Video().render_scale.Set(1.0);
           (void)Video().msaa.Set(2);
           (void)Video().host_aa.Set("off");
           (void)Video().anisotropy.Set(2);
         } else {  // HIGH
-          (void)Video().render_scale.Set(1.5);
           (void)Video().msaa.Set(4);
           (void)Video().host_aa.Set("fxaa");
           (void)Video().anisotropy.Set(16);
@@ -2746,21 +2739,16 @@ void TouchOverlay::DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool na
         native_renderer::SyncSettings();
 #endif
       } else {
-        const std::string prev_res = ReadSettingText("gpu.resolution_scale_x", "1");
         const std::string prev_msaa = ReadSettingText("gpu.xenos.native_2x_msaa", "false");
-        const char* res = idx == 2 ? "2" : "1";
         const char* msaa = idx == 0 ? "false" : "true";
         const char* gamma = idx == 2 ? "true" : "false";
         const char* post = idx == 2 ? "fxaa" : "none";
         const char* aniso = idx == 0 ? "0" : (idx == 1 ? "2" : "5");
-        (void)WriteSettingText("gpu.resolution_scale_x", res);
-        (void)WriteSettingText("gpu.resolution_scale_y", res);
         (void)WriteSettingText("gpu.xenos.native_2x_msaa", msaa);
         (void)WriteSettingText("gpu.xenos.gamma_render_target_as_unorm16", gamma);
         (void)WriteSettingText("gpu.xenos.swap_post_effect", post);
         (void)WriteSettingText("gpu.anisotropic_override", aniso);
-        if (ReadSettingText("gpu.resolution_scale_x", "1") != prev_res ||
-            ReadSettingText("gpu.xenos.native_2x_msaa", "false") != prev_msaa) {
+        if (ReadSettingText("gpu.xenos.native_2x_msaa", "false") != prev_msaa) {
           restart_needed_ = true;
         }
       }
@@ -2808,8 +2796,8 @@ void TouchOverlay::DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool na
     const int step = DrawChoiceRow(
         "##v_preset", "GRAPHICS PRESET", preset_label, row_cursor, selected_row_, nav_delta_x,
         nav_confirm, is_focused,
-        "FAST: 70% scale, no MSAA/AA/aniso. CONSOLE: 720p, 2X MSAA, 2X aniso. HIGH: 1080p, "
-        "4X MSAA, FXAA, 16X aniso. Does not change driver, aspect, VSync or FPS limit.");
+        "FAST: no MSAA/AA/aniso. CONSOLE: 2X MSAA, 2X aniso. HIGH: 4X MSAA, FXAA, 16X aniso. "
+        "Does not change resolution, driver, aspect, VSync or FPS limit.");
     if (step != 0) {
       const int next_idx = matched >= 0 ? WrapIndex(matched, step, 3) : (step > 0 ? 0 : 2);
       apply_preset(next_idx, true);
@@ -3000,6 +2988,91 @@ void TouchOverlay::DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool na
                              selected_row_, nav_delta_x, nav_confirm, is_focused,
                              "Use a 16-bit render target format; applies on restart.") != 0) {
       restart_needed_ = true;
+    }
+  }
+
+  if (native_active) {
+    DrawNativeSection("ADVANCED");
+    static constexpr int32_t kShadowResValues[] = {0, 1024, 2048, 4096};
+    static constexpr const char* kShadowResLabels[] = {"AUTO", "1024", "2048", "4096"};
+    const int32_t cur_shadow = Video().shadow_map_size.Get();
+    int sh_idx = 0;
+    for (int i = 0; i < 4; ++i) {
+      if (kShadowResValues[i] == cur_shadow) {
+        sh_idx = i;
+        break;
+      }
+    }
+    if (const int step = DrawChoiceRow("##v_shadow_res", "SHADOW RESOLUTION",
+                                       kShadowResLabels[sh_idx], row_cursor, selected_row_,
+                                       nav_delta_x, nav_confirm, is_focused,
+                                       "Shadow map tile resolution (higher is sharper, uses more VRAM).");
+        step != 0) {
+      sh_idx = WrapIndex(sh_idx, step, 4);
+      (void)Video().shadow_map_size.Set(kShadowResValues[sh_idx]);
+#if defined(WOS_ENABLE_NATIVE_RENDERER)
+      native_renderer::SyncSettings();
+#endif
+      SaveAllSettingsToConfig();
+    }
+
+    if (DrawToggleRow("##v_shadow_d32", "32-BIT SHADOW DEPTH", Video().shadow_d32.Get(),
+                      row_cursor, selected_row_, nav_delta_x, nav_confirm, is_focused,
+                      "Use 32-bit float depth precision for shadow maps when supported.")) {
+      (void)Video().shadow_d32.Set(!Video().shadow_d32.Get());
+#if defined(WOS_ENABLE_NATIVE_RENDERER)
+      native_renderer::SyncSettings();
+#endif
+      SaveAllSettingsToConfig();
+    }
+
+    static constexpr int32_t kVrsValues[] = {0, 1, 2};
+    static constexpr const char* kVrsLabels[] = {"OFF", "BALANCED", "PERFORMANCE"};
+    const int32_t cur_vrs = std::clamp(Video().vrs_mode.Get(), 0, 2);
+    if (const int step = DrawChoiceRow("##v_vrs", "VARIABLE RATE SHADING", kVrsLabels[cur_vrs],
+                                       row_cursor, selected_row_, nav_delta_x, nav_confirm,
+                                       is_focused,
+                                       "Reduces pixel shading rate on supported GPUs (Mali-G720).");
+        step != 0) {
+      const int next_vrs = WrapIndex(cur_vrs, step, 3);
+      (void)Video().vrs_mode.Set(kVrsValues[next_vrs]);
+#if defined(WOS_ENABLE_NATIVE_RENDERER)
+      native_renderer::SyncSettings();
+#endif
+      SaveAllSettingsToConfig();
+    }
+
+    static constexpr int32_t kPipValues[] = {25, 50, 75, 100};
+    static constexpr const char* kPipLabels[] = {"25%", "50%", "75%", "100%"};
+    const int32_t cur_pip = Video().pip_scale.Get();
+    int pip_idx = 1;
+    for (int i = 0; i < 4; ++i) {
+      if (kPipValues[i] == cur_pip) {
+        pip_idx = i;
+        break;
+      }
+    }
+    if (const int step = DrawChoiceRow("##v_pip_scale", "PIP RESOLUTION", kPipLabels[pip_idx],
+                                       row_cursor, selected_row_, nav_delta_x, nav_confirm,
+                                       is_focused,
+                                       "Resolution scale for secondary picture-in-picture mirrors.");
+        step != 0) {
+      pip_idx = WrapIndex(pip_idx, step, 4);
+      (void)Video().pip_scale.Set(kPipValues[pip_idx]);
+#if defined(WOS_ENABLE_NATIVE_RENDERER)
+      native_renderer::SyncSettings();
+#endif
+      SaveAllSettingsToConfig();
+    }
+
+    if (DrawToggleRow("##v_mblur", "MOTION BLUR", Video().motion_blur.Get(), row_cursor,
+                      selected_row_, nav_delta_x, nav_confirm, is_focused,
+                      "Enable or disable the camera/object motion blur pass.")) {
+      (void)Video().motion_blur.Set(!Video().motion_blur.Get());
+#if defined(WOS_ENABLE_NATIVE_RENDERER)
+      native_renderer::SyncSettings();
+#endif
+      SaveAllSettingsToConfig();
     }
   }
 
