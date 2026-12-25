@@ -612,6 +612,8 @@ bool HelperBlit(VideoState &s, HostTexture &src, HostTexture &dst, plume::Render
                          : plume::RenderTextureLayout::COLOR_WRITE}};
   TransitionManyLocked(s, transitions, 2);
   BindHelperFramebuffer(s, fb);
+  if (!(dst.isDepth && IsAffectedStockAdreno618CrashDriver(s.device.get())))
+    cmd->discardOnNextPass();
   cmd->setPipeline(pso);
   const plume::RenderViewport vp(0.0f, 0.0f, static_cast<float>(dst.width),
                                  static_cast<float>(dst.height), 0.0f, 1.0f);

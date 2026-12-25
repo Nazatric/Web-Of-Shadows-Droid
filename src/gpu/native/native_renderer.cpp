@@ -206,7 +206,7 @@ void ApplyLiveEotTargetsAndTuning(bool mark_dirty) {
   rex::cvar::SetFlagByName("eot_shadow_map_size", std::to_string(clean_shadow));
   rex::cvar::SetFlagByName("wos_shadow_d32", wos::Video().shadow_d32.Get() ? "true" : "false");
   rex::cvar::SetFlagByName("wos_vrs_mode",
-                           std::to_string(std::clamp(wos::Video().vrs_mode.Get(), 0, 2)));
+                           std::to_string(std::clamp(wos::Video().vrs_mode.Get(), 0, 3)));
   rex::cvar::SetFlagByName("eot_pip_scale",
                            std::to_string(std::clamp(wos::Video().pip_scale.Get(), 25, 100)));
   rex::cvar::SetFlagByName("eot_motion_blur", wos::Video().motion_blur.Get() ? "true" : "false");

@@ -60,9 +60,15 @@ class VideoSettings final : public rex::SettingOwner {
               rex::Range(0, 4096));
   REX_SETTING(bool, shadow_d32, false,
               "Use 32-bit float depth for shadow maps (higher precision, more bandwidth)");
-  REX_SETTING(int32_t, vrs_mode, 0,
-              "Variable Rate Shading mode on supported GPUs (0=off, 1=balanced, 2=performance)",
-              rex::Range(0, 2));
+  REX_SETTING(int32_t, vrs_mode,
+#if defined(__ANDROID__)
+              1,
+#else
+              0,
+#endif
+              "Variable Rate Shading mode on supported GPUs "
+              "(0=off, 1=vfx 2x2 blended, 2=balanced 2x1/2x2, 3=max 2x2)",
+              rex::Range(0, 3));
   REX_SETTING(int32_t, pip_scale, 50,
               "Picture-in-picture mirror resolution percent (25..100)",
               rex::Range(25, 100));

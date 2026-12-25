@@ -1084,6 +1084,206 @@ bool PatchSpirvNonBindless(std::vector<u8> &spirv, u32 tex_count, u32 sampler_co
   return true;
 }
 
+bool StripUnsafeRelaxedPrecision(std::vector<u8> &spirv) {
+  constexpr u32 kSpirvMagic = 0x07230203u;
+  constexpr u32 kOpExtInstImport = 11;
+  constexpr u32 kOpExtInst = 12;
+  constexpr u32 kOpLoad = 61;
+  constexpr u32 kOpStore = 62;
+  constexpr u32 kOpAccessChain = 65;
+  constexpr u32 kOpInBoundsAccessChain = 66;
+  constexpr u32 kOpDecorate = 71;
+  constexpr u32 kOpVectorShuffle = 79;
+  constexpr u32 kOpCompositeConstruct = 80;
+  constexpr u32 kOpCompositeExtract = 81;
+  constexpr u32 kOpCompositeInsert = 82;
+  constexpr u32 kOpCopyObject = 83;
+  constexpr u32 kOpFNegate = 127;
+  constexpr u32 kOpFAdd = 129;
+  constexpr u32 kOpFSub = 131;
+  constexpr u32 kOpFMul = 133;
+  constexpr u32 kOpFDiv = 136;
+  constexpr u32 kOpVectorTimesScalar = 142;
+  constexpr u32 kOpDot = 148;
+  constexpr u32 kOpSelect = 169;
+  constexpr u32 kOpPhi = 245;
+  constexpr u32 kDecorationRelaxedPrecision = 0;
+
+  if (spirv.size() < 20 || (spirv.size() & 3u) != 0)
+    return false;
+  const size_t count = spirv.size() / 4;
+  std::vector<u32> in(count);
+  std::memcpy(in.data(), spirv.data(), spirv.size());
+  if (in[0] != kSpirvMagic)
+    return false;
+
+  u32 glsl_ext = 0;
+  std::unordered_set<u32> relaxed_ids;
+  for (size_t i = 5; i < count;) {
+    const u32 wc = in[i] >> 16;
+    const u32 op = in[i] & 0xFFFFu;
+    if (wc == 0 || wc > count - i)
+      return false;
+    if (op == kOpExtInstImport && wc >= 3) {
+      const char *name = reinterpret_cast<const char *>(&in[i + 2]);
+      const size_t max_len = static_cast<size_t>(wc - 2) * 4;
+      if (max_len >= sizeof("GLSL.std.450") &&
+          std::memcmp(name, "GLSL.std.450", sizeof("GLSL.std.450")) == 0) {
+        glsl_ext = in[i + 1];
+      }
+    } else if (op == kOpDecorate && wc == 3 && in[i + 2] == kDecorationRelaxedPrecision) {
+      relaxed_ids.insert(in[i + 1]);
+    }
+    i += wc;
+  }
+  if (relaxed_ids.empty())
+    return true;
+
+  auto is_unsafe_ext = [](u32 inst) {
+    switch (inst) {
+    case 26: case 27: case 28: case 29: case 30: case 31: case 32: // Pow..InverseSqrt
+    case 66: case 67: case 68: case 69:                            // Length..Normalize
+      return true;
+    default:
+      return false;
+    }
+  };
+  auto is_prop_ext = [&](u32 inst) {
+    return is_unsafe_ext(inst) || inst == 3 || inst == 4 || inst == 43; // FAbs, FSign, FClamp
+  };
+
+  struct SlotKey {
+    u32 base = 0;
+    u32 idx = ~0u; // ~0u denotes whole variable/vector
+    bool operator==(const SlotKey &o) const { return base == o.base && idx == o.idx; }
+  };
+  struct SlotHash {
+    size_t operator()(const SlotKey &k) const {
+      return static_cast<size_t>(k.base) * 2654435761u ^ static_cast<size_t>(k.idx);
+    }
+  };
+  std::unordered_map<u32, SlotKey> ptr_slot;
+  std::unordered_set<u32> unsafe_ids;
+  std::unordered_set<SlotKey, SlotHash> unsafe_slots;
+  std::unordered_set<u32> unsafe_vars;
+  std::unordered_set<u32> partial_unsafe_vars;
+
+  // Seed with operations that overflow/break under IEEE FP16 (Xbox 360 ALU is always FP32).
+  // WoS note: in ps=8eecc55c28d2572d, RelaxedPrecision on dot(ps_c4 - v_pos, ...) overflowed
+  // FP16 (65504 max -> >= 256 m distance) to +inf, clamping fog factor to 1.0 (sky-gray trees).
+  for (size_t i = 5; i < count;) {
+    const u32 wc = in[i] >> 16;
+    const u32 op = in[i] & 0xFFFFu;
+    const u32 *ins = &in[i];
+    if ((op == kOpAccessChain || op == kOpInBoundsAccessChain) && wc >= 4) {
+      ptr_slot[ins[2]] = {ins[3], wc == 5 ? ins[4] : ~0u};
+    } else if ((op == kOpDot || op == kOpFDiv) && wc >= 3) {
+      unsafe_ids.insert(ins[2]);
+    } else if (op == kOpExtInst && wc >= 5 && glsl_ext != 0 && ins[3] == glsl_ext &&
+               is_unsafe_ext(ins[4])) {
+      unsafe_ids.insert(ins[2]);
+    }
+    i += wc;
+  }
+  if (unsafe_ids.empty())
+    return true;
+
+  auto slot_for = [&](u32 ptr) -> SlotKey {
+    auto it = ptr_slot.find(ptr);
+    return it != ptr_slot.end() ? it->second : SlotKey{ptr, ~0u};
+  };
+  auto is_slot_unsafe = [&](const SlotKey &sk) {
+    if (sk.idx == ~0u)
+      return unsafe_vars.count(sk.base) != 0 || partial_unsafe_vars.count(sk.base) != 0;
+    return unsafe_slots.count(sk) != 0 || unsafe_vars.count(sk.base) != 0;
+  };
+  auto mark_slot_unsafe = [&](const SlotKey &sk) -> bool {
+    if (sk.idx == ~0u) {
+      const bool a = unsafe_vars.insert(sk.base).second;
+      const bool b = unsafe_slots.insert(sk).second;
+      return a || b;
+    }
+    const bool a = partial_unsafe_vars.insert(sk.base).second;
+    const bool b = unsafe_slots.insert(sk).second;
+    return a || b;
+  };
+
+  for (u32 iter = 0; iter < 16; ++iter) {
+    bool changed = false;
+    for (size_t i = 5; i < count;) {
+      const u32 wc = in[i] >> 16;
+      const u32 op = in[i] & 0xFFFFu;
+      const u32 *ins = &in[i];
+      if (op == kOpStore && wc >= 3) {
+        if (unsafe_ids.count(ins[2]))
+          changed |= mark_slot_unsafe(slot_for(ins[1]));
+      } else if (op == kOpLoad && wc >= 4) {
+        if (is_slot_unsafe(slot_for(ins[3])))
+          changed |= unsafe_ids.insert(ins[2]).second;
+      } else if (op == kOpExtInst && wc >= 5 && glsl_ext != 0 && ins[3] == glsl_ext &&
+                 is_prop_ext(ins[4])) {
+        bool hit = false;
+        for (u32 k = 5; k < wc; ++k)
+          hit |= unsafe_ids.count(ins[k]) != 0;
+        if (hit)
+          changed |= unsafe_ids.insert(ins[2]).second;
+      } else if (op == kOpPhi && wc >= 5) {
+        bool hit = false;
+        for (u32 k = 3; k + 1 < wc; k += 2)
+          hit |= unsafe_ids.count(ins[k]) != 0;
+        if (hit)
+          changed |= unsafe_ids.insert(ins[2]).second;
+      } else if ((op == kOpVectorShuffle || op == kOpCompositeInsert) && wc >= 5) {
+        if (unsafe_ids.count(ins[3]) || unsafe_ids.count(ins[4]))
+          changed |= unsafe_ids.insert(ins[2]).second;
+      } else if (op == kOpCompositeExtract && wc >= 4) {
+        if (unsafe_ids.count(ins[3]))
+          changed |= unsafe_ids.insert(ins[2]).second;
+      } else if ((op == kOpFNegate || op == kOpFAdd || op == kOpFSub || op == kOpFMul ||
+                  op == kOpVectorTimesScalar || op == kOpSelect || op == kOpCompositeConstruct ||
+                  op == kOpCopyObject) &&
+                 wc >= 4) {
+        bool hit = false;
+        for (u32 k = 3; k < wc; ++k)
+          hit |= unsafe_ids.count(ins[k]) != 0;
+        if (hit)
+          changed |= unsafe_ids.insert(ins[2]).second;
+      }
+      i += wc;
+    }
+    if (!changed)
+      break;
+  }
+
+  bool any_removed = false;
+  for (u32 id : relaxed_ids) {
+    if (unsafe_ids.count(id)) {
+      any_removed = true;
+      break;
+    }
+  }
+  if (!any_removed)
+    return true;
+
+  std::vector<u32> out;
+  out.reserve(count);
+  out.insert(out.end(), in.begin(), in.begin() + 5);
+  for (size_t i = 5; i < count;) {
+    const u32 wc = in[i] >> 16;
+    const u32 op = in[i] & 0xFFFFu;
+    if (op == kOpDecorate && wc == 3 && in[i + 2] == kDecorationRelaxedPrecision &&
+        unsafe_ids.count(in[i + 1])) {
+      i += wc;
+      continue;
+    }
+    out.insert(out.end(), in.begin() + i, in.begin() + i + wc);
+    i += wc;
+  }
+  spirv.resize(out.size() * 4);
+  std::memcpy(spirv.data(), out.data(), spirv.size());
+  return true;
+}
+
 bool GuardSpirvLog2(std::vector<u8> &spirv) {
   constexpr u32 kSpirvMagic = 0x07230203u;
   constexpr u32 kOpExtInstImport = 11;
@@ -1976,6 +2176,9 @@ plume::RenderShader *GetHostShaderByHash(VideoState &s, u64 hash, u32 spec_mask,
                    bindless_ok ? 1 : 0, hash, is_pixel ? "ps" : "vs", effective, decoded.size());
       }
     } else if (!decoded.empty()) {
+      if (!StripUnsafeRelaxedPrecision(decoded)) {
+        EOT_WARN("[shaders] StripUnsafeRelaxedPrecision skipped for {:016x}", hash);
+      }
       if (!GuardSpirvLog2(decoded)) {
         EOT_WARN("[shaders] GuardSpirvLog2 skipped for {:016x}", hash);
       }

@@ -5239,6 +5239,17 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
     bind_index_view(ib);
     cmd->drawIndexedInstanced(index_count, 1, 0, pk.host_base_vertex, 0);
   } else {
+    // Fullscreen opaque 3-vertex triangle (e.g. full 8@1x tonemap pass ps=539fc9f00bfb0b9c)
+    // overwrites the entire color target; skip TBDR LOAD_OP_LOAD when starting the pass.
+    if (targets.colorCount == 1 && !targets.depth && targets.colorImage[0] &&
+        !st.blend[0].blendEnabled && st.blend[0].renderTargetWriteMask == 0xFu &&
+        !st.alphaToCoverage && !(dev.U32(dev::kColorControl) & 0x8u) &&
+        pk.vertexCount == 3 && pk.prim == 4 &&
+        vp.scissor.left <= 0 && vp.scissor.top <= 0 &&
+        vp.scissor.right >= static_cast<i32>(targets.colorImage[0]->width) &&
+        vp.scissor.bottom >= static_cast<i32>(targets.colorImage[0]->height)) {
+      cmd->discardOnNextPass();
+    }
     cmd->drawInstanced(pk.vertexCount, 1, static_cast<u32>(pk.host_base_vertex), 0);
   }
   lap(s.perf.record_ms);

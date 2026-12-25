@@ -711,8 +711,13 @@ void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
           {&target.host, depth_source ? plume::RenderTextureLayout::DEPTH_WRITE
                                       : plume::RenderTextureLayout::COLOR_WRITE}};
       TransitionManyLocked(s, transitions, 2);
+      const bool can_discard_pass =
+          covers_image && whole_host &&
+          !(depth_source && IsAffectedStockAdreno618CrashDriver(s.device.get()));
       if (target.host.needsClear) {
         for (u32 m = 0; m < target.host.mipLevels; ++m) {
+          if (m == level && can_discard_pass)
+            continue;
           plume::RenderFramebuffer *mfb = m == level ? fb : GetMipFramebuffer(s, target, m);
           if (!mfb)
             continue;
@@ -742,6 +747,8 @@ void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
         cmd->setFramebuffer(fb);
         s.bound_framebuffer = fb;
       }
+      if (can_discard_pass)
+        cmd->discardOnNextPass();
       s.bound_draw_targets_valid = false;
       const plume::RenderFormat color_fmt = target.host.format;
       plume::RenderPipeline *pso =

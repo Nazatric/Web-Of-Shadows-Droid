@@ -321,6 +321,7 @@ namespace plume {
         static constexpr uint32_t MaxTrackedDiscardFramebuffers = 8;
         const VulkanFramebuffer *discardedFramebuffers[MaxTrackedDiscardFramebuffers] = {};
         uint32_t discardedFramebufferCount = 0;
+        const VulkanFramebuffer *pendingDiscardFramebuffer = nullptr;
         // WoS port (fix112): Mali (vendor 0x13B5) grows a per-pool dynamic-state record that
         // vkResetCommandPool does not release; recreate the pool every N resets so the driver's
         // 24-byte vkCmdSetViewport entry array can never reach the 18,526th entry (0x485e).
@@ -365,6 +366,7 @@ namespace plume {
         void buildBottomLevelAS(const RenderAccelerationStructure *dstAccelerationStructure, RenderBufferReference scratchBuffer, const RenderBottomLevelASBuildInfo &buildInfo) override;
         void buildTopLevelAS(const RenderAccelerationStructure *dstAccelerationStructure, RenderBufferReference scratchBuffer, RenderBufferReference instancesBuffer, const RenderTopLevelASBuildInfo &buildInfo) override;
         void discardTexture(const RenderTexture* texture) override;
+        void discardOnNextPass() override;
         void resetQueryPool(const RenderQueryPool *queryPool, uint32_t queryFirstIndex, uint32_t queryCount) override;
         void writeTimestamp(const RenderQueryPool *queryPool, uint32_t queryIndex) override;
         void checkActiveRenderPass();

@@ -2980,6 +2980,16 @@ namespace plume {
         }
 
         // Store the chosen present mode to identify later whether the swapchain needs to be recreated.
+        if (createdPresentMode != requiredPresentMode) {
+            const char *modeName =
+                requiredPresentMode == VK_PRESENT_MODE_IMMEDIATE_KHR ? "IMMEDIATE" :
+                requiredPresentMode == VK_PRESENT_MODE_MAILBOX_KHR   ? "MAILBOX" :
+                requiredPresentMode == VK_PRESENT_MODE_FIFO_KHR      ? "FIFO" :
+                                                                       "OTHER";
+            logVulkanDiagnostic("Swapchain present mode: %s (immediate=%d mailbox=%d)",
+                                modeName, immediatePresentModeSupported ? 1 : 0,
+                                mailboxPresentModeSupported ? 1 : 0);
+        }
         createdPresentMode = requiredPresentMode;
 
         // Reset present counter.
@@ -3034,19 +3044,24 @@ namespace plume {
     }
 
     void VulkanSwapChain::setVsyncEnabled(bool vsyncEnabled) {
-        // Immediate mode must be supported and the presentation mode will only be used on the next resize.
-        // needsResize() will return as true as long as the created and required present mode do not match.
-        if (immediatePresentModeSupported && !vsyncEnabled) {
-            requiredPresentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
-        }
-        // FIFO is guaranteed to be supported.
-        else {
+        // Prefer IMMEDIATE, then MAILBOX (non-blocking triple buffering, supported on many
+        // Android Mali/Adreno drivers where IMMEDIATE is absent) when vsync is disabled.
+        // needsResize() stays true until createdPresentMode matches requiredPresentMode.
+        if (!vsyncEnabled) {
+            if (immediatePresentModeSupported) {
+                requiredPresentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+            } else if (mailboxPresentModeSupported) {
+                requiredPresentMode = VK_PRESENT_MODE_MAILBOX_KHR;
+            } else {
+                requiredPresentMode = VK_PRESENT_MODE_FIFO_KHR;
+            }
+        } else {
             requiredPresentMode = VK_PRESENT_MODE_FIFO_KHR;
         }
     }
 
     bool VulkanSwapChain::isVsyncEnabled() const {
-        return (createdPresentMode == VK_PRESENT_MODE_FIFO_KHR) || (createdPresentMode == VK_PRESENT_MODE_MAILBOX_KHR);
+        return createdPresentMode == VK_PRESENT_MODE_FIFO_KHR;
     }
 
     uint32_t VulkanSwapChain::getWidth() const {
@@ -3513,6 +3528,7 @@ namespace plume {
         hasCachedViewport = false;
         hasCachedScissor = false;
         discardedFramebufferCount = 0;
+        pendingDiscardFramebuffer = nullptr;
 
         VkCommandBufferBeginInfo beginInfo = {};
         beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
@@ -3535,6 +3551,7 @@ namespace plume {
         }
 
         targetFramebuffer = nullptr;
+        pendingDiscardFramebuffer = nullptr;
         activeComputePipelineLayout = nullptr;
         activeGraphicsPipelineLayout = nullptr;
         activeRaytracingPipelineLayout = nullptr;
@@ -3939,6 +3956,7 @@ namespace plume {
 
         endActiveRenderPass();
 
+        pendingDiscardFramebuffer = nullptr;
         targetFramebuffer = interfaceFramebuffer;
     }
 
@@ -4313,6 +4331,10 @@ namespace plume {
         // Not required in Vulkan.
     }
 
+    void VulkanCommandList::discardOnNextPass() {
+        pendingDiscardFramebuffer = targetFramebuffer;
+    }
+
     void VulkanCommandList::resetQueryPool(const RenderQueryPool *queryPool, uint32_t queryFirstIndex, uint32_t queryCount) {
         if (vkCmdResetQueryPool == nullptr) {
             return;
@@ -4338,7 +4360,10 @@ namespace plume {
         
         if (activeRenderPass == VK_NULL_HANDLE) {
             VkRenderPass selectedPass = targetFramebuffer->renderPass;
-            if (targetFramebuffer->discardRenderPass != VK_NULL_HANDLE) {
+            if (pendingDiscardFramebuffer == targetFramebuffer &&
+                targetFramebuffer->clearWholeRenderPass != VK_NULL_HANDLE) {
+                selectedPass = targetFramebuffer->clearWholeRenderPass;
+            } else if (targetFramebuffer->discardRenderPass != VK_NULL_HANDLE) {
                 bool alreadyDiscarded = false;
                 for (uint32_t i = 0; i < discardedFramebufferCount; i++) {
                     if (discardedFramebuffers[i] == targetFramebuffer) {
@@ -4362,6 +4387,7 @@ namespace plume {
             vkCmdBeginRenderPass(vk, &beginInfo, VkSubpassContents::VK_SUBPASS_CONTENTS_INLINE);
             activeRenderPass = selectedPass;
         }
+        pendingDiscardFramebuffer = nullptr;
     }
 
     void VulkanCommandList::endActiveRenderPass() {
@@ -4369,6 +4395,7 @@ namespace plume {
             vkCmdEndRenderPass(vk);
             activeRenderPass = VK_NULL_HANDLE;
         }
+        pendingDiscardFramebuffer = nullptr;
     }
 
     void VulkanCommandList::setDescriptorSet(VkPipelineBindPoint bindPoint, const VulkanPipelineLayout *pipelineLayout, const RenderDescriptorSet *descriptorSet, uint32_t setIndex) {

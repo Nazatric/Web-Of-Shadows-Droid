@@ -2733,14 +2733,26 @@ void TouchOverlay::DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool na
           (void)Video().msaa.Set(0);
           (void)Video().host_aa.Set("off");
           (void)Video().anisotropy.Set(1);
+#if defined(__ANDROID__)
+          (void)Video().vrs_mode.Set(2);
+          (void)Video().shadow_map_size.Set(1024);
+#endif
         } else if (idx == 1) {  // CONSOLE (Xbox 360 baseline)
           (void)Video().msaa.Set(2);
           (void)Video().host_aa.Set("off");
           (void)Video().anisotropy.Set(2);
+#if defined(__ANDROID__)
+          (void)Video().vrs_mode.Set(1);
+          (void)Video().shadow_map_size.Set(1024);
+#endif
         } else {  // HIGH
           (void)Video().msaa.Set(4);
           (void)Video().host_aa.Set("fxaa");
           (void)Video().anisotropy.Set(16);
+#if defined(__ANDROID__)
+          (void)Video().vrs_mode.Set(1);
+          (void)Video().shadow_map_size.Set(2048);
+#endif
         }
 #if defined(WOS_ENABLE_NATIVE_RENDERER)
         native_renderer::SyncSettings();
@@ -3033,15 +3045,15 @@ void TouchOverlay::DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool na
       SaveAllSettingsToConfig();
     }
 
-    static constexpr int32_t kVrsValues[] = {0, 1, 2};
-    static constexpr const char* kVrsLabels[] = {"OFF", "BALANCED", "PERFORMANCE"};
-    const int32_t cur_vrs = std::clamp(Video().vrs_mode.Get(), 0, 2);
+    static constexpr int32_t kVrsValues[] = {0, 1, 2, 3};
+    static constexpr const char* kVrsLabels[] = {"OFF", "VFX 2X2", "BALANCED", "MAX 2X2"};
+    const int32_t cur_vrs = std::clamp(Video().vrs_mode.Get(), 0, 3);
     if (const int step = DrawChoiceRow("##v_vrs", "VARIABLE RATE SHADING", kVrsLabels[cur_vrs],
                                        row_cursor, selected_row_, nav_delta_x, nav_confirm,
                                        is_focused,
-                                       "Reduces pixel shading rate on supported GPUs (Mali-G720).");
+                                       "Reduces pixel shading rate on supported GPUs (VFX 2x2 cuts fire/particle cost).");
         step != 0) {
-      const int next_vrs = WrapIndex(cur_vrs, step, 3);
+      const int next_vrs = WrapIndex(cur_vrs, step, 4);
       (void)Video().vrs_mode.Set(kVrsValues[next_vrs]);
 #if defined(WOS_ENABLE_NATIVE_RENDERER)
       native_renderer::SyncSettings();
