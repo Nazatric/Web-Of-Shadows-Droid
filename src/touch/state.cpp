@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <string>
 
@@ -709,7 +710,9 @@ void ControlState::SetPhysicalControllerConnected(bool connected,
                                                   std::string_view controller_name,
                                                   std::string_view controller_type,
                                                   ControllerPromptSet prompt_set,
-                                                  int32_t sdl_gamepad_type) {
+                                                  int32_t sdl_gamepad_type,
+                                                  uint16_t vendor_id,
+                                                  uint16_t product_id) {
   std::string message;
   bool changed = false;
   {
@@ -741,11 +744,15 @@ void ControlState::SetPhysicalControllerConnected(bool connected,
       special_open_ = false;
       special_hold_mode_ = false;
       allies_open_ = false;
+      char vid_pid[48];
+      std::snprintf(vid_pid, sizeof(vid_pid), " vid=0x%04x pid=0x%04x",
+                    static_cast<unsigned>(vendor_id), static_cast<unsigned>(product_id));
       message = "[input] physical controller connected: name='";
       message += controller_name.empty() ? "gamepad" : std::string(controller_name);
       message += "' type=";
       message += controller_type.empty() ? "unknown" : std::string(controller_type);
-      message += " -> controller mode ON (touch hidden, prompts=";
+      message += vid_pid;
+      message += " -> controller mode ON (touch hidden, native HUD restored, prompts=";
       message += prompt_set == ControllerPromptSet::kPlayStation
                      ? "PlayStation"
                      : "Xbox 360";
@@ -765,7 +772,7 @@ void ControlState::SetPhysicalControllerConnected(bool connected,
       special_open_ = false;
       special_hold_mode_ = false;
       allies_open_ = false;
-      message = "[input] all physical controllers disconnected -> controller mode OFF (touch restored)";
+      message = "[input] all physical controllers disconnected -> controller mode OFF (touch & mobile HUD restored)";
     }
     changed = true;
   }

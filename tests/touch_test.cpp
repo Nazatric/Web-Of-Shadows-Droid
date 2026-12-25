@@ -1587,10 +1587,11 @@ void TestPhysicalControllerMode() {
             state.PhysicalControllerSdlType() == 0,
         "no active controller type/prompt set before connect");
   state.SetPhysicalControllerConnected(true, "Test Pad", "Xbox 360", ControllerPromptSet::kXbox360,
-                                       1);
+                                       1, 0x045e, 0x028e);
   Check(g_last_diag ==
-            "[input] physical controller connected: name='Test Pad' type=Xbox 360 -> controller "
-            "mode ON (touch hidden, prompts=Xbox 360)",
+            "[input] physical controller connected: name='Test Pad' type=Xbox 360 "
+            "vid=0x045e pid=0x028e -> controller mode ON (touch hidden, native HUD restored, "
+            "prompts=Xbox 360)",
         "physical controller connect logs the exact touch-off transition");
   Check(state.PhysicalControllerConnected(), "physical controller connection state stored");
   Check(state.PhysicalControllerPromptSet() == ControllerPromptSet::kXbox360 &&
@@ -1721,7 +1722,7 @@ void TestPhysicalControllerMode() {
   g_last_diag.clear();
   state.SetPhysicalControllerConnected(false);
   Check(g_last_diag ==
-            "[input] all physical controllers disconnected -> controller mode OFF (touch restored)",
+            "[input] all physical controllers disconnected -> controller mode OFF (touch & mobile HUD restored)",
         "physical controller disconnect logs the exact touch-restore transition");
   Check(!state.PhysicalControllerConnected(), "physical controller disconnect clears state");
   Check(state.PhysicalControllerPromptSet() == ControllerPromptSet::kXbox360 &&
@@ -1746,6 +1747,87 @@ void TestPhysicalControllerMode() {
   Diag() = previous_diag;
 }
 
+void TestUpgradesPreviewMovieAndControllerLock() {
+  using wos::hooks::ClassifyGuestState;
+  using wos::hooks::GameUiMode;
+  using wos::hooks::GuestSnapshot;
+  using wos::touch::ControllerPromptSet;
+  using wos::touch::ControlState;
+  using wos::touch::DrawList;
+  using wos::touch::InputModality;
+
+  // Embedded Bink preview movie inside Pause -> Upgrades must stay in kMenu (never kCutscene).
+  GuestSnapshot upgrades_movie;
+  upgrades_movie.memory_ready = true;
+  upgrades_movie.frontend_ptr = 0x00BD4FA0u;
+  upgrades_movie.frontend_state = 4;
+  upgrades_movie.pause_widget_visible = true;
+  upgrades_movie.map_or_upgrade_visible = true;
+  upgrades_movie.movie_player_ptr = 0x01000000u;
+  upgrades_movie.movie_state = 1;
+  Check(ClassifyGuestState(upgrades_movie) == GameUiMode::kMenu,
+        "Upgrades preview movie with pause=1 stays in kMenu");
+
+  GuestSnapshot upgrades_bink_only = upgrades_movie;
+  upgrades_bink_only.pause_widget_visible = false;
+  upgrades_bink_only.movie_player_ptr = 0;
+  upgrades_bink_only.movie_state = 0;
+  upgrades_bink_only.bink_stream_handle = 0xF80000CCu;
+  Check(ClassifyGuestState(upgrades_bink_only) == GameUiMode::kMenu,
+        "Upgrades preview Bink handle stays in kMenu");
+
+  GuestSnapshot main_menu_movie;
+  main_menu_movie.memory_ready = true;
+  main_menu_movie.main_menu_visible = true;
+  main_menu_movie.movie_player_ptr = 0x01000000u;
+  main_menu_movie.movie_state = 1;
+  Check(ClassifyGuestState(main_menu_movie) == GameUiMode::kMenu,
+        "Main menu background movie stays in kMenu");
+
+  // Fullscreen story cutscene (no menu/pause/upgrade/dialog) still classifies as kCutscene.
+  GuestSnapshot story_movie;
+  story_movie.memory_ready = true;
+  story_movie.movie_player_ptr = 0x01000000u;
+  story_movie.movie_state = 1;
+  Check(ClassifyGuestState(story_movie) == GameUiMode::kCutscene,
+        "Fullscreen movie with no menu/pause/upgrade enters kCutscene");
+
+  // Touch player inside Upgrades with preview movie keeps Upgrades touch controls (no Skip/Pause)
+  // and keeps controller prompts in menu UI.
+  ControlState state;
+  state.SetEnabled(true);
+  state.SetWindowSize(2400.0f, 1080.0f);
+  state.SetOverlayHidden(false);
+  state.SetUiPillsVisible(true);
+  state.SetUiTouchAllowed(true);
+  state.SetUiContext(ClassifyGuestState(upgrades_movie), upgrades_movie, 100);
+  const DrawList touch_upgrades = state.SnapshotAt(100);
+  bool has_back = false, has_lb = false, has_rb = false, has_auto = false, has_skip = false;
+  for (const auto& p : touch_upgrades.ui_pills) {
+    if (p.id == "ui_menu_back") has_back = true;
+    if (p.id == "ui_menu_lb") has_lb = true;
+    if (p.id == "ui_menu_rb") has_rb = true;
+    if (p.id == "ui_menu_auto_upgrade") has_auto = true;
+    if (p.id == "ui_cs_skip" || p.id == "ui_cs_pause") has_skip = true;
+  }
+  Check(has_back && has_lb && has_rb && has_auto && !has_skip,
+        "Upgrades preview movie on touch keeps Back/LB/RB/Auto-Upg and never shows Skip/Pause");
+  Check(!state.WantsTouchPrompts(true),
+        "Upgrades menu keeps Xbox 360 prompts on touch");
+
+  // Physical controller inside Upgrades preview movie hides 100% of pills/buttons and locks prompts.
+  state.SetPhysicalControllerConnected(true, "DualSense", "PlayStation 5",
+                                       ControllerPromptSet::kXbox360, 5, 0x054c, 0x0ce6);
+  state.SetUiContext(ClassifyGuestState(upgrades_movie), upgrades_movie, 200);
+  state.PointerDown(1, 500.0f, 500.0f, 210);
+  state.PointerUp(1, 220);
+  const DrawList pad_upgrades = state.SnapshotAt(230);
+  Check(pad_upgrades.items.empty() && pad_upgrades.ui_pills.empty(),
+        "Physical controller hides all touch controls during Upgrades preview movie");
+  Check(!state.WantsTouchPrompts(false) && state.Modality() == InputModality::kController,
+        "Pointer tap does not break physical controller lock or flip prompts to Touch");
+}
+
 }  // namespace
 
 int main() {
@@ -1758,6 +1840,7 @@ int main() {
   TestV4TouchSystem();
   TestPolishAndQol();
   TestPhysicalControllerMode();
+  TestUpgradesPreviewMovieAndControllerLock();
   if (g_failures != 0) {
     std::fprintf(stderr, "%d failure(s)\n", g_failures);
     return EXIT_FAILURE;

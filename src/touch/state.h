@@ -241,7 +241,7 @@ class ControlState {
       bool connected, std::string_view controller_name = {},
       std::string_view controller_type = {},
       ControllerPromptSet prompt_set = ControllerPromptSet::kXbox360,
-      int32_t sdl_gamepad_type = 0);
+      int32_t sdl_gamepad_type = 0, uint16_t vendor_id = 0, uint16_t product_id = 0);
   bool PhysicalControllerConnected() const;
   ControllerPromptSet PhysicalControllerPromptSet() const;
   int32_t PhysicalControllerSdlType() const;

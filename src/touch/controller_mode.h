@@ -26,6 +26,9 @@ void StartPhysicalControllerMonitor();
 /** Removes the SDL3 event watch. Does not change the last published state. */
 void StopPhysicalControllerMonitor();
 
+/** Re-enumerates SDL3 gamepads (safe to call periodically when no controller is tracked yet). */
+void SyncPhysicalControllerMonitor();
+
 /** Single thread-safe source of truth: true while a real physical gamepad is connected/active. */
 bool IsPhysicalControllerActive() noexcept;
 

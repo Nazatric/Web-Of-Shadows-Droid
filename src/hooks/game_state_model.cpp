@@ -14,15 +14,15 @@ GameUiMode ClassifyGuestState(const GuestSnapshot& s) noexcept {
     return GameUiMode::kUnknown;
   }
 
-  if (IsMoviePlaying(s)) {
-    // System/error dialogs (for example controller prompt) can overlay a movie.
-    return s.dialog_visible ? GameUiMode::kMenu : GameUiMode::kCutscene;
-  }
-
-  // Menus & dialogs take precedence over background cinematics (for example pausing a cutscene).
+  // Menus, pause screens, upgrades, and dialogs ALWAYS take precedence over embedded Bink movies
+  // (e.g. PAUSE MENU -> UPGRADES plays a move-preview clip with movie=1 while pause=1).
   if (s.dialog_visible || s.main_menu_visible || s.pause_widget_visible ||
       s.map_or_upgrade_visible) {
     return GameUiMode::kMenu;
+  }
+
+  if (IsMoviePlaying(s)) {
+    return GameUiMode::kCutscene;
   }
 
   if (s.start_screen_visible || s.legal_screen_visible) {

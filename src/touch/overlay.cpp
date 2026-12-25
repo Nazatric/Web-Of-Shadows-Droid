@@ -549,14 +549,23 @@ void TouchOverlay::ApplyTouchSettings() {
   controls_.SetSnapGrid(settings.snap_grid.Get());
 
   const Layout current_layout = controls_.GetLayout();
+  const bool physical_controller_connected = controls_.PhysicalControllerConnected();
   // Sync customizable in-game HUD widgets (O(1): only writes guest memory when changed!).
+  // In physical controller mode, restore authentic native Xbox 360 HUD & minimap placement/scale;
+  // disconnecting restores the mobile touch-friendly layout dynamically with zero restart.
   wos::hooks::HudWidgetsConfig hud_cfg;
-  hud_cfg.minimap = {current_layout.hud_minimap.x, current_layout.hud_minimap.y,
-                     current_layout.hud_minimap.scale};
-  hud_cfg.health = {current_layout.hud_health.x, current_layout.hud_health.y,
-                    current_layout.hud_health.scale};
-  hud_cfg.boss_bar = {current_layout.hud_boss_bar.x, current_layout.hud_boss_bar.y,
-                      current_layout.hud_boss_bar.scale};
+  if (physical_controller_connected) {
+    hud_cfg.minimap = {0.140f, 0.813f, 1.0f};
+    hud_cfg.health = {0.795f, 0.870f, 1.0f};
+    hud_cfg.boss_bar = {0.180f, 0.120f, 1.0f};
+  } else {
+    hud_cfg.minimap = {current_layout.hud_minimap.x, current_layout.hud_minimap.y,
+                       current_layout.hud_minimap.scale};
+    hud_cfg.health = {current_layout.hud_health.x, current_layout.hud_health.y,
+                      current_layout.hud_health.scale};
+    hud_cfg.boss_bar = {current_layout.hud_boss_bar.x, current_layout.hud_boss_bar.y,
+                        current_layout.hud_boss_bar.scale};
+  }
   wos::hooks::SyncGuestHudWidgets(hud_cfg);
   if (std::fabs(settings.opacity.Get() - static_cast<double>(current_layout.opacity)) > 1e-4 ||
       std::fabs(settings.scale.Get() - static_cast<double>(current_layout.scale)) > 1e-4 ||
@@ -627,6 +636,16 @@ void TouchOverlay::SyncAspectSettings(bool movie_playing) {
 }
 
 bool TouchOverlay::Draw(ImGuiIO& io) {
+  // Retry SDL3 gamepad enumeration periodically while no physical controller is tracked yet
+  // (covers controllers opened by rexhid-sdl3 after StartPhysicalControllerMonitor() ran at boot).
+  if (!controls_.PhysicalControllerConnected()) {
+    static int64_t s_next_controller_sync_ms = 0;
+    const int64_t now_sync_ms = ControlState::NowMs();
+    if (now_sync_ms >= s_next_controller_sync_ms) {
+      s_next_controller_sync_ms = now_sync_ms + 500;
+      SyncPhysicalControllerMonitor();
+    }
+  }
   ApplyTouchSettings();
 
   wos::hooks::RefreshProcessGameState();
@@ -636,12 +655,12 @@ bool TouchOverlay::Draw(ImGuiIO& io) {
   if (native_renderer::Enabled()) {
     const wos::hooks::GameUiMode cur_mode = wos::hooks::CurrentGameUiMode();
     native_renderer::SetGameplayActive(cur_mode == wos::hooks::GameUiMode::kGameplay);
-    // NEVER swap gameplay icons on Start Screen or Menus (Main Menu legend must keep clean
-    // D-Pad / A / Y prompts, NEVER Jump Up-Arrow for SELECT!). Re-assert the desired [texmods]
-    // sheet every frame (the renderer logs/evicts only on change) so connecting/disconnecting a
-    // physical controller resyncs the current UI mode immediately, never leaving Touch prompts.
+    // NEVER swap gameplay icons on Start Screen, Menus, Upgrades, or Loading transitions (and
+    // NEVER show Touch prompts while a physical controller is active). Re-assert every frame
+    // (the renderer logs/evicts only on change).
     const bool in_menu_ui = (cur_mode == wos::hooks::GameUiMode::kStartScreen ||
-                             cur_mode == wos::hooks::GameUiMode::kMenu);
+                             cur_mode == wos::hooks::GameUiMode::kMenu ||
+                             cur_mode == wos::hooks::GameUiMode::kLoading);
     native_renderer::SetTouchPrompts(controls_.WantsTouchPrompts(in_menu_ui));
   }
 #endif
