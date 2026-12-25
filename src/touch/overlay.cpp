@@ -1537,8 +1537,10 @@ void DrawToggleWidget(ImDrawList& dl, ImVec2 c0, ImVec2 c1, bool value, bool sel
   const float zone_h = c1.y - c0.y;
   const float sw_h = std::min(zone_h, 22.0f);
   const float sw_w = sw_h * 2.10f;
-  const ImVec2 s1(c1.x - 2.0f, c0.y + (zone_h - sw_h) * 0.5f);
-  const ImVec2 s0(s1.x - sw_w, s1.y + sw_h);
+  // Track corners: ImDrawList expects min (top-left) then max (bottom-right). Keeping the
+  // vertical order right is essential; an inverted rect produces a clipped/rotated capsule.
+  const ImVec2 s0(c1.x - 2.0f - sw_w, c0.y + (zone_h - sw_h) * 0.5f);
+  const ImVec2 s1(s0.x + sw_w, s0.y + sw_h);
   const float rounding = sw_h * 0.5f;
 
   const char* state = value ? "ON" : "OFF";
