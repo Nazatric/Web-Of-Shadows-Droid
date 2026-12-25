@@ -414,8 +414,10 @@ public class LauncherActivity extends Activity {
         if (failed == null) {
             return;
         }
-        SetupLog.log(logs, "GPU driver %s exited before its first presented frame; reverted to "
-                     + "System Default", failed);
+        SetupLog.log(logs, "GPU driver %s exited before its first presented frame (possible Android "
+                     + "OS/gralloc ABI mismatch, e.g. Android 12+ Qualcomm drivers crash on Android 11); "
+                     + "reverted to System Default. On Adreno 6xx/Android 11 use Turnip or System Default.",
+                     failed);
         Toast.makeText(this, R.string.launcher_gpu_fallback, Toast.LENGTH_LONG).show();
         refreshGpuDriverRow();
     }

@@ -566,7 +566,7 @@ u32 PublishView(VideoState &s, HostTexture &host, plume::RenderTextureView *view
     s.descriptor_exhausted++;
     if (s.descriptor_exhausted <= 8)
       EOT_ERROR("bindless texture heap full at {} slots (active {}, peak {}, retired pending {}+{})",
-                kBindlessTextureCount, s.descriptor_active, s.descriptor_peak,
+                s.bindless_texture_count, s.descriptor_active, s.descriptor_peak,
                 s.descriptor_graveyard[0].size(), s.descriptor_graveyard[1].size());
     return kInvalidDescriptorIndex;
   }
@@ -589,8 +589,8 @@ u32 BindStencilSRVLocked(VideoState &s, HostTexture &host) {
   if (slot == kInvalidDescriptorIndex) {
     s.descriptor_exhausted++;
     if (s.descriptor_exhausted <= 8)
-      EOT_ERROR("bindless texture heap full at {} slots (active {}, peak {})", kBindlessTextureCount,
-                s.descriptor_active, s.descriptor_peak);
+      EOT_ERROR("bindless texture heap full at {} slots (active {}, peak {})",
+                s.bindless_texture_count, s.descriptor_active, s.descriptor_peak);
     return kInvalidDescriptorIndex;
   }
   D3D12_SHADER_RESOURCE_VIEW_DESC desc = {};

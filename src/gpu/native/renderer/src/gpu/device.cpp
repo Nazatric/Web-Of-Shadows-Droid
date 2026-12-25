@@ -219,7 +219,7 @@ std::string VulkanPipelineCachePath(VideoState &s, const std::filesystem::path &
   // Stock Adreno now bakes guest specialization constants and strips RelaxedPrecision before
   // driver compilation; use a fresh cache namespace so pre-bake entries cannot poison it while
   // Mali/custom drivers keep their existing v4 cache.
-  const char *cache_version = IsStockAdrenoDevice(s.device.get()) ? "v5" : "v4";
+  const char *cache_version = IsStockAdrenoDevice(s.device.get()) ? "v6" : "v4";
   std::string name = std::format("plume_vk_pipeline_cache_{}_{:04x}_{:04x}_{:08x}_{:016x}",
                                  cache_version, vendor, device, driver, s.pipeline_cache_caps_key);
   const std::string &custom = CustomGpuDriverId();
@@ -1340,10 +1340,20 @@ bool BuildPipelineLayout(VideoState &s) {
   plume::RenderPipelineLayoutBuilder layout_builder;
   layout_builder.begin(false, true);
 
+  const u32 device_bindless = s.device->getCapabilities().maxBindlessTextures;
+  s.bindless_texture_count =
+      device_bindless > 0 ? std::clamp(device_bindless, kNullTextureDescriptorCount + 16u,
+                                       kBindlessTextureCount)
+                          : kBindlessTextureCount;
+  if (s.bindless_texture_count < kBindlessTextureCount) {
+    EOT_WARN("[gpu] clamping bindless texture heap from {} to {} slots (device limit {})",
+             kBindlessTextureCount, s.bindless_texture_count, device_bindless);
+  }
+
   plume::RenderDescriptorSetBuilder tex_set_builder;
   tex_set_builder.begin();
-  tex_set_builder.addTexture(0, kBindlessTextureCount);
-  tex_set_builder.end(true, kBindlessTextureCount);
+  tex_set_builder.addTexture(0, s.bindless_texture_count);
+  tex_set_builder.end(true, s.bindless_texture_count);
 
   s.texture_descriptor_set = tex_set_builder.create(s.device.get());
   if (!s.texture_descriptor_set) {
@@ -1352,10 +1362,10 @@ bool BuildPipelineLayout(VideoState &s) {
   }
   for (auto &graveyard : s.descriptor_graveyard)
     graveyard.clear();
-  s.descriptor_slot_used.assign(kBindlessTextureCount, false);
+  s.descriptor_slot_used.assign(s.bindless_texture_count, false);
   s.descriptor_free_list.clear();
-  s.descriptor_free_list.reserve(kBindlessTextureCount - kNullTextureDescriptorCount);
-  for (u32 i = kBindlessTextureCount; i > kNullTextureDescriptorCount; --i)
+  s.descriptor_free_list.reserve(s.bindless_texture_count - kNullTextureDescriptorCount);
+  for (u32 i = s.bindless_texture_count; i > kNullTextureDescriptorCount; --i)
     s.descriptor_free_list.push_back(i - 1);
   for (u32 i = 0; i < kNullTextureDescriptorCount; ++i)
     s.descriptor_slot_used[i] = true;
@@ -2031,7 +2041,7 @@ bool Video::CreateHostDevice(rex::ui::Window *window) {
   EOT_INFO("[gpu] {} on {} ready: swapchain {}x{}, {} bindless texture slots, msaa {}x on the "
            "full-frame surfaces (bc={} astc={} etc2={})",
            s.backend_info, s.device->getDescription().name, s.swap_chain->getWidth(),
-           s.swap_chain->getHeight(), kBindlessTextureCount, s.host_msaa_samples,
+           s.swap_chain->getHeight(), s.bindless_texture_count, s.host_msaa_samples,
            s.device->getCapabilities().bcCompression ? 1 : 0,
            s.device->getCapabilities().astcCompression ? 1 : 0,
            s.device->getCapabilities().etc2Compression ? 1 : 0);

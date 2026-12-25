@@ -1375,14 +1375,22 @@ namespace plume {
         if (descriptorSetDesc.lastRangeIsBoundless && (descriptorSetDesc.descriptorRangesCount > 0)) {
             bindingFlags.clear();
             bindingFlags.resize(descriptorSetDesc.descriptorRangesCount, 0);
-            bindingFlags[descriptorSetDesc.descriptorRangesCount - 1] = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT | VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT;
+            const VkDescriptorBindingFlags updateAfterBindFlag =
+                device->descriptorSampledImageUpdateAfterBindSupported
+                    ? VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT
+                    : 0;
+            bindingFlags[descriptorSetDesc.descriptorRangesCount - 1] =
+                updateAfterBindFlag | VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
+                VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT;
 
             flagsInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO;
             flagsInfo.pBindingFlags = bindingFlags.data();
             flagsInfo.bindingCount = uint32_t(bindingFlags.size());
 
             setLayoutInfo.pNext = &flagsInfo;
-            setLayoutInfo.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
+            if (device->descriptorSampledImageUpdateAfterBindSupported) {
+                setLayoutInfo.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
+            }
         }
         
         VkResult res = vkCreateDescriptorSetLayout(device->vk, &setLayoutInfo, nullptr, &vk);
@@ -1669,20 +1677,24 @@ namespace plume {
             attribute.binding = inputElement.slotIndex;
             attribute.format = toVk(inputElement.format);
             if (inputElement.semanticIndex & 0x100u) {
+                VkFormat scaled = attribute.format;
                 switch (attribute.format) {
-                case VK_FORMAT_R8G8B8A8_UINT: attribute.format = VK_FORMAT_R8G8B8A8_USCALED; break;
-                case VK_FORMAT_R8G8B8A8_SINT: attribute.format = VK_FORMAT_R8G8B8A8_SSCALED; break;
-                case VK_FORMAT_R8G8_UINT: attribute.format = VK_FORMAT_R8G8_USCALED; break;
-                case VK_FORMAT_R8G8_SINT: attribute.format = VK_FORMAT_R8G8_SSCALED; break;
-                case VK_FORMAT_R8_UINT: attribute.format = VK_FORMAT_R8_USCALED; break;
-                case VK_FORMAT_R8_SINT: attribute.format = VK_FORMAT_R8_SSCALED; break;
-                case VK_FORMAT_R16G16B16A16_UINT: attribute.format = VK_FORMAT_R16G16B16A16_USCALED; break;
-                case VK_FORMAT_R16G16B16A16_SINT: attribute.format = VK_FORMAT_R16G16B16A16_SSCALED; break;
-                case VK_FORMAT_R16G16_UINT: attribute.format = VK_FORMAT_R16G16_USCALED; break;
-                case VK_FORMAT_R16G16_SINT: attribute.format = VK_FORMAT_R16G16_SSCALED; break;
-                case VK_FORMAT_R16_UINT: attribute.format = VK_FORMAT_R16_USCALED; break;
-                case VK_FORMAT_R16_SINT: attribute.format = VK_FORMAT_R16_SSCALED; break;
+                case VK_FORMAT_R8G8B8A8_UINT: scaled = VK_FORMAT_R8G8B8A8_USCALED; break;
+                case VK_FORMAT_R8G8B8A8_SINT: scaled = VK_FORMAT_R8G8B8A8_SSCALED; break;
+                case VK_FORMAT_R8G8_UINT: scaled = VK_FORMAT_R8G8_USCALED; break;
+                case VK_FORMAT_R8G8_SINT: scaled = VK_FORMAT_R8G8_SSCALED; break;
+                case VK_FORMAT_R8_UINT: scaled = VK_FORMAT_R8_USCALED; break;
+                case VK_FORMAT_R8_SINT: scaled = VK_FORMAT_R8_SSCALED; break;
+                case VK_FORMAT_R16G16B16A16_UINT: scaled = VK_FORMAT_R16G16B16A16_USCALED; break;
+                case VK_FORMAT_R16G16B16A16_SINT: scaled = VK_FORMAT_R16G16B16A16_SSCALED; break;
+                case VK_FORMAT_R16G16_UINT: scaled = VK_FORMAT_R16G16_USCALED; break;
+                case VK_FORMAT_R16G16_SINT: scaled = VK_FORMAT_R16G16_SSCALED; break;
+                case VK_FORMAT_R16_UINT: scaled = VK_FORMAT_R16_USCALED; break;
+                case VK_FORMAT_R16_SINT: scaled = VK_FORMAT_R16_SSCALED; break;
                 default: break;
+                }
+                if (scaled != attribute.format && device->supportsScaledVertexFormat(scaled)) {
+                    attribute.format = scaled;
                 }
             } // WoS port
             attribute.offset = inputElement.alignedByteOffset;
@@ -2389,7 +2401,7 @@ namespace plume {
         poolInfo.pPoolSizes = !poolSizes.empty() ? poolSizes.data() : nullptr;
         poolInfo.poolSizeCount = uint32_t(poolSizes.size());
 
-        if (lastRangeIsBoundless) {
+        if (lastRangeIsBoundless && device->descriptorSampledImageUpdateAfterBindSupported) {
             poolInfo.flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT;
         }
 
@@ -4677,9 +4689,42 @@ namespace plume {
         }
 
         const bool descriptorIndexingSupported = indexingFeatures.descriptorBindingPartiallyBound && indexingFeatures.descriptorBindingVariableDescriptorCount && indexingFeatures.runtimeDescriptorArray;
+        descriptorSampledImageUpdateAfterBindSupported =
+            descriptorIndexingSupported && (indexingFeatures.descriptorBindingSampledImageUpdateAfterBind == VK_TRUE);
         if (descriptorIndexingSupported) {
             indexingFeatures.pNext = createDeviceChain;
             createDeviceChain = &indexingFeatures;
+        }
+
+        // WoS port: query descriptor indexing limits so devices with lower bindless caps
+        // (e.g. stock Adreno 613) clamp the 4 sampled-image descriptor sets instead of failing
+        // every guest-draw vkCreateGraphicsPipelines call.
+        VkPhysicalDeviceDescriptorIndexingProperties indexingProperties = {};
+        indexingProperties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES;
+        if (descriptorIndexingFound) {
+            VkPhysicalDeviceProperties2 deviceProperties2 = {};
+            deviceProperties2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+            deviceProperties2.pNext = &indexingProperties;
+            vkGetPhysicalDeviceProperties2(physicalDevice, &deviceProperties2);
+        }
+
+        // WoS port: probe VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT for the 12 optional *_USCALED /
+        // *_SSCALED formats used by fix58 integer vertex fetches.
+        static const VkFormat kScaledVertexFormats[12] = {
+            VK_FORMAT_R8G8B8A8_USCALED, VK_FORMAT_R8G8B8A8_SSCALED,
+            VK_FORMAT_R8G8_USCALED,     VK_FORMAT_R8G8_SSCALED,
+            VK_FORMAT_R8_USCALED,       VK_FORMAT_R8_SSCALED,
+            VK_FORMAT_R16G16B16A16_USCALED, VK_FORMAT_R16G16B16A16_SSCALED,
+            VK_FORMAT_R16G16_USCALED,   VK_FORMAT_R16G16_SSCALED,
+            VK_FORMAT_R16_USCALED,      VK_FORMAT_R16_SSCALED,
+        };
+        scaledVertexFormatMask = 0;
+        for (uint32_t i = 0; i < 12; i++) {
+            VkFormatProperties props = {};
+            vkGetPhysicalDeviceFormatProperties(physicalDevice, kScaledVertexFormats[i], &props);
+            if ((props.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) != 0) {
+                scaledVertexFormatMask |= (1u << i);
+            }
         }
 
         const bool scalarBlockLayoutSupported = layoutFeatures.scalarBlockLayout;
@@ -4917,6 +4962,21 @@ namespace plume {
         capabilities.resolveRegion = true;
         capabilities.resolveModes = false;
         capabilities.descriptorIndexing = descriptorIndexingSupported;
+        capabilities.descriptorUpdateAfterBind = descriptorSampledImageUpdateAfterBindSupported;
+        // Guest pipeline layout declares 4 bindless sampled-image descriptor sets (sets 0, 1, 2, 4).
+        // Clamp per-set count so 4 * maxBindlessTextures never exceeds the per-stage limit.
+        if (descriptorIndexingSupported) {
+            const uint32_t perStageLimit = descriptorSampledImageUpdateAfterBindSupported &&
+                                                   indexingProperties.maxPerStageDescriptorUpdateAfterBindSampledImages > 0
+                                               ? indexingProperties.maxPerStageDescriptorUpdateAfterBindSampledImages
+                                               : physicalDeviceProperties.limits.maxPerStageDescriptorSampledImages;
+            const uint32_t perSetLimit = descriptorSampledImageUpdateAfterBindSupported &&
+                                                 indexingProperties.maxDescriptorSetUpdateAfterBindSampledImages > 0
+                                             ? indexingProperties.maxDescriptorSetUpdateAfterBindSampledImages
+                                             : physicalDeviceProperties.limits.maxDescriptorSetSampledImages;
+            uint32_t safePerSet = std::min(perSetLimit, perStageLimit / 4u);
+            capabilities.maxBindlessTextures = safePerSet > 0 ? safePerSet : 1u;
+        }
         capabilities.scalarBlockLayout = scalarBlockLayoutSupported;
         capabilities.bufferDeviceAddress = bufferDeviceAddressSupported;
         capabilities.samplerMirrorClampToEdge = supportedOptionalExtensions.find(VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME) != supportedOptionalExtensions.end();
@@ -4956,6 +5016,38 @@ namespace plume {
             nullBuffer = createBuffer(RenderBufferDesc::DefaultBuffer(16, RenderBufferFlag::VERTEX));
         }
 
+        if (is_adreno) {
+            bool anyHostCoherent = false;
+            for (uint32_t i = 0; i < memoryProps->memoryTypeCount; i++) {
+                const VkMemoryPropertyFlags flags = memoryProps->memoryTypes[i].propertyFlags;
+                if ((flags & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) ==
+                    (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+                    anyHostCoherent = true;
+                    break;
+                }
+            }
+            const bool depthClipCtrl =
+                supportedOptionalExtensions.find(VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME) !=
+                supportedOptionalExtensions.end();
+            logVulkanDiagnostic(
+                "[adreno-diag] device=0x%x driver=0x%x custom=%d hostCoherent=%d bindless=%u "
+                "updateAfterBind=%d loadStoreNone=%d",
+                physicalDeviceProperties.deviceID, physicalDeviceProperties.driverVersion,
+#if defined(__ANDROID__)
+                isAndroidCustomDriverActive() ? 1 : 0,
+#else
+                0,
+#endif
+                anyHostCoherent ? 1 : 0, capabilities.maxBindlessTextures,
+                descriptorSampledImageUpdateAfterBindSupported ? 1 : 0,
+                loadStoreOpNoneSupported ? 1 : 0);
+            logVulkanDiagnostic(
+                "[adreno-diag] depthClipCtrl=%d vrs=%d nullDesc=%d scalarLayout=%d scaledVtxMask=0x%x",
+                depthClipCtrl ? 1 : 0, fragmentShadingRateSupported ? 1 : 0,
+                nullDescriptorSupported ? 1 : 0, scalarBlockLayoutSupported ? 1 : 0,
+                scaledVertexFormatMask);
+        }
+
         VkPipelineCacheCreateInfo cacheInfo = {};
         cacheInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
         if (vkCreatePipelineCache(vk, &cacheInfo, nullptr, &pipelineCache) != VK_SUCCESS) {
@@ -4965,6 +5057,24 @@ namespace plume {
 
     VulkanDevice::~VulkanDevice() {
         release();
+    }
+
+    bool VulkanDevice::supportsScaledVertexFormat(VkFormat format) const {
+        switch (format) {
+        case VK_FORMAT_R8G8B8A8_USCALED: return (scaledVertexFormatMask & (1u << 0)) != 0;
+        case VK_FORMAT_R8G8B8A8_SSCALED: return (scaledVertexFormatMask & (1u << 1)) != 0;
+        case VK_FORMAT_R8G8_USCALED: return (scaledVertexFormatMask & (1u << 2)) != 0;
+        case VK_FORMAT_R8G8_SSCALED: return (scaledVertexFormatMask & (1u << 3)) != 0;
+        case VK_FORMAT_R8_USCALED: return (scaledVertexFormatMask & (1u << 4)) != 0;
+        case VK_FORMAT_R8_SSCALED: return (scaledVertexFormatMask & (1u << 5)) != 0;
+        case VK_FORMAT_R16G16B16A16_USCALED: return (scaledVertexFormatMask & (1u << 6)) != 0;
+        case VK_FORMAT_R16G16B16A16_SSCALED: return (scaledVertexFormatMask & (1u << 7)) != 0;
+        case VK_FORMAT_R16G16_USCALED: return (scaledVertexFormatMask & (1u << 8)) != 0;
+        case VK_FORMAT_R16G16_SSCALED: return (scaledVertexFormatMask & (1u << 9)) != 0;
+        case VK_FORMAT_R16_USCALED: return (scaledVertexFormatMask & (1u << 10)) != 0;
+        case VK_FORMAT_R16_SSCALED: return (scaledVertexFormatMask & (1u << 11)) != 0;
+        default: return false;
+        }
     }
 
     std::unique_ptr<RenderDescriptorSet> VulkanDevice::createDescriptorSet(const RenderDescriptorSetDesc &desc) {

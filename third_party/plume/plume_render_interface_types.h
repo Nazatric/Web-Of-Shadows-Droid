@@ -1825,6 +1825,8 @@ namespace plume {
 
         // Bindless resources.
         bool descriptorIndexing = false;
+        bool descriptorUpdateAfterBind = false;
+        uint32_t maxBindlessTextures = 0;
         bool scalarBlockLayout = false;
 
         // Buffers.

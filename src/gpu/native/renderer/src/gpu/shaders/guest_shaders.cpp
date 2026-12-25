@@ -302,14 +302,16 @@ const u8 *EntryBytes(const ShaderCacheEntry &e, u32 *size,
 #if !defined(EOT_D3D12)
 // WoS port: Qualcomm's stock Adreno GLNext compilers mishandle the decoded guest SPIR-V: every
 // module that uses specialization has SpecId 0 on a uint OpSpecConstant whose value is folded
-// through OpSpecConstantOp BitwiseAnd, and 307k decorations carry RelaxedPrecision. This has
-// crashed QGLCCompileToIRShader on stock 618 and 640 (driver 0x801f6000) and rejected every
-// guest PSO on stock 613 (driver 0x8026705d). Resolve specialization at module creation and drop
-// the relaxation decorations so every stock Adreno driver receives plain SPIR-V; Mali and
-// custom drivers (Turnip/PurpleVK) are left untouched.
+// through OpSpecConstantOp BitwiseAnd, 307k decorations carry RelaxedPrecision, 716 pixel shaders
+// wrap alpha-test OpKill inside OpSelectionMerge DontFlatten, and 275 pixel shaders declare
+// OpCapability ImageQuery without using any OpImageQuery* instruction. This has crashed
+// QGLCCompileToIRShader on stock 618 and 640 (driver 0x801f6000) and rejected every guest PSO on
+// stock 613 (driver 0x8026705d). Normalize stock Adreno modules to plain SPIR-V; Mali and custom
+// drivers (Turnip/PurpleVK) are left untouched.
 // Returns false if the module uses a construct this baker does not understand.
 bool BakeSpirvForStockAdreno(std::vector<u8> &spirv, u32 spec_value) {
   constexpr u32 kSpirvMagic = 0x07230203u;
+  constexpr u32 kOpCapability = 17;
   constexpr u32 kOpTypeInt = 21;
   constexpr u32 kOpConstant = 43;
   constexpr u32 kOpSpecConstantTrue = 48;
@@ -319,9 +321,14 @@ bool BakeSpirvForStockAdreno(std::vector<u8> &spirv, u32 spec_value) {
   constexpr u32 kOpSpecConstantOp = 52;
   constexpr u32 kOpDecorate = 71;
   constexpr u32 kOpMemberDecorate = 72;
+  constexpr u32 kOpImageQueryFormat = 102;
+  constexpr u32 kOpImageQuerySamples = 107;
+  constexpr u32 kOpBitwiseAnd = 199;
+  constexpr u32 kOpSelectionMerge = 247;
   constexpr u32 kDecorationRelaxedPrecision = 0;
   constexpr u32 kDecorationSpecId = 1;
-  constexpr u32 kOpBitwiseAnd = 199;
+  constexpr u32 kCapabilityImageQuery = 50;
+  constexpr u32 kSelectionControlDontFlatten = 0x2u;
   constexpr u32 kSpecIdConstant = 0;
   if (spirv.size() < 20 || (spirv.size() & 3u) != 0)
     return false;
@@ -333,21 +340,29 @@ bool BakeSpirvForStockAdreno(std::vector<u8> &spirv, u32 spec_value) {
 
   std::unordered_set<u32> spec_ids;
   std::unordered_set<u32> i32_types;
+  std::unordered_set<u32> decorated_ids;
+  bool uses_image_query = false;
   for (size_t i = 5; i < count;) {
     const u32 wc = in[i] >> 16;
     const u32 op = in[i] & 0xFFFFu;
     if (wc == 0 || wc > count - i)
       return false;
-    if (op == kOpTypeInt) {
+    if (op >= kOpImageQueryFormat && op <= kOpImageQuerySamples) {
+      uses_image_query = true;
+    } else if (op == kOpTypeInt) {
       if (wc == 4 && in[i + 2] == 32)
         i32_types.insert(in[i + 1]);
     } else if (op == kOpDecorate) {
       if (wc < 3)
         return false;
-      if (in[i + 2] == kDecorationSpecId) {
+      const u32 target = in[i + 1];
+      const u32 dec = in[i + 2];
+      if (dec == kDecorationSpecId) {
         if (wc != 4 || in[i + 3] != kSpecIdConstant)
           return false;
-        spec_ids.insert(in[i + 1]);
+        spec_ids.insert(target);
+      } else if (dec != kDecorationRelaxedPrecision) {
+        decorated_ids.insert(target);
       }
     } else if (op == kOpSpecConstantTrue || op == kOpSpecConstantFalse ||
                op == kOpSpecConstantComposite) {
@@ -360,11 +375,19 @@ bool BakeSpirvForStockAdreno(std::vector<u8> &spirv, u32 spec_value) {
   out.reserve(count);
   out.insert(out.end(), in.begin(), in.begin() + 5);
   std::unordered_map<u32, u32> values;
+  // (type_id << 32) | bit_pattern -> canonical undecorated OpConstant result_id
+  std::unordered_map<u64, u32> canonical_i32_const;
+  std::unordered_map<u32, u32> id_remap;
   bool changed = false;
   for (size_t i = 5; i < count;) {
     const u32 wc = in[i] >> 16;
     const u32 op = in[i] & 0xFFFFu;
     const u32 *ins = &in[i];
+    if (op == kOpCapability && wc == 2 && ins[1] == kCapabilityImageQuery && !uses_image_query) {
+      changed = true;
+      i += wc;
+      continue;
+    }
     if (op == kOpDecorate) {
       if (wc < 3)
         return false;
@@ -397,8 +420,23 @@ bool BakeSpirvForStockAdreno(std::vector<u8> &spirv, u32 spec_value) {
       continue;
     }
     if (op == kOpConstant) {
-      if (wc == 4 && i32_types.count(ins[1]))
-        values[ins[2]] = ins[3];
+      if (wc == 4 && i32_types.count(ins[1])) {
+        const u32 type_id = ins[1];
+        const u32 result_id = ins[2];
+        const u32 val = ins[3];
+        values[result_id] = val;
+        if (!decorated_ids.count(result_id)) {
+          const u64 key = (static_cast<u64>(type_id) << 32) | val;
+          auto it = canonical_i32_const.find(key);
+          if (it != canonical_i32_const.end()) {
+            id_remap[result_id] = it->second;
+            changed = true;
+            i += wc;
+            continue;
+          }
+          canonical_i32_const.emplace(key, result_id);
+        }
+      }
       out.insert(out.end(), ins, ins + wc);
       i += wc;
       continue;
@@ -406,14 +444,25 @@ bool BakeSpirvForStockAdreno(std::vector<u8> &spirv, u32 spec_value) {
     if (op == kOpSpecConstant) {
       if (wc != 4 || !i32_types.count(ins[1]))
         return false;
+      const u32 type_id = ins[1];
       const u32 result_id = ins[2];
       const u32 value = spec_ids.count(result_id) ? spec_value : ins[3];
-      out.push_back((4u << 16) | kOpConstant);
-      out.push_back(ins[1]);
-      out.push_back(result_id);
-      out.push_back(value);
       values[result_id] = value;
       changed = true;
+      if (!decorated_ids.count(result_id)) {
+        const u64 key = (static_cast<u64>(type_id) << 32) | value;
+        auto it = canonical_i32_const.find(key);
+        if (it != canonical_i32_const.end()) {
+          id_remap[result_id] = it->second;
+          i += wc;
+          continue;
+        }
+        canonical_i32_const.emplace(key, result_id);
+      }
+      out.push_back((4u << 16) | kOpConstant);
+      out.push_back(type_id);
+      out.push_back(result_id);
+      out.push_back(value);
       i += wc;
       continue;
     }
@@ -424,13 +473,32 @@ bool BakeSpirvForStockAdreno(std::vector<u8> &spirv, u32 spec_value) {
       const auto b = values.find(ins[5]);
       if (a == values.end() || b == values.end())
         return false;
+      const u32 type_id = ins[1];
       const u32 result_id = ins[2];
       const u32 value = a->second & b->second;
+      values[result_id] = value;
+      changed = true;
+      if (!decorated_ids.count(result_id)) {
+        const u64 key = (static_cast<u64>(type_id) << 32) | value;
+        auto it = canonical_i32_const.find(key);
+        if (it != canonical_i32_const.end()) {
+          id_remap[result_id] = it->second;
+          i += wc;
+          continue;
+        }
+        canonical_i32_const.emplace(key, result_id);
+      }
       out.push_back((4u << 16) | kOpConstant);
-      out.push_back(ins[1]);
+      out.push_back(type_id);
       out.push_back(result_id);
       out.push_back(value);
-      values[result_id] = value;
+      i += wc;
+      continue;
+    }
+    if (op == kOpSelectionMerge && wc == 3 && (ins[2] & kSelectionControlDontFlatten) != 0) {
+      out.push_back(ins[0]);
+      out.push_back(ins[1]);
+      out.push_back(ins[2] & ~kSelectionControlDontFlatten);
       changed = true;
       i += wc;
       continue;
@@ -438,6 +506,60 @@ bool BakeSpirvForStockAdreno(std::vector<u8> &spirv, u32 spec_value) {
     out.insert(out.end(), ins, ins + wc);
     i += wc;
   }
+
+  // Apply constant-deduplication ID remapping strictly on instruction ID operands.
+  if (!id_remap.empty()) {
+    // Only opcodes that appear in XenosRecomp shaders and can reference an i32 OpConstant ID
+    // (skipping literals/strings/constants/headers).
+    auto remap_id = [&](u32 &word) {
+      auto it = id_remap.find(word);
+      if (it != id_remap.end())
+        word = it->second;
+    };
+    for (size_t i = 5; i < out.size();) {
+      const u32 wc = out[i] >> 16;
+      const u32 op = out[i] & 0xFFFFu;
+      if (wc == 0 || wc > out.size() - i)
+        return false;
+      switch (op) {
+      case 12: // OpExtInst: skip ext set (1+2) and literal inst (4)
+        for (u32 k = 5; k < wc; ++k) remap_id(out[i + k]);
+        break;
+      case 61: // OpLoad: skip MemoryAccess literal at [4]
+        if (wc >= 4) remap_id(out[i + 3]);
+        break;
+      case 62: // OpStore: ptr [1], object [2]
+        if (wc >= 3) { remap_id(out[i + 1]); remap_id(out[i + 2]); }
+        break;
+      case 65: // OpAccessChain
+      case 66: // OpInBoundsAccessChain
+      case 80: // OpVectorInsertDynamic
+      case 82: // OpCompositeConstruct
+      case 169: // OpSelect
+        for (u32 k = 3; k < wc; ++k) remap_id(out[i + k]);
+        break;
+      case 79: // OpVectorExtractDynamic
+        if (wc >= 5) { remap_id(out[i + 3]); remap_id(out[i + 4]); }
+        break;
+      case 81: // OpVectorShuffle: skip literal components
+      case 83: // OpCompositeExtract: skip literal indices
+      case 84: // OpCompositeInsert: only composite/object (skip literal indices)
+        if (op == 84 && wc >= 5) { remap_id(out[i + 3]); remap_id(out[i + 4]); }
+        break;
+      case 245: // OpPhi: (val, block) pairs
+        for (u32 k = 3; k + 1 < wc; k += 2) remap_id(out[i + k]);
+        break;
+      default:
+        // Arithmetic, bitwise, conversion, comparison, shift ops: all operands from index 3 are IDs.
+        if ((op >= 109 && op <= 203) && wc >= 4) {
+          for (u32 k = 3; k < wc; ++k) remap_id(out[i + k]);
+        }
+        break;
+      }
+      i += wc;
+    }
+  }
+
   if (changed) {
     spirv.resize(out.size() * 4);
     std::memcpy(spirv.data(), out.data(), spirv.size());

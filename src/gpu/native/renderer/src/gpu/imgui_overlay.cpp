@@ -136,9 +136,14 @@ bool OverlayDrawer::EnsureResources(VideoState &s) {
   plume::RenderPipelineLayoutBuilder layout_builder;
   layout_builder.begin(false, true);
   plume::RenderDescriptorSetBuilder texture_set;
+  const u32 device_bindless = s.device->getCapabilities().maxBindlessTextures;
+  const u32 bindless_count =
+      device_bindless > 0 ? std::clamp(device_bindless, kNullTextureDescriptorCount + 16u,
+                                       kBindlessTextureCount)
+                          : kBindlessTextureCount;
   texture_set.begin();
-  texture_set.addTexture(0, kBindlessTextureCount);
-  texture_set.end(true, kBindlessTextureCount);
+  texture_set.addTexture(0, bindless_count);
+  texture_set.end(true, bindless_count);
   layout_builder.addDescriptorSet(texture_set);
   plume::RenderDescriptorSetBuilder sampler_set;
   sampler_set.begin();

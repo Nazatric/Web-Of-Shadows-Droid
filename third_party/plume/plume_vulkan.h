@@ -444,9 +444,12 @@ namespace plume {
         std::unique_ptr<RenderBuffer> nullBuffer;
         bool loadStoreOpNoneSupported = false;
         bool nullDescriptorSupported = false;
+        bool descriptorSampledImageUpdateAfterBindSupported = false;
         bool depthClampSupported = false;
         bool fragmentShadingRateSupported = false;
+        uint32_t scaledVertexFormatMask = 0;
         PFN_vkCmdSetFragmentShadingRateKHR cmdSetFragmentShadingRateKHR = nullptr;
+        bool supportsScaledVertexFormat(VkFormat format) const;
         VkPipelineCache pipelineCache = VK_NULL_HANDLE;
         std::mutex pipelineCacheMutex;
         std::atomic<uint32_t> pipelineCacheCreations{0};

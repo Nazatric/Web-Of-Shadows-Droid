@@ -45,5 +45,5 @@
     <string name="launcher_gpu_remove">REMOVE DRIVER</string>
     <string name="launcher_gpu_imported">GPU driver selected: %1$s (%2$s)</string>
     <string name="launcher_gpu_import_failed">GPU driver import failed: %1$s</string>
-    <string name="launcher_gpu_fallback">Custom GPU driver did not present a frame; switched to System Default.</string>
+    <string name="launcher_gpu_fallback">Custom GPU driver crashed before first frame (incompatible with this Android version/gralloc ABI?); switched to System Default.</string>
 </resources>

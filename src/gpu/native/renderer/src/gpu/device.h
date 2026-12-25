@@ -239,6 +239,7 @@ struct VideoState {
 
   std::unique_ptr<plume::RenderPipelineLayout> pipeline_layout;
   std::unique_ptr<plume::RenderDescriptorSet> texture_descriptor_set;
+  u32 bindless_texture_count = kBindlessTextureCount;
   std::vector<bool> descriptor_slot_used;
   std::vector<u32> descriptor_free_list;
   u32 descriptor_active = 0;
