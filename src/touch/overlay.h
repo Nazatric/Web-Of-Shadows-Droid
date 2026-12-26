@@ -58,6 +58,7 @@ class TouchOverlay final : public rex::ui::DialogBase {
   void ApplyTouchSettings();
   void SyncAspectSettings(bool movie_playing);
   void DrawFpsHud(const ImGuiIO& io);
+  void DrawShaderPrewarmHud(const ImGuiIO& io);
   void DrawControls(ImGuiIO& io, const DrawList& list, bool behind_windows = false);
   void DrawContextUi(ImGuiIO& io, const DrawList& list);
   void DrawOptionsHub(ImGuiIO& io, bool in_options_menu);
@@ -117,6 +118,7 @@ class TouchOverlay final : public rex::ui::DialogBase {
   // Last frame the guest still wanted the menu up, so one-frame flag drops never flash the artwork.
   int64_t options_last_seen_ms_ = 0;
   int64_t recovery_pill_until_ms_ = 0;  // Tap-to-enable recovery pill when touch is OFF in gameplay.
+  int64_t shader_prewarm_finished_ms_ = 0;  // Auto-hide timestamp after shader precompile finishes.
   int32_t last_pause_tab_ = -1;
   bool prev_entry_down_ = false;      // Y, the pause menu entry, for its rising edge
   bool swallow_until_release_ = false;  // the press that closed the menu must not reach the guest

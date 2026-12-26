@@ -449,6 +449,28 @@ void SaveAllSettingsToConfig() {
   }
 }
 
+// Restart-scoped settings stage Set() into GetText() while Get() stays at the boot-time value.
+// Reading GetText() keeps rows from snapping back to the old value after the player taps them.
+template <typename SettingT>
+int32_t ReadStagedInt(const SettingT& setting) {
+  const std::string text = setting.GetText();
+  char* end = nullptr;
+  const long val = std::strtol(text.c_str(), &end, 10);
+  return (end != nullptr && end != text.c_str()) ? static_cast<int32_t>(val) : setting.Get();
+}
+
+template <typename SettingT>
+bool ReadStagedBool(const SettingT& setting) {
+  const std::string text = setting.GetText();
+  if (text == "true" || text == "1") {
+    return true;
+  }
+  if (text == "false" || text == "0") {
+    return false;
+  }
+  return setting.Get();
+}
+
 void PushNativeCardStyle(const ImGuiIO& io) {
   const float base = std::max(12.0f, ImGui::GetFontSize());
   // Spider-Man: Web of Shadows native Xbox 360 tactical UI aesthetic: sharp geometric panels,
@@ -517,6 +539,13 @@ bool TouchOverlay::NeedsContinuousPaint() const {
       wos::hooks::IsMainMenuOptionsOpen() || wos::hooks::IsInOptionsMenu()) {
     return true;
   }
+#if defined(WOS_ENABLE_NATIVE_RENDERER)
+  const auto pw = native_renderer::GetShaderPrewarmProgress();
+  if (pw.active || (pw.finished && shader_prewarm_finished_ms_ != 0 &&
+                    ControlState::NowMs() < shader_prewarm_finished_ms_ + 1600)) {
+    return true;
+  }
+#endif
   return controls_.HasActiveAnimation();
 }
 
@@ -844,6 +873,7 @@ bool TouchOverlay::Draw(ImGuiIO& io) {
     // Our menu owns the pad and the whole screen while it is up: no guest nav, no touch drops.
     controls_.SetOptionsNavActive(true, true);
     DrawOptionsHub(io, true);
+    DrawShaderPrewarmHud(io);
     return true;
   } else if (logical.ui_mode == wos::hooks::GameUiMode::kGameplay && Settings().enabled.Get()) {
     editor_was_open_ = false;
@@ -855,6 +885,7 @@ bool TouchOverlay::Draw(ImGuiIO& io) {
     if (!hide_fps) {
       DrawFpsHud(io);
     }
+    DrawShaderPrewarmHud(io);
     return true;
   } else {
     editor_was_open_ = false;
@@ -872,7 +903,99 @@ bool TouchOverlay::Draw(ImGuiIO& io) {
   if (!hide_fps) {
     DrawFpsHud(io);
   }
+  DrawShaderPrewarmHud(io);
   return true;
+}
+
+void TouchOverlay::DrawShaderPrewarmHud(const ImGuiIO& io) {
+#if defined(WOS_ENABLE_NATIVE_RENDERER)
+  const auto pw = native_renderer::GetShaderPrewarmProgress();
+  if (pw.total == 0) {
+    return;
+  }
+  const int64_t now_ms = ControlState::NowMs();
+  const bool complete = pw.finished && pw.done >= pw.total;
+  float alpha = 1.0f;
+  if (complete) {
+    if (shader_prewarm_finished_ms_ == 0) {
+      shader_prewarm_finished_ms_ = now_ms;
+    }
+    const int64_t elapsed = now_ms - shader_prewarm_finished_ms_;
+    if (elapsed >= 1600) {
+      return;
+    }
+    if (elapsed > 1000) {
+      alpha = std::clamp(1.0f - static_cast<float>(elapsed - 1000) / 600.0f, 0.0f, 1.0f);
+    }
+  } else {
+    shader_prewarm_finished_ms_ = 0;
+    if (!pw.active) {
+      return;
+    }
+  }
+
+  const float frac = std::clamp(static_cast<float>(pw.done) /
+                                    static_cast<float>(std::max<uint32_t>(1u, pw.total)),
+                                0.0f, 1.0f);
+  const int pct = static_cast<int>(std::lround(frac * 100.0f));
+  const float base = std::max(11.0f, ImGui::GetFontSize());
+  const float title_sz = std::max(11.0f, base * 0.80f);
+  const float warn_sz = std::max(10.0f, base * 0.68f);
+  const float pad_x = base * 0.85f;
+  const float pad_y = base * 0.42f;
+  const float bar_h = std::max(4.0f, base * 0.28f);
+  const float panel_w = std::clamp(io.DisplaySize.x * 0.56f, 280.0f, 520.0f);
+  const float gap = base * 0.24f;
+  const float panel_h = pad_y * 2.0f + title_sz + gap + bar_h + gap + warn_sz;
+  const float x0 = (io.DisplaySize.x - panel_w) * 0.5f;
+  const float y0 = std::max(8.0f, io.DisplaySize.y * 0.014f);
+  const float x1 = x0 + panel_w;
+  const float y1 = y0 + panel_h;
+
+  ImDrawList& dl = *ImGui::GetForegroundDrawList();
+  ImFont* font = ImGui::GetFont();
+  const ImU32 bg = WithAlpha(IM_COL32(10, 12, 18, 232), alpha);
+  const ImU32 border = WithAlpha(IM_COL32(170, 184, 206, 130), alpha);
+  const ImU32 accent = WithAlpha(complete ? IM_COL32(72, 224, 130, 255) : kMenuRed, alpha);
+  const ImU32 text_col = WithAlpha(kMenuText, alpha);
+  const ImU32 warn_col =
+      WithAlpha(complete ? IM_COL32(150, 235, 180, 255) : IM_COL32(250, 198, 78, 255), alpha);
+
+  dl.AddRectFilled(ImVec2(x0, y0), ImVec2(x1, y1), bg, 0.0f);
+  dl.AddRect(ImVec2(x0, y0), ImVec2(x1, y1), border, 0.0f, 0, 1.0f);
+  dl.AddRectFilled(ImVec2(x0, y0), ImVec2(x0 + 3.5f, y1), accent);
+
+  const float inner_x0 = x0 + pad_x;
+  const float inner_x1 = x1 - pad_x;
+  const float row0_y = y0 + pad_y;
+  const char* left_label = complete ? "SHADERS READY" : "COMPILING SHADERS";
+  char right_buf[96];
+  if (pw.pipelines_total > 0) {
+    std::snprintf(right_buf, sizeof(right_buf), "%u / %u (%d%%)  |  PSO %u/%u", pw.done, pw.total,
+                  pct, pw.pipelines_done, pw.pipelines_total);
+  } else {
+    std::snprintf(right_buf, sizeof(right_buf), "%u / %u (%d%%)", pw.done, pw.total, pct);
+  }
+  dl.AddText(font, title_sz, ImVec2(inner_x0, row0_y), text_col, left_label);
+  const ImVec2 rsz = font->CalcTextSizeA(title_sz, FLT_MAX, 0.0f, right_buf);
+  dl.AddText(font, title_sz, ImVec2(inner_x1 - rsz.x, row0_y), accent, right_buf);
+
+  const float bar_y0 = row0_y + title_sz + gap;
+  const float bar_y1 = bar_y0 + bar_h;
+  dl.AddRectFilled(ImVec2(inner_x0, bar_y0), ImVec2(inner_x1, bar_y1),
+                   WithAlpha(IM_COL32(36, 40, 50, 255), alpha), 0.0f);
+  const float fill_x1 = inner_x0 + (inner_x1 - inner_x0) * frac;
+  if (fill_x1 > inner_x0 + 1.0f) {
+    dl.AddRectFilled(ImVec2(inner_x0, bar_y0), ImVec2(fill_x1, bar_y1), accent, 0.0f);
+  }
+
+  const float warn_y = bar_y1 + gap;
+  const char* warn_text = complete ? "All precompiled shaders loaded. Ready to play."
+                                   : "Shaders loading - do not enter the 3D world yet.";
+  dl.AddText(font, warn_sz, ImVec2(inner_x0, warn_y), warn_col, warn_text);
+#else
+  (void)io;
+#endif
 }
 
 void TouchOverlay::DrawFpsHud(const ImGuiIO& io) {
@@ -2734,7 +2857,7 @@ void TouchOverlay::DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool na
           (void)Video().host_aa.Set("off");
           (void)Video().anisotropy.Set(1);
 #if defined(__ANDROID__)
-          const int32_t prev_shadow = Video().shadow_map_size.Get();
+          const int32_t prev_shadow = ReadStagedInt(Video().shadow_map_size);
           (void)Video().vrs_mode.Set(0);
           (void)Video().shadow_map_size.Set(1024);
           if (prev_shadow != 1024)
@@ -2745,7 +2868,7 @@ void TouchOverlay::DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool na
           (void)Video().host_aa.Set("off");
           (void)Video().anisotropy.Set(4);
 #if defined(__ANDROID__)
-          const int32_t prev_shadow = Video().shadow_map_size.Get();
+          const int32_t prev_shadow = ReadStagedInt(Video().shadow_map_size);
           (void)Video().vrs_mode.Set(0);
           (void)Video().shadow_map_size.Set(1024);
           if (prev_shadow != 1024)
@@ -2756,7 +2879,7 @@ void TouchOverlay::DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool na
           (void)Video().host_aa.Set("off");
           (void)Video().anisotropy.Set(16);
 #if defined(__ANDROID__)
-          const int32_t prev_shadow = Video().shadow_map_size.Get();
+          const int32_t prev_shadow = ReadStagedInt(Video().shadow_map_size);
           (void)Video().vrs_mode.Set(0);
           (void)Video().shadow_map_size.Set(2048);
           if (prev_shadow != 2048)
@@ -3023,7 +3146,11 @@ void TouchOverlay::DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool na
     DrawNativeSection("ADVANCED");
     static constexpr int32_t kShadowResValues[] = {0, 1024, 2048, 4096};
     static constexpr const char* kShadowResLabels[] = {"AUTO", "1024", "2048", "4096"};
-    const int32_t cur_shadow = Video().shadow_map_size.Get();
+    // All three settings below are kRequiresRestart: read GetText() (staged value), not Get()
+    // (boot-time active value), otherwise tapping them snaps the UI right back to the old value.
+    const int32_t cur_shadow = ReadStagedInt(Video().shadow_map_size);
+    const bool cur_shadow_d32 = ReadStagedBool(Video().shadow_d32);
+    const bool cur_hdr_r11 = ReadStagedBool(Video().hdr_r11g11b10);
     int sh_idx = 0;
     for (int i = 0; i < 4; ++i) {
       if (kShadowResValues[i] == cur_shadow) {
@@ -3042,21 +3169,27 @@ void TouchOverlay::DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool na
       SaveAllSettingsToConfig();
     }
 
-    if (DrawToggleRow("##v_shadow_d32", "32-BIT SHADOW DEPTH *", Video().shadow_d32.Get(),
+    if (DrawToggleRow("##v_shadow_d32", "32-BIT SHADOW DEPTH *", cur_shadow_d32,
                       row_cursor, selected_row_, nav_delta_x, nav_confirm, is_focused,
                       "Use 32-bit float depth for shadow maps when supported; applies on restart.")) {
-      (void)Video().shadow_d32.Set(!Video().shadow_d32.Get());
+      (void)Video().shadow_d32.Set(!cur_shadow_d32);
       restart_needed_ = true;
       SaveAllSettingsToConfig();
     }
 
     if (DrawToggleRow("##v_hdr_r11g11b10", "32-BIT HDR (R11G11B10F) *",
-                      Video().hdr_r11g11b10.Get(), row_cursor, selected_row_, nav_delta_x,
+                      cur_hdr_r11, row_cursor, selected_row_, nav_delta_x,
                       nav_confirm, is_focused,
                       "Halves HDR color target bandwidth (cfmt 3/12 only); applies on restart.")) {
-      (void)Video().hdr_r11g11b10.Set(!Video().hdr_r11g11b10.Get());
+      (void)Video().hdr_r11g11b10.Set(!cur_hdr_r11);
       restart_needed_ = true;
       SaveAllSettingsToConfig();
+    }
+
+    if (cur_shadow != Video().shadow_map_size.Get() ||
+        cur_shadow_d32 != Video().shadow_d32.Get() ||
+        cur_hdr_r11 != Video().hdr_r11g11b10.Get()) {
+      MenuWarn("Restart required to apply changes marked *.");
     }
 
     static constexpr int32_t kVrsValues[] = {0, 1, 2, 3};

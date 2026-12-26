@@ -6,13 +6,23 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
+#if defined(__linux__)
+#include <pthread.h>
+#include <sched.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 #include <xxhash.h>
 #include <zstd.h>
@@ -28,6 +38,8 @@
 #include "gpu/backend.h"
 #include "gpu/d3d.h"
 #include "gpu/device.h"
+#include "gpu/pipeline/pso_precache.h"
+#include "gpu/settings.h"
 #include "gpu/shaders/shader_cache.h"
 
 #if !defined(EOT_D3D12)
@@ -2418,6 +2430,205 @@ plume::RenderShader *ResolveHostShader(VideoState &s, GuestShader &shader, u32 s
     shader.lastHost = host;
   }
   return host;
+}
+
+namespace {
+
+struct PrewarmState {
+  std::mutex life_mutex;
+  std::thread worker;
+  std::atomic<bool> started{false};
+  std::atomic<bool> stop{false};
+  std::atomic<bool> running{false};
+  std::atomic<bool> finished{false};
+  std::atomic<u32> done{0};
+  std::atomic<u32> total{0};
+};
+
+PrewarmState &prewarm_state() {
+  static PrewarmState pw;
+  return pw;
+}
+
+#if !defined(EOT_D3D12)
+// Reads OpEntryPoint's execution model (0=Vertex, 4=Fragment) so prewarmed keys match
+// ResolveHostShader's is_pixel bit exactly.
+bool DetectIsPixelFromSmolv(const u8 *bytes, u32 size) {
+  if (!bytes || !size)
+    return false;
+  const size_t dec_size = smolv::GetDecodedBufferSize(bytes, size);
+  if (dec_size < 20)
+    return false;
+  std::vector<u8> spirv(dec_size);
+  if (!smolv::Decode(bytes, size, spirv.data(), spirv.size()))
+    return false;
+  const auto *words = reinterpret_cast<const u32 *>(spirv.data());
+  const size_t count = spirv.size() / 4;
+  constexpr u32 kOpEntryPoint = 15;
+  for (size_t i = 5; i < count;) {
+    const u32 wc = words[i] >> 16;
+    const u32 op = words[i] & 0xFFFFu;
+    if (wc == 0 || i + wc > count)
+      break;
+    if (op == kOpEntryPoint && wc >= 2)
+      return words[i + 1] == 4u;  // ExecutionModelFragment
+    i += wc;
+  }
+  return false;
+}
+#endif
+
+} // namespace
+
+void GuestShadersStartPrewarm(VideoState &s) {
+#if defined(EOT_D3D12)
+  (void)s;
+#else
+  auto &pw = prewarm_state();
+  auto &c = cache();
+  if (!s.device || !c.ready || c.blob.empty() || g_shaderCacheEntryCount == 0)
+    return;
+  std::lock_guard lock(pw.life_mutex);
+  if (pw.started.exchange(true, std::memory_order_acq_rel))
+    return;
+  pw.stop.store(false, std::memory_order_release);
+  pw.running.store(true, std::memory_order_release);
+  pw.finished.store(false, std::memory_order_release);
+  pw.done.store(0, std::memory_order_release);
+  pw.total.store(static_cast<u32>(g_shaderCacheEntryCount) + 1u, std::memory_order_release);
+
+  pw.worker = std::thread([&s]() {
+#if defined(__linux__)
+    ::setpriority(PRIO_PROCESS, static_cast<id_t>(::syscall(SYS_gettid)), 10);
+    sched_param param{};
+    param.sched_priority = 0;
+    ::pthread_setschedparam(::pthread_self(), SCHED_IDLE, &param);
+#endif
+    auto &pw_ref = prewarm_state();
+    struct PrewarmJob {
+      u64 hash = 0;
+      u32 spec = 0;
+      VsVariant variant = VsVariant::Trimmed;
+      bool is_pixel = false;
+    };
+    const bool use_dynamic_ssbo = UsesDynamicSsboPath(s.device.get());
+    const bool include_velocity = Settings::MotionVectors();
+
+    std::vector<PrewarmJob> jobs;
+    jobs.reserve(g_shaderCacheEntryCount * 2);
+    for (size_t i = 0; i < g_shaderCacheEntryCount; ++i) {
+      if (pw_ref.stop.load(std::memory_order_acquire) ||
+          s.shutting_down.load(std::memory_order_acquire)) {
+        pw_ref.running.store(false, std::memory_order_release);
+        return;
+      }
+      const ShaderCacheEntry &e = g_shaderCacheEntries[i];
+      u32 base_size = 0;
+      const u8 *base_bytes = EntryBytes(e, &base_size, VsVariant::Trimmed);
+      if (!base_bytes || !base_size)
+        continue;
+      const bool is_pixel = DetectIsPixelFromSmolv(base_bytes, base_size);
+
+      u32 specs[5] = {};
+      u32 spec_count = 1;
+      if (use_dynamic_ssbo && e.specConstantsMask != 0) {
+        const u32 mask = e.specConstantsMask;
+        auto push_spec = [&](u32 v) {
+          for (u32 k = 0; k < spec_count; ++k) {
+            if (specs[k] == v)
+              return;
+          }
+          if (spec_count < 5)
+            specs[spec_count++] = v;
+        };
+        for (u32 bit = 1u; bit <= 4u; bit <<= 1) {
+          if (mask & bit)
+            push_spec(bit);
+        }
+        push_spec(mask);
+      }
+
+      auto push_variant = [&](VsVariant v) {
+        for (u32 k = 0; k < spec_count; ++k)
+          jobs.push_back({e.hash, specs[k], v, is_pixel});
+      };
+      if (e.spirvSize > 0)
+        push_variant(VsVariant::Trimmed);
+      if (!is_pixel && e.fullSpirvSize > 0)
+        push_variant(VsVariant::Full);
+      if (!is_pixel && e.posSpirvSize > 0)
+        push_variant(VsVariant::PositionOnly);
+      if (include_velocity && e.velSpirvSize > 0)
+        push_variant(VsVariant::Velocity);
+    }
+
+    const u32 total_jobs = static_cast<u32>(jobs.size()) + 1u;  // +1 for fast tonemap 539fc9f0
+    pw_ref.total.store(total_jobs, std::memory_order_release);
+    EOT_INFO("[shaders] background prewarm started: {} shader variants (from {} cached shaders, "
+             "dynamic_ssbo={})",
+             total_jobs, g_shaderCacheEntryCount, use_dynamic_ssbo ? 1 : 0);
+
+    const auto t0 = std::chrono::steady_clock::now();
+    u32 completed = 0;
+    for (const PrewarmJob &job : jobs) {
+      if (pw_ref.stop.load(std::memory_order_acquire) ||
+          s.shutting_down.load(std::memory_order_acquire)) {
+        pw_ref.running.store(false, std::memory_order_release);
+        return;
+      }
+      (void)GetHostShaderByHash(s, job.hash, job.spec, job.is_pixel, true, job.variant);
+      pw_ref.done.store(++completed, std::memory_order_release);
+    }
+    if (!pw_ref.stop.load(std::memory_order_acquire) &&
+        !s.shutting_down.load(std::memory_order_acquire)) {
+      (void)ResolveFastTonemap539fc9f0Shader(s);
+      pw_ref.done.store(++completed, std::memory_order_release);
+      FlushVulkanPipelineCache(true);
+      const double secs =
+          std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+      EOT_INFO("[shaders] background prewarm complete: {}/{} shader variants in {:.2f}s",
+               completed, total_jobs, secs);
+      pw_ref.finished.store(true, std::memory_order_release);
+    }
+    pw_ref.running.store(false, std::memory_order_release);
+  });
+#endif
+}
+
+void GuestShadersStopPrewarm() {
+  auto &pw = prewarm_state();
+  std::thread to_join;
+  {
+    std::lock_guard lock(pw.life_mutex);
+    pw.stop.store(true, std::memory_order_release);
+    if (pw.worker.joinable())
+      to_join = std::move(pw.worker);
+  }
+  if (to_join.joinable())
+    to_join.join();
+  pw.running.store(false, std::memory_order_release);
+}
+
+ShaderPrewarmStats GuestShadersGetPrewarmStats() {
+  ShaderPrewarmStats out{};
+  auto &pw = prewarm_state();
+  if (!pw.started.load(std::memory_order_acquire))
+    return out;
+  const PsoPrecacheStats ps = PsoPrecacheGetStats();
+  out.shaders_done = pw.done.load(std::memory_order_acquire);
+  out.shaders_total = pw.total.load(std::memory_order_acquire);
+  out.pipelines_total = ps.queued;
+  const u32 pipes_finished_raw = ps.built + ps.existing + ps.skipped + ps.failed;
+  const u32 pipes_pending = ps.recordedPending + ps.priorityPending + ps.backgroundPending;
+  out.pipelines_done = (pipes_pending == 0 && out.pipelines_total > 0)
+                           ? out.pipelines_total
+                           : std::min(pipes_finished_raw, out.pipelines_total);
+  out.done = out.shaders_done + out.pipelines_done;
+  out.total = out.shaders_total + out.pipelines_total;
+  const bool shaders_done = pw.finished.load(std::memory_order_acquire);
+  out.finished = shaders_done && pipes_pending == 0;
+  out.active = pw.running.load(std::memory_order_acquire) || (out.total > 0 && !out.finished);
+  return out;
 }
 
 }

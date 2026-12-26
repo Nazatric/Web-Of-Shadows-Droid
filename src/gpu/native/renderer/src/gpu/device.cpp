@@ -2346,6 +2346,7 @@ void Video::BeginShutdown() {
   auto &s = state();
   s.shutting_down.store(true, std::memory_order_release);
   RenderThreadStop();
+  GuestShadersStopPrewarm();
   PsoPrecacheStop();
   PsoCacheFlushIfDirty(true);
   FlushVulkanPipelineCache(true);

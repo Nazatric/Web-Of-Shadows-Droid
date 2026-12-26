@@ -75,4 +75,21 @@ constexpr u64 kFastTonemap539fc9f0Hash = 0x539fc9f00bfb0b9cull;
 constexpr u64 kFastTonemap539fc9f0PsoHash = 0x539fc9f00bfb0b9dull;
 plume::RenderShader *ResolveFastTonemap539fc9f0Shader(VideoState &s);
 
+struct ShaderPrewarmStats {
+  bool active = false;
+  bool finished = false;
+  u32 done = 0;
+  u32 total = 0;
+  u32 shaders_done = 0;
+  u32 shaders_total = 0;
+  u32 pipelines_done = 0;
+  u32 pipelines_total = 0;
+};
+
+// Compiles every embedded guest shader variant (plus fast tonemap & dynamic-SSBO specs) on a
+// low-priority background thread so the game boots straight into the menu without stalling.
+void GuestShadersStartPrewarm(VideoState &s);
+void GuestShadersStopPrewarm();
+ShaderPrewarmStats GuestShadersGetPrewarmStats();
+
 }

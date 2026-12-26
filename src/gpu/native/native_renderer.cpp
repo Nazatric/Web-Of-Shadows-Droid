@@ -327,6 +327,7 @@ bool Start(rex::ui::IUISystem& ui) {
                 eot::gpu::GuestShaderCacheCount());
   }
   eot::gpu::PsoCachePrecache();
+  eot::gpu::GuestShadersStartPrewarm(eot::gpu::state());
   wos::boot::Mark("native Plume shaders & PSO cache ready");
 
   g_overlay_renderer = std::make_unique<NativeOverlayRenderer>(eot::gpu::CreateOverlayDrawer());
@@ -435,6 +436,23 @@ void SetGameplayActive(bool active) noexcept {
   if (Enabled()) {
     eot::gpu::Video::SetGameplayActive(active);
   }
+}
+
+ShaderPrewarmProgress GetShaderPrewarmProgress() noexcept {
+  ShaderPrewarmProgress out{};
+  if (!Enabled()) {
+    return out;
+  }
+  const eot::gpu::ShaderPrewarmStats st = eot::gpu::GuestShadersGetPrewarmStats();
+  out.active = st.active;
+  out.finished = st.finished;
+  out.done = st.done;
+  out.total = st.total;
+  out.shaders_done = st.shaders_done;
+  out.shaders_total = st.shaders_total;
+  out.pipelines_done = st.pipelines_done;
+  out.pipelines_total = st.pipelines_total;
+  return out;
 }
 
 }  // namespace wos::native_renderer

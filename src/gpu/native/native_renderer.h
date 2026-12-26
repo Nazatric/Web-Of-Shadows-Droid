@@ -46,4 +46,18 @@ void SetTouchPrompts(bool touch) noexcept;
 /** Reports whether the guest is currently in active 3D gameplay (not menus/cutscenes). */
 void SetGameplayActive(bool active) noexcept;
 
+struct ShaderPrewarmProgress {
+  bool active = false;
+  bool finished = false;
+  uint32_t done = 0;
+  uint32_t total = 0;
+  uint32_t shaders_done = 0;
+  uint32_t shaders_total = 0;
+  uint32_t pipelines_done = 0;
+  uint32_t pipelines_total = 0;
+};
+
+/** Returns live background shader & PSO precompilation progress (lock-free). */
+ShaderPrewarmProgress GetShaderPrewarmProgress() noexcept;
+
 }  // namespace wos::native_renderer
