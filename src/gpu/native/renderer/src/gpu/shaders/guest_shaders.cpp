@@ -2394,8 +2394,9 @@ plume::RenderShader *ResolveFastTonemap539fc9f0Shader(VideoState &s) {
     ok = BakeSpirvForStockAdreno(spv, 0u, bindless_ok, s.bindless_texture_count,
                                  s.bindless_sampler_count);
   } else {
-    if (!StripUnsafeRelaxedPrecision(spv))
-      EOT_WARN("[shaders] StripUnsafeRelaxedPrecision skipped for fast tonemap 539fc9f0");
+    // kFastTonemap539fc9f0Spv already marks ONLY its 40 verified [0,1] LDR tail ops as
+    // RelaxedPrecision (max_err=0.00293 across 1,000 vectors); running StripUnsafeRelaxedPrecision
+    // here stripped 25 of those 40 fp16 decorations back off (4216 -> 3916 bytes in main.123).
     if (!GuardSpirvLog2(spv))
       EOT_WARN("[shaders] GuardSpirvLog2 skipped for fast tonemap 539fc9f0");
     if (!bindless_ok &&
@@ -3006,7 +3007,7 @@ bool StripDeadBiasSintSrgb(std::vector<u8> &spirv) {
     constexpr u32 kOpLabel = 248;
     constexpr u32 kOpBranch = 249;
     constexpr u32 kOpBranchConditional = 250;
-    constexpr u32 kOpSwitch = 252;
+    constexpr u32 kOpSwitch = 251;
     constexpr u32 kOpReturnValue = 254;
 
     u32 bound = out[3];
@@ -3595,7 +3596,7 @@ bool StripDeadBiasSintSrgb(std::vector<u8> &spirv) {
         } else if (op == 250 /* OpBranchConditional */ && wc >= 4) {
           ++p4_lbl_refs[w_at(k, 2)];
           ++p4_lbl_refs[w_at(k, 3)];
-        } else if (op == 252 /* OpSwitch */ && wc >= 3) {
+        } else if (op == 251 /* OpSwitch */ && wc >= 3) {
           ++p4_lbl_refs[w_at(k, 2)];
           for (u32 j = 4; j < wc; j += 2) ++p4_lbl_refs[w_at(k, j)];
         }

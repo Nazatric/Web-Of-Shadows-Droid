@@ -508,14 +508,18 @@ void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
                          vw == static_cast<i32>(surf->width) &&
                          vh == static_cast<i32>(surf->height) && vw == mip_w && vh == mip_h;
       const bool same_format = src_host->format == target.host.format;
-      // WoS port: clamp 7e3 (cfmt 3/12), entry HDR bloom/downsample targets (512x256+), and the
-      // final 1x1 exposure target to [0, 31.875] with NaN -> 0 so a single sun +Inf/NaN pixel
-      // cannot poison exposure/bloom solid #FFFFFF white. The ~37 intermediate cfmt=7 blur/mip
-      // targets (256x128..2x1) only filter already-clamped finite values and take zero-copy
-      // hand-off instead of HelperBlit render passes + barriers (measured 2.2-3.1 ms/frame).
+      // WoS port: clamp 7e3 (cfmt 3/12), the entry HDR bright-pass/downsample target (512x256),
+      // and the final 1x1 exposure target to [0, 31.875] with NaN -> 0 so a single sun +Inf/NaN
+      // pixel cannot poison exposure/bloom solid #FFFFFF white. Pure cfmt=7 bloom blur/upsample
+      // passes (512x256..2x1) only filter already-clamped finite values and take zero-copy
+      // hand-off instead of HelperBlit render passes + barriers.
+      const bool pure_bloom_blur_or_up =
+          surf->lastDrawPs == 0x6811817f35e83fecull ||
+          surf->lastDrawPs == 0x06ec6133c7103323ull ||
+          surf->lastDrawPs == 0x2773a0f76e1bfd30ull;
       const bool clamp_entry =
-          (target.width >= 512 || target.height >= 256) ||
-          (target.width == 1 && target.height == 1);
+          (target.width == 1 && target.height == 1) ||
+          ((target.width >= 512 || target.height >= 256) && !pure_bloom_blur_or_up);
       const bool small_hdr_bloom =
           !depth_source && target.width <= 512 && target.height <= 512 &&
           (surf->colorFormat == 3 || surf->colorFormat == 12 ||

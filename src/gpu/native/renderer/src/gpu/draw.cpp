@@ -4295,6 +4295,39 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
       return;
     }
     spec |= layout->spec;
+    // Depth-only shadow passes: across all 716 PS, only 9 have a non-alphaTest OpKill and only 1
+    // (9f908681db12c8af) writes FragDepth. For every other PS with colorCount == 0, !alphaTest,
+    // and !a2c, the fragment shader has ZERO observable output — dropping it lets the GPU use
+    // pure hardware depth-only early-Z rasterization (+ PositionOnly VS) across 4096x4096 D32.
+    if (ps && targets.colorCount == 0 && targets.depth && !targets.velocity &&
+        (spec & kSpecAlphaTest) == 0 && !a2c) {
+      bool keep_ps = false;
+      switch (ps->hash) {
+      case 0x013eb5b2c6cc132aull:
+      case 0x1d43b99b703939a5ull:
+      case 0x4cf050c149ee44bfull:
+      case 0x5662af0b22a5091cull:
+      case 0x8f203617b770237eull:
+      case 0x91548ce8f8d459e3ull:
+      case 0xc4129b2b7a5e7658ull:
+      case 0xd10aac98ee34f229ull:
+      case 0xf75c57dd9159ed3bull:
+      case 0x9f908681db12c8afull:  // DepthReplacing (FragDepth)
+        keep_ps = true;
+        break;
+      default:
+        break;
+      }
+      if (!keep_ps) {
+        static std::atomic<u64> stripped_shadow{0};
+        if (stripped_shadow.fetch_add(1, std::memory_order_relaxed) == 0)
+          EOT_INFO("[shadow] stripping non-alphaTest PS {:016x} to depth-only (null PS)",
+                   ps->hash);
+        ps = nullptr;
+      }
+    }
+    if (targets.colorCount && targets.color[0])
+      targets.color[0]->lastDrawPs = ps ? ps->hash : 0;
     const VsVariant variant = VsVariantFor(vs->entry, ps ? ps->entry : nullptr, ps == nullptr,
                                            targets.velocity != nullptr);
     if (targets.velocity && variant != VsVariant::Velocity)

@@ -169,6 +169,7 @@ struct GuestSurface {
   u64 borrowedSerial = 0;
   u64 uid = 0;
   u64 serial = 1;
+  u64 lastDrawPs = 0;
   u64 wholeClearSerial = 0;
   struct RedirectPrediction {
     std::weak_ptr<GuestTexture> mirror;
