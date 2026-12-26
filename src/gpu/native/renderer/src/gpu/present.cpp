@@ -321,11 +321,15 @@ u32 EnsureGammaLutLocked(VideoState &s) {
       }
       dst[v * 4 + 3] = 0xFFFF;
     }
-    EOT_DEBUG("[present] gamma LUT rebuilt ({}): r(0)={:.4f} r(32)={:.4f} r(128)={:.4f} "
-             "r(512)={:.4f} r(1023)={:.4f}",
-             s.gamma_mode == VideoState::GammaMode::Pwl ? "pwl" : "table",
-             dst[0] / 65535.0f, dst[32 * 4] / 65535.0f, dst[128 * 4] / 65535.0f,
-             dst[512 * 4] / 65535.0f, dst[1023 * 4] / 65535.0f);
+    static u32 s_gamma_log_count = 0;
+    if (s_gamma_log_count < 8) {
+      ++s_gamma_log_count;
+      EOT_INFO("[present] gamma LUT rebuilt ({}): r(0)={:.4f} r(32)={:.4f} r(128)={:.4f} "
+               "r(512)={:.4f} r(1023)={:.4f}",
+               s.gamma_mode == VideoState::GammaMode::Pwl ? "pwl" : "table",
+               dst[0] / 65535.0f, dst[32 * 4] / 65535.0f, dst[128 * 4] / 65535.0f,
+               dst[512 * 4] / 65535.0f, dst[1023 * 4] / 65535.0f);
+    }
     if (FILE *f = std::fopen("logs/gamma_lut.txt", "w")) {
       for (u32 v = 0; v < 1024; ++v)
         std::fprintf(f, "%u %u %u\n", dst[v * 4], dst[v * 4 + 1], dst[v * 4 + 2]);
@@ -977,6 +981,13 @@ void PresentLocked(VideoState &s, u32 front_buffer_texture_va) {
     return;
   FlushPendingResolveCopies(s);
   if (s.resolve_mirrors_stale) {
+    // Take back borrowed surfaces while the command list is still open so valid mirror content
+    // is copied back safely instead of calling copyTextureRegion after SubmitOpenListLocked.
+    for (auto &[key, owned] : s.surfaces) {
+      if (owned && owned->content == GuestSurface::Content::Borrowed)
+        SurfaceTakeBack(s, *owned, false);
+    }
+    FlushPendingResolveCopies(s);
     // Wait for all submitted frame slots before destroying/rebuilding mirrors and framebuffers so
     // no in-flight GPU command buffer can reference retired images during live setting changes.
     SubmitOpenListLocked(s);

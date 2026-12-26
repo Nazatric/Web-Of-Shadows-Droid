@@ -2414,20 +2414,28 @@ void BindTexturesAndSamplers(VideoState &s, DeviceView dev, u32 texture_mask,
       }
       if (sign_w == 2)
         biased_bits |= 4;
-      u8 &next = s.slot_cache_next[slot];
-      const u32 way_idx = set_base + (next & (VideoState::kTextureSlotSetWays - 1));
-      VideoState::TextureSlotCache &cs = s.slot_cache[slot][way_idx];
-      next = static_cast<u8>((next + 1) & (VideoState::kTextureSlotSetWays - 1));
-      cs.texVa = tex_va;
-      std::memcpy(cs.fc, fc_raw, sizeof(cs.fc));
-      cs.generation = s.texture_generation.load(std::memory_order_relaxed);
-      cs.resourceGeneration = gt->bindingGeneration;
-      cs.samplerPolicy = sampler_policy;
-      cs.texture = gt;
-      cs.index = index;
-      cs.sampler = sampler;
-      cs.dimension = dimension;
-      cs.biasedBits = biased_bits;
+      // Do not cache resolve-owned small 2D textures eligible for fix101 stale-alias white
+      // substitution: slot_cache hits bypass the fix101 check below and return stale black bloom.
+      const bool fix101_eligible =
+          white_stale && gt->resolveOwned && gt->width <= 512 && gt->height <= 512 &&
+          dimension != static_cast<u8>(xe::DataDimension::k3D) &&
+          dimension != static_cast<u8>(xe::DataDimension::kCube);
+      if (!fix101_eligible) {
+        u8 &next = s.slot_cache_next[slot];
+        const u32 way_idx = set_base + (next & (VideoState::kTextureSlotSetWays - 1));
+        VideoState::TextureSlotCache &cs = s.slot_cache[slot][way_idx];
+        next = static_cast<u8>((next + 1) & (VideoState::kTextureSlotSetWays - 1));
+        cs.texVa = tex_va;
+        std::memcpy(cs.fc, fc_raw, sizeof(cs.fc));
+        cs.generation = s.texture_generation.load(std::memory_order_relaxed);
+        cs.resourceGeneration = gt->bindingGeneration;
+        cs.samplerPolicy = sampler_policy;
+        cs.texture = gt;
+        cs.index = index;
+        cs.sampler = sampler;
+        cs.dimension = dimension;
+        cs.biasedBits = biased_bits;
+      }
     }
     gt->perfSamples++;
     s.draw_bound_textures[slot] = gt;

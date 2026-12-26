@@ -216,6 +216,10 @@ void ApplyLiveEotTargetsAndTuning(bool mark_dirty) {
   rex::cvar::SetFlagByName("eot_pip_scale",
                            std::to_string(std::clamp(wos::Video().pip_scale.Get(), 25, 100)));
   rex::cvar::SetFlagByName("eot_motion_blur", wos::Video().motion_blur.Get() ? "true" : "false");
+  rex::cvar::SetFlagByName(
+      "eot_brightness", std::to_string(std::clamp(wos::Video().brightness.Get(), -0.35, 0.35)));
+  rex::cvar::SetFlagByName("eot_gamma",
+                           std::to_string(std::clamp(wos::Video().gamma.Get(), 0.5, 2.2)));
 
   const std::string cur_aspect = wos::Video().aspect_mode.Get();
   const bool aspect_changed =

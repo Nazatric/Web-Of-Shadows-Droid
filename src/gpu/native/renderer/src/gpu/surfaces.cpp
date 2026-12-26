@@ -884,7 +884,8 @@ bool SurfaceTakeBack(VideoState &s, GuestSurface &surf, bool lender_overwritten)
                     lender->contentSerial == surf.borrowedSerial && lender->host.valid();
   DropBorrow(surf);
   HostTexture &dst = surf.host.sampleCount > 1 ? surf.single : surf.host;
-  if (!have || (surf.host.sampleCount > 1 && !EnsureSurfaceSingle(s, surf)) ||
+  if (!have || !s.command_list_open || !s.command_list ||
+      (surf.host.sampleCount > 1 && !EnsureSurfaceSingle(s, surf)) ||
       lender->host.width != dst.width || lender->host.height != dst.height ||
       lender->host.format != dst.format) {
     surf.content = GuestSurface::Content::Undefined;

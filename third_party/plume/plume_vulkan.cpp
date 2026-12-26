@@ -58,12 +58,13 @@ namespace plume {
 #endif
     }
 
-    // WoS port: Qualcomm's stock Adreno GLNext driver is not safe to drive concurrently
-    // through the shared VkPipelineCache (observed crashing or failing creation on stock
-    // 618/640/613). Serialize pipeline/render-pass creation for every stock Android Adreno
-    // device; custom drivers (Turnip/PurpleVK) and Mali stay parallel.
+    // WoS port: Qualcomm's stock Adreno GLNext driver and Imagination PowerVR's libufwriter.so
+    // (0x1010, e.g. Dimensity 7025 BXM-8-256) are not safe to drive concurrently during shader
+    // compilation / pipeline creation. Serialize shader & pipeline creation on both; custom
+    // drivers (Turnip/PurpleVK) and Mali stay parallel.
     static bool shouldSerializePipelineCreation(const VulkanDevice *device) {
-        return isStockAdrenoVulkanDevice(device);
+        return isStockAdrenoVulkanDevice(device) ||
+               (device != nullptr && device->physicalDeviceProperties.vendorID == 0x1010);
     }
 
     // Older stock Adreno GLNext driver build 0x801f6000 (seen on 618 and 640) still crashes in
@@ -1519,6 +1520,10 @@ namespace plume {
         shaderInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
         shaderInfo.pCode = reinterpret_cast<const uint32_t *>(data);
         shaderInfo.codeSize = size;
+        std::unique_lock<std::mutex> shaderLock(device->pipelineCacheMutex, std::defer_lock);
+        if (shouldSerializePipelineCreation(device)) {
+            shaderLock.lock();
+        }
         VkResult res = vkCreateShaderModule(device->vk, &shaderInfo, nullptr, &vk);
         if (res != VK_SUCCESS) {
             logVulkanDiagnostic("vkCreateShaderModule failed with error code 0x%X (size %llu, entryPoint \"%s\", vendor 0x%04X device 0x%04X driver 0x%08X).",
@@ -1531,6 +1536,10 @@ namespace plume {
 
     VulkanShader::~VulkanShader() {
         if (vk != VK_NULL_HANDLE) {
+            std::unique_lock<std::mutex> shaderLock(device->pipelineCacheMutex, std::defer_lock);
+            if (shouldSerializePipelineCreation(device)) {
+                shaderLock.lock();
+            }
             vkDestroyShaderModule(device->vk, vk, nullptr);
         }
     }
@@ -1915,7 +1924,7 @@ namespace plume {
         pipelineInfo.layout = pipelineLayout->vk;
         pipelineInfo.renderPass = renderPass;
 
-        const bool stock_adreno = shouldSerializePipelineCreation(device);
+        const bool stock_adreno = isStockAdrenoVulkanDevice(device);
         const bool stock_adreno_trace = isAffectedStockAdrenoGLNextCrashDriver(device);
         if (stock_adreno_trace) {
             char formats[128] = {};

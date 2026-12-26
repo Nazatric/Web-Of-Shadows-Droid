@@ -4500,6 +4500,8 @@ void GuestShadersStartPrewarm(VideoState &s) {
              "dynamic_ssbo={})",
              total_jobs, g_shaderCacheEntryCount, use_dynamic_ssbo ? 1 : 0);
 
+    const u32 vendor = s.device ? static_cast<u32>(s.device->getDescription().vendor) : 0u;
+    const bool polite_prewarm = (vendor == 0x1010u) || IsStockAdrenoDevice(s.device.get());
     const auto t0 = std::chrono::steady_clock::now();
     u32 completed = 0;
     for (const PrewarmJob &job : jobs) {
@@ -4507,6 +4509,13 @@ void GuestShadersStartPrewarm(VideoState &s) {
           s.shutting_down.load(std::memory_order_acquire)) {
         pw_ref.running.store(false, std::memory_order_release);
         return;
+      }
+      if (polite_prewarm && s.guest_frames > 0) {
+        const PsoPrecacheStats ps = PsoPrecacheGetStats();
+        if (ps.recordedPending > 0)
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        else
+          std::this_thread::yield();
       }
       (void)GetHostShaderByHash(s, job.hash, job.spec, job.is_pixel, true, job.variant);
       if (job.is_pixel && job.variant == VsVariant::Trimmed &&

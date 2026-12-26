@@ -204,7 +204,18 @@ void PsoPrecacheStart() {
   p.started = true;
   p.stop = false;
   const u32 physical = PhysicalCoreCount();
-  const u32 count = std::clamp(physical > 2 ? physical - 2 : 1u, kPsoMinThreads, kPsoMaxThreads);
+  u32 count = std::clamp(physical > 2 ? physical - 2 : 1u, kPsoMinThreads, kPsoMaxThreads);
+  // PowerVR (0x1010, e.g. Dimensity 7025) has a non-thread-safe libufwriter.so shader compiler
+  // (serialized in plume_vulkan.cpp), and stock Adreno GLNext stalls gameplay when 6 workers
+  // fight the render thread for the serialized compiler lock.
+  auto *dev = state().device.get();
+  if (dev) {
+    const u32 vendor = static_cast<u32>(dev->getDescription().vendor);
+    if (vendor == 0x1010u)
+      count = 1u;
+    else if (IsStockAdrenoDevice(dev))
+      count = std::min(count, 2u);
+  }
   for (u32 i = 0; i < count; ++i)
     p.threads.emplace_back(WorkerLoop, i);
   EOT_INFO("[pso] {} pipeline worker thread(s) for {} physical cores", count, physical);
