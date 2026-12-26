@@ -3818,6 +3818,434 @@ bool StripDeadBiasSintSrgb(std::vector<u8> &spirv) {
     }
   }
 
+  // Pass 5: Collapse Xenos 6-branch software cube-map forward face-selection (278/278 sites) and
+  // 6-branch inverse face-unmap (303/303 sites) into pure straight-line branchless OpSelect
+  // sequences. Eliminates 3,486 OpBranchConditionals (34.4% of all remaining branches across all
+  // 716 PS; c447a6667bf82a6d #1 drops 33 -> 3 branches, b1e8bc510a0b2145 #3 drops 40 -> 10).
+  {
+    constexpr u32 kOpExtInst = 12;
+    constexpr u32 kOpConstant = 43;
+    constexpr u32 kOpStore = 62;
+    constexpr u32 kOpCompositeConstruct = 80;
+    constexpr u32 kOpConvertFToU = 109;
+    constexpr u32 kOpFNegate = 127;
+    constexpr u32 kOpFSub = 131;
+    constexpr u32 kOpIsNan = 156;
+    constexpr u32 kOpSelect = 169;
+    constexpr u32 kOpIEqual = 170;
+    constexpr u32 kOpINotEqual = 171;
+    constexpr u32 kOpFOrdGreaterThanEqual = 190;
+    constexpr u32 kOpShiftRightLogical = 194;
+    constexpr u32 kOpBitwiseAnd = 199;
+    constexpr u32 kOpPhi = 245;
+    constexpr u32 kOpSelectionMerge = 247;
+    constexpr u32 kOpLabel = 248;
+    constexpr u32 kOpBranch = 249;
+    constexpr u32 kOpBranchConditional = 250;
+    constexpr u32 kOpSwitch = 251;
+
+    static constexpr u32 kFwdSig[63] = {
+        190, 247, 250, 248, 190, 249, 248, 245, 247, 250, 248, 127, 184, 247, 250, 248,
+        127, 249, 248, 249, 248, 245, 169, 80,  62,  249, 248, 190, 247, 250, 248, 184,
+        247, 250, 248, 127, 249, 248, 249, 248, 245, 169, 80,  62,  249, 248, 127, 184,
+        247, 250, 248, 249, 248, 127, 249, 248, 245, 169, 80,  62,  249, 248, 249};
+    static constexpr u32 kInvSig[66] = {
+        156, 247, 250, 248, 249, 248, 61,  12,  109, 249, 248, 245, 199, 171, 169, 194,
+        170, 247, 250, 248, 131, 247, 250, 248, 249, 248, 131, 249, 248, 245, 80,  249,
+        248, 170, 247, 250, 248, 247, 250, 248, 131, 249, 248, 249, 248, 245, 80,  249,
+        248, 247, 250, 248, 131, 249, 248, 249, 248, 245, 131, 80,  249, 248, 245, 249,
+        248, 245};
+
+    struct P5Inst {
+      u32 off = 0;
+      u32 wc = 0;
+      u32 op = 0;
+    };
+    std::vector<P5Inst> fn_insts;
+    u32 fn_begin_inst = 0;
+    std::unordered_map<u32, u32> const_bits;
+    u32 pos = 5;
+    while (pos < out.size()) {
+      const u32 wc = out[pos] >> 16;
+      const u32 op = out[pos] & 0xFFFFu;
+      if (wc == 0 || pos + wc > out.size())
+        break;
+      if (op == kOpConstant && wc == 4) {
+        const_bits[out[pos + 2]] = out[pos + 3];
+      }
+      if (op == 54 /* OpFunction */)
+        fn_begin_inst = static_cast<u32>(fn_insts.size());
+      fn_insts.push_back({pos, wc, op});
+      pos += wc;
+    }
+
+    auto w_at = [&](size_t idx, u32 k) -> u32 { return out[fn_insts[idx].off + k]; };
+    auto phi_pair = [&](size_t phi_idx, u32 lbl) -> u32 {
+      const u32 wc = fn_insts[phi_idx].wc;
+      for (u32 j = 3; j + 1 < wc; j += 2) {
+        if (w_at(phi_idx, j + 1) == lbl)
+          return w_at(phi_idx, j);
+      }
+      return 0;
+    };
+
+    struct P5Match {
+      bool is_fwd = false;
+      size_t start = 0;
+      size_t end = 0;  // exclusive
+      u32 merge_lbl = 0;
+      u32 entry_lbl = 0;
+      // Shared types
+      u32 bool_ty = 0, float_ty = 0, uint_ty = 0, vec_ty = 0;
+      // Forward fields
+      u32 x = 0, y = 0, z = 0, var_ptr = 0, false_id = 0;
+      u32 f5 = 0, f4 = 0, f3 = 0, f2 = 0, f1 = 0, f0 = 0;
+      u32 ge_x1 = 0, ge_x2 = 0, ge_y = 0, lt_x = 0, lt_y = 0, lt_z = 0;
+      // Inverse fields
+      u32 res_id = 0, face_f = 0, ext_set = 0, ext_fclamp = 0;
+      u32 f_zero_inv = 0, f_five = 0, u_zero = 0, u_one = 0;
+      u32 f_neg1 = 0, f_pos1 = 0, f_three = 0;
+      u32 u2 = 0, v2 = 0, u2m3 = 0, v2m3 = 0;
+    };
+
+    std::vector<P5Match> matches;
+    const size_t n_inst = fn_insts.size();
+    u32 cur_lbl = 0;
+    u32 raw_lbl = 0;
+    for (size_t i = fn_begin_inst; i < n_inst; ++i) {
+      if (fn_insts[i].op == kOpLabel && fn_insts[i].wc == 2) {
+        cur_lbl = w_at(i, 1);
+        raw_lbl = cur_lbl;
+      }
+
+      // Forward cube face-selection: 63 ops ending with OpBranch %m_outer; next op is OpLabel %m_outer
+      if (fn_insts[i].op == kOpFOrdGreaterThanEqual && i + 64 < n_inst &&
+          fn_insts[i + 63].op == kOpLabel && fn_insts[i + 63].wc == 2) {
+        bool ok = true;
+        for (size_t j = 0; j < 63; ++j) {
+          if (fn_insts[i + j].op != kFwdSig[j]) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok) {
+          const u32 sel0 = w_at(i + 22, 4), sel1 = w_at(i + 22, 5);
+          const u32 sel2 = w_at(i + 41, 4), sel3 = w_at(i + 41, 5);
+          const u32 sel4 = w_at(i + 57, 4), sel5 = w_at(i + 57, 5);
+          const u32 var0 = w_at(i + 24, 1), var1 = w_at(i + 43, 1), var2 = w_at(i + 59, 1);
+          const u32 m_outer = w_at(i + 63, 1);
+          const u32 b_ge1_t = w_at(i + 2, 2);
+          const u32 phi_ge_f = phi_pair(i + 7, raw_lbl);
+          const u32 l_x_t = w_at(i + 14, 2), l_x_f = w_at(i + 14, 3);
+          const u32 l_y_t = w_at(i + 33, 2), l_y_f = w_at(i + 33, 3);
+          const u32 l_z_t = w_at(i + 49, 2), l_z_f = w_at(i + 49, 3);
+          const u32 nx_t = phi_pair(i + 21, l_x_t), nx_f = phi_pair(i + 21, l_x_f);
+          const u32 ny_t = phi_pair(i + 40, l_y_t), ny_f = phi_pair(i + 40, l_y_f);
+          const u32 nz_t = phi_pair(i + 56, l_z_t), nz_f = phi_pair(i + 56, l_z_f);
+          const u32 neg_z_id = w_at(i + 16, 2), neg_x_id = w_at(i + 35, 2), neg_x2_id = w_at(i + 53, 2);
+          const u32 x_id = w_at(i + 12, 3), y_id = w_at(i + 11, 3), z_id = w_at(i + 16, 3);
+          if (cur_lbl && var0 == var1 && var1 == var2 &&
+              w_at(i + 25, 1) == m_outer && w_at(i + 62, 1) == m_outer &&
+              w_at(i + 60, 1) == w_at(i + 61, 1) &&
+              w_at(i + 2, 1) == w_at(i + 0, 2) && w_at(i + 3, 1) == b_ge1_t &&
+              phi_pair(i + 7, b_ge1_t) == w_at(i + 4, 2) && phi_ge_f &&
+              const_bits.count(sel0) && const_bits.count(sel1) &&
+              const_bits[sel0] == 0x40A00000u && const_bits[sel1] == 0x40800000u &&
+              const_bits.count(sel2) && const_bits.count(sel3) &&
+              const_bits[sel2] == 0x40400000u && const_bits[sel3] == 0x40000000u &&
+              const_bits.count(sel4) && const_bits.count(sel5) &&
+              const_bits[sel4] == 0x3F800000u && const_bits[sel5] == 0x00000000u &&
+              nx_t == neg_z_id && nx_f == z_id &&
+              ny_t == neg_x_id && ny_f == x_id &&
+              nz_t == x_id && nz_f == neg_x2_id &&
+              w_at(i + 35, 3) == x_id && w_at(i + 53, 3) == x_id &&
+              w_at(i + 46, 3) == y_id && w_at(i + 31, 3) == y_id && w_at(i + 47, 3) == z_id &&
+              w_at(i + 12, 4) == w_at(i + 31, 4) && w_at(i + 12, 4) == w_at(i + 47, 4)) {
+            P5Match m;
+            m.is_fwd = true;
+            m.start = i;
+            m.end = i + 64;
+            m.merge_lbl = m_outer;
+            m.entry_lbl = cur_lbl;
+            m.bool_ty = w_at(i + 0, 1);
+            m.float_ty = w_at(i + 22, 1);
+            m.vec_ty = w_at(i + 23, 1);
+            m.x = x_id;
+            m.y = y_id;
+            m.z = z_id;
+            m.var_ptr = var0;
+            m.false_id = phi_ge_f;
+            m.f5 = sel0; m.f4 = sel1; m.f3 = sel2; m.f2 = sel3; m.f1 = sel4; m.f0 = sel5;
+            m.ge_x1 = w_at(i + 0, 2);
+            m.ge_x2 = w_at(i + 4, 2);
+            m.ge_y = w_at(i + 27, 2);
+            m.lt_x = w_at(i + 12, 2);
+            m.lt_y = w_at(i + 31, 2);
+            m.lt_z = w_at(i + 47, 2);
+            matches.push_back(m);
+            i += 63;
+            cur_lbl = m.entry_lbl;
+            raw_lbl = m.merge_lbl;
+            continue;
+          }
+        }
+      }
+
+      // Inverse cube face-unmap: 66 ops ending with OpPhi %res_final
+      if (fn_insts[i].op == kOpIsNan && i + 66 <= n_inst) {
+        bool ok = true;
+        for (size_t j = 0; j < 66; ++j) {
+          if (fn_insts[i + j].op != kInvSig[j]) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok && cur_lbl && w_at(i + 7, 4) == 43u /* GLSL.std.450 FClamp */) {
+          const u32 sel_t = w_at(i + 14, 4), sel_f = w_at(i + 14, 5);
+          const u32 l_nan_t = w_at(i + 2, 2), l_nan_f = w_at(i + 2, 3);
+          const u32 u0_id = phi_pair(i + 11, l_nan_t);
+          const u32 fu_id = phi_pair(i + 11, l_nan_f);
+          const u32 l_z0_t = w_at(i + 22, 2), l_z0_f = w_at(i + 22, 3);
+          const u32 l_z1_t = w_at(i + 38, 2), l_z1_f = w_at(i + 38, 3);
+          const u32 l_x2_t = w_at(i + 50, 2), l_x2_f = w_at(i + 50, 3);
+          const u32 z0_t = phi_pair(i + 29, l_z0_t), z0_f = phi_pair(i + 29, l_z0_f);
+          const u32 z1_t = phi_pair(i + 45, l_z1_t), z1_f = phi_pair(i + 45, l_z1_f);
+          const u32 x2_t = phi_pair(i + 57, l_x2_t), x2_f = phi_pair(i + 57, l_x2_f);
+          const u32 f3_id = w_at(i + 20, 3), v2_id = w_at(i + 20, 4);
+          const u32 u2_id = w_at(i + 26, 4);
+          if (const_bits.count(sel_t) && const_bits.count(sel_f) &&
+              const_bits[sel_t] == 0xBF800000u && const_bits[sel_f] == 0x3F800000u &&
+              u0_id && fu_id == w_at(i + 8, 2) &&
+              z0_t && z0_f == w_at(i + 26, 2) &&
+              z1_t == w_at(i + 40, 2) && z1_f &&
+              x2_t == w_at(i + 52, 2) && x2_f == z0_t &&
+              w_at(i + 26, 3) == f3_id && w_at(i + 40, 3) == f3_id && w_at(i + 40, 4) == v2_id &&
+              w_at(i + 52, 3) == f3_id && w_at(i + 52, 4) == u2_id &&
+              w_at(i + 58, 3) == f3_id && w_at(i + 58, 4) == v2_id &&
+              w_at(i + 7, 5) == w_at(i + 6, 2)) {
+            P5Match m;
+            m.is_fwd = false;
+            m.start = i;
+            m.end = i + 66;
+            m.merge_lbl = w_at(i + 64, 1);
+            m.entry_lbl = cur_lbl;
+            m.bool_ty = w_at(i + 0, 1);
+            m.float_ty = w_at(i + 14, 1);
+            m.uint_ty = w_at(i + 8, 1);
+            m.vec_ty = w_at(i + 65, 1);
+            m.res_id = w_at(i + 65, 2);
+            m.face_f = w_at(i + 0, 3);
+            m.ext_set = w_at(i + 7, 3);
+            m.ext_fclamp = w_at(i + 7, 4);
+            m.f_zero_inv = w_at(i + 7, 6);
+            m.f_five = w_at(i + 7, 7);
+            m.u_zero = u0_id;
+            m.u_one = w_at(i + 12, 4);
+            m.f_neg1 = sel_t;
+            m.f_pos1 = sel_f;
+            m.f_three = f3_id;
+            m.u2 = u2_id;
+            m.v2 = v2_id;
+            m.u2m3 = z0_t;
+            m.v2m3 = z1_f;
+            matches.push_back(m);
+            i += 65;
+            cur_lbl = m.entry_lbl;
+            raw_lbl = m.merge_lbl;
+            continue;
+          }
+        }
+      }
+    }
+
+    if (!matches.empty()) {
+      // Safety check: no internal label or internal SSA ID (except inv's res_id) may be referenced
+      // outside the matched range, except merge_lbl in OpPhi (which we remap to entry_lbl).
+      std::unordered_map<u32, u32> lbl_remap;
+      std::vector<P5Match> safe_matches;
+      std::unordered_map<u32, u32> ext_phi_lbl_uses;
+      std::unordered_map<u32, u32> ext_nonphi_lbl_uses;
+      for (size_t i = fn_begin_inst; i < n_inst; ++i) {
+        const u32 op = fn_insts[i].op;
+        if (op == kOpPhi) {
+          for (u32 j = 4; j < fn_insts[i].wc; j += 2)
+            ext_phi_lbl_uses[w_at(i, j)]++;
+        } else if (op == kOpBranch || op == kOpBranchConditional || op == kOpSwitch ||
+                   op == kOpSelectionMerge || op == 246 /* OpLoopMerge */) {
+          for (u32 j = 1; j < fn_insts[i].wc; ++j)
+            ext_nonphi_lbl_uses[w_at(i, j)]++;
+        }
+      }
+      for (const auto &m : matches) {
+        // Check no external non-phi branch references merge_lbl (it stays unreferenced) and no
+        // external instruction references any strictly interior label.
+        bool ok = true;
+        for (size_t k = m.start; k < m.end; ++k) {
+          if (fn_insts[k].op != kOpLabel)
+            continue;
+          const u32 lid = w_at(k, 1);
+          if (lid == m.merge_lbl)
+            continue;
+          // Count references from inside [m.start, m.end)
+          u32 inside_phi = 0, inside_nonphi = 0;
+          for (size_t q = m.start; q < m.end; ++q) {
+            const u32 qo = fn_insts[q].op;
+            if (qo == kOpPhi) {
+              for (u32 j = 4; j < fn_insts[q].wc; j += 2)
+                if (w_at(q, j) == lid) ++inside_phi;
+            } else if (qo == kOpBranch || qo == kOpBranchConditional || qo == kOpSwitch ||
+                       qo == kOpSelectionMerge || qo == 246) {
+              for (u32 j = 1; j < fn_insts[q].wc; ++j)
+                if (w_at(q, j) == lid) ++inside_nonphi;
+            }
+          }
+          if (ext_phi_lbl_uses[lid] != inside_phi || ext_nonphi_lbl_uses[lid] != inside_nonphi) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok) {
+          safe_matches.push_back(m);
+          lbl_remap[m.merge_lbl] = m.entry_lbl;
+        }
+      }
+
+      if (!safe_matches.empty()) {
+        auto resolve_lbl = [&](u32 lid) -> u32 {
+          for (int hop = 0; hop < 32; ++hop) {
+            auto it = lbl_remap.find(lid);
+            if (it == lbl_remap.end())
+              break;
+            lid = it->second;
+          }
+          return lid;
+        };
+
+        u32 bound = out[3];
+        std::vector<u32> out5;
+        out5.reserve(out.size());
+        out5.insert(out5.end(), out.begin(), out.begin() + 5);
+        for (size_t i = 0; i < fn_begin_inst; ++i) {
+          out5.insert(out5.end(), out.begin() + fn_insts[i].off,
+                      out.begin() + fn_insts[i].off + fn_insts[i].wc);
+        }
+
+        size_t mi = 0;
+        for (size_t k = fn_begin_inst; k < n_inst; ++k) {
+          if (mi < safe_matches.size() && k == safe_matches[mi].start) {
+            const P5Match &m = safe_matches[mi];
+            if (m.is_fwd) {
+              // Emit the original 3 comparisons + negated y/x/z, then pure branchless OpSelect.
+              const u32 c_xy = bound++;
+              const u32 ny = bound++, nx = bound++, nz = bound++, nz_alt = bound++;
+              const u32 rx = bound++, fx = bound++;
+              const u32 ry = bound++, fy = bound++;
+              const u32 rz = bound++, fz = bound++;
+              const u32 ox_yz = bound++, oy_yz = bound++, oz_yz = bound++, of_yz = bound++;
+              const u32 ox = bound++, oy = bound++, oz = bound++, of = bound++;
+              const u32 res = bound++;
+              // Emit original ge_x1, ge_x2, ge_y, lt_x, lt_y, lt_z instructions verbatim
+              for (size_t q : {m.start + 0, m.start + 4, m.start + 27, m.start + 12,
+                               m.start + 31, m.start + 47}) {
+                out5.insert(out5.end(), out.begin() + fn_insts[q].off,
+                            out.begin() + fn_insts[q].off + fn_insts[q].wc);
+              }
+              auto emit4 = [&](u32 op, u32 ty, u32 id, u32 a) {
+                out5.push_back((4u << 16) | op);
+                out5.push_back(ty); out5.push_back(id); out5.push_back(a);
+              };
+              auto emit6 = [&](u32 op, u32 ty, u32 id, u32 a, u32 b, u32 c) {
+                out5.push_back((6u << 16) | op);
+                out5.push_back(ty); out5.push_back(id); out5.push_back(a); out5.push_back(b); out5.push_back(c);
+              };
+              emit6(kOpSelect, m.bool_ty, c_xy, m.ge_x1, m.ge_x2, m.false_id);
+              emit4(kOpFNegate, m.float_ty, ny, m.y);
+              emit4(kOpFNegate, m.float_ty, nx, m.x);
+              emit4(kOpFNegate, m.float_ty, nz, m.z);
+              emit4(kOpFNegate, m.float_ty, nz_alt, m.x);
+              emit6(kOpSelect, m.float_ty, rx, m.lt_x, nz, m.z);
+              emit6(kOpSelect, m.float_ty, fx, m.lt_x, m.f5, m.f4);
+              emit6(kOpSelect, m.float_ty, ry, m.lt_y, nx, m.x);
+              emit6(kOpSelect, m.float_ty, fy, m.lt_y, m.f3, m.f2);
+              emit6(kOpSelect, m.float_ty, rz, m.lt_z, m.x, nz_alt);
+              emit6(kOpSelect, m.float_ty, fz, m.lt_z, m.f1, m.f0);
+              emit6(kOpSelect, m.float_ty, ox_yz, m.ge_y, ry, ny);
+              emit6(kOpSelect, m.float_ty, oy_yz, m.ge_y, m.z, rz);
+              emit6(kOpSelect, m.float_ty, oz_yz, m.ge_y, m.y, m.z);
+              emit6(kOpSelect, m.float_ty, of_yz, m.ge_y, fy, fz);
+              emit6(kOpSelect, m.float_ty, ox, c_xy, ny, ox_yz);
+              emit6(kOpSelect, m.float_ty, oy, c_xy, rx, oy_yz);
+              emit6(kOpSelect, m.float_ty, oz, c_xy, m.x, oz_yz);
+              emit6(kOpSelect, m.float_ty, of, c_xy, fx, of_yz);
+              out5.push_back((7u << 16) | kOpCompositeConstruct);
+              out5.push_back(m.vec_ty); out5.push_back(res);
+              out5.push_back(ox); out5.push_back(oy); out5.push_back(oz); out5.push_back(of);
+              out5.push_back((3u << 16) | kOpStore);
+              out5.push_back(m.var_ptr); out5.push_back(res);
+            } else {
+              // Inverse cube face-unmap: pure straight-line branchless OpSelect (NaN-safe).
+              const u32 is_nan = bound++, safe_f = bound++, clamped = bound++, fu = bound++;
+              const u32 odd = bound++, neg = bound++, sgn = bound++;
+              const u32 axis = bound++, a0 = bound++, a1 = bound++;
+              const u32 t_u = bound++, t_v = bound++;
+              const u32 z0 = bound++, z1 = bound++, x2 = bound++;
+              const u32 rx1 = bound++, rx = bound++, ry = bound++, rz1 = bound++, rz = bound++;
+              auto emit5 = [&](u32 op, u32 ty, u32 id, u32 a, u32 b) {
+                out5.push_back((5u << 16) | op);
+                out5.push_back(ty); out5.push_back(id); out5.push_back(a); out5.push_back(b);
+              };
+              auto emit6 = [&](u32 op, u32 ty, u32 id, u32 a, u32 b, u32 c) {
+                out5.push_back((6u << 16) | op);
+                out5.push_back(ty); out5.push_back(id); out5.push_back(a); out5.push_back(b); out5.push_back(c);
+              };
+              out5.push_back((4u << 16) | kOpIsNan);
+              out5.push_back(m.bool_ty); out5.push_back(is_nan); out5.push_back(m.face_f);
+              emit6(kOpSelect, m.float_ty, safe_f, is_nan, m.f_zero_inv, m.face_f);
+              out5.push_back((8u << 16) | kOpExtInst);
+              out5.push_back(m.float_ty); out5.push_back(clamped);
+              out5.push_back(m.ext_set); out5.push_back(m.ext_fclamp);
+              out5.push_back(safe_f); out5.push_back(m.f_zero_inv); out5.push_back(m.f_five);
+              out5.push_back((4u << 16) | kOpConvertFToU);
+              out5.push_back(m.uint_ty); out5.push_back(fu); out5.push_back(clamped);
+              emit5(kOpBitwiseAnd, m.uint_ty, odd, fu, m.u_one);
+              emit5(kOpINotEqual, m.bool_ty, neg, odd, m.u_zero);
+              emit6(kOpSelect, m.float_ty, sgn, neg, m.f_neg1, m.f_pos1);
+              emit5(kOpShiftRightLogical, m.uint_ty, axis, fu, m.u_one);
+              emit5(kOpIEqual, m.bool_ty, a0, axis, m.u_zero);
+              emit5(kOpIEqual, m.bool_ty, a1, axis, m.u_one);
+              emit5(kOpFSub, m.float_ty, t_u, m.f_three, m.u2);
+              emit5(kOpFSub, m.float_ty, t_v, m.f_three, m.v2);
+              emit6(kOpSelect, m.float_ty, z0, neg, m.u2m3, t_u);
+              emit6(kOpSelect, m.float_ty, z1, neg, t_v, m.v2m3);
+              emit6(kOpSelect, m.float_ty, x2, neg, t_u, m.u2m3);
+              emit6(kOpSelect, m.float_ty, rx1, a1, m.u2m3, x2);
+              emit6(kOpSelect, m.float_ty, rx, a0, sgn, rx1);
+              emit6(kOpSelect, m.float_ty, ry, a1, sgn, t_v);
+              emit6(kOpSelect, m.float_ty, rz1, a1, z1, sgn);
+              emit6(kOpSelect, m.float_ty, rz, a0, z0, rz1);
+              out5.push_back((6u << 16) | kOpCompositeConstruct);
+              out5.push_back(m.vec_ty); out5.push_back(m.res_id);
+              out5.push_back(rx); out5.push_back(ry); out5.push_back(rz);
+            }
+            k = m.end - 1;
+            ++mi;
+          } else if (fn_insts[k].op == kOpPhi) {
+            const size_t base = out5.size();
+            out5.insert(out5.end(), out.begin() + fn_insts[k].off,
+                        out.begin() + fn_insts[k].off + fn_insts[k].wc);
+            for (u32 j = 4; j < fn_insts[k].wc; j += 2)
+              out5[base + j] = resolve_lbl(out5[base + j]);
+          } else {
+            out5.insert(out5.end(), out.begin() + fn_insts[k].off,
+                        out.begin() + fn_insts[k].off + fn_insts[k].wc);
+          }
+        }
+        out5[3] = bound;
+        out.swap(out5);
+      }
+    }
+  }
+
   spirv.resize(out.size() * 4);
   std::memcpy(spirv.data(), out.data(), spirv.size());
   return true;

@@ -4297,9 +4297,12 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
     spec |= layout->spec;
     // Depth-only shadow passes: across all 716 PS, only 9 have a non-alphaTest OpKill and only 1
     // (9f908681db12c8af) writes FragDepth. For every other PS with colorCount == 0, !alphaTest,
-    // and !a2c, the fragment shader has ZERO observable output — dropping it lets the GPU use
-    // pure hardware depth-only early-Z rasterization (+ PositionOnly VS) across 4096x4096 D32.
-    if (ps && targets.colorCount == 0 && targets.depth && !targets.velocity &&
+    // and !a2c on the 1024x1024 shadow map, the fragment shader has ZERO observable output —
+    // dropping it lets the GPU use pure hardware depth-only early-Z rasterization (+ PositionOnly
+    // VS) across 4096x4096 D32. Keep 1280x720 main-scene depth shells untouched so their exact
+    // Trimmed VS and PS remain active.
+    if (ps && targets.colorCount == 0 && targets.depth && targets.depth->isDepth &&
+        targets.depth->width == 1024 && targets.depth->height == 1024 && !targets.velocity &&
         (spec & kSpecAlphaTest) == 0 && !a2c) {
       bool keep_ps = false;
       switch (ps->hash) {

@@ -879,7 +879,8 @@ void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
     bool depth_strip_promote = false;
     if (depth_source && !redirect_hit && !alias_src && vw > 0 && vh > 0 && dest_level == 0 &&
         dest->host.mipLevels == 1 && surf->width > 0 && surf->height > 0 &&
-        dest->width == surf->width && dest->height == surf->height) {
+        dest->width == surf->width && dest->height == surf->height &&
+        !(surf->width == 1024 && surf->height == 1024)) {
       const u64 frame = s.guest_frames;
       const bool band = vx == 0 && vw == static_cast<i32>(surf->width) && vy >= 0 &&
                         vy + vh <= static_cast<i32>(surf->height);
@@ -912,7 +913,7 @@ void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
             // new frame's first strip: a mid-frame redraw/destination switch is not evidence
             // that the whole surface is finished.
             const bool was_learned = surf->stripFullLearn;
-            if (surf->stripCount > 0)
+            if (surf->stripCount >= 2)
               surf->stripFullLearn =
                   surf->stripCovered && surf->stripBottom == surf->height;
             if (!was_learned && surf->stripFullLearn) {
