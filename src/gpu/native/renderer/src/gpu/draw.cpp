@@ -431,6 +431,13 @@ bool BindImages(VideoState &s, HostTexture *const colors[4], u32 color_count, Ho
   }
   if (!init_clear)
     return true;
+  bool all_need_clear = color_count > 0 || depth != nullptr;
+  for (u32 i = 0; i < color_count; ++i)
+    all_need_clear = all_need_clear && colors[i]->needsClear;
+  if (depth)
+    all_need_clear = all_need_clear && depth->needsClear;
+  if (all_need_clear && !IsAffectedStockAdreno618CrashDriver(s.device.get()))
+    s.command_list->discardOnNextPass();
   for (u32 i = 0; i < color_count; ++i) {
     if (!colors[i]->needsClear)
       continue;
@@ -4495,6 +4502,21 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
       }
     }
   }
+  if (ps && ps->hash == kFastTonemap539fc9f0Hash && sc.biasedTextures == 0 &&
+      sc.sintTexcoords == 0 && (sc.packedDec3 & 0xC0000000u) == 0x40000000u &&
+      (st.spec & kSpecAlphaTest) == 0 && !SkipByShader(st.vsHash, ps->hash)) {
+    if (plume::RenderShader *fast_ps = ResolveFastTonemap539fc9f0Shader(s)) {
+      PipelineState fast_st = st;
+      fast_st.ps = fast_ps;
+      fast_st.psHash = kFastTonemap539fc9f0PsoHash;
+      bool skip_fast = false;
+      if (plume::RenderPipeline *fast_pso =
+              GetOrCreatePipeline(s, fast_st, false, PsoSource::Draw, 0xFFFF, &skip_fast)) {
+        pipeline = fast_pso;
+        st.ps = fast_ps;
+      }
+    }
+  }
   if (pk.hasCameraVP)
     taa::BeforeSceneConsumerDraw(s, s.draw_bound_textures, pk.cameraVP, ps ? ps->hash : 0, pk.taaSkip);
   UploadAlloc shared_alloc;
@@ -5216,6 +5238,15 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
     }
     ++s.probe_full16f_draws;
   }
+  auto can_discard_fullscreen_pass = [&]() -> bool {
+    return targets.colorCount == 1 && !targets.depth && targets.colorImage[0] &&
+           !st.blend[0].blendEnabled && st.blend[0].renderTargetWriteMask == 0xFu &&
+           !st.alphaToCoverage && !(st.spec & kSpecAlphaTest) &&
+           !(dev.U32(dev::kColorControl) & 0x8u) &&
+           vp.scissor.left <= 0 && vp.scissor.top <= 0 &&
+           vp.scissor.right >= static_cast<i32>(targets.colorImage[0]->width) &&
+           vp.scissor.bottom >= static_cast<i32>(targets.colorImage[0]->height);
+  };
   if (pk.rectList) {
     plume::RenderIndexBufferView ib(
         plume::RenderBufferReference(pk.index_alloc.buffer, pk.index_alloc.offset), index_count * 4,
@@ -5243,14 +5274,8 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
     cmd->drawIndexedInstanced(index_count, 1, 0, pk.host_base_vertex, 0);
   } else {
     // Fullscreen opaque 3-vertex triangle (e.g. full 8@1x tonemap pass ps=539fc9f00bfb0b9c)
-    // overwrites the entire color target; skip TBDR LOAD_OP_LOAD when starting the pass.
-    if (targets.colorCount == 1 && !targets.depth && targets.colorImage[0] &&
-        !st.blend[0].blendEnabled && st.blend[0].renderTargetWriteMask == 0xFu &&
-        !st.alphaToCoverage && !(dev.U32(dev::kColorControl) & 0x8u) &&
-        pk.vertexCount == 3 && pk.prim == 4 &&
-        vp.scissor.left <= 0 && vp.scissor.top <= 0 &&
-        vp.scissor.right >= static_cast<i32>(targets.colorImage[0]->width) &&
-        vp.scissor.bottom >= static_cast<i32>(targets.colorImage[0]->height)) {
+    // overwrites the entire color target; skip TBDR LOAD_OP_LOAD.
+    if (can_discard_fullscreen_pass() && pk.vertexCount == 3 && pk.prim == 4) {
       cmd->discardOnNextPass();
     }
     cmd->drawInstanced(pk.vertexCount, 1, static_cast<u32>(pk.host_base_vertex), 0);

@@ -688,6 +688,33 @@ void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
         return true;
       }
       {
+        // One-time gameplay audit of non-handed-off resolves (max 24 unique pairs) so device logs
+        // pinpoint which resolves still hit HelperBlit instead of zero-copy hand-off.
+        static u64 s_audit_frame = 0;
+        static u32 s_audit_count = 0;
+        if (s.gameplay_active.load(std::memory_order_acquire) && s_audit_count < 24) {
+          if (!s_audit_frame)
+            s_audit_frame = s.guest_frames + 120;
+          if (s.guest_frames >= s_audit_frame && s.guest_frames < s_audit_frame + 2) {
+            ++s_audit_count;
+            EOT_INFO("[resolve-audit] t{} {} src={:#x} dst={:#x} src={}x{} host={}x{} cfmt={} "
+                     "-> dst={}x{} host={}x{} fmt={} mips={} lvl={} whole={} covers={} "
+                     "same_fmt={} own={} clamp7e3={} clampFix={} swizzle={} ms={} alias={} "
+                     "flags={:#x} meta_ok={}",
+                     s.guest_frames + 1, depth_source ? "depth" : "color", src_va, dest_texture_va,
+                     surf->width, surf->height, src_host->width, src_host->height,
+                     static_cast<u32>(surf->colorFormat), target.width, target.height,
+                     target.host.width, target.host.height, static_cast<u32>(target.host.format),
+                     target.host.mipLevels, level, whole_host ? 1 : 0, covers_image ? 1 : 0,
+                     same_format ? 1 : 0, own_image ? 1 : 0, clamp7e3 ? 1 : 0, clampFixed ? 1 : 0,
+                     reorder ? 1 : 0, ms_src ? 1 : 0, alias_src ? 1 : 0, flags,
+                     (target.host.desc.flags == src_host->desc.flags &&
+                      target.host.desc.committed == src_host->desc.committed &&
+                      target.host.transientPool == src_host->transientPool)
+                         ? 1
+                         : 0);
+          }
+        }
         u32 n;
         const u32 key = 0x7500 ^ (static_cast<u32>(src_host->format) << 8) ^
                         static_cast<u32>(target.host.format) ^ (reorder ? 0x40000 : 0) ^

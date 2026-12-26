@@ -94,7 +94,7 @@ const char *SourceName(PsoSource s) {
 }
 
 void CaptureLocked(VideoState &s, const PipelineState &st) {
-  if (!st.layout)
+  if (!st.layout || st.psHash == kFastTonemap539fc9f0PsoHash)
     return;
   const InputLayout &l = *st.layout;
   if (l.declRaw.empty() || l.declRaw.size() > sizeof(PsoRecord::declRaw))

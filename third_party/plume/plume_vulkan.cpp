@@ -3293,10 +3293,14 @@ namespace plume {
         }
 
         if ((colorReferences.size() == 1 && depthAttachment == nullptr) ||
-            (colorReferences.empty() && depthAttachment != nullptr)) {
+            (colorReferences.empty() && depthAttachment != nullptr) ||
+            (colorReferences.size() == 1 && depthAttachment != nullptr)) {
             std::vector<VkAttachmentDescription> clearAttachments = attachments;
             clearAttachments[0].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-            if (depthAttachment != nullptr) {
+            if (colorReferences.size() == 1 && depthAttachment != nullptr) {
+                clearAttachments[1].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+                clearAttachments[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+            } else if (depthAttachment != nullptr) {
                 clearAttachments[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
             }
             VkRenderPassCreateInfo clearPassInfo = passInfo;
@@ -3998,7 +4002,8 @@ namespace plume {
 
         if (activeRenderPass == VK_NULL_HANDLE && clearRectsCount == 0 &&
             targetFramebuffer->clearWholeRenderPass != VK_NULL_HANDLE &&
-            targetFramebuffer->depthAttachment == nullptr) {
+            (targetFramebuffer->depthAttachment == nullptr ||
+             pendingDiscardFramebuffer == targetFramebuffer)) {
             VkRenderPassBeginInfo beginInfo = {};
             beginInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
             beginInfo.renderPass = targetFramebuffer->clearWholeRenderPass;
@@ -4007,6 +4012,7 @@ namespace plume {
             beginInfo.renderArea.extent.height = targetFramebuffer->height;
             vkCmdBeginRenderPass(vk, &beginInfo, VkSubpassContents::VK_SUBPASS_CONTENTS_INLINE);
             activeRenderPass = targetFramebuffer->clearWholeRenderPass;
+            pendingDiscardFramebuffer = nullptr;
         } else {
             checkActiveRenderPass();
         }
@@ -4031,7 +4037,8 @@ namespace plume {
 
         if (activeRenderPass == VK_NULL_HANDLE && clearRectsCount == 0 &&
             targetFramebuffer->clearWholeRenderPass != VK_NULL_HANDLE &&
-            targetFramebuffer->colorAttachments.empty() && clearDepth &&
+            (targetFramebuffer->colorAttachments.empty() ||
+             pendingDiscardFramebuffer == targetFramebuffer) && clearDepth &&
             (clearStencil || !RenderFormatIsStencil(targetFramebuffer->depthAttachment->desc.format))) {
             VkRenderPassBeginInfo beginInfo = {};
             beginInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
@@ -4041,6 +4048,7 @@ namespace plume {
             beginInfo.renderArea.extent.height = targetFramebuffer->height;
             vkCmdBeginRenderPass(vk, &beginInfo, VkSubpassContents::VK_SUBPASS_CONTENTS_INLINE);
             activeRenderPass = targetFramebuffer->clearWholeRenderPass;
+            pendingDiscardFramebuffer = nullptr;
         } else {
             checkActiveRenderPass();
         }

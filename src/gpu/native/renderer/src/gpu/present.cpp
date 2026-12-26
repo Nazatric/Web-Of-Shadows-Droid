@@ -977,12 +977,31 @@ void PresentLocked(VideoState &s, u32 front_buffer_texture_va) {
     return;
   FlushPendingResolveCopies(s);
   if (s.resolve_mirrors_stale) {
-    // Wait for all submitted frame slots before parking/rebuilding mirrors and framebuffers so
+    // Wait for all submitted frame slots before destroying/rebuilding mirrors and framebuffers so
     // no in-flight GPU command buffer can reference retired images during live setting changes.
     SubmitOpenListLocked(s);
     WaitAllSubmittedFramesLocked(s);
+    s.pending_transition_count = 0;
+    s.bound_framebuffer = nullptr;
+    s.bound_draw_targets_valid = false;
+    s.bound_pipeline = nullptr;
+    s.bound_ssbo_set = nullptr;
+    for (auto &entry : s.host_texture_pool) {
+      s.host_texture_pool_bytes -= std::min(s.host_texture_pool_bytes, entry.bytes);
+      DestroyHostTexture(s, entry.host);
+    }
+    s.host_texture_pool.clear();
     const u32 rebuilt = RebuildResolveMirrorsForLiveScale(s);
+    s.pending_transition_count = 0;
+    s.bound_framebuffer = nullptr;
+    s.bound_draw_targets_valid = false;
+    s.bound_pipeline = nullptr;
+    s.bound_ssbo_set = nullptr;
     s.resolve_mirrors_stale = false;
+    // Re-resolve front after RebuildResolveMirrorsForLiveScale replaced resolve-owned host images.
+    front = front_buffer_texture_va ? GetGuestTexture(s, front_buffer_texture_va) : nullptr;
+    if (front && !front->host.valid())
+      front = nullptr;
     EOT_INFO("[mirrors] rebuilt {} stale resolve mirrors for live scale {:.3f}x ({}x{})",
              rebuilt, RenderScaleFactor(), InternalRenderWidth(), InternalRenderHeight());
     BeginCommandList(s);
@@ -1106,13 +1125,15 @@ void PresentLocked(VideoState &s, u32 front_buffer_texture_va) {
     plume::RenderPipeline *pso = use_fast_blit
                                      ? GetFastBlitPipeline(s, s.swap_chain->getFormat())
                                      : GetBlitPipeline(s, s.swap_chain->getFormat());
-    cmd->setPipeline(pso);
-    s.bound_pipeline = nullptr;
-    if (!uncovered)
-      cmd->discardOnNextPass();
-    cmd->setGraphicsPushConstants(kCopyPushConstantRangeIndex, &pc, kCopyPushConstantByteOffset,
-                                  sizeof(pc));
-    cmd->drawInstanced(3, 1, 0, 0);
+    if (pso) {
+      cmd->setPipeline(pso);
+      s.bound_pipeline = nullptr;
+      if (!uncovered)
+        cmd->discardOnNextPass();
+      cmd->setGraphicsPushConstants(kCopyPushConstantRangeIndex, &pc, kCopyPushConstantByteOffset,
+                                    sizeof(pc));
+      cmd->drawInstanced(3, 1, 0, 0);
+    }
     // One-time diagnostic per front-buffer VA (max 4) so tester logs pinpoint any
     // remaining Adreno present/tonemap mismatch without per-frame overhead.
     static u32 s_hdr_present_vas[4] = {};
@@ -1125,12 +1146,14 @@ void PresentLocked(VideoState &s, u32 front_buffer_texture_va) {
         s_hdr_present_vas[s_hdr_present_count++] = front->va;
         EOT_INFO("[hdr-present-diag] t{} front={:#x} host={}x{} fmt={} layout={} res={} "
                  "swizzle={:#x} lut={} fit=({:.0f},{:.0f} {:.0f}x{:.0f}) out={}x{} mode={} "
-                 "stretch={} aspect={:.4f} gamma={:.3f} bright={:.3f} contrast={:.3f} sat={:.3f}",
+                 "fast={} fxaa={} stretch={} aspect={:.4f} gamma={:.3f} bright={:.3f} "
+                 "contrast={:.3f} sat={:.3f}",
                  s.guest_frames, front->va, front->host.width, front->host.height,
                  static_cast<u32>(front->host.format), static_cast<u32>(front->host.layout),
                  front->resolveOwned ? 1 : 0, SamplingSwizzle(*front, front->fetch[3] >> 1),
                  lut_index, fit_x, fit_y, fit_w, fit_h, s.swap_chain->getWidth(),
                  s.swap_chain->getHeight(), static_cast<u32>(pc.extra[0]),
+                 (use_fast_blit && pso) ? 1 : 0, Settings::Fxaa() ? 1 : 0,
                  ConfiguredStretchMode() ? 1 : 0, ConfiguredAspectRatio(),
                  pc.colorAdjust[3], pc.colorAdjust[0], pc.colorAdjust[1], pc.colorAdjust[2]);
       }

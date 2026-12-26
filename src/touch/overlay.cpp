@@ -2712,9 +2712,9 @@ void TouchOverlay::DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool na
           return n_msaa == 0 && n_post == "off" && n_aniso == 1;
         }
         if (idx == 1) {  // CONSOLE
-          return n_msaa == 2 && n_post == "off" && n_aniso == 2;
+          return n_msaa == 0 && n_post == "off" && n_aniso == 4;
         }
-        return n_msaa == 4 && n_post == "fxaa" && n_aniso == 16;  // HIGH
+        return n_msaa == 2 && n_post == "off" && n_aniso == 16;  // HIGH
       }
       if (idx == 0) {
         return x_msaa2 == "false" && x_gamma == "false" && x_post == "none" && x_aniso == "0";
@@ -2740,10 +2740,10 @@ void TouchOverlay::DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool na
           if (prev_shadow != 1024)
             restart_needed_ = true;
 #endif
-        } else if (idx == 1) {  // CONSOLE (Xbox 360 baseline)
-          (void)Video().msaa.Set(2);
+        } else if (idx == 1) {  // CONSOLE (Xbox 360 baseline, mobile-friendly TBDR)
+          (void)Video().msaa.Set(0);
           (void)Video().host_aa.Set("off");
-          (void)Video().anisotropy.Set(2);
+          (void)Video().anisotropy.Set(4);
 #if defined(__ANDROID__)
           const int32_t prev_shadow = Video().shadow_map_size.Get();
           (void)Video().vrs_mode.Set(0);
@@ -2751,9 +2751,9 @@ void TouchOverlay::DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool na
           if (prev_shadow != 1024)
             restart_needed_ = true;
 #endif
-        } else {  // HIGH
-          (void)Video().msaa.Set(4);
-          (void)Video().host_aa.Set("fxaa");
+        } else {  // HIGH (opt-in 4x MSAA / FXAA remain available in individual rows)
+          (void)Video().msaa.Set(2);
+          (void)Video().host_aa.Set("off");
           (void)Video().anisotropy.Set(16);
 #if defined(__ANDROID__)
           const int32_t prev_shadow = Video().shadow_map_size.Get();

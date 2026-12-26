@@ -1700,7 +1700,9 @@ u32 RebuildResolveMirrorsForLiveScale(VideoState &s) {
     SurfacesReleaseMirror(s, *t);
     TextureReleaseBorrower(s, *t);
     FlushAliasDependents(s, *t);
-    ParkHostTexture(s, t->host);
+    // WaitAllSubmittedFramesLocked drained every frame slot before calling us; destroy the old
+    // image immediately so s.framebuffers entries naming it and oversized VRAM are purged now.
+    DestroyHostTexture(s, t->host);
     t->aliasPending = false;
     t->aliasSource.reset();
     t->aliasSourceImage = nullptr;

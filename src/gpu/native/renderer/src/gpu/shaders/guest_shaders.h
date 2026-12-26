@@ -68,4 +68,11 @@ bool BakeSpirvForStockAdreno(std::vector<u8> &spirv, u32 spec_value, bool bindle
 plume::RenderShader *ResolveHostShader(VideoState &s, GuestShader &shader, u32 spec_mask,
                                        VsVariant variant = VsVariant::Trimmed);
 
+// Fast 2-fetch, 1-block replacement for the full-screen tonemap shader ps=539fc9f00bfb0b9c
+// (drops proven-dead t2 fetch and 27 dead PWL gamma branches when biased==0, sint==0,
+// (packedDec3 & 0xC0000000)==0x40000000, and !(spec & kSpecAlphaTest)).
+constexpr u64 kFastTonemap539fc9f0Hash = 0x539fc9f00bfb0b9cull;
+constexpr u64 kFastTonemap539fc9f0PsoHash = 0x539fc9f00bfb0b9dull;
+plume::RenderShader *ResolveFastTonemap539fc9f0Shader(VideoState &s);
+
 }
