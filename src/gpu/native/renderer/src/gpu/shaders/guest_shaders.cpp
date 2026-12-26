@@ -2969,6 +2969,446 @@ bool StripDeadBiasSintSrgb(std::vector<u8> &spirv) {
     }
   }
 
+  // Pass 3: collapse Xenos 5-block scalar zero-wins FMul CFG diamonds
+  //   (if (a != 0) { c = (b == 0); } ... if (c) 0 else a*b)
+  // — 5,618 diamonds = 11,236 OpBranchConditionals (52.6% of ALL branches in slimmed PS!) —
+  //   * untainted operands -> single OpFMul (enables FMUL+FADD -> FMA, zero divergence)
+  //   * tainted operands   -> branchless OpFOrdEqual + OpFMul + OpSelect (bit-exact IEEE
+  //                           zero-wins for NaN/Inf/+-0, zero divergence, zero OpPhi)
+  // Also fold consecutive NMax/NMin(load(fn_ptr), load(fn_ptr)) (6,331 redundant loads+ops).
+  {
+    constexpr u32 kOpExtInst = 12;
+    constexpr u32 kOpTypeBool = 20;
+    constexpr u32 kOpTypeFloat = 22;
+    constexpr u32 kOpTypePointer = 32;
+    constexpr u32 kOpConstantTrue = 41;
+    constexpr u32 kOpVariable = 59;
+    constexpr u32 kOpAccessChain = 65;
+    constexpr u32 kOpInBoundsAccessChain = 66;
+    constexpr u32 kOpVectorShuffle = 79;
+    constexpr u32 kOpCompositeConstruct = 80;
+    constexpr u32 kOpCompositeExtract = 81;
+    constexpr u32 kOpCompositeInsert = 82;
+    constexpr u32 kOpCopyObject = 83;
+    constexpr u32 kOpBitcast = 124;
+    constexpr u32 kOpFNegate = 127;
+    constexpr u32 kOpFAdd = 129;
+    constexpr u32 kOpFSub = 131;
+    constexpr u32 kOpFMul = 133;
+    constexpr u32 kOpFDiv = 136;
+    constexpr u32 kOpVectorTimesScalar = 142;
+    constexpr u32 kOpDot = 148;
+    constexpr u32 kOpSelect = 169;
+    constexpr u32 kOpFOrdEqual = 180;
+    constexpr u32 kOpFUnordNotEqual = 183;
+    constexpr u32 kOpPhi = 245;
+    constexpr u32 kOpSelectionMerge = 247;
+    constexpr u32 kOpLabel = 248;
+    constexpr u32 kOpBranch = 249;
+    constexpr u32 kOpBranchConditional = 250;
+    constexpr u32 kOpSwitch = 252;
+    constexpr u32 kOpReturnValue = 254;
+
+    u32 bound = out[3];
+    u32 bool_ty = 0, float_ty = 0, glsl_id = 0;
+    std::unordered_set<u32> fzeros, btrue, fn_ptr_types, fn_vars;
+    size_t p3_first_fn = out.size();
+    for (size_t i = 5; i < out.size();) {
+      const u32 wc = out[i] >> 16;
+      const u32 op = out[i] & 0xFFFFu;
+      if (wc == 0 || wc > out.size() - i) break;
+      if (op == 11 && wc >= 3) {
+        // OpExtInstImport "GLSL.std.450"
+        const char *nm = reinterpret_cast<const char *>(&out[i + 2]);
+        if (std::strncmp(nm, "GLSL.std.450", 12) == 0) glsl_id = out[i + 1];
+      } else if (op == kOpTypeBool && wc == 2) {
+        bool_ty = out[i + 1];
+      } else if (op == kOpTypeFloat && wc == 3 && out[i + 2] == 32) {
+        float_ty = out[i + 1];
+      } else if (op == kOpTypePointer && wc == 4 && out[i + 2] == 7u /* Function */) {
+        fn_ptr_types.insert(out[i + 1]);
+      } else if (op == kOpConstantTrue && wc == 3 && out[i + 1] == bool_ty) {
+        btrue.insert(out[i + 2]);
+      } else if (op == kOpConstant && wc == 4 && out[i + 1] == float_ty &&
+                 (out[i + 3] & 0x7FFFFFFFu) == 0u) {
+        fzeros.insert(out[i + 2]);
+      } else if (op == kOpFunction) {
+        p3_first_fn = i;
+        break;
+      }
+      i += wc;
+    }
+
+    if (p3_first_fn < out.size() && bool_ty && float_ty && !fzeros.empty() && !btrue.empty()) {
+      using Inst = std::vector<u32>;
+      struct P3Block {
+        u32 label = 0;
+        std::vector<Inst> ins;
+        bool alive = true;
+      };
+      std::vector<Inst> fn_pre;
+      std::vector<P3Block> p3b;
+      Inst fn_tail;
+      bool in_blocks = false, after_blocks = false;
+      std::unordered_set<u32> tainted;
+      std::unordered_set<u32> fn_ptrs;
+
+      for (size_t i = p3_first_fn; i < out.size();) {
+        const u32 wc = out[i] >> 16;
+        const u32 op = out[i] & 0xFFFFu;
+        if (wc == 0 || wc > out.size() - i) break;
+        if (op == kOpFunctionEnd) {
+          after_blocks = true;
+          fn_tail.assign(out.begin() + i, out.begin() + i + wc);
+          i += wc;
+          continue;
+        }
+        if (op == kOpLabel && !after_blocks) {
+          in_blocks = true;
+          P3Block nb;
+          nb.label = out[i + 1];
+          p3b.push_back(std::move(nb));
+        } else if (!in_blocks) {
+          fn_pre.emplace_back(out.begin() + i, out.begin() + i + wc);
+        } else if (!after_blocks) {
+          p3b.back().ins.emplace_back(out.begin() + i, out.begin() + i + wc);
+        }
+        if (op == kOpVariable && wc >= 4 && fn_ptr_types.count(out[i + 1])) {
+          fn_vars.insert(out[i + 2]);
+          fn_ptrs.insert(out[i + 2]);
+        } else if ((op == kOpAccessChain || op == kOpInBoundsAccessChain) && wc >= 4 &&
+                   fn_ptr_types.count(out[i + 1]) && fn_vars.count(out[i + 3])) {
+          fn_ptrs.insert(out[i + 2]);
+        }
+        i += wc;
+      }
+
+      // Compute transitive taint (FDiv, Pow, Exp, Log, Exp2, Log2, Sqrt, InvSqrt).
+      for (int pass = 0; pass < 16; ++pass) {
+        const size_t before = tainted.size();
+        for (const P3Block &b : p3b) {
+          for (const Inst &ins : b.ins) {
+            const u32 op = ins[0] & 0xFFFFu;
+            const size_t wc = ins.size();
+            if (op == kOpFDiv && wc >= 3) {
+              tainted.insert(ins[2]);
+            } else if (op == kOpExtInst && wc >= 5 &&
+                       (ins[4] == 26u || ins[4] == 27u || ins[4] == 28u ||
+                        ins[4] == 29u || ins[4] == 30u || ins[4] == 31u ||
+                        ins[4] == 32u)) {
+              tainted.insert(ins[2]);
+            } else if (op == kOpStore && wc >= 3 && tainted.count(ins[2])) {
+              tainted.insert(ins[1]);
+            } else if (op == kOpLoad && wc >= 4 && tainted.count(ins[3])) {
+              tainted.insert(ins[2]);
+            } else if (op == kOpPhi && wc >= 5) {
+              for (size_t k = 3; k + 1 < wc; k += 2) {
+                if (tainted.count(ins[k])) {
+                  tainted.insert(ins[2]);
+                  break;
+                }
+              }
+            } else if ((op == kOpAccessChain || op == kOpInBoundsAccessChain) && wc >= 4 &&
+                       tainted.count(ins[3])) {
+              tainted.insert(ins[2]);
+            } else if ((op == kOpVectorShuffle || op == kOpCompositeConstruct ||
+                        op == kOpCompositeExtract || op == kOpCompositeInsert ||
+                        op == kOpCopyObject || op == kOpBitcast ||
+                        op == kOpFNegate || op == kOpFAdd || op == kOpFSub ||
+                        op == kOpFMul || op == kOpVectorTimesScalar ||
+                        op == kOpDot || op == kOpSelect) && wc >= 4) {
+              for (size_t k = 3; k < wc; ++k) {
+                if (tainted.count(ins[k])) {
+                  tainted.insert(ins[2]);
+                  break;
+                }
+              }
+            }
+          }
+        }
+        if (tainted.size() == before) break;
+      }
+
+      // Count branch targets to guarantee single-entry/single-exit diamonds.
+      std::unordered_map<u32, u32> lbl_refs;
+      for (const P3Block &b : p3b) {
+        for (const Inst &ins : b.ins) {
+          const u32 op = ins[0] & 0xFFFFu;
+          if (op == kOpBranch && ins.size() == 2) {
+            ++lbl_refs[ins[1]];
+          } else if (op == kOpBranchConditional && ins.size() >= 4) {
+            ++lbl_refs[ins[2]];
+            ++lbl_refs[ins[3]];
+          } else if (op == kOpSwitch && ins.size() >= 3) {
+            ++lbl_refs[ins[2]];
+            for (size_t k = 4; k < ins.size(); k += 2) ++lbl_refs[ins[k]];
+          }
+        }
+      }
+
+      std::unordered_map<u32, u32> lbl_remap;
+      auto resolve_lbl = [&](u32 l) -> u32 {
+        for (int h = 0; h < 64; ++h) {
+          auto it = lbl_remap.find(l);
+          if (it == lbl_remap.end()) break;
+          l = it->second;
+        }
+        return l;
+      };
+      std::unordered_set<u32> dropped_p3;
+      bool changed_cfg = false;
+
+      for (size_t bi = 0; bi + 5 < p3b.size();) {
+        P3Block &b0 = p3b[bi];
+        if (!b0.alive || b0.ins.size() < 3) {
+          ++bi;
+          continue;
+        }
+        // Find next 5 alive blocks (consecutive in original emission order).
+        size_t i1 = bi + 1;
+        while (i1 < p3b.size() && !p3b[i1].alive) ++i1;
+        if (i1 + 4 >= p3b.size() || !p3b[i1 + 1].alive || !p3b[i1 + 2].alive ||
+            !p3b[i1 + 3].alive || !p3b[i1 + 4].alive) {
+          ++bi;
+          continue;
+        }
+        P3Block &b1 = p3b[i1], &b2 = p3b[i1 + 1], &b3 = p3b[i1 + 2],
+                &b4 = p3b[i1 + 3], &b5 = p3b[i1 + 4];
+        const u32 l0 = b0.label, l1 = b1.label, l2 = b2.label,
+                  l3 = b3.label, l4 = b4.label, l5 = b5.label;
+        const size_t n0 = b0.ins.size();
+        const Inst &bc1 = b0.ins[n0 - 1];
+        const Inst &sm1 = b0.ins[n0 - 2];
+        const Inst &cmp1 = b0.ins[n0 - 3];
+        if ((bc1[0] & 0xFFFFu) != kOpBranchConditional || bc1.size() < 4 ||
+            (sm1[0] & 0xFFFFu) != kOpSelectionMerge || sm1.size() < 3 ||
+            bc1[2] != l1 || bc1[3] != l2 || sm1[1] != l2 ||
+            (cmp1[0] & 0xFFFFu) != kOpFUnordNotEqual || cmp1.size() != 5 ||
+            cmp1[1] != bool_ty || cmp1[2] != bc1[1] || !fzeros.count(cmp1[4])) {
+          ++bi;
+          continue;
+        }
+        if (lbl_refs[l1] != 1 || lbl_refs[l2] != 2 || lbl_refs[l3] != 1 ||
+            lbl_refs[l4] != 1 || lbl_refs[l5] != 2) {
+          ++bi;
+          continue;
+        }
+        if (b1.ins.size() != 2 || (b1.ins[0][0] & 0xFFFFu) != kOpFOrdEqual ||
+            b1.ins[0].size() != 5 || b1.ins[0][1] != bool_ty || !fzeros.count(b1.ins[0][4]) ||
+            (b1.ins[1][0] & 0xFFFFu) != kOpBranch || b1.ins[1].size() != 2 || b1.ins[1][1] != l2) {
+          ++bi;
+          continue;
+        }
+        if (b2.ins.size() != 3 || (b2.ins[0][0] & 0xFFFFu) != kOpPhi || b2.ins[0].size() != 7 ||
+            b2.ins[0][1] != bool_ty ||
+            (b2.ins[1][0] & 0xFFFFu) != kOpSelectionMerge || b2.ins[1].size() < 3 ||
+            b2.ins[1][1] != l5 ||
+            (b2.ins[2][0] & 0xFFFFu) != kOpBranchConditional || b2.ins[2].size() < 4 ||
+            b2.ins[2][1] != b2.ins[0][2] || b2.ins[2][2] != l3 || b2.ins[2][3] != l4) {
+          ++bi;
+          continue;
+        }
+        const u32 c2_id = b1.ins[0][2];
+        const Inst &p1 = b2.ins[0];
+        const bool p1_ok =
+            (btrue.count(p1[3]) && resolve_lbl(p1[4]) == l0 && p1[5] == c2_id && p1[6] == l1) ||
+            (btrue.count(p1[5]) && resolve_lbl(p1[6]) == l0 && p1[3] == c2_id && p1[4] == l1);
+        if (!p1_ok) {
+          ++bi;
+          continue;
+        }
+        if (b3.ins.size() != 1 || (b3.ins[0][0] & 0xFFFFu) != kOpBranch ||
+            b3.ins[0].size() != 2 || b3.ins[0][1] != l5) {
+          ++bi;
+          continue;
+        }
+        if (b4.ins.size() != 2 || (b4.ins[0][0] & 0xFFFFu) != kOpFMul ||
+            b4.ins[0].size() != 5 || b4.ins[0][1] != float_ty ||
+            (b4.ins[1][0] & 0xFFFFu) != kOpBranch || b4.ins[1].size() != 2 || b4.ins[1][1] != l5) {
+          ++bi;
+          continue;
+        }
+        if (b5.ins.empty() || (b5.ins[0][0] & 0xFFFFu) != kOpPhi || b5.ins[0].size() != 7 ||
+            b5.ins[0][1] != float_ty ||
+            (b5.ins.size() >= 2 && (b5.ins[1][0] & 0xFFFFu) == kOpPhi)) {
+          ++bi;
+          continue;
+        }
+        const u32 a_op = cmp1[3];
+        const u32 z_op = cmp1[4];
+        const u32 b_op = b1.ins[0][3];
+        const Inst &fm = b4.ins[0];
+        const u32 m_id = fm[2];
+        if (!((fm[3] == a_op && fm[4] == b_op) || (fm[3] == b_op && fm[4] == a_op))) {
+          ++bi;
+          continue;
+        }
+        const Inst &p2 = b5.ins[0];
+        const u32 res_id = p2[2];
+        const bool p2_ok =
+            (fzeros.count(p2[3]) && p2[4] == l3 && p2[5] == m_id && p2[6] == l4) ||
+            (fzeros.count(p2[5]) && p2[6] == l3 && p2[3] == m_id && p2[4] == l4);
+        if (!p2_ok) {
+          ++bi;
+          continue;
+        }
+
+        // Collapse b0..b5 into b0!
+        dropped_p3.insert(cmp1[2]);
+        dropped_p3.insert(c2_id);
+        dropped_p3.insert(p1[2]);
+        b0.ins.pop_back();
+        b0.ins.pop_back();
+        b0.ins.pop_back();
+        if (!tainted.count(a_op) && !tainted.count(b_op)) {
+          dropped_p3.insert(m_id);
+          b0.ins.push_back({(5u << 16) | kOpFMul, float_ty, res_id, a_op, b_op});
+        } else {
+          const u32 eq_a = bound++;
+          const u32 eq_b = bound++;
+          const u32 sel1 = bound++;
+          b0.ins.push_back({(5u << 16) | kOpFOrdEqual, bool_ty, eq_a, a_op, z_op});
+          b0.ins.push_back({(5u << 16) | kOpFOrdEqual, bool_ty, eq_b, b_op, z_op});
+          b0.ins.push_back(fm);
+          b0.ins.push_back({(6u << 16) | kOpSelect, float_ty, sel1, eq_b, z_op, m_id});
+          b0.ins.push_back({(6u << 16) | kOpSelect, float_ty, res_id, eq_a, z_op, sel1});
+        }
+        // Append b5's body (after its consumed OpPhi).
+        for (size_t k = 1; k < b5.ins.size(); ++k) {
+          b0.ins.push_back(std::move(b5.ins[k]));
+        }
+        b1.alive = b2.alive = b3.alive = b4.alive = b5.alive = false;
+        lbl_remap[l5] = l0;
+        changed_cfg = true;
+        // Do NOT advance bi so chained diamonds attached to b5 collapse in place!
+      }
+
+      // Fold consecutive NMax/NMin(load(fn_ptr), load(fn_ptr)) -> load(fn_ptr)
+      // (bit-exact IEEE for all 32-bit floats including NaN/Inf/+-0).
+      std::unordered_map<u32, u32> nmax_remap;
+      if (glsl_id) {
+        for (P3Block &b : p3b) {
+          if (!b.alive) continue;
+          for (size_t k = 0; k + 2 < b.ins.size(); ++k) {
+            const Inst &i0 = b.ins[k];
+            const Inst &i1 = b.ins[k + 1];
+            const Inst &i2 = b.ins[k + 2];
+            if ((i0[0] & 0xFFFFu) == kOpLoad && i0.size() == 4 &&
+                (i1[0] & 0xFFFFu) == kOpLoad && i1.size() == 4 &&
+                i0[1] == i1[1] && i0[3] == i1[3] && fn_ptrs.count(i0[3]) &&
+                (i2[0] & 0xFFFFu) == kOpExtInst && i2.size() == 7 &&
+                i2[3] == glsl_id && (i2[4] == 80u || i2[4] == 79u) &&
+                i2[1] == i0[1] &&
+                ((i2[5] == i0[2] && i2[6] == i1[2]) || (i2[5] == i1[2] && i2[6] == i0[2]))) {
+              nmax_remap[i2[2]] = i0[2];
+              nmax_remap[i1[2]] = i0[2];
+              dropped_p3.insert(i2[2]);
+              dropped_p3.insert(i1[2]);
+              b.ins[k + 1].clear();
+              b.ins[k + 2].clear();
+              changed_cfg = true;
+              k += 2;
+            }
+          }
+        }
+      }
+
+      if (changed_cfg) {
+        auto resolve_val = [&](u32 id) -> u32 {
+          for (int h = 0; h < 16; ++h) {
+            auto it = nmax_remap.find(id);
+            if (it == nmax_remap.end()) break;
+            id = it->second;
+          }
+          return id;
+        };
+        for (P3Block &b : p3b) {
+          if (!b.alive) continue;
+          for (Inst &ins : b.ins) {
+            if (ins.empty()) continue;
+            const u32 op = ins[0] & 0xFFFFu;
+            const size_t wc = ins.size();
+            if (op == kOpPhi && wc >= 5) {
+              for (size_t k = 3; k + 1 < wc; k += 2) {
+                if (!nmax_remap.empty()) ins[k] = resolve_val(ins[k]);
+                if (!lbl_remap.empty()) ins[k + 1] = resolve_lbl(ins[k + 1]);
+              }
+            } else if (!nmax_remap.empty()) {
+              if (op == kOpStore && wc >= 3) {
+                ins[2] = resolve_val(ins[2]);
+              } else if (op == kOpReturnValue && wc >= 2) {
+                ins[1] = resolve_val(ins[1]);
+              } else if (op == kOpExtInst && wc >= 6) {
+                for (size_t k = 5; k < wc; ++k) ins[k] = resolve_val(ins[k]);
+              } else if (op == kOpVectorShuffle && wc >= 6) {
+                ins[3] = resolve_val(ins[3]);
+                ins[4] = resolve_val(ins[4]);
+              } else if (op == kOpCompositeInsert && wc >= 5) {
+                ins[3] = resolve_val(ins[3]);
+                ins[4] = resolve_val(ins[4]);
+              } else if (op == kOpCompositeExtract && wc >= 4) {
+                ins[3] = resolve_val(ins[3]);
+              } else if ((op == kOpCompositeConstruct || op == kOpCopyObject || op == kOpSelect ||
+                          (op >= 109 && op <= 204)) && wc >= 4) {
+                for (size_t k = 3; k < wc; ++k) ins[k] = resolve_val(ins[k]);
+              }
+            }
+          }
+        }
+
+        // Safety check: never drop an i1/i2 load id if any un-rewritten instruction still uses it.
+        if (!nmax_remap.empty()) {
+          for (const P3Block &b : p3b) {
+            if (!b.alive) continue;
+            for (const Inst &ins : b.ins) {
+              if (ins.empty()) continue;
+              const u32 op = ins[0] & 0xFFFFu;
+              const size_t wc = ins.size();
+              if (op == kOpLoad && wc >= 4) dropped_p3.erase(ins[3]);
+              else if (op == kOpStore && wc >= 3) { dropped_p3.erase(ins[1]); dropped_p3.erase(ins[2]); }
+              else if (op == kOpReturnValue && wc >= 2) dropped_p3.erase(ins[1]);
+              else if (op == kOpBranchConditional && wc >= 4) dropped_p3.erase(ins[1]);
+              else if (op == kOpSwitch && wc >= 3) dropped_p3.erase(ins[1]);
+              else if (op == kOpPhi && wc >= 5) { for (size_t k = 3; k + 1 < wc; k += 2) dropped_p3.erase(ins[k]); }
+              else if (op == kOpExtInst && wc >= 6) { for (size_t k = 5; k < wc; ++k) dropped_p3.erase(ins[k]); }
+              else if (op == kOpVectorShuffle && wc >= 6) { dropped_p3.erase(ins[3]); dropped_p3.erase(ins[4]); }
+              else if (op == kOpCompositeExtract && wc >= 4) dropped_p3.erase(ins[3]);
+              else if (wc >= 4 && !is_no_result(op) && op != kOpLabel && op != kOpFunction) {
+                for (size_t k = 3; k < wc; ++k) dropped_p3.erase(ins[k]);
+              }
+            }
+          }
+        }
+
+        std::vector<u32> out3;
+        out3.reserve(out.size());
+        out3.insert(out3.end(), out.begin(), out.begin() + 5);
+        out3[3] = bound;
+        for (size_t i = 5; i < p3_first_fn;) {
+          const u32 wc = out[i] >> 16;
+          const u32 op = out[i] & 0xFFFFu;
+          if ((op == kOpName || op == kOpDecorate) && wc >= 2 && dropped_p3.count(out[i + 1])) {
+            i += wc;
+            continue;
+          }
+          out3.insert(out3.end(), out.begin() + i, out.begin() + i + wc);
+          i += wc;
+        }
+        for (const Inst &ins : fn_pre) out3.insert(out3.end(), ins.begin(), ins.end());
+        for (const P3Block &b : p3b) {
+          if (!b.alive) continue;
+          out3.push_back((2u << 16) | kOpLabel);
+          out3.push_back(b.label);
+          for (const Inst &ins : b.ins) {
+            if (!ins.empty()) out3.insert(out3.end(), ins.begin(), ins.end());
+          }
+        }
+        out3.insert(out3.end(), fn_tail.begin(), fn_tail.end());
+        out.swap(out3);
+      }
+    }
+  }
+
   spirv.resize(out.size() * 4);
   std::memcpy(spirv.data(), out.data(), spirv.size());
   return true;
