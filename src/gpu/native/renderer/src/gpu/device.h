@@ -342,7 +342,9 @@ struct VideoState {
     u8 dimension = 0;
     u8 biasedBits = 0;
   };
-  static constexpr u32 kTextureSlotWays = 4;
+  static constexpr u32 kTextureSlotSets = 16;
+  static constexpr u32 kTextureSlotSetWays = 4;
+  static constexpr u32 kTextureSlotWays = kTextureSlotSets * kTextureSlotSetWays;
   TextureSlotCache slot_cache[16][kTextureSlotWays];
   u8 slot_cache_next[16] = {};
   GuestTexture *draw_bound_textures[16] = {};

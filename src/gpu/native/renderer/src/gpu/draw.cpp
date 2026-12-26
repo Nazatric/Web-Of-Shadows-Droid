@@ -2326,18 +2326,23 @@ void BindTexturesAndSamplers(VideoState &s, DeviceView dev, u32 texture_mask,
       std::memcpy(&a2, a + 16, 8);
       return a0 == fc_q0 && a1 == fc_q1 && a2 == fc_q2;
     };
-    const u32 mru_w = slot_mru[slot] % VideoState::kTextureSlotWays;
-    for (u32 k = 0; k < VideoState::kTextureSlotWays; ++k) {
-      const u32 w = (mru_w + k) % VideoState::kTextureSlotWays;
+    const u32 set_base =
+        (((tex_va >> 4) ^ (tex_va >> 11) ^ (tex_va >> 18)) & (VideoState::kTextureSlotSets - 1)) *
+        VideoState::kTextureSlotSetWays;
+    const u32 mru_w = slot_mru[slot] & (VideoState::kTextureSlotSetWays - 1);
+    for (u32 k = 0; k < VideoState::kTextureSlotSetWays; ++k) {
+      const u32 w = set_base + ((mru_w + k) & (VideoState::kTextureSlotSetWays - 1));
       VideoState::TextureSlotCache &cs = s.slot_cache[slot][w];
-      if (cs.texVa == tex_va && cs.generation == generation && cs.texture && cs.texture->aliasPending)
+      if (cs.texVa != tex_va)
+        continue;
+      if (cs.generation == generation && cs.texture && cs.texture->aliasPending)
         copied_while_binding |= FlushAliasCopyForDraw(s, *cs.texture);
-      if (cs.texVa == tex_va && cs.generation == generation && cs.texture &&
+      if (cs.generation == generation && cs.texture &&
           cs.resourceGeneration == cs.texture->bindingGeneration &&
           cs.samplerPolicy == sampler_policy && match_fc(cs.fc) &&
           // WoS port: a CPU-written texture's bytes are compared once a frame (Bink video)
           !(cs.texture->contentHash && cs.texture->contentCheckFrame != s.guest_frames)) {
-        slot_mru[slot] = static_cast<u8>(w);
+        slot_mru[slot] = static_cast<u8>(w & (VideoState::kTextureSlotSetWays - 1));
         hit = &cs;
         break;
       }
@@ -2410,8 +2415,9 @@ void BindTexturesAndSamplers(VideoState &s, DeviceView dev, u32 texture_mask,
       if (sign_w == 2)
         biased_bits |= 4;
       u8 &next = s.slot_cache_next[slot];
-      VideoState::TextureSlotCache &cs = s.slot_cache[slot][next];
-      next = static_cast<u8>((next + 1) % VideoState::kTextureSlotWays);
+      const u32 way_idx = set_base + (next & (VideoState::kTextureSlotSetWays - 1));
+      VideoState::TextureSlotCache &cs = s.slot_cache[slot][way_idx];
+      next = static_cast<u8>((next + 1) & (VideoState::kTextureSlotSetWays - 1));
       cs.texVa = tex_va;
       std::memcpy(cs.fc, fc_raw, sizeof(cs.fc));
       cs.generation = s.texture_generation.load(std::memory_order_relaxed);

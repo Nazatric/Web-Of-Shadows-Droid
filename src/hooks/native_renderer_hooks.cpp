@@ -93,6 +93,10 @@ struct RegMirror {
   uint64_t serial;
   uint64_t gap_serial;
   uint32_t tex_dirty, stream_dirty;
+  uint16_t tex_written;
+  uint32_t state_written;
+  uint16_t tex_shadow_init;
+  uint32_t state_shadow_init;
   uint32_t im_load[2];
   uint32_t im_load_size[2];
   bool im_immediate[2];
@@ -148,6 +152,31 @@ constexpr StateReg kStateRegs[] = {
     {0x2209, 0x2958}, {0x220A, 0x295C}, {0x220B, 0x2960}, {0x2380, 0x2A50},
     {0x2381, 0x2A54}, {0x2382, 0x2A58}, {0x2383, 0x2A5C},
 };
+
+inline int StateRegIndex(uint32_t reg) {
+  switch (reg) {
+    case 0x2104: return 0;
+    case 0x2105: return 1;
+    case 0x2106: return 2;
+    case 0x2107: return 3;
+    case 0x2108: return 4;
+    case 0x210C: return 5;
+    case 0x210D: return 6;
+    case 0x210E: return 7;
+    case 0x2200: return 8;
+    case 0x2201: return 9;
+    case 0x2202: return 10;
+    case 0x2205: return 11;
+    case 0x2209: return 12;
+    case 0x220A: return 13;
+    case 0x220B: return 14;
+    case 0x2380: return 15;
+    case 0x2381: return 16;
+    case 0x2382: return 17;
+    case 0x2383: return 18;
+    default: return -1;
+  }
+}
 
 bool OverlayReads(uint32_t reg) {
   static const std::vector<uint8_t> table = [] {
@@ -306,6 +335,11 @@ void ParsePackets(StreamState& st, const uint8_t* p, const uint8_t* end, int dep
           rm.stream_dirty |= 1u << (95 - off / 2);
         }
       }
+    }
+    if (reg >= 0x4800 && reg < 0x4860) {
+      rm.tex_written |= static_cast<uint16_t>(1u << ((reg - 0x4800) / 6));
+    } else if (const int si = StateRegIndex(reg); si >= 0) {
+      rm.state_written |= 1u << static_cast<uint32_t>(si);
     }
     rm.v[reg] = value;
     rm.written[reg] = 1;
@@ -612,12 +646,19 @@ extern "C" void wos_regs_overlay(uint32_t device, uint8_t* image, uint32_t image
     SyncStream(st, device, false, mask, sync == 1 ? 0 : sync);
   }
   RegMirror& rm = *st.regs;
+  const uint16_t tw = rm.tex_written;
+  const uint32_t sw = rm.state_written;
+  if (!tw && !sw) {
+    return;
+  }
 
   struct OverlayMemo {
     bool valid = false;
     uint32_t device = 0;
     uint64_t epoch = 0;
     uint64_t gap = 0;
+    uint16_t tw = 0;
+    uint32_t sw = 0;
     uint8_t in_fetch[0x180];
     uint8_t out_fetch[0x180];
     uint16_t fetch_dirty_mask = 0;
@@ -638,12 +679,22 @@ extern "C" void wos_regs_overlay(uint32_t device, uint8_t* image, uint32_t image
 
   bool memo_hit = false;
   if (memo.valid && memo.device == device && memo.epoch == epoch_now && memo.gap == rm.gap_serial &&
-      std::memcmp(memo.in_fetch, image + 0x480, 0x180) == 0) {
+      memo.tw == tw && memo.sw == sw) {
     memo_hit = true;
-    for (size_t i = 0; i < std::size(kStateRegs); ++i) {
-      if (memo.in_state_raw[i] != state_raw_at(i)) {
+    for (uint32_t tm = tw; tm; tm &= tm - 1) {
+      const uint32_t slot = static_cast<uint32_t>(__builtin_ctz(tm));
+      if (std::memcmp(memo.in_fetch + 24 * slot, image + 0x480 + 24 * slot, 24) != 0) {
         memo_hit = false;
         break;
+      }
+    }
+    if (memo_hit) {
+      for (uint32_t sm = sw; sm; sm &= sm - 1) {
+        const uint32_t i = static_cast<uint32_t>(__builtin_ctz(sm));
+        if (memo.in_state_raw[i] != state_raw_at(i)) {
+          memo_hit = false;
+          break;
+        }
       }
     }
   }
@@ -664,25 +715,36 @@ extern "C" void wos_regs_overlay(uint32_t device, uint8_t* image, uint32_t image
   }
 
   memo.valid = false;
-  std::memcpy(memo.in_fetch, image + 0x480, 0x180);
-  for (size_t i = 0; i < std::size(kStateRegs); ++i) {
+  for (uint32_t tm = tw; tm; tm &= tm - 1) {
+    const uint32_t slot = static_cast<uint32_t>(__builtin_ctz(tm));
+    std::memcpy(memo.in_fetch + 24 * slot, image + 0x480 + 24 * slot, 24);
+  }
+  for (uint32_t sm = sw; sm; sm &= sm - 1) {
+    const uint32_t i = static_cast<uint32_t>(__builtin_ctz(sm));
     memo.in_state_raw[i] = state_raw_at(i);
   }
   memo.texobj_cleared = 0;
   memo.fetch_dirty_mask = 0;
   memo.dirty_state_count = 0;
 
-  auto stream_newer = [&](uint32_t r, uint32_t n, const uint8_t* shadow) {
-    bool changed = false;
-    for (uint32_t i = 0; i < n; ++i) {
-      const uint32_t v = Be32(shadow + 4 * i);
-      if (rm.shadow_seen[r + i] != v) {
-        rm.shadow_seen[r + i] = v;
-        changed = true;
+  auto stream_newer = [&](uint32_t r, uint32_t n, const uint8_t* shadow, bool& inited) {
+    if (!inited) {
+      for (uint32_t i = 0; i < n; ++i) {
+        rm.shadow_seen[r + i] = Be32(shadow + 4 * i);
       }
-    }
-    if (changed) {
-      rm.shadow_serial[r] = ++rm.serial;
+      inited = true;
+    } else {
+      bool changed = false;
+      for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t v = Be32(shadow + 4 * i);
+        if (rm.shadow_seen[r + i] != v) {
+          rm.shadow_seen[r + i] = v;
+          changed = true;
+        }
+      }
+      if (changed) {
+        rm.shadow_serial[r] = ++rm.serial;
+      }
     }
     uint64_t ws = 0;
     for (uint32_t i = 0; i < n; ++i) {
@@ -694,10 +756,14 @@ extern "C" void wos_regs_overlay(uint32_t device, uint8_t* image, uint32_t image
     return ws > rm.gap_serial || ws > rm.shadow_serial[r];
   };
 
-  for (uint32_t slot = 0; slot < 16; ++slot) {
+  for (uint32_t tm = tw; tm; tm &= tm - 1) {
+    const uint32_t slot = static_cast<uint32_t>(__builtin_ctz(tm));
     const uint32_t r = 0x4800 + 6 * slot;
     uint8_t* dst = image + 0x480 + 24 * slot;
-    if (!stream_newer(r, 6, dst)) {
+    bool inited = (rm.tex_shadow_init & (1u << slot)) != 0;
+    const bool newer = stream_newer(r, 6, dst, inited);
+    if (inited) rm.tex_shadow_init |= static_cast<uint16_t>(1u << slot);
+    if (!newer) {
       continue;
     }
     uint32_t f[6];
@@ -719,9 +785,16 @@ extern "C" void wos_regs_overlay(uint32_t device, uint8_t* image, uint32_t image
     memo.fetch_dirty_mask |= static_cast<uint16_t>(1u << slot);
   }
 
-  for (size_t i = 0; i < std::size(kStateRegs); ++i) {
+  for (uint32_t sm = sw; sm; sm &= sm - 1) {
+    const uint32_t i = static_cast<uint32_t>(__builtin_ctz(sm));
     const StateReg& sr = kStateRegs[i];
-    if (sr.offset + 4 > image_bytes || !stream_newer(sr.reg, 1, image + sr.offset)) {
+    if (sr.offset + 4 > image_bytes) {
+      continue;
+    }
+    bool inited = (rm.state_shadow_init & (1u << i)) != 0;
+    const bool newer = stream_newer(sr.reg, 1, image + sr.offset, inited);
+    if (inited) rm.state_shadow_init |= 1u << i;
+    if (!newer) {
       continue;
     }
     const uint32_t v = rm.v[sr.reg];
@@ -730,8 +803,12 @@ extern "C" void wos_regs_overlay(uint32_t device, uint8_t* image, uint32_t image
     }
   }
 
-  std::memcpy(memo.out_fetch, image + 0x480, 0x180);
-  for (size_t i = 0; i < std::size(kStateRegs); ++i) {
+  for (uint32_t tm = memo.fetch_dirty_mask; tm; tm &= tm - 1) {
+    const uint32_t slot = static_cast<uint32_t>(__builtin_ctz(tm));
+    std::memcpy(memo.out_fetch + 24 * slot, image + 0x480 + 24 * slot, 24);
+  }
+  for (uint32_t sm = sw; sm; sm &= sm - 1) {
+    const uint32_t i = static_cast<uint32_t>(__builtin_ctz(sm));
     const uint32_t raw_out = state_raw_at(i);
     memo.out_state_raw[i] = raw_out;
     if (raw_out != memo.in_state_raw[i] && kStateRegs[i].offset + 4 <= image_bytes) {
@@ -741,6 +818,8 @@ extern "C" void wos_regs_overlay(uint32_t device, uint8_t* image, uint32_t image
   memo.device = device;
   memo.epoch = epoch_now;
   memo.gap = rm.gap_serial;
+  memo.tw = tw;
+  memo.sw = sw;
   memo.valid = true;
 }
 
