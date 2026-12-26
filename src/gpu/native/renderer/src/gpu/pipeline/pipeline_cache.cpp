@@ -95,7 +95,7 @@ const char *SourceName(PsoSource s) {
 }
 
 void CaptureLocked(VideoState &s, const PipelineState &st) {
-  if (!st.layout || st.psHash == kFastTonemap539fc9f0PsoHash)
+  if (!st.layout || (st.psHash && !FindShaderCacheEntry(st.psHash)))
     return;
   const InputLayout &l = *st.layout;
   if (l.declRaw.empty() || l.declRaw.size() > sizeof(PsoRecord::declRaw))
@@ -457,6 +457,16 @@ PsoBuildResult BuildPipelineFromRecord(VideoState &s, const PsoRecord &r, PsoSou
   CanonicalizePipelineState(st, spec_mask, st.layout->streamMask);
   bool skipped = false;
   auto pipeline = GetOrCreatePipeline(s, st, true, source, r.templateIndex, &skipped);
+  if (pipeline && r.state.psHash && !r.state.velocity &&
+      r.state.psHash != kFastTonemap539fc9f0Hash) {
+    if (plume::RenderShader *slim_ps = GetSlimPixelShaderByHash(s, r.state.psHash, st.spec, true)) {
+      PipelineState slim_st = st;
+      slim_st.ps = slim_ps;
+      slim_st.psHash = r.state.psHash ^ kSlimUnbiasedPsSalt;
+      bool skip_slim = false;
+      (void)GetOrCreatePipeline(s, slim_st, true, source, r.templateIndex, &skip_slim);
+    }
+  }
   if (pipeline)
     return PsoBuildResult::Built;
   return skipped ? PsoBuildResult::Skipped : PsoBuildResult::Failed;

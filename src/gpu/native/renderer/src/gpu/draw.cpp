@@ -4516,6 +4516,19 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
         st.ps = fast_ps;
       }
     }
+  } else if (ps && !targets.velocity && sc.biasedTextures == 0 && sc.sintTexcoords == 0 &&
+             (sc.packedDec3 & 0x80000000u) == 0 && !SkipByShader(st.vsHash, ps->hash)) {
+    if (plume::RenderShader *slim_ps = ResolveSlimPixelShader(s, *ps, st.spec)) {
+      PipelineState slim_st = st;
+      slim_st.ps = slim_ps;
+      slim_st.psHash = ps->hash ^ kSlimUnbiasedPsSalt;
+      bool skip_slim = false;
+      if (plume::RenderPipeline *slim_pso =
+              GetOrCreatePipeline(s, slim_st, false, PsoSource::Draw, 0xFFFF, &skip_slim)) {
+        pipeline = slim_pso;
+        st.ps = slim_ps;
+      }
+    }
   }
   if (pk.hasCameraVP)
     taa::BeforeSceneConsumerDraw(s, s.draw_bound_textures, pk.cameraVP, ps ? ps->hash : 0, pk.taaSkip);
