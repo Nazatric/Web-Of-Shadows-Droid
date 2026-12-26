@@ -2583,12 +2583,25 @@ void GuestShadersStartPrewarm(VideoState &s) {
         !s.shutting_down.load(std::memory_order_acquire)) {
       (void)ResolveFastTonemap539fc9f0Shader(s);
       pw_ref.done.store(++completed, std::memory_order_release);
-      FlushVulkanPipelineCache(true);
-      const double secs =
-          std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-      EOT_INFO("[shaders] background prewarm complete: {}/{} shader variants in {:.2f}s",
-               completed, total_jobs, secs);
-      pw_ref.finished.store(true, std::memory_order_release);
+      // Wait for queued PsoPrecache pipelines to finish before persisting VkPipelineCache so
+      // even a first launch writes all compiled bundled pipelines to disk immediately.
+      while (!pw_ref.stop.load(std::memory_order_acquire) &&
+             !s.shutting_down.load(std::memory_order_acquire)) {
+        const PsoPrecacheStats ps = PsoPrecacheGetStats();
+        if (ps.recordedPending + ps.priorityPending + ps.backgroundPending == 0)
+          break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      }
+      if (!pw_ref.stop.load(std::memory_order_acquire) &&
+          !s.shutting_down.load(std::memory_order_acquire)) {
+        FlushVulkanPipelineCache(true);
+        const PsoPrecacheStats ps = PsoPrecacheGetStats();
+        const double secs =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        EOT_INFO("[shaders] background prewarm complete: {}/{} shader variants + {} PSOs in {:.2f}s",
+                 completed, total_jobs, ps.built + ps.existing, secs);
+        pw_ref.finished.store(true, std::memory_order_release);
+      }
     }
     pw_ref.running.store(false, std::memory_order_release);
   });
@@ -2615,6 +2628,7 @@ ShaderPrewarmStats GuestShadersGetPrewarmStats() {
   if (!pw.started.load(std::memory_order_acquire))
     return out;
   const PsoPrecacheStats ps = PsoPrecacheGetStats();
+  out.cache_warm = state().pipeline_cache_warm.load(std::memory_order_acquire);
   out.shaders_done = pw.done.load(std::memory_order_acquire);
   out.shaders_total = pw.total.load(std::memory_order_acquire);
   out.pipelines_total = ps.queued;

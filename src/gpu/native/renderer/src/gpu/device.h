@@ -293,6 +293,7 @@ struct VideoState {
   // WoS port: v4 pipeline cache keying by the active driver capabilities / effective settings
   // that select pipeline and render-pass variants (computed once before loading the cache).
   u64 pipeline_cache_caps_key = 0;
+  std::atomic<bool> pipeline_cache_warm{false};
 
   std::mutex mutex;
   std::atomic<bool> ready{false};

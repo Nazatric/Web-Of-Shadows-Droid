@@ -446,6 +446,7 @@ ShaderPrewarmProgress GetShaderPrewarmProgress() noexcept {
   const eot::gpu::ShaderPrewarmStats st = eot::gpu::GuestShadersGetPrewarmStats();
   out.active = st.active;
   out.finished = st.finished;
+  out.cache_warm = st.cache_warm;
   out.done = st.done;
   out.total = st.total;
   out.shaders_done = st.shaders_done;

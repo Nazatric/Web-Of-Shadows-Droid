@@ -78,6 +78,7 @@ plume::RenderShader *ResolveFastTonemap539fc9f0Shader(VideoState &s);
 struct ShaderPrewarmStats {
   bool active = false;
   bool finished = false;
+  bool cache_warm = false;
   u32 done = 0;
   u32 total = 0;
   u32 shaders_done = 0;

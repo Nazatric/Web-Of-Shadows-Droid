@@ -541,8 +541,9 @@ bool TouchOverlay::NeedsContinuousPaint() const {
   }
 #if defined(WOS_ENABLE_NATIVE_RENDERER)
   const auto pw = native_renderer::GetShaderPrewarmProgress();
-  if (pw.active || (pw.finished && shader_prewarm_finished_ms_ != 0 &&
-                    ControlState::NowMs() < shader_prewarm_finished_ms_ + 1600)) {
+  if (!pw.cache_warm &&
+      (pw.active || (pw.finished && shader_prewarm_finished_ms_ != 0 &&
+                     ControlState::NowMs() < shader_prewarm_finished_ms_ + 1600))) {
     return true;
   }
 #endif
@@ -910,7 +911,9 @@ bool TouchOverlay::Draw(ImGuiIO& io) {
 void TouchOverlay::DrawShaderPrewarmHud(const ImGuiIO& io) {
 #if defined(WOS_ENABLE_NATIVE_RENDERER)
   const auto pw = native_renderer::GetShaderPrewarmProgress();
-  if (pw.total == 0) {
+  // Warm launches already have a populated VkPipelineCache on disk for this GPU/driver, so keep
+  // lightweight in-memory module loading silent instead of nagging the user every time.
+  if (pw.total == 0 || pw.cache_warm) {
     return;
   }
   const int64_t now_ms = ControlState::NowMs();
@@ -990,8 +993,8 @@ void TouchOverlay::DrawShaderPrewarmHud(const ImGuiIO& io) {
   }
 
   const float warn_y = bar_y1 + gap;
-  const char* warn_text = complete ? "All precompiled shaders loaded. Ready to play."
-                                   : "Shaders loading - do not enter the 3D world yet.";
+  const char* warn_text = complete ? "All precompiled shaders ready. Enjoy the game!"
+                                   : "First-time shader setup - do not enter the 3D world yet.";
   dl.AddText(font, warn_sz, ImVec2(inner_x0, warn_y), warn_col, warn_text);
 #else
   (void)io;
@@ -2947,8 +2950,9 @@ void TouchOverlay::DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool na
     const int step = DrawChoiceRow(
         "##v_preset", "GRAPHICS PRESET", preset_label, row_cursor, selected_row_, nav_delta_x,
         nav_confirm, is_focused,
-        "FAST: no MSAA/AA/aniso. CONSOLE: 2X MSAA, 2X aniso. HIGH: 4X MSAA, FXAA, 16X aniso. "
-        "Does not change resolution, driver, aspect, VSync or FPS limit.");
+        "FAST: best FPS (no edge smoothing, low texture detail). CONSOLE: balanced FPS (no edge "
+        "smoothing, medium texture clarity). HIGH: sharper look (2X smoothing, best texture "
+        "clarity). Keeps your chosen resolution, FPS limit and driver.");
     if (step != 0) {
       const int next_idx = matched >= 0 ? WrapIndex(matched, step, 3) : (step > 0 ? 0 : 2);
       apply_preset(next_idx, true);
@@ -3064,9 +3068,11 @@ void TouchOverlay::DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool na
     static constexpr const char* kMsaaLabels[] = {"OFF", "2X", "4X"};
     const int32_t cur_msaa = Video().msaa.Get();
     int msaa_idx = cur_msaa == 4 ? 2 : (cur_msaa == 2 ? 1 : 0);
-    if (const int step = DrawChoiceRow("##v_native_msaa", "MSAA", kMsaaLabels[msaa_idx], row_cursor,
-                                       selected_row_, nav_delta_x, nav_confirm, is_focused,
-                                       "Hardware multisample anti-aliasing.");
+    if (const int step = DrawChoiceRow("##v_native_msaa", "EDGE SMOOTHING (MSAA)",
+                                       kMsaaLabels[msaa_idx], row_cursor, selected_row_,
+                                       nav_delta_x, nav_confirm, is_focused,
+                                       "Smooths jagged edges on buildings and suits. OFF gives "
+                                       "the biggest FPS boost on phones.");
         step != 0) {
       msaa_idx = WrapIndex(msaa_idx, step, 3);
       (void)Video().msaa.Set(kMsaaValues[msaa_idx]);
@@ -3081,10 +3087,11 @@ void TouchOverlay::DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool na
     }
     static constexpr const char* kFxaaNativeValues[] = {"off", "fxaa"};
     static constexpr const char* kFxaaNativeLabels[] = {"OFF", "FXAA"};
-    if (DrawChoiceSettingRow("##v_native_taa", "POST-PROCESS AA", "wos.host_aa", kFxaaNativeValues,
-                             kFxaaNativeLabels, 2, row_cursor, selected_row_, nav_delta_x,
-                             nav_confirm, is_focused,
-                             "Screen-space anti-aliasing filter.") != 0) {
+    if (DrawChoiceSettingRow("##v_native_taa", "SOFT EDGE FILTER (FXAA)", "wos.host_aa",
+                             kFxaaNativeValues, kFxaaNativeLabels, 2, row_cursor, selected_row_,
+                             nav_delta_x, nav_confirm, is_focused,
+                             "Light blur filter to hide jagged lines. Turn OFF for higher FPS "
+                             "and a crisper image.") != 0) {
 #if defined(WOS_ENABLE_NATIVE_RENDERER)
       native_renderer::SyncSettings();
 #endif
@@ -3101,10 +3108,11 @@ void TouchOverlay::DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool na
         break;
       }
     }
-    if (const int step = DrawChoiceRow("##v_native_aniso", "ANISOTROPIC FILTERING",
+    if (const int step = DrawChoiceRow("##v_native_aniso", "TEXTURE CLARITY",
                                        kNativeAnisoLabels[aniso_idx], row_cursor, selected_row_,
                                        nav_delta_x, nav_confirm, is_focused,
-                                       "Texture filtering quality for angled surfaces.");
+                                       "Keeps roads and walls sharp when viewed from a distance. "
+                                       "Higher values look cleaner with very small FPS cost.");
         step != 0) {
       aniso_idx = WrapIndex(aniso_idx, step, 6);
       (void)Video().anisotropy.Set(kNativeAnisoValues[aniso_idx]);
@@ -3145,7 +3153,8 @@ void TouchOverlay::DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool na
   if (native_active) {
     DrawNativeSection("ADVANCED");
     static constexpr int32_t kShadowResValues[] = {0, 1024, 2048, 4096};
-    static constexpr const char* kShadowResLabels[] = {"AUTO", "1024", "2048", "4096"};
+    static constexpr const char* kShadowResLabels[] = {"AUTO", "LOW (1024)", "MED (2048)",
+                                                       "HIGH (4096)"};
     // All three settings below are kRequiresRestart: read GetText() (staged value), not Get()
     // (boot-time active value), otherwise tapping them snaps the UI right back to the old value.
     const int32_t cur_shadow = ReadStagedInt(Video().shadow_map_size);
@@ -3158,10 +3167,11 @@ void TouchOverlay::DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool na
         break;
       }
     }
-    if (const int step = DrawChoiceRow("##v_shadow_res", "SHADOW RESOLUTION *",
+    if (const int step = DrawChoiceRow("##v_shadow_res", "SHADOW QUALITY *",
                                        kShadowResLabels[sh_idx], row_cursor, selected_row_,
                                        nav_delta_x, nav_confirm, is_focused,
-                                       "Shadow map tile resolution; applies on restart.");
+                                       "How sharp shadows look. Lower = higher FPS, Higher = "
+                                       "cleaner shadows. Applies after restart.");
         step != 0) {
       sh_idx = WrapIndex(sh_idx, step, 4);
       (void)Video().shadow_map_size.Set(kShadowResValues[sh_idx]);
@@ -3169,18 +3179,20 @@ void TouchOverlay::DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool na
       SaveAllSettingsToConfig();
     }
 
-    if (DrawToggleRow("##v_shadow_d32", "32-BIT SHADOW DEPTH *", cur_shadow_d32,
+    if (DrawToggleRow("##v_shadow_d32", "SMOOTHER SHADOWS *", cur_shadow_d32,
                       row_cursor, selected_row_, nav_delta_x, nav_confirm, is_focused,
-                      "Use 32-bit float depth for shadow maps when supported; applies on restart.")) {
+                      "Reduces jagged or flickering shadow lines on buildings. Slightly slower "
+                      "on older phones. Applies after restart.")) {
       (void)Video().shadow_d32.Set(!cur_shadow_d32);
       restart_needed_ = true;
       SaveAllSettingsToConfig();
     }
 
-    if (DrawToggleRow("##v_hdr_r11g11b10", "32-BIT HDR (R11G11B10F) *",
+    if (DrawToggleRow("##v_hdr_r11g11b10", "FAST HDR LIGHTING *",
                       cur_hdr_r11, row_cursor, selected_row_, nav_delta_x,
                       nav_confirm, is_focused,
-                      "Halves HDR color target bandwidth (cfmt 3/12 only); applies on restart.")) {
+                      "Uses half the memory for lighting to boost FPS with nearly the same look. "
+                      "Turn OFF if colors look weird. Applies after restart.")) {
       (void)Video().hdr_r11g11b10.Set(!cur_hdr_r11);
       restart_needed_ = true;
       SaveAllSettingsToConfig();
@@ -3193,12 +3205,13 @@ void TouchOverlay::DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool na
     }
 
     static constexpr int32_t kVrsValues[] = {0, 1, 2, 3};
-    static constexpr const char* kVrsLabels[] = {"OFF", "VFX 2X2", "BALANCED", "MAX 2X2"};
+    static constexpr const char* kVrsLabels[] = {"OFF", "EFFECTS", "BALANCED", "FAST"};
     const int32_t cur_vrs = std::clamp(Video().vrs_mode.Get(), 0, 3);
-    if (const int step = DrawChoiceRow("##v_vrs", "VARIABLE RATE SHADING", kVrsLabels[cur_vrs],
+    if (const int step = DrawChoiceRow("##v_vrs", "DYNAMIC SHADING (VRS)", kVrsLabels[cur_vrs],
                                        row_cursor, selected_row_, nav_delta_x, nav_confirm,
                                        is_focused,
-                                       "Reduces shading rate (warning: 2x2 softens/pixelates glows and halos).");
+                                       "Lowers detail in fast/glowing areas for extra FPS. Turn "
+                                       "OFF if glowing lights or icons look blocky.");
         step != 0) {
       const int next_vrs = WrapIndex(cur_vrs, step, 4);
       (void)Video().vrs_mode.Set(kVrsValues[next_vrs]);
@@ -3218,10 +3231,11 @@ void TouchOverlay::DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool na
         break;
       }
     }
-    if (const int step = DrawChoiceRow("##v_pip_scale", "PIP RESOLUTION", kPipLabels[pip_idx],
-                                       row_cursor, selected_row_, nav_delta_x, nav_confirm,
-                                       is_focused,
-                                       "Resolution scale for secondary picture-in-picture mirrors.");
+    if (const int step = DrawChoiceRow("##v_pip_scale", "SECONDARY VIEW QUALITY",
+                                       kPipLabels[pip_idx], row_cursor, selected_row_,
+                                       nav_delta_x, nav_confirm, is_focused,
+                                       "Sharpness of extra views like mirrors or mini-screens. "
+                                       "Lower gives higher FPS.");
         step != 0) {
       pip_idx = WrapIndex(pip_idx, step, 4);
       (void)Video().pip_scale.Set(kPipValues[pip_idx]);
@@ -3233,7 +3247,7 @@ void TouchOverlay::DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool na
 
     if (DrawToggleRow("##v_mblur", "MOTION BLUR", Video().motion_blur.Get(), row_cursor,
                       selected_row_, nav_delta_x, nav_confirm, is_focused,
-                      "Enable or disable the camera/object motion blur pass.")) {
+                      "Soft blur while swinging or turning fast. Turn OFF for a sharper image.")) {
       (void)Video().motion_blur.Set(!Video().motion_blur.Get());
 #if defined(WOS_ENABLE_NATIVE_RENDERER)
       native_renderer::SyncSettings();

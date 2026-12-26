@@ -23,6 +23,7 @@
 
 #include "gpu/d3d.h"
 #include "gpu/device.h"
+#include "gpu/format.h"
 #include "gpu/pipeline/pso_precache.h"
 #include "gpu/pipeline/pso_predictor.h"
 #include "gpu/pipeline/pso_records.h"
@@ -422,6 +423,19 @@ PsoBuildResult BuildPipelineFromRecord(VideoState &s, const PsoRecord &r, PsoSou
   const VsVariant variant = VsVariantFor(vs_entry, ps_entry, r.state.psHash == 0, r.state.velocity);
   if (r.state.velocity && (variant != VsVariant::Velocity || !Settings::MotionVectors()))
     return PsoBuildResult::Skipped;
+  // Skip bundled pipelines whose render-target or shadow-depth format is not active on this
+  // session (e.g. R11G11B10F when Fast HDR Lighting is off, or D32_FLOAT when Smoother Shadows
+  // is off) so we never waste compile time or hit unsupported formats on older GPUs.
+  if (!HdrR11G11B10Enabled()) {
+    for (u32 i = 0; i < r.state.rtCount && i < 4; ++i) {
+      if (r.state.rtFormats[i] == plume::RenderFormat::R11G11B10_FLOAT)
+        return PsoBuildResult::Skipped;
+    }
+  }
+  if (!ShadowD32Enabled() && r.state.rtCount == 0 &&
+      r.state.dsFormat == plume::RenderFormat::D32_FLOAT) {
+    return PsoBuildResult::Skipped;
+  }
   st.vs = GetHostShaderByHash(s, r.state.vsHash, r.state.spec, false, true, variant);
   st.ps = r.state.psHash
               ? GetHostShaderByHash(s, r.state.psHash, r.state.spec, true, true,

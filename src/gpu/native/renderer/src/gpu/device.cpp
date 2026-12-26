@@ -2201,6 +2201,7 @@ bool Video::CreateHostDevice(rex::ui::Window *window) {
     const std::string vk_cache_path =
         VulkanPipelineCachePath(s, root, &cache_vendor, &cache_device, &cache_driver);
     if (s.device->loadPipelineCache(vk_cache_path)) {
+      s.pipeline_cache_warm.store(true, std::memory_order_release);
       std::error_code ec;
       const auto bytes = std::filesystem::file_size(vk_cache_path, ec);
       EOT_INFO("[pso] loaded Vulkan VkPipelineCache ({} bytes) from {} (vendor={:#06x} "

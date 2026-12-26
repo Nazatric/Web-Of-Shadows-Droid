@@ -49,6 +49,7 @@ void SetGameplayActive(bool active) noexcept;
 struct ShaderPrewarmProgress {
   bool active = false;
   bool finished = false;
+  bool cache_warm = false;
   uint32_t done = 0;
   uint32_t total = 0;
   uint32_t shaders_done = 0;
