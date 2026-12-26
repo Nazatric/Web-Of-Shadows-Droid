@@ -2636,9 +2636,7 @@ void TouchOverlay::DrawGameSection(int& row_cursor, int nav_delta_x, bool nav_co
     double next = *gamma;
     if (DrawSliderRow("##g_gamma", "IN-GAME BRIGHTNESS", *gamma, 0.0, 1.0, 0.05, "%.2f", 1.0,
                       row_cursor, selected_row_, nav_delta_x, nav_confirm, is_focused,
-                      "Game profile brightness. For instant results on any screen, use "
-                      "DISPLAY > SCREEN BRIGHTNESS / GAMMA.",
-                      &next)) {
+                      "Adjust overall screen brightness inside the game.", &next)) {
       (void)wos::hooks::WriteGuestGamma(static_cast<float>(next));
       g_setting_changed_this_frame = true;
     }
@@ -2767,35 +2765,6 @@ void TouchOverlay::DrawDisplaySection(int& row_cursor, int nav_delta_x, bool nav
 #endif
       g_setting_changed_this_frame = true;
       SaveAllSettingsToConfig();
-    }
-
-    {
-      const double cur_bright = std::clamp(Video().brightness.Get(), -0.35, 0.35);
-      double next_bright = cur_bright;
-      if (DrawSliderRow("##d_brightness", "SCREEN BRIGHTNESS", cur_bright, -0.35, 0.35, 0.02,
-                        "%+.2f", 0.0, row_cursor, selected_row_, nav_delta_x, nav_confirm,
-                        is_focused,
-                        "Lift dark scenes or lower glare immediately without restarting.",
-                        &next_bright)) {
-        (void)Video().brightness.Set(std::clamp(next_bright, -0.35, 0.35));
-#if defined(WOS_ENABLE_NATIVE_RENDERER)
-        native_renderer::SyncSettings();
-#endif
-        g_setting_changed_this_frame = true;
-      }
-
-      const double cur_gamma = std::clamp(Video().gamma.Get(), 0.5, 2.2);
-      double next_gamma = cur_gamma;
-      if (DrawSliderRow("##d_gamma", "SCREEN GAMMA", cur_gamma, 0.5, 2.2, 0.05, "%.2f", 1.0,
-                        row_cursor, selected_row_, nav_delta_x, nav_confirm, is_focused,
-                        "Higher values brighten dark shadows immediately (1.0 = default).",
-                        &next_gamma)) {
-        (void)Video().gamma.Set(std::clamp(next_gamma, 0.5, 2.2));
-#if defined(WOS_ENABLE_NATIVE_RENDERER)
-        native_renderer::SyncSettings();
-#endif
-        g_setting_changed_this_frame = true;
-      }
     }
   } else {
     static constexpr const char* kScaleValues[] = {"1", "2", "3"};

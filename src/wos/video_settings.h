@@ -73,12 +73,6 @@ class VideoSettings final : public rex::SettingOwner {
               rex::Range(25, 100));
   REX_SETTING(bool, motion_blur, true,
               "Enable camera/object motion blur pass");
-  REX_SETTING(double, brightness, 0.0,
-              "Screen brightness offset for Native Vulkan (-0.35..0.35)",
-              rex::Range(-0.35, 0.35));
-  REX_SETTING(double, gamma, 1.0,
-              "Screen gamma curve for Native Vulkan (0.5..2.2)",
-              rex::Range(0.5, 2.2));
   REX_SETTING(std::string, renderer,
 #if defined(__ANDROID__)
               "native_vulkan",

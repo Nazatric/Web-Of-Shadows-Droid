@@ -4494,7 +4494,7 @@ void GuestShadersStartPrewarm(VideoState &s) {
         push_variant(VsVariant::Velocity);
     }
 
-    const u32 total_jobs = static_cast<u32>(jobs.size()) + 1u;  // +1 for fast tonemap 539fc9f0
+    const u32 total_jobs = static_cast<u32>(jobs.size());
     pw_ref.total.store(total_jobs, std::memory_order_release);
     EOT_INFO("[shaders] background prewarm started: {} shader variants (from {} cached shaders, "
              "dynamic_ssbo={})",
@@ -4526,8 +4526,6 @@ void GuestShadersStartPrewarm(VideoState &s) {
     }
     if (!pw_ref.stop.load(std::memory_order_acquire) &&
         !s.shutting_down.load(std::memory_order_acquire)) {
-      (void)ResolveFastTonemap539fc9f0Shader(s);
-      pw_ref.done.store(++completed, std::memory_order_release);
       // Wait for queued PsoPrecache pipelines to finish before persisting VkPipelineCache so
       // even a first launch writes all compiled bundled pipelines to disk immediately.
       while (!pw_ref.stop.load(std::memory_order_acquire) &&

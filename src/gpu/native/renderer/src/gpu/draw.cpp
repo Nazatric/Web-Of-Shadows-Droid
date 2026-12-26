@@ -4552,22 +4552,12 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
       }
     }
   }
-  if (ps && ps->hash == kFastTonemap539fc9f0Hash && sc.biasedTextures == 0 &&
-      sc.sintTexcoords == 0 && (sc.packedDec3 & 0xC0000000u) == 0x40000000u &&
-      (st.spec & kSpecAlphaTest) == 0 && !SkipByShader(st.vsHash, ps->hash)) {
-    if (plume::RenderShader *fast_ps = ResolveFastTonemap539fc9f0Shader(s)) {
-      PipelineState fast_st = st;
-      fast_st.ps = fast_ps;
-      fast_st.psHash = kFastTonemap539fc9f0PsoHash;
-      bool skip_fast = false;
-      if (plume::RenderPipeline *fast_pso =
-              GetOrCreatePipeline(s, fast_st, false, PsoSource::Draw, 0xFFFF, &skip_fast)) {
-        pipeline = fast_pso;
-        st.ps = fast_ps;
-      }
-    }
-  } else if (ps && !targets.velocity && sc.biasedTextures == 0 && sc.sintTexcoords == 0 &&
-             (sc.packedDec3 & 0x80000000u) == 0 && !SkipByShader(st.vsHash, ps->hash)) {
+  // Bypass kFastTonemap539fc9f0Spv and slim_ps on ps=539fc9f00bfb0b9c: logs proved full8/front
+  // dropped from 0.35-0.47 (pre-86e05ef) to 0.13-0.21 (-54% brightness) on identical full16f/
+  // small16f inputs. Use the original Xbox 360 539fc9f00bfb0b9c shader verbatim.
+  if (ps && ps->hash != kFastTonemap539fc9f0Hash && !targets.velocity && sc.biasedTextures == 0 &&
+      sc.sintTexcoords == 0 && (sc.packedDec3 & 0x80000000u) == 0 &&
+      !SkipByShader(st.vsHash, ps->hash)) {
     if (plume::RenderShader *slim_ps = ResolveSlimPixelShader(s, *ps, st.spec)) {
       PipelineState slim_st = st;
       slim_st.ps = slim_ps;
