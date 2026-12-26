@@ -2727,6 +2727,248 @@ bool StripDeadBiasSintSrgb(std::vector<u8> &spirv) {
   }
   out.insert(out.end(), in.begin() + fn_end.off, in.begin() + fn_end.off + fn_end.wc);
 
+  // Pass 2: collapse Xenos 5-op zero-wins FMul sequences (OpFOrdEqual x2 + OpFMul + OpSelect x2)
+  // into a single OpFMul so Mali/Adreno/PowerVR can fuse FMUL+FADD -> FMA (29,874 instances across
+  // 716 slimmed PS). Strictly skips any operand transitively tainted by FDiv/Log2/Exp2/Pow/RSqrt.
+  {
+    std::unordered_set<u32> fzeros;
+    std::unordered_set<u32> tainted;
+    std::unordered_map<u32, u32> feq_operand;
+    std::unordered_map<u32, std::pair<u32, u32>> fmul_ops;
+    struct SelInfo { u32 c, t, f; };
+    std::unordered_map<u32, SelInfo> sels;
+    constexpr u32 kOpTypeFloat = 22;
+    constexpr u32 kOpConstantComposite = 44;
+    constexpr u32 kOpExtInst = 12;
+    constexpr u32 kOpPhi = 245;
+    constexpr u32 kOpBitcast = 124;
+    constexpr u32 kOpFDiv = 136;
+    constexpr u32 kOpFMul = 133;
+    constexpr u32 kOpFOrdEqual = 180;
+    constexpr u32 kOpSelect = 169;
+    constexpr u32 kOpAccessChain = 65;
+    constexpr u32 kOpInBoundsAccessChain = 66;
+    constexpr u32 kOpVectorShuffle = 79;
+    constexpr u32 kOpCompositeConstruct = 80;
+    constexpr u32 kOpCompositeExtract = 81;
+    constexpr u32 kOpCompositeInsert = 82;
+    constexpr u32 kOpCopyObject = 83;
+    constexpr u32 kOpFNegate = 127;
+    constexpr u32 kOpFAdd = 129;
+    constexpr u32 kOpFSub = 131;
+    constexpr u32 kOpVectorTimesScalar = 142;
+    constexpr u32 kOpDot = 148;
+
+    u32 float_ty = 0;
+    size_t out_first_fn = out.size();
+    for (size_t i = 5; i < out.size();) {
+      const u32 wc = out[i] >> 16;
+      const u32 op = out[i] & 0xFFFFu;
+      if (wc == 0 || wc > out.size() - i) break;
+      if (op == kOpTypeFloat && wc == 3 && out[i + 2] == 32) {
+        float_ty = out[i + 1];
+      } else if (op == kOpConstant && wc == 4 && out[i + 1] == float_ty &&
+                 (out[i + 3] & 0x7FFFFFFFu) == 0u) {
+        fzeros.insert(out[i + 2]);
+      } else if (op == kOpConstantComposite && wc >= 4) {
+        bool all_z = true;
+        for (u32 k = 3; k < wc; ++k) all_z = all_z && fzeros.count(out[i + k]);
+        if (all_z) fzeros.insert(out[i + 2]);
+      } else if (op == kOpFunction) {
+        out_first_fn = i;
+        break;
+      }
+      i += wc;
+    }
+
+    if (out_first_fn < out.size() && !fzeros.empty()) {
+      std::vector<Slice> fn_insts;
+      for (size_t i = out_first_fn; i < out.size();) {
+        const u32 wc = out[i] >> 16;
+        if (wc == 0 || wc > out.size() - i) break;
+        fn_insts.push_back({i, wc});
+        i += wc;
+      }
+      for (int pass = 0; pass < 16; ++pass) {
+        const size_t before = tainted.size();
+        for (const Slice &sl : fn_insts) {
+          const u32 *ins = &out[sl.off];
+          const u32 op = ins[0] & 0xFFFFu;
+          const u32 wc = sl.wc;
+          if (op == kOpFDiv && wc >= 3) {
+            tainted.insert(ins[2]);
+          } else if (op == kOpExtInst && wc >= 5 &&
+                     (ins[4] == 26u || ins[4] == 27u || ins[4] == 28u ||
+                      ins[4] == 29u || ins[4] == 30u || ins[4] == 31u ||
+                      ins[4] == 32u)) {
+            tainted.insert(ins[2]);
+          } else if (op == kOpStore && wc >= 3 && tainted.count(ins[2])) {
+            tainted.insert(ins[1]);
+          } else if (op == kOpLoad && wc >= 4 && tainted.count(ins[3])) {
+            tainted.insert(ins[2]);
+          } else if (op == kOpPhi && wc >= 5) {
+            for (u32 k = 3; k + 1 < wc; k += 2) {
+              if (tainted.count(ins[k])) {
+                tainted.insert(ins[2]);
+                break;
+              }
+            }
+          } else if ((op == kOpAccessChain || op == kOpInBoundsAccessChain) && wc >= 4 &&
+                     tainted.count(ins[3])) {
+            tainted.insert(ins[2]);
+          } else if ((op == kOpVectorShuffle || op == kOpCompositeConstruct ||
+                      op == kOpCompositeExtract || op == kOpCompositeInsert ||
+                      op == kOpCopyObject || op == kOpBitcast ||
+                      op == kOpFNegate || op == kOpFAdd ||
+                      op == kOpFSub || op == kOpFMul || op == kOpVectorTimesScalar ||
+                      op == kOpDot || op == kOpSelect) && wc >= 4) {
+            for (u32 k = 3; k < wc; ++k) {
+              if (tainted.count(ins[k])) {
+                tainted.insert(ins[2]);
+                break;
+              }
+            }
+          }
+        }
+        if (tainted.size() == before) break;
+      }
+      for (const Slice &sl : fn_insts) {
+        const u32 *ins = &out[sl.off];
+        const u32 op = ins[0] & 0xFFFFu;
+        if (op == kOpFOrdEqual && sl.wc == 5) {
+          if (fzeros.count(ins[4])) feq_operand[ins[2]] = ins[3];
+          else if (fzeros.count(ins[3])) feq_operand[ins[2]] = ins[4];
+        } else if (op == kOpFMul && sl.wc == 5) {
+          fmul_ops[ins[2]] = {ins[3], ins[4]};
+        } else if (op == kOpSelect && sl.wc == 6) {
+          sels[ins[2]] = {ins[3], ins[4], ins[5]};
+        }
+      }
+      std::unordered_map<u32, u32> replace_id;
+      for (const auto &[sid, s1] : sels) {
+        if (!fzeros.count(s1.t)) continue;
+        auto e1 = feq_operand.find(s1.c);
+        if (e1 == feq_operand.end()) continue;
+        auto s2it = sels.find(s1.f);
+        if (s2it != sels.end() && fzeros.count(s2it->second.t)) {
+          auto e2 = feq_operand.find(s2it->second.c);
+          auto mit = fmul_ops.find(s2it->second.f);
+          if (e2 != feq_operand.end() && mit != fmul_ops.end()) {
+            const auto [a, b] = mit->second;
+            if (!tainted.count(a) && !tainted.count(b) &&
+                ((e1->second == a && e2->second == b) || (e1->second == b && e2->second == a))) {
+              replace_id[sid] = s2it->second.f;
+            }
+          }
+        } else {
+          auto mit = fmul_ops.find(s1.f);
+          if (mit != fmul_ops.end()) {
+            const auto [a, b] = mit->second;
+            if (!tainted.count(a) && !tainted.count(b) &&
+                (e1->second == a || e1->second == b)) {
+              replace_id[sid] = s1.f;
+            }
+          }
+        }
+      }
+      if (!replace_id.empty()) {
+        auto resolve = [&](u32 id) -> u32 {
+          for (int hops = 0; hops < 16; ++hops) {
+            auto it = replace_id.find(id);
+            if (it == replace_id.end()) break;
+            id = it->second;
+          }
+          return id;
+        };
+        // Rewrite all operand uses in function body (never touch result IDs, type IDs, or labels)
+        for (const Slice &sl : fn_insts) {
+          u32 *ins = &out[sl.off];
+          const u32 op = ins[0] & 0xFFFFu;
+          const u32 wc = sl.wc;
+          if (op == kOpStore && wc >= 3) {
+            ins[2] = resolve(ins[2]);
+          } else if (op == kOpReturnValue && wc >= 2) {
+            ins[1] = resolve(ins[1]);
+          } else if (op == kOpPhi && wc >= 5) {
+            for (u32 k = 3; k + 1 < wc; k += 2) ins[k] = resolve(ins[k]);
+          } else if (op == kOpExtInst && wc >= 6) {
+            for (u32 k = 5; k < wc; ++k) ins[k] = resolve(ins[k]);
+          } else if (op == kOpVectorShuffle && wc >= 6) {
+            ins[3] = resolve(ins[3]);
+            ins[4] = resolve(ins[4]);
+          } else if (op == kOpCompositeInsert && wc >= 5) {
+            ins[3] = resolve(ins[3]);
+            ins[4] = resolve(ins[4]);
+          } else if (op == kOpCompositeExtract && wc >= 4) {
+            ins[3] = resolve(ins[3]);
+          } else if ((op == kOpCompositeConstruct || op == kOpCopyObject || op == kOpSelect ||
+                      (op >= 109 && op <= 204)) && wc >= 4) {
+            for (u32 k = 3; k < wc; ++k) ins[k] = resolve(ins[k]);
+          }
+        }
+        // Iteratively remove now-dead OpSelect / OpFOrdEqual instructions (and their decorations)
+        std::unordered_set<u32> dead_zw;
+        for (int iter = 0; iter < 3; ++iter) {
+          std::unordered_set<u32> used;
+          for (const Slice &sl : fn_insts) {
+            const u32 *ins = &out[sl.off];
+            const u32 op = ins[0] & 0xFFFFu;
+            const u32 wc = sl.wc;
+            if ((op == kOpSelect || op == kOpFOrdEqual) && wc >= 3 && dead_zw.count(ins[2]))
+              continue;
+            if (op == kOpStore && wc >= 3) { used.insert(ins[1]); used.insert(ins[2]); }
+            else if (op == kOpReturnValue && wc >= 2) { used.insert(ins[1]); }
+            else if (op == kOpBranchConditional && wc >= 4) { used.insert(ins[1]); }
+            else if (op == kOpSwitch && wc >= 3) { used.insert(ins[1]); }
+            else if (op == kOpPhi && wc >= 5) {
+              for (u32 k = 3; k + 1 < wc; k += 2) used.insert(ins[k]);
+            } else if (op == kOpExtInst && wc >= 6) {
+              for (u32 k = 5; k < wc; ++k) used.insert(ins[k]);
+            } else if (op == kOpVectorShuffle && wc >= 6) {
+              used.insert(ins[3]); used.insert(ins[4]);
+            } else if (op == kOpCompositeExtract && wc >= 4) {
+              used.insert(ins[3]);
+            } else if (op == kOpLoad && wc >= 4) {
+              used.insert(ins[3]);
+            } else if (wc >= 4 && !is_no_result(op) && op != kOpLabel && op != kOpFunction) {
+              for (u32 k = 3; k < wc; ++k) used.insert(ins[k]);
+            }
+          }
+          bool added = false;
+          for (const Slice &sl : fn_insts) {
+            const u32 *ins = &out[sl.off];
+            const u32 op = ins[0] & 0xFFFFu;
+            if ((op == kOpSelect || op == kOpFOrdEqual) && sl.wc >= 3 &&
+                !used.count(ins[2]) && dead_zw.insert(ins[2]).second) {
+              added = true;
+            }
+          }
+          if (!added) break;
+        }
+        if (!dead_zw.empty()) {
+          std::vector<u32> out2;
+          out2.reserve(out.size());
+          out2.insert(out2.end(), out.begin(), out.begin() + 5);
+          for (size_t i = 5; i < out.size();) {
+            const u32 wc = out[i] >> 16;
+            const u32 op = out[i] & 0xFFFFu;
+            if ((op == kOpName || op == kOpDecorate) && wc >= 2 && dead_zw.count(out[i + 1])) {
+              i += wc;
+              continue;
+            }
+            if ((op == kOpSelect || op == kOpFOrdEqual) && wc >= 3 && dead_zw.count(out[i + 2])) {
+              i += wc;
+              continue;
+            }
+            out2.insert(out2.end(), out.begin() + i, out.begin() + i + wc);
+            i += wc;
+          }
+          out.swap(out2);
+        }
+      }
+    }
+  }
+
   spirv.resize(out.size() * 4);
   std::memcpy(spirv.data(), out.data(), spirv.size());
   return true;
