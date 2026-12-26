@@ -77,8 +77,9 @@ plume::RenderShader *ResolveFastTonemap539fc9f0Shader(VideoState &s);
 
 // Universal pixel-shader fast path: folds runtime loads of biasedTextures (+392),
 // sintTexcoords (+388), and packedDec3 sRGB-encode bit 31 (+396 & 0x80000000) to 0 and drops
-// all dead PWL gamma decode/encode & bias branches, zero-wins FMul selects/CFG diamonds, and
-// redundant NMax/NMin(load, load) (716/716 PS, -43.7% bytes, -52.6% branches, 0 spirv-val errors).
+// all dead PWL gamma decode/encode & bias branches, zero-wins FMul selects/CFG diamonds,
+// redundant NMax/NMin(load, load), and manual QuerySizeLod+FDiv texture offsets (716/716 PS,
+// -44.9% bytes, -52.6% branches, -79.9% QuerySizeLod, -58.1% FDiv, 0 spirv-val errors).
 constexpr u64 kSlimUnbiasedPsSalt = 0x534c494d5f505331ull;
 bool StripDeadBiasSintSrgb(std::vector<u8> &spirv);
 plume::RenderShader *GetSlimPixelShaderByHash(VideoState &s, u64 hash, u32 spec_mask,

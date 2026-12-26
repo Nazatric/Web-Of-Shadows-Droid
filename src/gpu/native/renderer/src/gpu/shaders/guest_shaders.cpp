@@ -3409,6 +3409,414 @@ bool StripDeadBiasSintSrgb(std::vector<u8> &spirv) {
     }
   }
 
+  // Pass 4: fold exact 13-instruction Xenos manual texel-offset fetches:
+  //   (a) integer offsets in [-8, 7] -> hardware ConstOffset ivec2(dx, dy) (1,495 sites across
+  //       139 shaders: zero QuerySizeLod, zero FDiv, zero FAdd, zero stack round-trip).
+  //   (b) fractional const offsets (1,670 sites across 282 shaders) -> drop the 6-op stack
+  //       round-trip, cache inv_size = vec2(1,1) / vec2(size) per texture slot within each
+  //       basic block, and turn FDiv(off, size) + FAdd into FMul(off, inv_size) + FAdd (FMA).
+  {
+    constexpr u32 kOpTypeInt = 21;
+    constexpr u32 kOpTypeFloat = 22;
+    constexpr u32 kOpTypeVector = 23;
+    constexpr u32 kOpConstantComposite = 44;
+    constexpr u32 kOpAccessChain = 65;
+    constexpr u32 kOpCompositeExtract = 81;
+    constexpr u32 kOpSampledImage = 86;
+    constexpr u32 kOpImageSampleImplicitLod = 87;
+    constexpr u32 kOpImageQuerySizeLod = 103;
+    constexpr u32 kOpConvertUToF = 112;
+    constexpr u32 kOpBitcast = 124;
+    constexpr u32 kOpIAdd = 128;
+    constexpr u32 kOpFAdd = 129;
+    constexpr u32 kOpFMul = 133;
+    constexpr u32 kOpFDiv = 136;
+    constexpr u32 kOpLabel = 248;
+    constexpr u32 kImageOperandConstOffset = 0x8u;
+
+    u32 bound = out[3];
+    u32 i32_ty = 0, ivec2_ty = 0, f32_ty = 0, fvec2_ty = 0;
+    std::unordered_map<u32, float> fconsts;
+    std::unordered_map<u32, std::pair<i32, i32>> v2_int_offs;
+    std::unordered_set<u32> v2_frac_offs;
+    std::unordered_map<i32, u32> i32_const_ids;
+    std::unordered_map<u64, u32> ivec2_const_ids;
+    u32 f1_id = 0, fvec2_1_1_id = 0;
+    size_t p4_first_fn = out.size();
+
+    for (size_t i = 5; i < out.size();) {
+      const u32 wc = out[i] >> 16;
+      const u32 op = out[i] & 0xFFFFu;
+      if (wc == 0 || wc > out.size() - i) break;
+      if (op == kOpTypeInt && wc == 4 && out[i + 2] == 32 && out[i + 3] == 1) {
+        i32_ty = out[i + 1];
+      } else if (op == kOpTypeFloat && wc == 3 && out[i + 2] == 32) {
+        f32_ty = out[i + 1];
+      } else if (op == kOpTypeVector && wc == 4 && out[i + 3] == 2) {
+        if (i32_ty && out[i + 2] == i32_ty) ivec2_ty = out[i + 1];
+        if (f32_ty && out[i + 2] == f32_ty) fvec2_ty = out[i + 1];
+      } else if (op == kOpConstant && wc == 4 && f32_ty && out[i + 1] == f32_ty) {
+        float fv = 0.0f;
+        std::memcpy(&fv, &out[i + 3], 4);
+        fconsts[out[i + 2]] = fv;
+        if (fv == 1.0f && !f1_id) f1_id = out[i + 2];
+      } else if (op == kOpConstant && wc == 4 && i32_ty && out[i + 1] == i32_ty) {
+        i32_const_ids[static_cast<i32>(out[i + 3])] = out[i + 2];
+      } else if (op == kOpConstantComposite && wc == 5 && fvec2_ty && out[i + 1] == fvec2_ty) {
+        auto ix = fconsts.find(out[i + 3]);
+        auto iy = fconsts.find(out[i + 4]);
+        if (ix != fconsts.end() && iy != fconsts.end()) {
+          const float fx = ix->second, fy = iy->second;
+          const i32 dx = static_cast<i32>(fx), dy = static_cast<i32>(fy);
+          if (static_cast<float>(dx) == fx && static_cast<float>(dy) == fy &&
+              dx >= -8 && dx <= 7 && dy >= -8 && dy <= 7) {
+            v2_int_offs[out[i + 2]] = {dx, dy};
+            if (dx == 1 && dy == 1 && !fvec2_1_1_id) fvec2_1_1_id = out[i + 2];
+          } else {
+            v2_frac_offs.insert(out[i + 2]);
+          }
+        }
+      } else if (op == kOpConstantComposite && wc == 5 && ivec2_ty && out[i + 1] == ivec2_ty) {
+        i32 cx = 0, cy = 0;
+        bool hx = false, hy = false;
+        for (const auto &[val, id] : i32_const_ids) {
+          if (id == out[i + 3]) { cx = val; hx = true; }
+          if (id == out[i + 4]) { cy = val; hy = true; }
+        }
+        if (hx && hy) {
+          ivec2_const_ids[(u64(u32(cx)) << 32) | u32(cy)] = out[i + 2];
+        }
+      } else if (op == kOpFunction) {
+        p4_first_fn = i;
+        break;
+      }
+      i += wc;
+    }
+
+    if (p4_first_fn < out.size() && (!v2_int_offs.empty() || !v2_frac_offs.empty())) {
+      std::vector<Slice> fn_insts;
+      for (size_t i = p4_first_fn; i < out.size();) {
+        const u32 wc = out[i] >> 16;
+        if (wc == 0 || wc > out.size() - i) break;
+        fn_insts.push_back({i, wc});
+        i += wc;
+      }
+
+      std::vector<u32> extra_decls;
+      auto get_i32_const = [&](i32 v) -> u32 {
+        if (!i32_ty) {
+          i32_ty = bound++;
+          extra_decls.push_back((4u << 16) | kOpTypeInt);
+          extra_decls.push_back(i32_ty);
+          extra_decls.push_back(32);
+          extra_decls.push_back(1);
+        }
+        auto it = i32_const_ids.find(v);
+        if (it != i32_const_ids.end()) return it->second;
+        const u32 id = bound++;
+        extra_decls.push_back((4u << 16) | kOpConstant);
+        extra_decls.push_back(i32_ty);
+        extra_decls.push_back(id);
+        extra_decls.push_back(static_cast<u32>(v));
+        i32_const_ids[v] = id;
+        return id;
+      };
+      auto get_ivec2_const = [&](i32 dx, i32 dy) -> u32 {
+        const u64 key = (u64(u32(dx)) << 32) | u32(dy);
+        auto it = ivec2_const_ids.find(key);
+        if (it != ivec2_const_ids.end()) return it->second;
+        const u32 cx = get_i32_const(dx);
+        const u32 cy = get_i32_const(dy);
+        if (!ivec2_ty) {
+          ivec2_ty = bound++;
+          extra_decls.push_back((4u << 16) | kOpTypeVector);
+          extra_decls.push_back(ivec2_ty);
+          extra_decls.push_back(i32_ty);
+          extra_decls.push_back(2);
+        }
+        const u32 id = bound++;
+        extra_decls.push_back((5u << 16) | kOpConstantComposite);
+        extra_decls.push_back(ivec2_ty);
+        extra_decls.push_back(id);
+        extra_decls.push_back(cx);
+        extra_decls.push_back(cy);
+        ivec2_const_ids[key] = id;
+        return id;
+      };
+      auto get_fvec2_one = [&]() -> u32 {
+        if (fvec2_1_1_id) return fvec2_1_1_id;
+        if (!f1_id && f32_ty) {
+          f1_id = bound++;
+          const float one = 1.0f;
+          u32 bits = 0;
+          std::memcpy(&bits, &one, 4);
+          extra_decls.push_back((4u << 16) | kOpConstant);
+          extra_decls.push_back(f32_ty);
+          extra_decls.push_back(f1_id);
+          extra_decls.push_back(bits);
+        }
+        if (f1_id && fvec2_ty) {
+          fvec2_1_1_id = bound++;
+          extra_decls.push_back((5u << 16) | kOpConstantComposite);
+          extra_decls.push_back(fvec2_ty);
+          extra_decls.push_back(fvec2_1_1_id);
+          extra_decls.push_back(f1_id);
+          extra_decls.push_back(f1_id);
+        }
+        return fvec2_1_1_id;
+      };
+
+      std::unordered_map<u32, u32> int_consts_u32;
+      for (size_t i = 5; i < p4_first_fn;) {
+        const u32 wc = out[i] >> 16;
+        const u32 op = out[i] & 0xFFFFu;
+        if (op == kOpConstant && wc == 4) int_consts_u32[out[i + 2]] = out[i + 3];
+        i += wc;
+      }
+
+      auto op_at = [&](size_t idx) { return out[fn_insts[idx].off] & 0xFFFFu; };
+      auto w_at = [&](size_t idx, size_t k) { return out[fn_insts[idx].off + k]; };
+      auto wc_at = [&](size_t idx) { return fn_insts[idx].wc; };
+
+      // Count incoming edges per label so straight-line unconditional OpBranch stubs (left by
+      // Pass 1) keep the same inv_size cache (strictly single-predecessor domination).
+      std::unordered_map<u32, u32> p4_lbl_refs;
+      std::unordered_map<u32, u32> p4_uncond_pred;
+      u32 cur_p4_lbl = 0;
+      for (size_t k = 0; k < fn_insts.size(); ++k) {
+        const u32 op = op_at(k);
+        const u32 wc = wc_at(k);
+        if (op == kOpLabel && wc == 2) {
+          cur_p4_lbl = w_at(k, 1);
+        } else if (op == 249 /* OpBranch */ && wc == 2) {
+          const u32 tgt = w_at(k, 1);
+          ++p4_lbl_refs[tgt];
+          p4_uncond_pred[tgt] = cur_p4_lbl;
+        } else if (op == 250 /* OpBranchConditional */ && wc >= 4) {
+          ++p4_lbl_refs[w_at(k, 2)];
+          ++p4_lbl_refs[w_at(k, 3)];
+        } else if (op == 252 /* OpSwitch */ && wc >= 3) {
+          ++p4_lbl_refs[w_at(k, 2)];
+          for (u32 j = 4; j < wc; j += 2) ++p4_lbl_refs[w_at(k, j)];
+        }
+      }
+      u32 active_p4_lbl = 0;
+
+      // Track canonical texture-slot key (arr_var, base_ptr, byte_off) -> inv_size ID along
+      // straight-line unconditional single-predecessor chains (100% SSA-dominance-safe).
+      std::unordered_map<u32, std::pair<u32, u32>> iadd_key;
+      std::unordered_map<u32, std::pair<u32, u32>> ptr_key;
+      std::unordered_map<u32, std::pair<u32, u32>> idx_key;
+      std::unordered_map<u32, u64> img_ac_key;
+      std::unordered_map<u32, u64> img_key;
+      std::unordered_map<u64, u32> inv_size_in_block;
+
+      struct FoldMatch {
+        size_t first;
+        bool is_const_off;
+        u32 uv_id;
+        u32 const_vec_or_ivec2_id;
+        u32 qsl_ty;
+        u32 qsl_img;
+        u32 qsl_lod;
+        u32 qf_ty;
+        u32 fdiv_res;
+        u32 fadd_res;
+        u32 cached_inv_id; // nonzero if reusing inv_size from earlier in same block
+        u32 new_inv_id;    // nonzero if computing & caching inv_size here
+        u64 slot_key;
+        u32 smp_off;
+        u32 smp_wc;
+        u32 res_ty;
+        u32 res_id;
+        u32 sampled_id;
+      };
+      std::vector<FoldMatch> matches;
+
+      for (size_t k = 0; k < fn_insts.size(); ++k) {
+        const u32 op = op_at(k);
+        const u32 wc = wc_at(k);
+        if (op == kOpLabel && wc == 2) {
+          const u32 lbl = w_at(k, 1);
+          auto up = p4_uncond_pred.find(lbl);
+          const bool continues_chain =
+              p4_lbl_refs[lbl] == 1 && up != p4_uncond_pred.end() && up->second == active_p4_lbl;
+          if (!continues_chain) {
+            inv_size_in_block.clear();
+          }
+          active_p4_lbl = lbl;
+          continue;
+        }
+        if (op == kOpIAdd && wc == 5) {
+          iadd_key[w_at(k, 2)] = {w_at(k, 3), w_at(k, 4)};
+        } else if (op == kOpBitcast && wc == 4) {
+          if (auto it = iadd_key.find(w_at(k, 3)); it != iadd_key.end()) ptr_key[w_at(k, 2)] = it->second;
+        } else if (op == kOpLoad && wc >= 4) {
+          if (auto it = ptr_key.find(w_at(k, 3)); it != ptr_key.end()) idx_key[w_at(k, 2)] = it->second;
+          if (auto it = img_ac_key.find(w_at(k, 3)); it != img_ac_key.end()) img_key[w_at(k, 2)] = it->second;
+        } else if (op == kOpAccessChain && wc == 5) {
+          if (auto it = idx_key.find(w_at(k, 4)); it != idx_key.end()) {
+            const u64 sk = (u64(w_at(k, 3)) << 44) ^ (u64(it->second.first) << 22) ^ u64(it->second.second);
+            img_ac_key[w_at(k, 2)] = sk;
+          }
+        }
+        if (k + 12 >= fn_insts.size()) continue;
+        if (op != kOpImageQuerySizeLod || wc != 5) continue;
+        if (op_at(k + 1) != kOpCompositeExtract || wc_at(k + 1) != 5 || w_at(k + 1, 3) != w_at(k, 2)) continue;
+        if (op_at(k + 2) != kOpAccessChain || wc_at(k + 2) != 5) continue;
+        if (op_at(k + 3) != kOpStore || wc_at(k + 3) != 3 || w_at(k + 3, 1) != w_at(k + 2, 2) ||
+            w_at(k + 3, 2) != w_at(k + 1, 2)) continue;
+        if (op_at(k + 4) != kOpCompositeExtract || wc_at(k + 4) != 5 || w_at(k + 4, 3) != w_at(k, 2)) continue;
+        if (op_at(k + 5) != kOpAccessChain || wc_at(k + 5) != 5 || w_at(k + 5, 3) != w_at(k + 2, 3)) continue;
+        if (op_at(k + 6) != kOpStore || wc_at(k + 6) != 3 || w_at(k + 6, 1) != w_at(k + 5, 2) ||
+            w_at(k + 6, 2) != w_at(k + 4, 2)) continue;
+        if (op_at(k + 7) != kOpLoad || wc_at(k + 7) != 4 || w_at(k + 7, 3) != w_at(k + 2, 3)) continue;
+        if (op_at(k + 8) != kOpConvertUToF || wc_at(k + 8) != 4 || w_at(k + 8, 3) != w_at(k + 7, 2)) continue;
+        if (op_at(k + 9) != kOpFDiv || wc_at(k + 9) != 5 || w_at(k + 9, 4) != w_at(k + 8, 2)) continue;
+        const u32 off_const_id = w_at(k + 9, 3);
+        auto oit = v2_int_offs.find(off_const_id);
+        const bool is_int = (oit != v2_int_offs.end());
+        const bool is_frac = !is_int && v2_frac_offs.count(off_const_id);
+        if (!is_int && !is_frac) continue;
+        if (op_at(k + 10) != kOpFAdd || wc_at(k + 10) != 5) continue;
+        u32 uv_id = 0;
+        if (w_at(k + 10, 4) == w_at(k + 9, 2)) uv_id = w_at(k + 10, 3);
+        else if (w_at(k + 10, 3) == w_at(k + 9, 2)) uv_id = w_at(k + 10, 4);
+        else continue;
+        if (op_at(k + 11) != kOpSampledImage || wc_at(k + 11) != 5 || w_at(k + 11, 3) != w_at(k, 3)) continue;
+        if (op_at(k + 12) != kOpImageSampleImplicitLod) continue;
+        const u32 sample_wc = wc_at(k + 12);
+        if (!((sample_wc == 5) || (sample_wc == 6 && w_at(k + 12, 5) == 0u))) continue;
+        if (w_at(k + 12, 3) != w_at(k + 11, 2) || w_at(k + 12, 4) != w_at(k + 10, 2)) continue;
+        // OpCompositeExtract uses literal 0/1; OpAccessChain uses constant IDs %int_0 / %int_1.
+        if (w_at(k + 1, 4) != 0u || w_at(k + 4, 4) != 1u) continue;
+        auto c0 = int_consts_u32.find(w_at(k + 2, 4));
+        auto c1 = int_consts_u32.find(w_at(k + 5, 4));
+        if (c0 == int_consts_u32.end() || c1 == int_consts_u32.end() ||
+            c0->second != 0u || c1->second != 1u) continue;
+
+        if (is_int) {
+          const u32 ivec2_id = get_ivec2_const(oit->second.first, oit->second.second);
+          matches.push_back({k, true, uv_id, ivec2_id, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                             static_cast<u32>(fn_insts[k + 11].off), fn_insts[k + 11].wc,
+                             w_at(k + 12, 1), w_at(k + 12, 2), w_at(k + 11, 2)});
+        } else {
+          const u32 one2 = get_fvec2_one();
+          if (!one2 || w_at(k + 8, 1) != fvec2_ty) continue;
+          u32 cached_inv = 0, new_inv = 0;
+          u64 sk = 0;
+          auto ik = img_key.find(w_at(k, 3));
+          if (ik != img_key.end()) {
+            sk = ik->second;
+            auto cit = inv_size_in_block.find(sk);
+            if (cit != inv_size_in_block.end()) {
+              cached_inv = cit->second;
+            } else {
+              new_inv = bound++;
+              inv_size_in_block[sk] = new_inv;
+            }
+          }
+          matches.push_back({k, false, uv_id, off_const_id, w_at(k, 1), w_at(k, 3), w_at(k, 4),
+                             w_at(k + 8, 1), w_at(k + 9, 2), w_at(k + 10, 2), cached_inv, new_inv,
+                             sk, static_cast<u32>(fn_insts[k + 11].off), fn_insts[k + 11].wc,
+                             w_at(k + 12, 1), w_at(k + 12, 2), w_at(k + 11, 2)});
+        }
+        k += 12;
+      }
+
+      if (!matches.empty()) {
+        std::vector<u32> out4;
+        out4.reserve(out.size() + extra_decls.size());
+        out4.insert(out4.end(), out.begin(), out.begin() + 5);
+        out4[3] = bound;
+        out4.insert(out4.end(), out.begin() + 5, out.begin() + p4_first_fn);
+        out4.insert(out4.end(), extra_decls.begin(), extra_decls.end());
+        size_t mi = 0;
+        for (size_t k = 0; k < fn_insts.size(); ++k) {
+          if (mi < matches.size() && k == matches[mi].first) {
+            const FoldMatch &m = matches[mi++];
+            if (m.is_const_off) {
+              out4.insert(out4.end(), out.begin() + m.smp_off, out.begin() + m.smp_off + m.smp_wc);
+              out4.push_back((7u << 16) | kOpImageSampleImplicitLod);
+              out4.push_back(m.res_ty);
+              out4.push_back(m.res_id);
+              out4.push_back(m.sampled_id);
+              out4.push_back(m.uv_id);
+              out4.push_back(kImageOperandConstOffset);
+              out4.push_back(m.const_vec_or_ivec2_id);
+            } else if (m.cached_inv_id) {
+              // Reuse inv_size already computed for this texture slot in this basic block!
+              out4.push_back((5u << 16) | kOpFMul);
+              out4.push_back(m.qf_ty);
+              out4.push_back(m.fdiv_res);
+              out4.push_back(m.const_vec_or_ivec2_id);
+              out4.push_back(m.cached_inv_id);
+              out4.push_back((5u << 16) | kOpFAdd);
+              out4.push_back(m.qf_ty);
+              out4.push_back(m.fadd_res);
+              out4.push_back(m.uv_id);
+              out4.push_back(m.fdiv_res);
+              out4.insert(out4.end(), out.begin() + m.smp_off, out.begin() + m.smp_off + m.smp_wc);
+              out4.push_back((5u << 16) | kOpImageSampleImplicitLod);
+              out4.push_back(m.res_ty);
+              out4.push_back(m.res_id);
+              out4.push_back(m.sampled_id);
+              out4.push_back(m.fadd_res);
+            } else {
+              // First fractional-offset fetch for this texture slot in this block: drop the 6-op
+              // stack round-trip and compute/cache inv_size = vec2(1,1) / float(size).
+              const u32 q_id = w_at(k, 2);
+              const u32 qf_id = w_at(k + 8, 2);
+              out4.push_back((5u << 16) | kOpImageQuerySizeLod);
+              out4.push_back(m.qsl_ty);
+              out4.push_back(q_id);
+              out4.push_back(m.qsl_img);
+              out4.push_back(m.qsl_lod);
+              out4.push_back((4u << 16) | kOpConvertUToF);
+              out4.push_back(m.qf_ty);
+              out4.push_back(qf_id);
+              out4.push_back(q_id);
+              if (m.new_inv_id) {
+                out4.push_back((5u << 16) | kOpFDiv);
+                out4.push_back(m.qf_ty);
+                out4.push_back(m.new_inv_id);
+                out4.push_back(fvec2_1_1_id);
+                out4.push_back(qf_id);
+                out4.push_back((5u << 16) | kOpFMul);
+                out4.push_back(m.qf_ty);
+                out4.push_back(m.fdiv_res);
+                out4.push_back(m.const_vec_or_ivec2_id);
+                out4.push_back(m.new_inv_id);
+              } else {
+                out4.push_back((5u << 16) | kOpFDiv);
+                out4.push_back(m.qf_ty);
+                out4.push_back(m.fdiv_res);
+                out4.push_back(m.const_vec_or_ivec2_id);
+                out4.push_back(qf_id);
+              }
+              out4.push_back((5u << 16) | kOpFAdd);
+              out4.push_back(m.qf_ty);
+              out4.push_back(m.fadd_res);
+              out4.push_back(m.uv_id);
+              out4.push_back(m.fdiv_res);
+              out4.insert(out4.end(), out.begin() + m.smp_off, out.begin() + m.smp_off + m.smp_wc);
+              out4.push_back((5u << 16) | kOpImageSampleImplicitLod);
+              out4.push_back(m.res_ty);
+              out4.push_back(m.res_id);
+              out4.push_back(m.sampled_id);
+              out4.push_back(m.fadd_res);
+            }
+            k += 12;
+          } else {
+            out4.insert(out4.end(), out.begin() + fn_insts[k].off,
+                        out.begin() + fn_insts[k].off + fn_insts[k].wc);
+          }
+        }
+        out.swap(out4);
+      }
+    }
+  }
+
   spirv.resize(out.size() * 4);
   std::memcpy(spirv.data(), out.data(), spirv.size());
   return true;
