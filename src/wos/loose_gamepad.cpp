@@ -157,6 +157,26 @@ void LooseGamepadState::Disconnect() noexcept {
   thumb_ry_ = 0;
 }
 
+void LooseGamepadState::SetAndroidPhysicalPad(bool connected, std::string name, uint16_t vendor_id,
+                                              uint16_t product_id) {
+  std::lock_guard lock(mutex_);
+  android_pad_.connected = connected;
+  if (connected) {
+    android_pad_.name = name.empty() ? std::string("Android gamepad") : std::move(name);
+    android_pad_.vendor_id = vendor_id;
+    android_pad_.product_id = product_id;
+  } else {
+    android_pad_.name.clear();
+    android_pad_.vendor_id = 0;
+    android_pad_.product_id = 0;
+  }
+}
+
+AndroidPhysicalPadInfo LooseGamepadState::AndroidPhysicalPad() const {
+  std::lock_guard lock(mutex_);
+  return android_pad_;
+}
+
 LoosePadReading LooseGamepadState::Read() const noexcept {
   std::lock_guard lock(mutex_);
   LoosePadReading out;
@@ -200,6 +220,21 @@ JNIEXPORT void JNICALL Java_io_github_nazatric_wos_MainActivity_nativeLooseRelea
 JNIEXPORT void JNICALL Java_io_github_nazatric_wos_MainActivity_nativeLooseDisconnect(JNIEnv*,
                                                                                      jclass) {
   wos::hid_bridge::LooseGamepad().Disconnect();
+}
+
+JNIEXPORT void JNICALL Java_io_github_nazatric_wos_MainActivity_nativeSetAndroidGamepad(
+    JNIEnv* env, jclass, jboolean connected, jstring name, jint vendor_id, jint product_id) {
+  std::string dev_name;
+  if (connected == JNI_TRUE && name != nullptr) {
+    const char* utf = env->GetStringUTFChars(name, nullptr);
+    if (utf != nullptr) {
+      dev_name.assign(utf);
+      env->ReleaseStringUTFChars(name, utf);
+    }
+  }
+  wos::hid_bridge::LooseGamepad().SetAndroidPhysicalPad(
+      connected == JNI_TRUE, std::move(dev_name), static_cast<uint16_t>(vendor_id & 0xFFFF),
+      static_cast<uint16_t>(product_id & 0xFFFF));
 }
 
 }  // extern "C"

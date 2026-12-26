@@ -315,6 +315,12 @@ rex::Result<void> Port::Init(rex::ui::IUISystem& ui, rex::gpu::IGraphicsSystem* 
   ui.ShowOverlay(touch::kOverlayName, true);
   boot::Mark("touch overlay registered");
   touch::StartPhysicalControllerMonitor();
+  {
+    const auto android_pad = wos::hid_bridge::LooseGamepad().AndroidPhysicalPad();
+    touch::SetAndroidGamepadConnected(android_pad.connected, android_pad.name,
+                                      android_pad.vendor_id, android_pad.product_id);
+    touch::SetLooseGamepadConnected(wos::hid_bridge::LooseGamepad().HasRealInput());
+  }
 #if defined(WOS_ENABLE_NATIVE_RENDERER)
   if (native_renderer::Enabled()) {
     // Boot-time [texmods] resync: never start the first guest frame on Touch prompt sheets while

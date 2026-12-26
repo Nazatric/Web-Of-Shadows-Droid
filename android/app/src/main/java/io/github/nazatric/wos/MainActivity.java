@@ -24,6 +24,7 @@ import org.libsdl.app.SDLControllerManager;
 import java.util.ArrayList;
 import java.io.File;
 import java.util.Arrays;
+import java.util.Locale;
 
 /**
  * The SDL activity: the game itself, in its own process (the manifest's android:process) so that
@@ -49,10 +50,14 @@ public class MainActivity extends SDLActivity {
     private final InputManager.InputDeviceListener looseDeviceListener =
             new InputManager.InputDeviceListener() {
                 @Override
-                public void onInputDeviceAdded(int deviceId) {}
+                public void onInputDeviceAdded(int deviceId) {
+                    scanPhysicalGamepads();
+                }
 
                 @Override
-                public void onInputDeviceChanged(int deviceId) {}
+                public void onInputDeviceChanged(int deviceId) {
+                    scanPhysicalGamepads();
+                }
 
                 @Override
                 public void onInputDeviceRemoved(int deviceId) {
@@ -64,6 +69,7 @@ public class MainActivity extends SDLActivity {
                             nativeBridgeReady = false;
                         }
                     }
+                    scanPhysicalGamepads();
                 }
             };
 
@@ -72,6 +78,8 @@ public class MainActivity extends SDLActivity {
                                                float rt, float hx, float hy);
     private static native void nativeLooseRelease();
     private static native void nativeLooseDisconnect();
+    private static native void nativeSetAndroidGamepad(boolean connected, String name,
+                                                       int vendorId, int productId);
     private native void nativeRegisterHaptics();
 
     @Override
@@ -82,6 +90,7 @@ public class MainActivity extends SDLActivity {
         if (inputManager != null) {
             inputManager.registerInputDeviceListener(looseDeviceListener, null);
         }
+        scanPhysicalGamepads();
         enterImmersiveMode();
         updateGestureExclusion();
         if (Build.VERSION.SDK_INT >= 26) {
@@ -95,6 +104,12 @@ public class MainActivity extends SDLActivity {
                 }
             }
         }
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        scanPhysicalGamepads();
     }
 
     @Override
@@ -118,6 +133,7 @@ public class MainActivity extends SDLActivity {
         if (hasFocus) {
             enterImmersiveMode();
             updateGestureExclusion();
+            scanPhysicalGamepads();
         } else {
             releaseLooseGamepad();
         }
@@ -141,6 +157,7 @@ public class MainActivity extends SDLActivity {
             super.loadLibraries();
             nativeBridgeReady = true;
             nativeRegisterHaptics();
+            scanPhysicalGamepads();
             SetupLog.log(logs, "native libraries loaded from %s (SDL as %s)",
                          getApplicationInfo().nativeLibraryDir, sdlLibraryName());
         } catch (Throwable failure) {
@@ -149,6 +166,82 @@ public class MainActivity extends SDLActivity {
             SetupLog.log(logs, failure, "loading the native libraries failed: %s", failure.getMessage());
             SetupLog.snapshotLogcat(logs);
             throw failure;
+        }
+    }
+
+    private static boolean isRejectedAndroidDeviceName(String name) {
+        if (name == null) {
+            return false;
+        }
+        String lowered = name.trim().toLowerCase(Locale.ROOT);
+        return lowered.equals("touch") || lowered.equals("touch controls")
+                || lowered.equals("android controller bridge")
+                || lowered.contains("touchscreen") || lowered.contains("touch screen")
+                || lowered.contains("accelerometer") || lowered.contains("gyroscope")
+                || lowered.contains("magnetometer") || lowered.contains("proximity")
+                || lowered.contains("light sensor") || lowered.contains("fingerprint")
+                || lowered.contains("uinput-fpc") || lowered.contains("virtual keyboard")
+                || lowered.contains("virtual mouse");
+    }
+
+    private static boolean isPhysicalGamepadDevice(InputDevice dev) {
+        if (dev == null || dev.isVirtual()) {
+            return false;
+        }
+        int sources = dev.getSources();
+        if ((sources & InputDevice.SOURCE_GAMEPAD) != InputDevice.SOURCE_GAMEPAD) {
+            if ((sources & InputDevice.SOURCE_JOYSTICK) != InputDevice.SOURCE_JOYSTICK) {
+                return false;
+            }
+            boolean[] hasFace = dev.hasKeys(KeyEvent.KEYCODE_BUTTON_A, KeyEvent.KEYCODE_BUTTON_B);
+            if (hasFace == null || hasFace.length < 2 || (!hasFace[0] && !hasFace[1])) {
+                return false;
+            }
+        }
+        return !isRejectedAndroidDeviceName(dev.getName());
+    }
+
+    private void scanPhysicalGamepads() {
+        if (!nativeBridgeReady || mBrokenLibraries) {
+            return;
+        }
+        InputManager mgr = inputManager;
+        if (mgr == null) {
+            mgr = (InputManager) getSystemService(Context.INPUT_SERVICE);
+        }
+        if (mgr == null) {
+            return;
+        }
+        InputDevice found = null;
+        int extraCount = 0;
+        int[] ids = mgr.getInputDeviceIds();
+        if (ids != null) {
+            for (int id : ids) {
+                InputDevice dev = mgr.getInputDevice(id);
+                if (isPhysicalGamepadDevice(dev)) {
+                    if (found == null) {
+                        found = dev;
+                    } else {
+                        extraCount++;
+                    }
+                }
+            }
+        }
+        try {
+            if (found != null) {
+                String name = found.getName();
+                if (name == null || name.isEmpty()) {
+                    name = "Android gamepad";
+                }
+                if (extraCount > 0) {
+                    name = name + " (+" + extraCount + " more)";
+                }
+                nativeSetAndroidGamepad(true, name, found.getVendorId(), found.getProductId());
+            } else {
+                nativeSetAndroidGamepad(false, "", 0, 0);
+            }
+        } catch (UnsatisfiedLinkError ignored) {
+            nativeBridgeReady = false;
         }
     }
 

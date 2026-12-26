@@ -7,8 +7,16 @@
 #include <atomic>
 #include <cstdint>
 #include <mutex>
+#include <string>
 
 namespace wos::hid_bridge {
+
+struct AndroidPhysicalPadInfo {
+  bool connected = false;
+  std::string name;
+  uint16_t vendor_id = 0;
+  uint16_t product_id = 0;
+};
 
 struct LoosePadReading {
   uint16_t buttons = 0;
@@ -51,12 +59,16 @@ class LooseGamepadState {
 
   bool IsActive() const noexcept { return active_.load(std::memory_order_acquire); }
   bool HasRealInput() const noexcept { return has_real_input_.load(std::memory_order_acquire); }
+  void SetAndroidPhysicalPad(bool connected, std::string name = {}, uint16_t vendor_id = 0,
+                             uint16_t product_id = 0);
+  AndroidPhysicalPadInfo AndroidPhysicalPad() const;
   LoosePadReading Read() const noexcept;
 
  private:
   mutable std::mutex mutex_;
   std::atomic<bool> active_{false};
   std::atomic<bool> has_real_input_{false};
+  AndroidPhysicalPadInfo android_pad_;
   uint16_t key_buttons_ = 0;
   uint16_t hat_buttons_ = 0;
   bool digital_lt_ = false;

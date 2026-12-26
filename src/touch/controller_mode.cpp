@@ -17,8 +17,42 @@
 #endif
 
 #include "touch/controls.h"
+#include "touch/log.h"
 
 namespace wos::touch {
+
+bool IsRejectedControllerDeviceName(std::string_view name) noexcept {
+  if (name.empty()) {
+    return false;
+  }
+  while (!name.empty() && (name.front() == ' ' || name.front() == '\t')) {
+    name.remove_prefix(1);
+  }
+  while (!name.empty() && (name.back() == ' ' || name.back() == '\t')) {
+    name.remove_suffix(1);
+  }
+  std::string lowered;
+  lowered.reserve(name.size());
+  for (const char ch : name) {
+    lowered += static_cast<char>((ch >= 'A' && ch <= 'Z') ? (ch - 'A' + 'a') : ch);
+  }
+  // Reject only our own virtual touch/bridge drivers and known non-gamepad Android HID devices.
+  // Never reject real controllers whose descriptor mentions "touchpad" (e.g. DualShock 4 /
+  // DualSense Wireless Controller Touchpad) or generic OEM gamepad labels.
+  return lowered == "touch" || lowered == "touch controls" ||
+         lowered == "android controller bridge" ||
+         lowered.find("touchscreen") != std::string::npos ||
+         lowered.find("touch screen") != std::string::npos ||
+         lowered.find("accelerometer") != std::string::npos ||
+         lowered.find("gyroscope") != std::string::npos ||
+         lowered.find("magnetometer") != std::string::npos ||
+         lowered.find("proximity") != std::string::npos ||
+         lowered.find("light sensor") != std::string::npos ||
+         lowered.find("fingerprint") != std::string::npos ||
+         lowered.find("uinput-fpc") != std::string::npos ||
+         lowered.find("virtual keyboard") != std::string::npos ||
+         lowered.find("virtual mouse") != std::string::npos;
+}
 
 namespace {
 
@@ -29,6 +63,7 @@ namespace {
 // scale in SDL3 (or zero in SDL2-style mappings) and rise when pressed.
 constexpr int32_t kLiveAxisThreshold = 16000;
 constexpr int32_t kLiveTriggerThreshold = 8000;
+constexpr int kMinRawJoystickButtons = 4;
 
 bool IsSignificantAxisMotion(const SDL_GamepadAxisEvent& event) {
   const int32_t value = event.value;
@@ -48,6 +83,7 @@ bool IsSignificantAxisMotion(const SDL_GamepadAxisEvent& event) {
 
 using SdlHasGamepadFn = bool (*)(void);
 using SdlGetGamepadsFn = SDL_JoystickID* (*)(int*);
+using SdlGetJoysticksFn = SDL_JoystickID* (*)(int*);
 using SdlFreeFn = void (*)(void*);
 using SdlAddEventWatchFn = bool (*)(SDL_EventFilter, void*);
 using SdlRemoveEventWatchFn = void (*)(SDL_EventFilter, void*);
@@ -55,14 +91,22 @@ using SdlGetGamepadTypeForIDFn = SDL_GamepadType (*)(SDL_JoystickID);
 using SdlGetGamepadNameForIDFn = const char* (*)(SDL_JoystickID);
 using SdlGetGamepadVendorForIDFn = Uint16 (*)(SDL_JoystickID);
 using SdlGetGamepadProductForIDFn = Uint16 (*)(SDL_JoystickID);
+using SdlGetJoystickNameForIDFn = const char* (*)(SDL_JoystickID);
+using SdlGetJoystickVendorForIDFn = Uint16 (*)(SDL_JoystickID);
+using SdlGetJoystickProductForIDFn = Uint16 (*)(SDL_JoystickID);
+using SdlGetJoystickTypeForIDFn = SDL_JoystickType (*)(SDL_JoystickID);
 using SdlIsGamepadFn = bool (*)(SDL_JoystickID);
 using SdlIsJoystickVirtualFn = bool (*)(SDL_JoystickID);
 using SdlOpenGamepadFn = SDL_Gamepad* (*)(SDL_JoystickID);
 using SdlCloseGamepadFn = void (*)(SDL_Gamepad*);
+using SdlOpenJoystickFn = SDL_Joystick* (*)(SDL_JoystickID);
+using SdlGetNumJoystickButtonsFn = int (*)(SDL_Joystick*);
+using SdlCloseJoystickFn = void (*)(SDL_Joystick*);
 
 struct SdlMonitor {
   SdlHasGamepadFn has_gamepad = nullptr;
   SdlGetGamepadsFn get_gamepads = nullptr;
+  SdlGetJoysticksFn get_joysticks = nullptr;
   SdlFreeFn free_memory = nullptr;
   SdlAddEventWatchFn add_watch = nullptr;
   SdlRemoveEventWatchFn remove_watch = nullptr;
@@ -70,10 +114,17 @@ struct SdlMonitor {
   SdlGetGamepadNameForIDFn get_name = nullptr;
   SdlGetGamepadVendorForIDFn get_vendor = nullptr;
   SdlGetGamepadProductForIDFn get_product = nullptr;
+  SdlGetJoystickNameForIDFn get_joy_name = nullptr;
+  SdlGetJoystickVendorForIDFn get_joy_vendor = nullptr;
+  SdlGetJoystickProductForIDFn get_joy_product = nullptr;
+  SdlGetJoystickTypeForIDFn get_joy_type = nullptr;
   SdlIsGamepadFn is_gamepad = nullptr;
   SdlIsJoystickVirtualFn is_virtual = nullptr;
   SdlOpenGamepadFn open_gamepad = nullptr;
   SdlCloseGamepadFn close_gamepad = nullptr;
+  SdlOpenJoystickFn open_joystick = nullptr;
+  SdlGetNumJoystickButtonsFn get_num_joy_buttons = nullptr;
+  SdlCloseJoystickFn close_joystick = nullptr;
 };
 
 std::mutex g_mutex;
@@ -81,9 +132,15 @@ std::mutex g_lifecycle_mutex;
 std::mutex g_publish_mutex;
 SdlMonitor g_sdl;
 std::vector<SDL_JoystickID> g_gamepads;
+std::string g_android_gamepad_name;
+uint16_t g_android_gamepad_vid = 0;
+uint16_t g_android_gamepad_pid = 0;
 bool g_started = false;
 bool g_watch_installed = false;
+bool g_symbol_log_done = false;
+bool g_missing_symbol_logged = false;
 std::atomic<bool> g_active{false};
+std::atomic<bool> g_android_gamepad_active{false};
 std::atomic<bool> g_loose_controller_active{false};
 std::atomic<bool> g_controller_active{false};
 std::atomic<int32_t> g_controller_sdl_type{0};
@@ -121,14 +178,50 @@ ControllerPromptSet PromptSetForGamepadType(SDL_GamepadType type) {
   return ControllerPromptSet::kXbox360;
 }
 
-void ResolveSdlSymbols() {
-  // On Android, libSDL3.so loaded by rexhid-sdl3 / rexui-sdl3 may reside in a local linker
-  // namespace instead of RTLD_DEFAULT. Prefer an already-loaded libSDL3.so handle and fall back
-  // to RTLD_DEFAULT so we always resolve SDL3's real symbols.
-  void* sdl_handle = dlopen("libSDL3.so", RTLD_NOLOAD | RTLD_LAZY);
-  if (sdl_handle == nullptr) {
-    sdl_handle = RTLD_DEFAULT;
+void* OpenLoadedSdlHandle(std::string& out_source) {
+  // On Android, CMake postfixes the SDL3 shared library with the build type (e.g. libSDL3rd.so
+  // for RelWithDebInfo, libSDL3d.so for Debug), and MainActivity loads it via System.loadLibrary.
+  // Check the directory holding libmain.so first (matching device.cpp), then bare SONAMEs, then
+  // RTLD_DEFAULT so we always resolve SDL3's actual symbols.
+  std::string dir;
+  Dl_info info{};
+  if (dladdr(reinterpret_cast<void*>(&OpenLoadedSdlHandle), &info) != 0 &&
+      info.dli_fname != nullptr) {
+    const std::string self(info.dli_fname);
+    const auto slash = self.find_last_of('/');
+    if (slash != std::string::npos) {
+      dir = self.substr(0, slash + 1);
+    }
   }
+  constexpr const char* kCandidates[] = {"libSDL3.so", "libSDL3rd.so", "libSDL3d.so"};
+  for (const char* name : kCandidates) {
+    if (!dir.empty()) {
+      const std::string full = dir + name;
+      if (void* handle = dlopen(full.c_str(), RTLD_NOLOAD | RTLD_LAZY)) {
+        if (dlsym(handle, "SDL_GetGamepads") != nullptr ||
+            dlsym(handle, "SDL_GetJoysticks") != nullptr) {
+          out_source = full;
+          return handle;
+        }
+        dlclose(handle);
+      }
+    }
+    if (void* handle = dlopen(name, RTLD_NOLOAD | RTLD_LAZY)) {
+      if (dlsym(handle, "SDL_GetGamepads") != nullptr ||
+          dlsym(handle, "SDL_GetJoysticks") != nullptr) {
+        out_source = name;
+        return handle;
+      }
+      dlclose(handle);
+    }
+  }
+  out_source = "RTLD_DEFAULT";
+  return RTLD_DEFAULT;
+}
+
+void ResolveSdlSymbols() {
+  std::string source;
+  void* sdl_handle = OpenLoadedSdlHandle(source);
   const auto load = [sdl_handle](const char* name) -> void* {
     void* sym = dlsym(sdl_handle, name);
     if (sym == nullptr && sdl_handle != RTLD_DEFAULT) {
@@ -136,66 +229,79 @@ void ResolveSdlSymbols() {
     }
     return sym;
   };
-  std::lock_guard lock(g_mutex);
-  g_sdl.has_gamepad =
-      reinterpret_cast<SdlHasGamepadFn>(load("SDL_HasGamepad"));
-  g_sdl.get_gamepads =
-      reinterpret_cast<SdlGetGamepadsFn>(load("SDL_GetGamepads"));
-  g_sdl.free_memory = reinterpret_cast<SdlFreeFn>(load("SDL_free"));
-  g_sdl.add_watch =
-      reinterpret_cast<SdlAddEventWatchFn>(load("SDL_AddEventWatch"));
-  g_sdl.remove_watch =
-      reinterpret_cast<SdlRemoveEventWatchFn>(load("SDL_RemoveEventWatch"));
-  g_sdl.get_type =
-      reinterpret_cast<SdlGetGamepadTypeForIDFn>(load("SDL_GetGamepadTypeForID"));
-  g_sdl.get_name =
-      reinterpret_cast<SdlGetGamepadNameForIDFn>(load("SDL_GetGamepadNameForID"));
-  g_sdl.get_vendor =
-      reinterpret_cast<SdlGetGamepadVendorForIDFn>(load("SDL_GetGamepadVendorForID"));
-  g_sdl.get_product =
-      reinterpret_cast<SdlGetGamepadProductForIDFn>(load("SDL_GetGamepadProductForID"));
-  g_sdl.is_gamepad =
-      reinterpret_cast<SdlIsGamepadFn>(load("SDL_IsGamepad"));
-  g_sdl.is_virtual =
-      reinterpret_cast<SdlIsJoystickVirtualFn>(load("SDL_IsJoystickVirtual"));
-  g_sdl.open_gamepad =
-      reinterpret_cast<SdlOpenGamepadFn>(load("SDL_OpenGamepad"));
-  g_sdl.close_gamepad =
-      reinterpret_cast<SdlCloseGamepadFn>(load("SDL_CloseGamepad"));
-}
-
-bool IsRejectedDeviceName(const char* name) {
-  if (name == nullptr) {
-    return false;
+  bool resolved_any = false;
+  bool log_found = false;
+  bool log_missing = false;
+  SdlMonitor snap;
+  {
+    std::lock_guard lock(g_mutex);
+    g_sdl.has_gamepad = reinterpret_cast<SdlHasGamepadFn>(load("SDL_HasGamepad"));
+    g_sdl.get_gamepads = reinterpret_cast<SdlGetGamepadsFn>(load("SDL_GetGamepads"));
+    g_sdl.get_joysticks = reinterpret_cast<SdlGetJoysticksFn>(load("SDL_GetJoysticks"));
+    g_sdl.free_memory = reinterpret_cast<SdlFreeFn>(load("SDL_free"));
+    g_sdl.add_watch = reinterpret_cast<SdlAddEventWatchFn>(load("SDL_AddEventWatch"));
+    g_sdl.remove_watch = reinterpret_cast<SdlRemoveEventWatchFn>(load("SDL_RemoveEventWatch"));
+    g_sdl.get_type = reinterpret_cast<SdlGetGamepadTypeForIDFn>(load("SDL_GetGamepadTypeForID"));
+    g_sdl.get_name = reinterpret_cast<SdlGetGamepadNameForIDFn>(load("SDL_GetGamepadNameForID"));
+    g_sdl.get_vendor =
+        reinterpret_cast<SdlGetGamepadVendorForIDFn>(load("SDL_GetGamepadVendorForID"));
+    g_sdl.get_product =
+        reinterpret_cast<SdlGetGamepadProductForIDFn>(load("SDL_GetGamepadProductForID"));
+    g_sdl.get_joy_name =
+        reinterpret_cast<SdlGetJoystickNameForIDFn>(load("SDL_GetJoystickNameForID"));
+    g_sdl.get_joy_vendor =
+        reinterpret_cast<SdlGetJoystickVendorForIDFn>(load("SDL_GetJoystickVendorForID"));
+    g_sdl.get_joy_product =
+        reinterpret_cast<SdlGetJoystickProductForIDFn>(load("SDL_GetJoystickProductForID"));
+    g_sdl.get_joy_type =
+        reinterpret_cast<SdlGetJoystickTypeForIDFn>(load("SDL_GetJoystickTypeForID"));
+    g_sdl.is_gamepad = reinterpret_cast<SdlIsGamepadFn>(load("SDL_IsGamepad"));
+    g_sdl.is_virtual = reinterpret_cast<SdlIsJoystickVirtualFn>(load("SDL_IsJoystickVirtual"));
+    g_sdl.open_gamepad = reinterpret_cast<SdlOpenGamepadFn>(load("SDL_OpenGamepad"));
+    g_sdl.close_gamepad = reinterpret_cast<SdlCloseGamepadFn>(load("SDL_CloseGamepad"));
+    g_sdl.open_joystick = reinterpret_cast<SdlOpenJoystickFn>(load("SDL_OpenJoystick"));
+    g_sdl.get_num_joy_buttons =
+        reinterpret_cast<SdlGetNumJoystickButtonsFn>(load("SDL_GetNumJoystickButtons"));
+    g_sdl.close_joystick = reinterpret_cast<SdlCloseJoystickFn>(load("SDL_CloseJoystick"));
+    snap = g_sdl;
+    resolved_any = (snap.get_gamepads != nullptr || snap.get_joysticks != nullptr);
+    if (resolved_any && !g_symbol_log_done) {
+      g_symbol_log_done = true;
+      log_found = true;
+    } else if (!resolved_any && !g_missing_symbol_logged) {
+      g_missing_symbol_logged = true;
+      log_missing = true;
+    }
   }
-  std::string lowered;
-  for (const char* c = name; *c != '\0'; ++c) {
-    lowered += static_cast<char>((*c >= 'A' && *c <= 'Z') ? (*c - 'A' + 'a') : *c);
+  if (log_found) {
+    ReportDiag(std::string("[input] SDL3 controller monitor resolved from '") + source +
+               "' (gamepads=" + (snap.get_gamepads ? "1" : "0") +
+               " joysticks=" + (snap.get_joysticks ? "1" : "0") +
+               " watch=" + (snap.add_watch ? "1" : "0") +
+               " is_virtual=" + (snap.is_virtual ? "1" : "0") + ")");
+  } else if (log_missing) {
+    ReportDiag("[input] SDL3 controller symbols unavailable (falling back to Android InputManager)");
   }
-  // The virtual touch HID driver names itself "touch"; Android sensors/accelerometers and generic
-  // virtual pads must never masquerade as a physical controller.
-  return lowered == "touch" || lowered.find("virtual") != std::string::npos ||
-         lowered.find("touch") != std::string::npos ||
-         lowered.find("sensor") != std::string::npos ||
-         lowered.find("accelerometer") != std::string::npos ||
-         lowered.find("gyroscope") != std::string::npos;
 }
 
 bool IsVirtualJoystick(SDL_JoystickID id) {
   SdlIsJoystickVirtualFn is_virtual = nullptr;
   SdlGetGamepadNameForIDFn get_name = nullptr;
+  SdlGetJoystickNameForIDFn get_joy_name = nullptr;
   {
     std::lock_guard lock(g_mutex);
     is_virtual = g_sdl.is_virtual;
     get_name = g_sdl.get_name;
+    get_joy_name = g_sdl.get_joy_name;
   }
   if (is_virtual != nullptr && is_virtual(id)) {
     return true;
   }
-  if (get_name != nullptr) {
-    return IsRejectedDeviceName(get_name(id));
+  const char* name = get_name ? get_name(id) : nullptr;
+  if ((name == nullptr || name[0] == '\0') && get_joy_name != nullptr) {
+    name = get_joy_name(id);
   }
-  return false;
+  return name != nullptr && IsRejectedControllerDeviceName(name);
 }
 
 bool IsVerifiedPhysicalGamepad(SDL_JoystickID id) {
@@ -213,8 +319,6 @@ bool IsVerifiedPhysicalGamepad(SDL_JoystickID id) {
       return false;
     }
   } else if (open_gamepad != nullptr) {
-    // Fallback for an SDL build without SDL_IsGamepad: only an instance SDL can open as a gamepad
-    // qualifies.
     SDL_Gamepad* const pad = open_gamepad(id);
     if (pad == nullptr) {
       return false;
@@ -224,6 +328,37 @@ bool IsVerifiedPhysicalGamepad(SDL_JoystickID id) {
     }
   }
   return !IsVirtualJoystick(id);
+}
+
+bool IsVerifiedPhysicalJoystick(SDL_JoystickID id, bool from_button_or_hat_event) {
+  if (IsVirtualJoystick(id)) {
+    return false;
+  }
+  if (from_button_or_hat_event) {
+    return true;
+  }
+  SdlGetJoystickTypeForIDFn get_joy_type = nullptr;
+  SdlOpenJoystickFn open_joystick = nullptr;
+  SdlGetNumJoystickButtonsFn get_num_buttons = nullptr;
+  SdlCloseJoystickFn close_joystick = nullptr;
+  {
+    std::lock_guard lock(g_mutex);
+    get_joy_type = g_sdl.get_joy_type;
+    open_joystick = g_sdl.open_joystick;
+    get_num_buttons = g_sdl.get_num_joy_buttons;
+    close_joystick = g_sdl.close_joystick;
+  }
+  if (get_joy_type != nullptr && get_joy_type(id) == SDL_JOYSTICK_TYPE_GAMEPAD) {
+    return true;
+  }
+  if (open_joystick != nullptr && get_num_buttons != nullptr && close_joystick != nullptr) {
+    if (SDL_Joystick* const joy = open_joystick(id)) {
+      const int buttons = get_num_buttons(joy);
+      close_joystick(joy);
+      return buttons >= kMinRawJoystickButtons;
+    }
+  }
+  return false;
 }
 
 bool InsertGamepadLocked(SDL_JoystickID id) {
@@ -238,24 +373,46 @@ bool InsertGamepadLocked(SDL_JoystickID id) {
 
 void PublishState() {
   std::lock_guard publish_lock(g_publish_mutex);
+  SdlIsGamepadFn is_gamepad = nullptr;
   SdlGetGamepadTypeForIDFn get_type = nullptr;
   SdlGetGamepadNameForIDFn get_name = nullptr;
   SdlGetGamepadVendorForIDFn get_vendor = nullptr;
   SdlGetGamepadProductForIDFn get_product = nullptr;
+  SdlGetJoystickNameForIDFn get_joy_name = nullptr;
+  SdlGetJoystickVendorForIDFn get_joy_vendor = nullptr;
+  SdlGetJoystickProductForIDFn get_joy_product = nullptr;
   SDL_JoystickID first = 0;
   size_t count = 0;
+  std::string android_name;
+  uint16_t android_vid = 0;
+  uint16_t android_pid = 0;
   {
     std::lock_guard lock(g_mutex);
     count = g_gamepads.size();
     if (count > 0) {
       first = g_gamepads.front();
     }
+    is_gamepad = g_sdl.is_gamepad;
     get_type = g_sdl.get_type;
     get_name = g_sdl.get_name;
     get_vendor = g_sdl.get_vendor;
     get_product = g_sdl.get_product;
+    get_joy_name = g_sdl.get_joy_name;
+    get_joy_vendor = g_sdl.get_joy_vendor;
+    get_joy_product = g_sdl.get_joy_product;
+    android_name = g_android_gamepad_name;
+    android_vid = g_android_gamepad_vid;
+    android_pid = g_android_gamepad_pid;
   }
   if (count == 0) {
+    if (g_android_gamepad_active.load(std::memory_order_acquire)) {
+      g_controller_active.store(true, std::memory_order_release);
+      g_controller_sdl_type.store(0, std::memory_order_release);
+      Controls().SetPhysicalControllerConnected(
+          true, android_name.empty() ? "Android gamepad" : android_name, "Android gamepad",
+          ControllerPromptSet::kXbox360, 0, android_vid, android_pid);
+      return;
+    }
     if (g_loose_controller_active.load(std::memory_order_acquire)) {
       g_controller_active.store(true, std::memory_order_release);
       g_controller_sdl_type.store(0, std::memory_order_release);
@@ -269,10 +426,21 @@ void PublishState() {
     Controls().SetPhysicalControllerConnected(false);
     return;
   }
-  const SDL_GamepadType type = get_type ? get_type(first) : SDL_GAMEPAD_TYPE_UNKNOWN;
-  const char* const raw_name = get_name ? get_name(first) : nullptr;
-  const uint16_t vendor_id = get_vendor ? static_cast<uint16_t>(get_vendor(first)) : 0u;
-  const uint16_t product_id = get_product ? static_cast<uint16_t>(get_product(first)) : 0u;
+  const bool mapped = (is_gamepad == nullptr) || is_gamepad(first);
+  const SDL_GamepadType type =
+      (mapped && get_type != nullptr) ? get_type(first) : SDL_GAMEPAD_TYPE_UNKNOWN;
+  const char* raw_name = (mapped && get_name != nullptr) ? get_name(first) : nullptr;
+  if ((raw_name == nullptr || raw_name[0] == '\0') && get_joy_name != nullptr) {
+    raw_name = get_joy_name(first);
+  }
+  const uint16_t vendor_id =
+      (mapped && get_vendor != nullptr)
+          ? static_cast<uint16_t>(get_vendor(first))
+          : (get_joy_vendor != nullptr ? static_cast<uint16_t>(get_joy_vendor(first)) : 0u);
+  const uint16_t product_id =
+      (mapped && get_product != nullptr)
+          ? static_cast<uint16_t>(get_product(first))
+          : (get_joy_product != nullptr ? static_cast<uint16_t>(get_joy_product(first)) : 0u);
   std::string name = (raw_name != nullptr && raw_name[0] != '\0') ? raw_name : "gamepad";
   if (count > 1) {
     name += " (+";
@@ -293,8 +461,7 @@ void SyncFromSdl() {
     sdl = g_sdl;
   }
   std::vector<SDL_JoystickID> ids;
-  const bool has_gamepad = sdl.has_gamepad ? sdl.has_gamepad() : false;
-  if (has_gamepad && sdl.get_gamepads != nullptr) {
+  if (sdl.get_gamepads != nullptr) {
     int count = 0;
     SDL_JoystickID* const list = sdl.get_gamepads(&count);
     if (list != nullptr) {
@@ -307,6 +474,33 @@ void SyncFromSdl() {
           continue;
         }
         ids.push_back(id);
+      }
+      if (sdl.free_memory != nullptr) {
+        sdl.free_memory(list);
+      } else {
+        std::free(list);
+      }
+    }
+  }
+  // Fallback for real USB/Bluetooth controllers without a gamecontrollerdb mapping.
+  if (sdl.get_joysticks != nullptr) {
+    int count = 0;
+    SDL_JoystickID* const list = sdl.get_joysticks(&count);
+    if (list != nullptr) {
+      for (int i = 0; i < count; ++i) {
+        const SDL_JoystickID id = list[i];
+        if (std::find(ids.begin(), ids.end(), id) != ids.end()) {
+          continue;
+        }
+        if (sdl.is_gamepad != nullptr && sdl.is_gamepad(id)) {
+          if (!IsVirtualJoystick(id)) {
+            ids.push_back(id);
+          }
+          continue;
+        }
+        if (IsVerifiedPhysicalJoystick(id, false)) {
+          ids.push_back(id);
+        }
       }
       if (sdl.free_memory != nullptr) {
         sdl.free_memory(list);
@@ -351,9 +545,6 @@ bool SdlControllerEventWatch(void* /*userdata*/, SDL_Event* event) {
       PublishState();
     }
   } else if (event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
-    // Live fallback for controllers whose ADDED event was missed (hotplug while backgrounded,
-    // driver quirk) and for virtual pads that claim to be gamepads: only verified physical pads
-    // count, and only when the monitor has not already tracked them.
     const SDL_JoystickID id = event->gbutton.which;
     if (event->gbutton.down && IsVerifiedPhysicalGamepad(id) && InsertGamepadLocked(id)) {
       PublishState();
@@ -364,13 +555,22 @@ bool SdlControllerEventWatch(void* /*userdata*/, SDL_Event* event) {
         InsertGamepadLocked(id)) {
       PublishState();
     }
-  } else if (event->type == SDL_EVENT_JOYSTICK_ADDED ||
+  } else if (event->type == SDL_EVENT_JOYSTICK_BUTTON_DOWN) {
+    const SDL_JoystickID id = event->jbutton.which;
+    if (event->jbutton.down && IsVerifiedPhysicalJoystick(id, true) && InsertGamepadLocked(id)) {
+      PublishState();
+    }
+  } else if (event->type == SDL_EVENT_JOYSTICK_HAT_MOTION) {
+    const SDL_JoystickID id = event->jhat.which;
+    if (event->jhat.value != 0 && IsVerifiedPhysicalJoystick(id, true) && InsertGamepadLocked(id)) {
+      PublishState();
+    }
+  } else if (event->type == SDL_EVENT_GAMEPAD_REMAPPED ||
+             event->type == SDL_EVENT_JOYSTICK_ADDED ||
              event->type == SDL_EVENT_JOYSTICK_REMOVED ||
              event->type == SDL_EVENT_DID_ENTER_FOREGROUND ||
              event->type == SDL_EVENT_WINDOW_RESTORED ||
              event->type == SDL_EVENT_WINDOW_SHOWN) {
-    // Re-enumerate on joystick hotplug or foreground resume (covers controllers opened after boot
-    // or mapped by SDL3 after the event watch was installed).
     SyncFromSdl();
   }
   return true;
@@ -437,7 +637,8 @@ void SyncPhysicalControllerMonitor() {
   bool need_watch = false;
   {
     std::lock_guard lock(g_mutex);
-    need_symbols = (g_sdl.get_gamepads == nullptr || g_sdl.add_watch == nullptr);
+    need_symbols = ((g_sdl.get_gamepads == nullptr && g_sdl.get_joysticks == nullptr) ||
+                    g_sdl.add_watch == nullptr);
     need_watch = !g_watch_installed;
   }
   if (need_symbols) {
@@ -455,6 +656,35 @@ void SyncPhysicalControllerMonitor() {
     }
   }
   SyncFromSdl();
+#endif
+}
+
+void SetAndroidGamepadConnected(bool connected, std::string_view name, uint16_t vendor_id,
+                                uint16_t product_id) {
+#if defined(WOS_HAVE_SDL3_CONTROLLER_MONITOR)
+  bool changed = false;
+  {
+    std::lock_guard lock(g_mutex);
+    const std::string new_name = connected ? std::string(name) : std::string();
+    const uint16_t new_vid = connected ? vendor_id : 0u;
+    const uint16_t new_pid = connected ? product_id : 0u;
+    const bool prev = g_android_gamepad_active.exchange(connected, std::memory_order_acq_rel);
+    if (prev != connected || g_android_gamepad_name != new_name ||
+        g_android_gamepad_vid != new_vid || g_android_gamepad_pid != new_pid) {
+      g_android_gamepad_name = new_name;
+      g_android_gamepad_vid = new_vid;
+      g_android_gamepad_pid = new_pid;
+      changed = true;
+    }
+  }
+  if (changed) {
+    PublishState();
+  }
+#else
+  (void)connected;
+  (void)name;
+  (void)vendor_id;
+  (void)product_id;
 #endif
 }
 

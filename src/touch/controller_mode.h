@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string_view>
 
 #if defined(__ANDROID__) && defined(__has_include)
 #if __has_include(<SDL3/SDL_gamepad.h>)
@@ -20,6 +21,9 @@ using PhysicalControllerSdlType = SDL_GamepadType;
 using PhysicalControllerSdlType = int32_t;
 #endif
 
+/** True for virtual touch pads, phone sensors, and non-gamepad HID names (never real pads). */
+bool IsRejectedControllerDeviceName(std::string_view name) noexcept;
+
 /** Installs the SDL3 event watch, syncs gamepads already connected at boot, and publishes state. */
 void StartPhysicalControllerMonitor();
 
@@ -28,6 +32,10 @@ void StopPhysicalControllerMonitor();
 
 /** Re-enumerates SDL3 gamepads (safe to call periodically when no controller is tracked yet). */
 void SyncPhysicalControllerMonitor();
+
+/** Reports a physical gamepad enumerated directly via Android InputManager. */
+void SetAndroidGamepadConnected(bool connected, std::string_view name = {}, uint16_t vendor_id = 0,
+                                uint16_t product_id = 0);
 
 /** Reports activity from the Android JNI loose-gamepad bridge so SDL3 polls keep it active. */
 void SetLooseGamepadConnected(bool connected);

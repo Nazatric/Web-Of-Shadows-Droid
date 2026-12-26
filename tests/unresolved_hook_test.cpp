@@ -224,6 +224,16 @@ void TestLooseGamepadBridge() {
   const auto cleared = pad.Read();
   Check(cleared.buttons == 0 && cleared.left_trigger == 0 && cleared.thumb_lx == 0,
         "ReleaseAll zeroes loose pad");
+
+  Check(!pad.AndroidPhysicalPad().connected, "Android physical pad starts disconnected");
+  pad.SetAndroidPhysicalPad(true, "DualSense Wireless Controller", 0x054Cu, 0x0CE6u);
+  const auto apad = pad.AndroidPhysicalPad();
+  Check(apad.connected && apad.name == "DualSense Wireless Controller" &&
+            apad.vendor_id == 0x054Cu && apad.product_id == 0x0CE6u,
+        "Android physical pad metadata stored cleanly");
+  pad.SetAndroidPhysicalPad(false);
+  Check(!pad.AndroidPhysicalPad().connected && pad.AndroidPhysicalPad().name.empty(),
+        "Android physical pad disconnect clears metadata");
 }
 
 void TestGameStateClassificationAndMenuResolution() {

@@ -667,8 +667,14 @@ void TouchOverlay::SyncAspectSettings(bool movie_playing) {
 }
 
 bool TouchOverlay::Draw(ImGuiIO& io) {
-  // Promote Android JNI loose controllers (e.g. MIUI/OEM bridges invisible to SDL3) into the
-  // single physical-controller truth so touch controls hide and ALL button prompts lock to Xbox.
+  // Promote Android InputManager physical gamepads and JNI loose controllers (e.g. MIUI/OEM
+  // bridges invisible to SDL3) into the single physical-controller truth so touch controls hide
+  // and ALL button prompts lock to Xbox.
+  {
+    const auto android_pad = wos::hid_bridge::LooseGamepad().AndroidPhysicalPad();
+    SetAndroidGamepadConnected(android_pad.connected, android_pad.name, android_pad.vendor_id,
+                               android_pad.product_id);
+  }
   SetLooseGamepadConnected(wos::hid_bridge::LooseGamepad().HasRealInput());
   // Retry SDL3 gamepad enumeration periodically while no physical controller is tracked yet
   // (covers controllers opened by rexhid-sdl3 after StartPhysicalControllerMonitor() ran at boot).
@@ -849,6 +855,8 @@ bool TouchOverlay::Draw(ImGuiIO& io) {
       ImGui::PopStyleVar(2);
       ImGui::PopStyleColor(2);
     }
+  } else {
+    recovery_pill_until_ms_ = 0;
   }
 
   if (edit_mode) {

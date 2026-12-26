@@ -1875,6 +1875,29 @@ void TestPromptSwitchingAndControllerLock() {
   // Disconnecting restores Touch prompts immediately.
   state.SetPhysicalControllerConnected(false);
   Check(state.WantsTouchPrompts(false), "Disconnecting controller restores Touch prompts");
+
+  // Device-name filtering: never reject real controllers that expose a touchpad, while still
+  // rejecting our own virtual drivers and phone sensors.
+  Check(!wos::touch::IsRejectedControllerDeviceName("Sony Interactive Entertainment DualSense Wireless Controller Touchpad"),
+        "DualSense touchpad descriptor is not rejected");
+  Check(!wos::touch::IsRejectedControllerDeviceName("Wireless Controller Touchpad"),
+        "DualShock 4 touchpad descriptor is not rejected");
+  Check(!wos::touch::IsRejectedControllerDeviceName("GameSir G8 Virtual Gamepad"),
+        "OEM gamepad descriptor with 'virtual' is not rejected");
+  Check(wos::touch::IsRejectedControllerDeviceName("touch"),
+        "virtual touch HID driver rejected");
+  Check(wos::touch::IsRejectedControllerDeviceName("Touch controls"),
+        "Touch controls driver rejected");
+  Check(wos::touch::IsRejectedControllerDeviceName("Android controller bridge"),
+        "Android loose bridge name rejected");
+  Check(wos::touch::IsRejectedControllerDeviceName("ft5x06_ts touchscreen"),
+        "touchscreen device rejected");
+  Check(wos::touch::IsRejectedControllerDeviceName("BMI160 Accelerometer"),
+        "accelerometer rejected");
+  Check(wos::touch::IsRejectedControllerDeviceName("Gyroscope"),
+        "gyroscope rejected");
+  Check(wos::touch::IsRejectedControllerDeviceName("uinput-fpc"),
+        "fingerprint input device rejected");
 }
 
 }  // namespace
