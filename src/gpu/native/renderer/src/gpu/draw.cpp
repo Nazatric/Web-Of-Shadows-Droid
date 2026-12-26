@@ -4732,6 +4732,57 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
   }
 
   {
+    // Zero-GPU-cost one-time CPU draw histogram for full 16f+z@1x & full 16f+z+add@1x
+    // (the dominant ~10-15 ms/frame passes) so the next optimization pass can target the
+    // actual top shaders with REA/Ghidra or SPIR-V lifting instead of guessing.
+    static bool s_scene_top_done = false;
+    static u64 s_scene_top_frame = 0;
+    struct SceneKey {
+      u64 vs = 0, ps = 0;
+      u8 additive = 0;
+      bool operator==(const SceneKey &o) const {
+        return vs == o.vs && ps == o.ps && additive == o.additive;
+      }
+    };
+    struct SceneKeyHash {
+      size_t operator()(const SceneKey &k) const {
+        return static_cast<size_t>(k.vs ^ (k.ps * 0x9E3779B97F4A7C15ull) ^ k.additive);
+      }
+    };
+    struct SceneAccum {
+      u32 draws = 0;
+      u64 prim_verts = 0;
+    };
+    static std::unordered_map<SceneKey, SceneAccum, SceneKeyHash> s_scene_hist;
+    if (!s_scene_top_done && s.gameplay_active.load(std::memory_order_acquire)) {
+      if (!s_scene_top_frame)
+        s_scene_top_frame = s.guest_frames + 180;
+      if (s.guest_frames + 1 == s_scene_top_frame && targets.width == kGuestRenderWidth &&
+          targets.height == kGuestRenderHeight && targets.colorCount && targets.depth &&
+          targets.samples == 1 && vs && ps) {
+        auto &acc = s_scene_hist[{vs->hash, ps->hash, static_cast<u8>(targets.additive ? 1 : 0)}];
+        acc.draws++;
+        acc.prim_verts += pk.indexed ? pk.index_count : pk.vertexCount;
+      } else if (s.guest_frames + 1 > s_scene_top_frame) {
+        s_scene_top_done = true;
+        std::vector<std::pair<SceneKey, SceneAccum>> ranked(s_scene_hist.begin(),
+                                                            s_scene_hist.end());
+        std::sort(ranked.begin(), ranked.end(), [](const auto &a, const auto &b) {
+          return a.second.draws != b.second.draws ? a.second.draws > b.second.draws
+                                                  : a.second.prim_verts > b.second.prim_verts;
+        });
+        const size_t limit = std::min<size_t>(ranked.size(), 12);
+        for (size_t i = 0; i < limit; ++i) {
+          EOT_INFO("[scene-top] #{} {} vs={:016x} ps={:016x} draws={} verts={}", i + 1,
+                   ranked[i].first.additive ? "add" : "op", ranked[i].first.vs,
+                   ranked[i].first.ps, ranked[i].second.draws, ranked[i].second.prim_verts);
+        }
+        s_scene_hist.clear();
+      }
+    }
+  }
+
+  {
     // WoS port (fix123): one-time audit of the single full-frame R8G8B8A8_UNORM draw
     // ("full 8@1x" in [perf]: 1.93 ms, up to 6.4 ms on spikes, 1 draw a frame). Bounded to the
     // first 8 unique vs/ps/target signatures so a device log names the pass instead of guessing.

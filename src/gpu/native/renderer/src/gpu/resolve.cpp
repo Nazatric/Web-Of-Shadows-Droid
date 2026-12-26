@@ -349,11 +349,6 @@ void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
   if (pk.refresh)
     s.perf.resolve_refreshes++;
   FlushPendingTransitions(s);
-  GpuTimingMark(s, s.command_list, kGpuCatResolve);
-  struct ResolveTimingGuard {
-    VideoState &state;
-    ~ResolveTimingGuard() { GpuTimingMark(state, state.command_list, kGpuCatOther); }
-  } resolve_timing_guard{s};
 
   const u32 source = flags & 7;
   const bool depth_source = source == 4;
@@ -513,12 +508,18 @@ void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
                          vw == static_cast<i32>(surf->width) &&
                          vh == static_cast<i32>(surf->height) && vw == mip_w && vh == mip_h;
       const bool same_format = src_host->format == target.host.format;
-      // WoS port: clamp 7e3 (cfmt 3/12) and small HDR bloom/exposure (cfmt 7 <= 512x512) resolves
-      // to [0, 31.875] with NaN -> 0 so a single sun +Inf/NaN pixel cannot poison the 1x1 exposure
-      // & bloom chain solid #FFFFFF white, while keeping full 1280x720 zero-copy hand-offs fast.
+      // WoS port: clamp 7e3 (cfmt 3/12), entry HDR bloom/downsample targets (512x256+), and the
+      // final 1x1 exposure target to [0, 31.875] with NaN -> 0 so a single sun +Inf/NaN pixel
+      // cannot poison exposure/bloom solid #FFFFFF white. The ~37 intermediate cfmt=7 blur/mip
+      // targets (256x128..2x1) only filter already-clamped finite values and take zero-copy
+      // hand-off instead of HelperBlit render passes + barriers (measured 2.2-3.1 ms/frame).
+      const bool clamp_entry =
+          (target.width >= 512 || target.height >= 256) ||
+          (target.width == 1 && target.height == 1);
       const bool small_hdr_bloom =
           !depth_source && target.width <= 512 && target.height <= 512 &&
-          (surf->colorFormat == 3 || surf->colorFormat == 7 || surf->colorFormat == 12);
+          (surf->colorFormat == 3 || surf->colorFormat == 12 ||
+           (surf->colorFormat == 7 && clamp_entry));
       const bool clamp7e3 =
           small_hdr_bloom || (Settings::ResolveClamp7e3() && !depth_source &&
                               (surf->colorFormat == 3 || surf->colorFormat == 12));
@@ -765,6 +766,10 @@ void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
         target.host.needsClear = false;
       }
       GpuTimingMark(s, cmd, depth_source ? kGpuCatResolveDepth : kGpuCatResolve);
+      struct ResolveBlitTimingGuard {
+        VideoState &state;
+        ~ResolveBlitTimingGuard() { GpuTimingMark(state, state.command_list, kGpuCatOther); }
+      } resolve_blit_timing_guard{s};
       if (GpuTimingDiagActive(s))
         GpuTimingDiagMark(s, cmd,
                           std::format("resolve blit {:#x} {}x{} {}{}", dest_texture_va, hx1 - hx0,
