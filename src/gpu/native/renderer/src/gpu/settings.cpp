@@ -148,7 +148,14 @@ REXCVAR_DEFINE_INT32(eot_dump_every, 0, "Renderer/Debug", "Save a frame every N"
 REXCVAR_DEFINE_INT32(eot_dump_burst, 1, "Renderer/Debug", "Frames saved per dump")
     .range(1, 64);
 
+#if defined(__ANDROID__)
+// The Xbox 360 D3DGAMMARAMP logged on Android (main.127) is a darkening curve (r(32)=0.0107,
+// r(128)=0.0645, r(512)=0.4512, r(1023)=0.9990) that cuts shadows by 48-66% on non-sRGB
+// swapchains. Disable by default on Android to stop crushing blacks without washing out UI/menus.
+REXCVAR_DEFINE_BOOL(eot_present_gamma, false, "Renderer/Video", "Use the console gamma ramp");
+#else
 REXCVAR_DEFINE_BOOL(eot_present_gamma, true, "Renderer/Video", "Use the console gamma ramp");
+#endif
 
 REXCVAR_DEFINE_BOOL(eot_present_log, false, "Renderer/Debug", "Log each present time");
 
