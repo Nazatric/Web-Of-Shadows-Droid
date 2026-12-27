@@ -783,7 +783,7 @@ void LogPerfLocked(VideoState &s) {
       fg_gpu_avg_ms = it->second.first / static_cast<f64>(fg.generated);
     }
     return std::format(" | fg backend={} gen={} bypass={} gpu={:.2f}ms",
-                       FrameGenBackendName(), fg.generated, fg.bypassed, fg_gpu_avg_ms);
+                       fg.backend_name, fg.generated, fg.bypassed, fg_gpu_avg_ms);
   }();
   EOT_INFO("[perf] {} frames, {:.2f} ms/frame wall (p50 {:.2f} p95 {:.2f} p99 {:.2f} max {:.2f}) | cpu ms/frame: capture {:.2f} wait {:.2f} idle {:.2f} draw {:.2f} ({} draws, {} noop; "
             "setup {:.2f} tgt {:.2f} psolk {:.2f} ({} memo, {} hot) streams {:.2f} [vtxcopy {:.2f}] const {:.2f} [float {:.2f} bind {:.2f}, {} file hits, {} mask-fast, {} mask-miss] rec {:.2f} [state {:.2f} vbind {:.2f}]; idx {:.2f} outside) resolve {:.2f} ({}; {} copies, {} handed, {} noop, {} dead, {} refresh, {} twin, {:.1f} alias deferred, {:.2f} alias copied; mirror {:.2f} fb {:.2f} bind {:.2f} alias {:.2f} msaa {:.2f}) upload {:.2f} ({}) link "
@@ -895,13 +895,15 @@ bool MoviePresenting() {
 
 u32 PresentSyncInterval() { return Settings::Vsync() ? 1 : 0; }
 
+std::atomic<double> g_last_frame_limit_sleep_ms{0.0};
+
 void FrameLimitWait(const VideoState &s) {
   using clock = std::chrono::steady_clock;
   static clock::time_point deadline{};
   static i32 cadence_fps = 0;
   const i32 refresh = static_cast<i32>(s.display_refresh_hz);
   i32 fps = Settings::FpsLimit();
-  if (FrameGenIsActiveMode()) {
+  if (FrameGenIsPacingActive()) {
     const i32 half_hz = std::max(1, refresh / 2);
     fps = fps > 0 ? std::min(fps, half_hz) : half_hz;
   } else {
@@ -914,6 +916,7 @@ void FrameLimitWait(const VideoState &s) {
   if (fps <= 0) {
     deadline = clock::time_point{};
     cadence_fps = 0;
+    g_last_frame_limit_sleep_ms.store(0.0, std::memory_order_release);
     return;
   }
   const auto period =
@@ -925,12 +928,15 @@ void FrameLimitWait(const VideoState &s) {
     deadline += period;
     if (now > deadline) {
       deadline = now;
+      g_last_frame_limit_sleep_ms.store(0.0, std::memory_order_release);
       return;
     }
   }
   const auto before = clock::now();
   SleepUntil(deadline);
-  g_pace_ms += std::chrono::duration<f64, std::milli>(clock::now() - before).count();
+  const f64 slept_ms = std::chrono::duration<f64, std::milli>(clock::now() - before).count();
+  g_pace_ms += slept_ms;
+  g_last_frame_limit_sleep_ms.store(slept_ms, std::memory_order_release);
 }
 
 }
@@ -939,11 +945,16 @@ void PresentLocked(VideoState &s, u32 front_buffer_texture_va) {
   EOT_CPU_ZONE("PresentLocked");
   static std::chrono::steady_clock::time_point s_last_real_entry{};
   const auto present_entry_now = std::chrono::steady_clock::now();
-  const double real_frame_ms =
+  const double raw_interval_ms =
       (s_last_real_entry != std::chrono::steady_clock::time_point{})
           ? std::chrono::duration<double, std::milli>(present_entry_now - s_last_real_entry)
                 .count()
           : 0.0;
+  // Measure un-paced real work time (excluding FrameLimitWait & FG midpoint sleeps) so the
+  // 30 FPS base cap never poisons the low-FPS bypass detector.
+  const double real_work_ms =
+      std::max(0.0, raw_interval_ms - g_last_frame_limit_sleep_ms.load(std::memory_order_acquire) -
+                        FrameGenTakeLastMidpointSleepMs());
   s_last_real_entry = present_entry_now;
   taa::EndFrame(s);
   velocity::EndFrame(s);
@@ -1098,10 +1109,10 @@ void PresentLocked(VideoState &s, u32 front_buffer_texture_va) {
   const u32 cur = s.recording_slot();
   FgFrameResult fg_res;
   if (front && pre_src_index != kInvalidDescriptorIndex &&
-      (Settings::FrameGenEnabled() || FrameGenIsActiveMode())) {
+      (Settings::FrameGenEnabled() || FrameGenWantsFifo())) {
     fg_res = FrameGenProcessFrame(s, front->host, pre_src_index, pre_lut_index, pre_fit_w,
                                   pre_fit_h, pre_color_adjust, Settings::Fxaa(), cur,
-                                  real_frame_ms);
+                                  real_work_ms);
     if (!s.command_list_open)
       return;
   }
@@ -1300,11 +1311,12 @@ void PresentLocked(VideoState &s, u32 front_buffer_texture_va) {
         return;
       }
       s.resize_requested.store(true, std::memory_order_release);
-    } else if (fg_res.did_generate && fg_res.real_texture) {
-      // Midpoint-paced second present for the real frame with replayed touch/UI overlay on top.
-      if (!FrameGenPresentRealAfterMidpoint(s, *fg_res.real_texture, cur, fit_x, fit_y, fit_w,
-                                            fit_h, s.swap_chain->getWidth(),
-                                            s.swap_chain->getHeight(), real_frame_ms)) {
+    } else if (fg_res.did_generate && front) {
+      // Present the real frame at full native resolution with replayed touch/UI overlay on top.
+      if (!FrameGenPresentRealAfterMidpoint(s, front->host, pre_src_index, pre_lut_index,
+                                            pre_color_adjust, Settings::Fxaa(), cur, fit_x, fit_y,
+                                            fit_w, fit_h, s.swap_chain->getWidth(),
+                                            s.swap_chain->getHeight(), real_work_ms)) {
         s.resize_requested.store(true, std::memory_order_release);
       } else {
         s.presented_frames++;

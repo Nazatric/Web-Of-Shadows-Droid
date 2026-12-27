@@ -343,6 +343,8 @@ namespace plume {
             return VK_FORMAT_EAC_R11G11_UNORM_BLOCK;
         case RenderFormat::R11G11B10_FLOAT:
             return VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+        case RenderFormat::R10G10B10A2_UNORM:
+            return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
         default:
             assert(false && "Unknown format.");
             return VK_FORMAT_UNDEFINED;
@@ -357,6 +359,8 @@ namespace plume {
             return RenderFormat::R16G16B16A16_FLOAT;
         case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
             return RenderFormat::R11G11B10_FLOAT;
+        case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+            return RenderFormat::R10G10B10A2_UNORM;
         case VK_FORMAT_R8G8B8A8_UNORM:
             return RenderFormat::R8G8B8A8_UNORM;
         case VK_FORMAT_R8G8B8A8_SRGB:

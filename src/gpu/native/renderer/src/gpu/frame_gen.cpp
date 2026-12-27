@@ -35,8 +35,16 @@ namespace {
 constexpr int kUiModeGameplay = 4;
 constexpr u32 kRealHistoryCount = 3;   // >= kNumFrames + 1 so prev is never overwritten in flight
 constexpr u32 kFgContextCount = 3;     // ZeroFG frame_context_count & Win-FG kGmSlots
-constexpr double kBypassBelowFps = 22.0;
-constexpr double kRecoverAboveFps = 24.0;
+// Cap FG working resolution to a 1280x720 bounding box (aspect-preserving, even, >= 64 px).
+// On 2400x1080 ultrawide this picks 1280x576 (3.52x fewer pixels than 2400x1080 -> ~2-2.5 ms).
+// Real frames are still presented straight from full-res `front` so sharpness is preserved.
+constexpr u32 kFgMaxWidth = 1280;
+constexpr u32 kFgMaxHeight = 720;
+// Low-FPS bypass hysteresis (measured on un-paced real work time, excluding sleep/midpoint waits).
+constexpr double kBypassBelowFps = 20.0;
+constexpr double kRecoverAboveFps = 26.0;
+constexpr u32 kBypassEnterFrames = 12;
+constexpr u32 kBypassExitFrames = 20;
 constexpr float kZeroFgPhase = 0.5f;
 constexpr float kWinFgAlpha = 0.35f;   // Snappier 2X responsiveness on Win-FG
 
@@ -44,10 +52,13 @@ std::atomic<int> g_ui_mode{0};
 std::atomic<bool> g_options_open{false};
 std::atomic<bool> g_history_reset_pending{false};
 std::atomic<bool> g_fg_available{true};
-std::atomic<bool> g_fg_active_mode{false};
+std::atomic<bool> g_fg_wants_fifo{false};
+std::atomic<bool> g_fg_pacing_active{false};
 std::atomic<u8> g_backend_kind{static_cast<u8>(FgBackend::kNone)};
+std::atomic<u8> g_perf_backend_kind{static_cast<u8>(FgBackend::kNone)};
 std::atomic<u64> g_perf_gen{0};
 std::atomic<u64> g_perf_bypass{0};
+std::atomic<double> g_last_midpoint_sleep_ms{0.0};
 
 const char *BackendToString(FgBackend b) noexcept {
   switch (b) {
@@ -61,6 +72,20 @@ const char *BackendToString(FgBackend b) noexcept {
     default:
       return "none";
   }
+}
+
+void ComputeFgTargetSize(u32 src_w, u32 src_h, float fit_w, float fit_h, u32 *out_w, u32 *out_h) {
+  const u32 base_w = std::max(64u, std::min(src_w, static_cast<u32>(std::max(64.0f, fit_w))));
+  const u32 base_h = std::max(64u, std::min(src_h, static_cast<u32>(std::max(64.0f, fit_h))));
+  const double scale_w = static_cast<double>(kFgMaxWidth) / static_cast<double>(base_w);
+  const double scale_h = static_cast<double>(kFgMaxHeight) / static_cast<double>(base_h);
+  const double scale = std::min(1.0, std::min(scale_w, scale_h));
+  u32 w = static_cast<u32>(std::lround(static_cast<double>(base_w) * scale));
+  u32 h = static_cast<u32>(std::lround(static_cast<double>(base_h) * scale));
+  w = std::max(64u, w & ~1u);
+  h = std::max(64u, h & ~1u);
+  *out_w = w;
+  *out_h = h;
 }
 
 #if !defined(EOT_D3D12)
@@ -82,6 +107,7 @@ struct FgState {
   bool ready = false;
   FgBackend backend = FgBackend::kNone;
   bool init_logged = false;
+  bool direct_10bit = false;
 
   u32 fg_width = 0;
   u32 fg_height = 0;
@@ -95,7 +121,8 @@ struct FgState {
   winfg::DeviceDispatch winfg_dd{};
   std::unique_ptr<winfg::FrameGen> winfg;
 
-  // Offscreen real-frame history ring (captured BEFORE touch overlay / UI) and generated target.
+  // Offscreen real-frame history ring (downscaled to fg_width x fg_height, BEFORE overlay/UI)
+  // and generated target. Real frames themselves are presented straight from full-res `front`.
   HostTexture real_tex[kRealHistoryCount];
   std::unique_ptr<plume::RenderFramebuffer> real_fb[kRealHistoryCount];
   HostTexture gen_tex;
@@ -107,19 +134,20 @@ struct FgState {
   u32 fg_ctx_last_slot[kFgContextCount] = {0, 0, 0};
   bool fg_ctx_used[kFgContextCount] = {false, false, false};
 
-  // Secondary command lists for presenting the real frame after the midpoint delay.
+  // Secondary command lists for presenting the full-res real frame after the generated frame.
   std::unique_ptr<plume::RenderCommandList> real_cmd[kNumFrames];
   std::unique_ptr<plume::RenderCommandFence> real_fence[kNumFrames];
   std::unique_ptr<plume::RenderCommandSemaphore> real_acquire_sem[kNumFrames];
   std::vector<std::unique_ptr<plume::RenderCommandSemaphore>> real_render_sem;
   bool real_cmd_submitted[kNumFrames] = {};
 
-  // Low-FPS hysteresis & midpoint pacing state.
-  double real_ms_ema = 0.0;
+  // Low-FPS hysteresis (un-paced real work time) & midpoint pacing state.
+  double real_work_ms_ema = 0.0;
   bool low_fps_bypass = false;
+  u32 bypass_below_streak = 0;
+  u32 bypass_above_streak = 0;
   std::chrono::steady_clock::time_point last_real_present{};
 
-  // Cached per-frame push constants for capturing front->real_tex cleanly.
   bool did_last_frame_bypass = false;
 };
 
@@ -280,16 +308,14 @@ bool CreateWorkingImages(VideoState &s, u32 width, u32 height) {
       return false;
     }
   }
-  // gen_tex must support STORAGE (ZeroFG direct / Win-FG rgba8 write), SAMPLED (final blit),
-  // and COPY_DEST (ZeroFG format-fallback blit when output isn't A2B10G10R10).
+  // gen_tex supports STORAGE (direct ZeroFG A2B10G10R10 / Win-FG rgba8 write), SAMPLED (upscale
+  // blit), and TRANSFER_DST (ZeroFG format-fallback blit when A2B10G10R10 is unavailable).
   const plume::RenderTextureFlags gen_flags =
       plume::RenderTextureFlag::STORAGE | plume::RenderTextureFlag::RENDER_TARGET;
   if (!make_tex(g_fg.gen_tex, g_fg.plume_out_format, gen_flags, "fg-gen")) {
     DestroyWorkingImages(s);
     return false;
   }
-  // Ensure gen_tex and real_tex have Vulkan image views (Plume creates imageView on VulkanTexture
-  // automatically, verify non-null).
   for (u32 i = 0; i < kRealHistoryCount; ++i) {
     if (static_cast<plume::VulkanTexture *>(g_fg.real_tex[i].texture.get())->imageView ==
         VK_NULL_HANDLE) {
@@ -303,7 +329,7 @@ bool CreateWorkingImages(VideoState &s, u32 width, u32 height) {
     return false;
   }
   // Pre-bind SRVs while GPU is idle so non-bindless Vulkan 1.1 drivers never mutate descriptor
-  // sets mid-frame during the secondary real-frame present.
+  // sets mid-frame.
   for (u32 i = 0; i < kRealHistoryCount; ++i) {
     if (BindTextureSRVLocked(s, g_fg.real_tex[i]) == kInvalidDescriptorIndex) {
       DestroyWorkingImages(s);
@@ -453,10 +479,25 @@ void LogInitOnce(const plume::VulkanDevice *vk_dev) {
   }
   g_fg.init_logged = true;
   const uint32_t api = vk_dev ? vk_dev->effectiveApiVersion : VK_API_VERSION_1_0;
-  EOT_INFO("[fg] init backend={} vk_api={}.{}.{} size={}x{} formats=in:{},out:{}",
+  const uint32_t sg = vk_dev ? vk_dev->subgroupProperties.subgroupSize : 0;
+  const uint32_t sg_min = vk_dev ? vk_dev->subgroupMinSize : 0;
+  const uint32_t sg_max = vk_dev ? vk_dev->subgroupMaxSize : 0;
+  const uint32_t sg_ops = vk_dev ? vk_dev->subgroupProperties.supportedOperations : 0;
+  const bool sg_compute =
+      vk_dev && ((vk_dev->subgroupProperties.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0);
+  const bool use_quad =
+      (g_fg.backend == FgBackend::kZeroFgAuto) && sg >= 8 && (sg_min == 0 || sg_min >= 8) &&
+      ((sg_ops & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0) && sg_compute;
+  const bool use_sg64 =
+      (g_fg.backend == FgBackend::kZeroFgAuto) && sg >= 64 && (sg_min == 0 || sg_min >= 64) &&
+      ((sg_ops & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0) && sg_compute;
+  EOT_INFO("[fg] init backend={} vk_api={}.{}.{} size={}x{} formats=in:{},out:{} direct={} "
+           "sg={}({}-{}) ops={:#x} quad={} sg64={} f16={}",
            BackendToString(g_fg.backend), VK_API_VERSION_MAJOR(api), VK_API_VERSION_MINOR(api),
            VK_API_VERSION_PATCH(api), g_fg.fg_width, g_fg.fg_height,
-           VkFormatShortName(g_fg.in_format), VkFormatShortName(g_fg.out_format));
+           VkFormatShortName(g_fg.in_format), VkFormatShortName(g_fg.out_format),
+           g_fg.direct_10bit ? 1 : 0, sg, sg_min, sg_max, sg_ops, use_quad ? 1 : 0,
+           use_sg64 ? 1 : 0, (vk_dev && vk_dev->shaderFloat16Enabled) ? 1 : 0);
 }
 
 bool InitializeOrResizeLocked(VideoState &s, u32 width, u32 height) {
@@ -476,7 +517,6 @@ bool InitializeOrResizeLocked(VideoState &s, u32 width, u32 height) {
   WaitQueueIdleLocked(s);
 
   if (g_fg.ready) {
-    // Resolution changed on an already-initialized backend.
     DestroyWorkingImages(s);
     g_fg.fg_width = width;
     g_fg.fg_height = height;
@@ -492,6 +532,7 @@ bool InitializeOrResizeLocked(VideoState &s, u32 width, u32 height) {
       }
       if (!ok) {
         g_fg.zerofg.reset();
+        g_fg.direct_10bit = false;
         g_fg.in_format = VK_FORMAT_R8G8B8A8_UNORM;
         g_fg.out_format = VK_FORMAT_R8G8B8A8_UNORM;
         g_fg.plume_in_format = plume::RenderFormat::R8G8B8A8_UNORM;
@@ -506,14 +547,16 @@ bool InitializeOrResizeLocked(VideoState &s, u32 width, u32 height) {
     }
     if (ok && CreateWorkingImages(s, width, height) && EnsureSecondarySync(s)) {
       g_backend_kind.store(static_cast<u8>(g_fg.backend), std::memory_order_release);
-      EOT_INFO("[fg] resized backend={} size={}x{}", BackendToString(g_fg.backend), width, height);
+      EOT_INFO("[fg] resized backend={} size={}x{} direct={}", BackendToString(g_fg.backend), width,
+               height, g_fg.direct_10bit ? 1 : 0);
       BeginCommandList(s);
       return true;
     }
     g_fg.ready = false;
     g_fg.backend = FgBackend::kNone;
     g_fg_available.store(false, std::memory_order_release);
-    g_fg_active_mode.store(false, std::memory_order_release);
+    g_fg_wants_fifo.store(false, std::memory_order_release);
+    g_fg_pacing_active.store(false, std::memory_order_release);
     g_backend_kind.store(static_cast<u8>(FgBackend::kNone), std::memory_order_release);
     BeginCommandList(s);
     return false;
@@ -532,12 +575,22 @@ bool InitializeOrResizeLocked(VideoState &s, u32 width, u32 height) {
                             vk_dev->shaderStorageImageExtendedFormatsEnabled;
   bool ok = false;
   if (zfg_eligible) {
-    // Plume uses R8G8B8A8_UNORM (universally supported across Mali/Adreno/PowerVR); ZeroFG
-    // handles R8G8B8A8_UNORM cleanly via its internal fallback blit into TRANSFER_DST output.
-    g_fg.in_format = VK_FORMAT_R8G8B8A8_UNORM;
-    g_fg.out_format = VK_FORMAT_R8G8B8A8_UNORM;
-    g_fg.plume_in_format = plume::RenderFormat::R8G8B8A8_UNORM;
-    g_fg.plume_out_format = plume::RenderFormat::R8G8B8A8_UNORM;
+    // Prefer A2B10G10R10_UNORM_PACK32 (still 32 bpp) so ZeroFG writes output directly with zero
+    // fallback_output_ copy, zero vkCmdBlitImage, and zero extra barriers.
+    const VkFormatFeatureFlags want_10 = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
+                                         VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+                                         VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+                                         VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT |
+                                         VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+                                         VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+    const bool use_a2b10 = HasOptimalFormatFeatures(
+        vk_dev->physicalDevice, VK_FORMAT_A2B10G10R10_UNORM_PACK32, want_10);
+    g_fg.direct_10bit = use_a2b10;
+    g_fg.in_format = use_a2b10 ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 : VK_FORMAT_R8G8B8A8_UNORM;
+    g_fg.out_format = g_fg.in_format;
+    g_fg.plume_in_format = use_a2b10 ? plume::RenderFormat::R10G10B10A2_UNORM
+                                     : plume::RenderFormat::R8G8B8A8_UNORM;
+    g_fg.plume_out_format = g_fg.plume_in_format;
 
     ok = TryInitZeroFg(vk_dev, width, height, zerofg::Backend::kAuto, g_fg.in_format,
                        g_fg.out_format);
@@ -545,10 +598,25 @@ bool InitializeOrResizeLocked(VideoState &s, u32 width, u32 height) {
       ok = TryInitZeroFg(vk_dev, width, height, zerofg::Backend::kCompat, g_fg.in_format,
                          g_fg.out_format);
     }
+    if (!ok && use_a2b10) {
+      // Retry ZeroFG once with RGBA8 fallback before dropping to Win-FG.
+      g_fg.direct_10bit = false;
+      g_fg.in_format = VK_FORMAT_R8G8B8A8_UNORM;
+      g_fg.out_format = VK_FORMAT_R8G8B8A8_UNORM;
+      g_fg.plume_in_format = plume::RenderFormat::R8G8B8A8_UNORM;
+      g_fg.plume_out_format = plume::RenderFormat::R8G8B8A8_UNORM;
+      ok = TryInitZeroFg(vk_dev, width, height, zerofg::Backend::kAuto, g_fg.in_format,
+                         g_fg.out_format);
+      if (!ok) {
+        ok = TryInitZeroFg(vk_dev, width, height, zerofg::Backend::kCompat, g_fg.in_format,
+                           g_fg.out_format);
+      }
+    }
   }
 
   if (!ok) {
     // Win-FG's wfg_synth.comp writes layout(rgba8), so input/output use R8G8B8A8_UNORM.
+    g_fg.direct_10bit = false;
     g_fg.in_format = VK_FORMAT_R8G8B8A8_UNORM;
     g_fg.out_format = VK_FORMAT_R8G8B8A8_UNORM;
     g_fg.plume_in_format = plume::RenderFormat::R8G8B8A8_UNORM;
@@ -572,10 +640,12 @@ bool InitializeOrResizeLocked(VideoState &s, u32 width, u32 height) {
   g_fg.zerofg.reset();
   DestroyWorkingImages(s);
   g_fg.ready = false;
+  g_fg.direct_10bit = false;
   g_fg.backend = FgBackend::kNone;
   g_backend_kind.store(static_cast<u8>(FgBackend::kNone), std::memory_order_release);
   g_fg_available.store(false, std::memory_order_release);
-  g_fg_active_mode.store(false, std::memory_order_release);
+  g_fg_wants_fifo.store(false, std::memory_order_release);
+  g_fg_pacing_active.store(false, std::memory_order_release);
   LogInitOnce(vk_dev);
   BeginCommandList(s);
   return false;
@@ -590,6 +660,8 @@ void FlushResetIfPending() {
     g_fg.real_sequence[i] = 0;
   }
   g_fg.last_real_present = {};
+  g_fg.bypass_below_streak = 0;
+  g_fg.bypass_above_streak = 0;
   if (g_fg.winfg) {
     g_fg.winfg->resetHistory();
   }
@@ -621,9 +693,14 @@ void FrameGenSetUiState(int ui_mode, bool options_open) noexcept {
   }
 }
 
-bool FrameGenIsActiveMode() noexcept {
+bool FrameGenWantsFifo() noexcept {
   return Settings::FrameGenEnabled() && g_fg_available.load(std::memory_order_acquire) &&
-         g_fg_active_mode.load(std::memory_order_acquire);
+         g_fg_wants_fifo.load(std::memory_order_acquire);
+}
+
+bool FrameGenIsPacingActive() noexcept {
+  return Settings::FrameGenEnabled() && g_fg_available.load(std::memory_order_acquire) &&
+         g_fg_pacing_active.load(std::memory_order_acquire);
 }
 
 bool FrameGenIsAvailable() noexcept {
@@ -641,7 +718,14 @@ FgPerfStats FrameGenTakePerfStats() noexcept {
   FgPerfStats out;
   out.generated = g_perf_gen.exchange(0, std::memory_order_acq_rel);
   out.bypassed = g_perf_bypass.exchange(0, std::memory_order_acq_rel);
+  const FgBackend last_b =
+      static_cast<FgBackend>(g_perf_backend_kind.load(std::memory_order_acquire));
+  out.backend_name = (last_b != FgBackend::kNone) ? BackendToString(last_b) : FrameGenBackendName();
   return out;
+}
+
+double FrameGenTakeLastMidpointSleepMs() noexcept {
+  return g_last_midpoint_sleep_ms.exchange(0.0, std::memory_order_acq_rel);
 }
 
 void FrameGenResetHistory() noexcept {
@@ -691,10 +775,16 @@ void FrameGenShutdown(VideoState &s) {
     g_fg.real_cmd_submitted[i] = false;
   }
   g_fg.ready = false;
+  g_fg.direct_10bit = false;
   g_fg.init_attempted = false;
   g_fg.init_logged = false;
   g_fg.backend = FgBackend::kNone;
-  g_fg_active_mode.store(false, std::memory_order_release);
+  g_fg.real_work_ms_ema = 0.0;
+  g_fg.low_fps_bypass = false;
+  g_fg.bypass_below_streak = 0;
+  g_fg.bypass_above_streak = 0;
+  g_fg_wants_fifo.store(false, std::memory_order_release);
+  g_fg_pacing_active.store(false, std::memory_order_release);
   g_backend_kind.store(static_cast<u8>(FgBackend::kNone), std::memory_order_release);
 #else
   (void)s;
@@ -704,7 +794,7 @@ void FrameGenShutdown(VideoState &s) {
 FgFrameResult FrameGenProcessFrame(VideoState &s, HostTexture &front, u32 src_srv_index,
                                    u32 lut_srv_index, float fit_w, float fit_h,
                                    const float color_adjust[4], bool fxaa, u32 cur_slot,
-                                   double real_frame_ms) {
+                                   double real_work_ms) {
   FgFrameResult res;
 #if defined(EOT_D3D12)
   (void)s;
@@ -716,12 +806,13 @@ FgFrameResult FrameGenProcessFrame(VideoState &s, HostTexture &front, u32 src_sr
   (void)color_adjust;
   (void)fxaa;
   (void)cur_slot;
-  (void)real_frame_ms;
+  (void)real_work_ms;
   return res;
 #else
   const bool want_fg = Settings::FrameGenEnabled();
   if (!want_fg) {
-    g_fg_active_mode.store(false, std::memory_order_release);
+    g_fg_wants_fifo.store(false, std::memory_order_release);
+    g_fg_pacing_active.store(false, std::memory_order_release);
     if (g_fg.ready) {
       // User toggled FG OFF live: tear down cleanly so OFF holds zero extra memory.
       WaitQueueIdleLocked(s);
@@ -731,35 +822,62 @@ FgFrameResult FrameGenProcessFrame(VideoState &s, HostTexture &front, u32 src_sr
     return res;
   }
 
-  // Track smoothed real gameplay frame time for <22 FPS auto-bypass hysteresis.
   const int ui_mode = g_ui_mode.load(std::memory_order_acquire);
   const bool options_open = g_options_open.load(std::memory_order_acquire);
   const bool ui_bypass = (ui_mode != kUiModeGameplay) || options_open;
-  if (!ui_bypass && real_frame_ms > 1.0 && real_frame_ms < 500.0) {
-    g_fg.real_ms_ema =
-        (g_fg.real_ms_ema <= 0.0) ? real_frame_ms : (g_fg.real_ms_ema * 0.85 + real_frame_ms * 0.15);
-    const double fps = 1000.0 / g_fg.real_ms_ema;
-    if (!g_fg.low_fps_bypass && fps < kBypassBelowFps) {
-      g_fg.low_fps_bypass = true;
-    } else if (g_fg.low_fps_bypass && fps >= kRecoverAboveFps) {
-      g_fg.low_fps_bypass = false;
-    }
-  }
 
-  const u32 target_w =
-      std::max(64u, std::min(front.width, static_cast<u32>(std::max(64.0f, fit_w))) & ~1u);
-  const u32 target_h =
-      std::max(64u, std::min(front.height, static_cast<u32>(std::max(64.0f, fit_h))) & ~1u);
+  // Compute aspect-preserving FG working resolution capped inside 1280x720.
+  u32 target_w = 0, target_h = 0;
+  ComputeFgTargetSize(front.width, front.height, fit_w, fit_h, &target_w, &target_h);
   if (!InitializeOrResizeLocked(s, target_w, target_h)) {
-    g_fg_active_mode.store(false, std::memory_order_release);
+    g_fg_wants_fifo.store(false, std::memory_order_release);
+    g_fg_pacing_active.store(false, std::memory_order_release);
     res.did_bypass = true;
     g_perf_bypass.fetch_add(1, std::memory_order_relaxed);
     return res;
   }
-  g_fg_active_mode.store(true, std::memory_order_release);
+  g_fg_wants_fifo.store(true, std::memory_order_release);
+  g_perf_backend_kind.store(static_cast<u8>(g_fg.backend), std::memory_order_release);
   FlushResetIfPending();
 
+  // Track smoothed UN-PACED real gameplay frame time with wide hysteresis so single hitches
+  // never cause bypass/FIFO oscillation.
+  if (!ui_bypass && real_work_ms > 2.0 && real_work_ms < 250.0) {
+    g_fg.real_work_ms_ema = (g_fg.real_work_ms_ema <= 0.0)
+                                ? real_work_ms
+                                : (g_fg.real_work_ms_ema * 0.90 + real_work_ms * 0.10);
+    const double fps = 1000.0 / g_fg.real_work_ms_ema;
+    if (!g_fg.low_fps_bypass) {
+      if (fps < kBypassBelowFps) {
+        if (++g_fg.bypass_below_streak >= kBypassEnterFrames) {
+          g_fg.low_fps_bypass = true;
+          g_fg.bypass_below_streak = 0;
+          g_fg.bypass_above_streak = 0;
+          EOT_INFO("[fg] low-FPS bypass ON (real {:.1f} fps, unpaced {:.1f} ms)", fps,
+                   g_fg.real_work_ms_ema);
+        }
+      } else {
+        g_fg.bypass_below_streak = 0;
+      }
+    } else {
+      if (fps >= kRecoverAboveFps) {
+        if (++g_fg.bypass_above_streak >= kBypassExitFrames) {
+          g_fg.low_fps_bypass = false;
+          g_fg.bypass_below_streak = 0;
+          g_fg.bypass_above_streak = 0;
+          EOT_INFO("[fg] low-FPS bypass OFF (real {:.1f} fps, unpaced {:.1f} ms)", fps,
+                   g_fg.real_work_ms_ema);
+        }
+      } else {
+        g_fg.bypass_above_streak = 0;
+      }
+    }
+  }
+
   if (ui_bypass || g_fg.low_fps_bypass) {
+    // Only pace base FPS to hz/2 while actively generating frames (never throttle menus or
+    // bypassed low-FPS gameplay!).
+    g_fg_pacing_active.store(false, std::memory_order_release);
     if (!g_fg.did_last_frame_bypass) {
       g_fg.real_history_count = 0;
       if (g_fg.winfg) {
@@ -771,6 +889,7 @@ FgFrameResult FrameGenProcessFrame(VideoState &s, HostTexture &front, u32 src_sr
     g_perf_bypass.fetch_add(1, std::memory_order_relaxed);
     return res;
   }
+  g_fg_pacing_active.store(true, std::memory_order_release);
   g_fg.did_last_frame_bypass = false;
 
   if (!s.command_list_open || !s.command_list) {
@@ -779,14 +898,13 @@ FgFrameResult FrameGenProcessFrame(VideoState &s, HostTexture &front, u32 src_sr
     return res;
   }
 
-  // Ensure the current command list's graphics descriptor heaps are bound before the blit capture.
   auto *cmd = s.command_list;
   const u32 curr_idx = g_fg.real_write_idx;
   const u32 prev_idx = (curr_idx + kRealHistoryCount - 1) % kRealHistoryCount;
   HostTexture &curr_tex = g_fg.real_tex[curr_idx];
   HostTexture &prev_tex = g_fg.real_tex[prev_idx];
 
-  // 1) Capture the tone-mapped, gamma-corrected real frame into curr_tex (NO UI/touch overlay!).
+  // 1) Downscale & tone-map the real frame into curr_tex (<= 1280x720, NO UI/touch overlay!).
   TransitionLocked(s, curr_tex, plume::RenderTextureLayout::COLOR_WRITE);
   cmd->setFramebuffer(g_fg.real_fb[curr_idx].get());
   s.bound_framebuffer = nullptr;
@@ -829,7 +947,6 @@ FgFrameResult FrameGenProcessFrame(VideoState &s, HostTexture &front, u32 src_sr
   cmd->drawInstanced(3, 1, 0, 0);
   TransitionLocked(s, curr_tex, plume::RenderTextureLayout::SHADER_READ);
 
-  // Assign a strictly increasing sequence id so ZeroFG reuses prepared pyramids on consecutive pairs.
   g_fg.real_sequence[curr_idx] = g_fg.sequence_counter++;
   g_fg.real_write_idx = (curr_idx + 1) % kRealHistoryCount;
   if (g_fg.real_history_count < 2) {
@@ -853,7 +970,6 @@ FgFrameResult FrameGenProcessFrame(VideoState &s, HostTexture &front, u32 src_sr
   g_fg.fg_ctx_used[ctx_idx] = true;
   g_fg.fg_ctx_last_slot[ctx_idx] = cur_slot;
 
-  // Close any active render pass before recording compute interpolation commands.
   auto *vk_cmd = static_cast<plume::VulkanCommandList *>(cmd);
   vk_cmd->endActiveRenderPass();
 
@@ -867,6 +983,11 @@ FgFrameResult FrameGenProcessFrame(VideoState &s, HostTexture &front, u32 src_sr
   bool generated = false;
   if ((g_fg.backend == FgBackend::kZeroFgAuto || g_fg.backend == FgBackend::kZeroFgCompat) &&
       g_fg.zerofg) {
+    // Transition gen_tex to SHADER_READ once if UNKNOWN so ZeroFG returns it directly ready for
+    // our swapchain blit without an extra barrier afterward.
+    if (g_fg.gen_tex.layout == plume::RenderTextureLayout::UNKNOWN) {
+      TransitionLocked(s, g_fg.gen_tex, plume::RenderTextureLayout::SHADER_READ);
+    }
     zerofg::Image img_prev;
     img_prev.image = vk_prev->vk;
     img_prev.view = vk_prev->imageView;
@@ -885,17 +1006,12 @@ FgFrameResult FrameGenProcessFrame(VideoState &s, HostTexture &front, u32 src_sr
     img_curr.view = vk_curr->imageView;
     img_curr.sequence = g_fg.real_sequence[curr_idx];
 
-    // ZeroFG requires a known non-UNDEFINED input layout on output (it transitions out and back).
-    if (g_fg.gen_tex.layout == plume::RenderTextureLayout::UNKNOWN) {
-      TransitionLocked(s, g_fg.gen_tex, plume::RenderTextureLayout::GENERAL);
-    }
     zerofg::Image img_out;
     img_out.image = vk_gen->vk;
     img_out.view = vk_gen->imageView;
-    img_out.layout =
-        (g_fg.gen_tex.layout == plume::RenderTextureLayout::SHADER_READ)
-            ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-            : VK_IMAGE_LAYOUT_GENERAL;
+    img_out.layout = (g_fg.gen_tex.layout == plume::RenderTextureLayout::SHADER_READ)
+                         ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                         : VK_IMAGE_LAYOUT_GENERAL;
     img_out.format = g_fg.out_format;
     img_out.width = g_fg.fg_width;
     img_out.height = g_fg.fg_height;
@@ -908,7 +1024,6 @@ FgFrameResult FrameGenProcessFrame(VideoState &s, HostTexture &front, u32 src_sr
     const zerofg::Status st = g_fg.zerofg->Interpolate(vk_cmd->vk, ctx_idx, img_prev, img_curr,
                                                        kZeroFgPhase, img_out);
     if (st == zerofg::Status::kSuccess) {
-      // ZeroFG returns img_out in img_out.layout; sync Plume's tracked layout to match.
       g_fg.gen_tex.layout = (img_out.layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
                                 ? plume::RenderTextureLayout::SHADER_READ
                                 : plume::RenderTextureLayout::GENERAL;
@@ -921,7 +1036,6 @@ FgFrameResult FrameGenProcessFrame(VideoState &s, HostTexture &front, u32 src_sr
     TransitionLocked(s, g_fg.gen_tex, plume::RenderTextureLayout::GENERAL);
     g_fg.winfg->record(vk_cmd->vk, vk_prev->imageView, vk_curr->imageView, vk_gen->imageView,
                        kWinFgAlpha, ctx_idx);
-    // Win-FG writes gen_tex in GENERAL; transition to SHADER_READ before final blit.
     TransitionLocked(s, g_fg.gen_tex, plume::RenderTextureLayout::SHADER_READ);
     generated = true;
   }
@@ -946,18 +1060,22 @@ FgFrameResult FrameGenProcessFrame(VideoState &s, HostTexture &front, u32 src_sr
   TransitionLocked(s, g_fg.gen_tex, plume::RenderTextureLayout::SHADER_READ);
   res.did_generate = true;
   res.gen_texture = &g_fg.gen_tex;
-  res.real_texture = &curr_tex;
   g_perf_gen.fetch_add(1, std::memory_order_relaxed);
   return res;
 #endif
 }
 
-bool FrameGenPresentRealAfterMidpoint(VideoState &s, HostTexture &real_tex, u32 cur_slot,
-                                      float fit_x, float fit_y, float fit_w, float fit_h,
-                                      u32 out_w, u32 out_h, double real_frame_ms) {
+bool FrameGenPresentRealAfterMidpoint(VideoState &s, HostTexture &front_tex, u32 front_srv_index,
+                                      u32 lut_srv_index, const float color_adjust[4], bool fxaa,
+                                      u32 cur_slot, float fit_x, float fit_y, float fit_w,
+                                      float fit_h, u32 out_w, u32 out_h, double real_work_ms) {
 #if defined(EOT_D3D12)
   (void)s;
-  (void)real_tex;
+  (void)front_tex;
+  (void)front_srv_index;
+  (void)lut_srv_index;
+  (void)color_adjust;
+  (void)fxaa;
   (void)cur_slot;
   (void)fit_x;
   (void)fit_y;
@@ -965,7 +1083,7 @@ bool FrameGenPresentRealAfterMidpoint(VideoState &s, HostTexture &real_tex, u32 
   (void)fit_h;
   (void)out_w;
   (void)out_h;
-  (void)real_frame_ms;
+  (void)real_work_ms;
   return false;
 #else
   if (!g_fg.ready || !s.swap_chain || !s.queue || cur_slot >= kNumFrames ||
@@ -974,24 +1092,27 @@ bool FrameGenPresentRealAfterMidpoint(VideoState &s, HostTexture &real_tex, u32 
     return false;
   }
 
-  // Switch swapchain to FIFO when FG active? Handled before HandleResize in PresentLocked.
-  const auto now = std::chrono::steady_clock::now();
-  const double period_ms =
-      std::clamp(real_frame_ms > 1.0 ? real_frame_ms : (g_fg.real_ms_ema > 1.0 ? g_fg.real_ms_ema : 16.67),
-                 8.0, 50.0);
-  const auto half_period =
-      std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-          std::chrono::duration<double, std::milli>(period_ms * 0.5));
-  if (g_fg.last_real_present != std::chrono::steady_clock::time_point{}) {
-    const auto target_real = g_fg.last_real_present + half_period * 2;
-    const auto min_gap = now + half_period;
-    const auto wake_at = std::min(target_real, min_gap);
-    SleepUntilMidpoint(wake_at);
-  } else {
-    SleepUntilMidpoint(now + half_period);
+  // On 60 Hz FIFO panels, FIFO itself spaces consecutive vkQueuePresentKHR calls by exactly 1
+  // vblank (16.67 ms), so sleeping here would double-pace and starve the next real frame. Only
+  // run a bounded CPU midpoint sleep on >65 Hz panels (90/120 Hz) where FIFO alone is too fast.
+  const u32 hz = s.display_refresh_hz > 0 ? s.display_refresh_hz : 60u;
+  if (hz > 65u) {
+    const auto sleep_t0 = std::chrono::steady_clock::now();
+    const double base_period_ms =
+        std::clamp(real_work_ms > 1.0 ? real_work_ms
+                                      : (g_fg.real_work_ms_ema > 1.0 ? g_fg.real_work_ms_ema : 16.67),
+                   1000.0 / static_cast<double>(hz / 2u), 50.0);
+    const double target_gap_ms = std::max(0.0, base_period_ms * 0.5 - 1.5);
+    if (target_gap_ms > 0.5) {
+      SleepUntilMidpoint(sleep_t0 + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                                        std::chrono::duration<double, std::milli>(target_gap_ms)));
+      const double slept_ms =
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - sleep_t0)
+              .count();
+      g_last_midpoint_sleep_ms.store(slept_ms, std::memory_order_release);
+    }
   }
 
-  // Ensure the previous real present in this slot has finished before re-recording real_cmd[cur_slot].
   FrameGenWaitSlotFence(s, cur_slot);
 
   u32 image = 0;
@@ -1023,11 +1144,8 @@ bool FrameGenPresentRealAfterMidpoint(VideoState &s, HostTexture &real_tex, u32 
     cmd->clearColor(0, plume::RenderColor(0, 0, 0, 1), nullptr, 0);
   }
 
-  // Pre-allocated SRV index cached at CreateWorkingImages time.
-  const u32 real_srv = real_tex.descriptorIndex != kInvalidDescriptorIndex
-                           ? real_tex.descriptorIndex
-                           : BindTextureSRVLocked(s, real_tex);
-  if (real_srv != kInvalidDescriptorIndex) {
+  // Present the REAL frame straight from full-res `front_tex` so sharpness matches FG OFF exactly.
+  if (front_srv_index != kInvalidDescriptorIndex) {
     const plume::RenderViewport vp(fit_x, fit_y, fit_w, fit_h, 0.0f, 1.0f);
     const plume::RenderRect sc(static_cast<i32>(fit_x), static_cast<i32>(fit_y),
                                static_cast<i32>(fit_x + fit_w),
@@ -1035,16 +1153,25 @@ bool FrameGenPresentRealAfterMidpoint(VideoState &s, HostTexture &real_tex, u32 
     cmd->setScissors(&sc, 1);
     cmd->setViewports(&vp, 1);
     CopyPushConstants pc;
-    pc.resourceDescriptorIndex = real_srv;
-    pc.resourceDescriptorIndex2 = 0u;
+    pc.resourceDescriptorIndex = front_srv_index;
+    pc.resourceDescriptorIndex2 = lut_srv_index != kInvalidDescriptorIndex ? lut_srv_index : 0u;
     pc.param0 = 1.0f;
-    pc.param1 = 1.0f;  // Linear passthrough (already gamma/tonemap/FXAA processed)
+    SelectPresentBlitMode(front_tex.width, front_tex.height, fit_w, fit_h, pc.extra);
+    pc.extra[3] = fxaa ? 1.0f : 0.0f;
+    pc.colorAdjust[0] = color_adjust[0];
+    pc.colorAdjust[1] = color_adjust[1];
+    pc.colorAdjust[2] = color_adjust[2];
+    pc.colorAdjust[3] = color_adjust[3];
+    pc.param1 = lut_srv_index != kInvalidDescriptorIndex ? 2.0f : 1.0f;
     pc.rect[0] = 0.0f;
     pc.rect[1] = 0.0f;
     pc.rect[2] = 1.0f;
     pc.rect[3] = 1.0f;
-    pc.colorAdjust[3] = 0.0f;
-    if (plume::RenderPipeline *pso = GetFastBlitPipeline(s, s.swap_chain->getFormat())) {
+    const bool use_fast_blit =
+        pc.extra[0] == 0.0f && pc.extra[3] == 0.0f && pc.colorAdjust[3] == 0.0f;
+    plume::RenderPipeline *pso = use_fast_blit ? GetFastBlitPipeline(s, s.swap_chain->getFormat())
+                                               : GetBlitPipeline(s, s.swap_chain->getFormat());
+    if (pso) {
       cmd->setPipeline(pso);
       if (!uncovered) {
         cmd->discardOnNextPass();
