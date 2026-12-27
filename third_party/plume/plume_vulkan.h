@@ -250,6 +250,8 @@ namespace plume {
         uint64_t currentPresentId = 0;
         bool immediatePresentModeSupported = false;
         bool mailboxPresentModeSupported = false;
+        bool forceFifoPresentMode = false;
+        bool lastVsyncEnabled = false;
 
         VulkanSwapChain(VulkanCommandQueue *commandQueue, const RenderSwapChainDesc &desc);
         ~VulkanSwapChain() override;
@@ -258,6 +260,7 @@ namespace plume {
         bool resize() override;
         bool needsResize() const override;
         void setVsyncEnabled(bool vsyncEnabled) override;
+        void setForceFifoPresentMode(bool forceFifo);
         bool isVsyncEnabled() const override;
         uint32_t getWidth() const override;
         uint32_t getHeight() const override;
@@ -450,6 +453,17 @@ namespace plume {
         uint32_t maxBoundDescriptorSets = 4;
         bool depthClampSupported = false;
         bool fragmentShadingRateSupported = false;
+        uint32_t effectiveApiVersion = VK_API_VERSION_1_0;
+        bool synchronization2Enabled = false;
+        bool shaderStorageImageExtendedFormatsEnabled = false;
+        bool shaderFloat16Enabled = false;
+        bool maintenance4Enabled = false;
+        bool filterCubicEnabled = false;
+        VkPhysicalDeviceSubgroupProperties subgroupProperties = {};
+        uint32_t subgroupMinSize = 0;
+        uint32_t subgroupMaxSize = 0;
+        uint32_t maxComputeWorkgroupSubgroups = 0;
+        VkShaderStageFlags requiredSubgroupSizeStages = 0;
         uint32_t scaledVertexFormatMask = 0;
         std::atomic<bool> pipelineCacheDisabled{false};
         std::atomic<bool> guestPsoProbeDone{false};

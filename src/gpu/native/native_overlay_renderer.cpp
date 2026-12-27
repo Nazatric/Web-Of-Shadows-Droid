@@ -94,6 +94,9 @@ void NativeOverlayRenderer::UpdateTextures(ImDrawData& draw_data) {
 }
 
 void NativeOverlayRenderer::RenderOverlays(ImDrawData& draw_data) {
+  cached_lists_.clear();
+  cached_display_w_ = draw_data.DisplaySize.x;
+  cached_display_h_ = draw_data.DisplaySize.y;
   if (!drawer_ || !cmd_ || !framebuffer_ || width_ == 0 || height_ == 0) {
     return;
   }
@@ -104,14 +107,22 @@ void NativeOverlayRenderer::RenderOverlays(ImDrawData& draw_data) {
     return;
   }
 
+  cached_lists_.reserve(draw_data.CmdLists.size());
   eot::gpu::OverlayDrawContext ctx(width_, height_, cmd_, framebuffer_);
   drawer_->Begin(ctx, draw_data.DisplaySize.x, draw_data.DisplaySize.y);
   for (const ImDrawList* list : draw_data.CmdLists) {
+    CachedDrawList cached;
+    const auto* vtx_ptr = reinterpret_cast<const rex::ui::ImmediateVertex*>(list->VtxBuffer.Data);
+    const u32 vtx_cnt = static_cast<u32>(list->VtxBuffer.Size);
+    const u16* idx_ptr = list->IdxBuffer.Data;
+    const u32 idx_cnt = static_cast<u32>(list->IdxBuffer.Size);
+    cached.vertices.assign(vtx_ptr, vtx_ptr + vtx_cnt);
+    cached.indices.assign(idx_ptr, idx_ptr + idx_cnt);
     rex::ui::ImmediateDrawBatch batch;
-    batch.vertices = reinterpret_cast<const rex::ui::ImmediateVertex*>(list->VtxBuffer.Data);
-    batch.vertex_count = static_cast<u32>(list->VtxBuffer.Size);
-    batch.indices = list->IdxBuffer.Data;
-    batch.index_count = static_cast<u32>(list->IdxBuffer.Size);
+    batch.vertices = vtx_ptr;
+    batch.vertex_count = vtx_cnt;
+    batch.indices = idx_ptr;
+    batch.index_count = idx_cnt;
     drawer_->BeginDrawBatch(batch);
     for (const ImDrawCmd& cmd : list->CmdBuffer) {
       if (cmd.UserCallback != nullptr || cmd.ElemCount == 0) {
@@ -132,6 +143,31 @@ void NativeOverlayRenderer::RenderOverlays(ImDrawData& draw_data) {
       draw.scissor_top = cmd.ClipRect.y - draw_data.DisplayPos.y;
       draw.scissor_right = cmd.ClipRect.z - draw_data.DisplayPos.x;
       draw.scissor_bottom = cmd.ClipRect.w - draw_data.DisplayPos.y;
+      cached.draws.push_back(draw);
+      drawer_->Draw(draw);
+    }
+    drawer_->EndDrawBatch();
+    cached_lists_.push_back(std::move(cached));
+  }
+  drawer_->End();
+}
+
+void NativeOverlayRenderer::ReplayLastOverlays() {
+  if (!drawer_ || !cmd_ || !framebuffer_ || width_ == 0 || height_ == 0 ||
+      cached_lists_.empty() || cached_display_w_ <= 0.0f || cached_display_h_ <= 0.0f) {
+    return;
+  }
+  eot::gpu::OverlayVideoLockScope lock_scope;
+  eot::gpu::OverlayDrawContext ctx(width_, height_, cmd_, framebuffer_);
+  drawer_->Begin(ctx, cached_display_w_, cached_display_h_);
+  for (const CachedDrawList& list : cached_lists_) {
+    rex::ui::ImmediateDrawBatch batch;
+    batch.vertices = list.vertices.data();
+    batch.vertex_count = static_cast<u32>(list.vertices.size());
+    batch.indices = list.indices.data();
+    batch.index_count = static_cast<u32>(list.indices.size());
+    drawer_->BeginDrawBatch(batch);
+    for (const rex::ui::ImmediateDraw& draw : list.draws) {
       drawer_->Draw(draw);
     }
     drawer_->EndDrawBatch();
@@ -140,6 +176,7 @@ void NativeOverlayRenderer::RenderOverlays(ImDrawData& draw_data) {
 }
 
 void NativeOverlayRenderer::ReleaseTextures() {
+  cached_lists_.clear();
   eot::gpu::OverlayVideoLockScope lock_scope;
   // Reset every ImGui texture back to WantCreate so the very next frame after surface resume
   // cleanly re-uploads the font atlas, gameplay/menu atlases, and all UI skin textures instead of

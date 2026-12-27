@@ -32,6 +32,7 @@
 #include "core/profiling.h"
 #include "gpu/device.h"
 #include "gpu/draw.h"
+#include "gpu/frame_gen.h"
 #include "gpu/gpu_timing.h"
 #include "gpu/imgui_overlay.h"
 #include "gpu/patches/aspect_ratio.h"
@@ -199,6 +200,9 @@ bool HandleResize(VideoState &s) {
 
   s.swap_framebuffers.clear();
   s.render_semaphores.clear();
+  FrameGenWaitAllSlotFences(s);
+  FrameGenReleaseSwapchainSync();
+  FrameGenResetHistory();
   static u32 s_android_resize_failures = 0;
   if (!s.swap_chain->resize()) {
     const bool nonzero_size = s.swap_chain->getWidth() && s.swap_chain->getHeight();
@@ -769,12 +773,24 @@ void LogPerfLocked(VideoState &s) {
                                 p.copy_reason_regret / p.frames, p.copy_reason_other / p.frames);
     return s;
   }();
+  const auto fg_summary = [&p]() {
+    const FgPerfStats fg = FrameGenTakePerfStats();
+    if (!fg.generated && !fg.bypassed)
+      return std::string();
+    f64 fg_gpu_avg_ms = 0.0;
+    if (const auto it = p.gpu_cats.find(kGpuCatFrameGen);
+        it != p.gpu_cats.end() && fg.generated > 0) {
+      fg_gpu_avg_ms = it->second.first / static_cast<f64>(fg.generated);
+    }
+    return std::format(" | fg backend={} gen={} bypass={} gpu={:.2f}ms",
+                       FrameGenBackendName(), fg.generated, fg.bypassed, fg_gpu_avg_ms);
+  }();
   EOT_INFO("[perf] {} frames, {:.2f} ms/frame wall (p50 {:.2f} p95 {:.2f} p99 {:.2f} max {:.2f}) | cpu ms/frame: capture {:.2f} wait {:.2f} idle {:.2f} draw {:.2f} ({} draws, {} noop; "
             "setup {:.2f} tgt {:.2f} psolk {:.2f} ({} memo, {} hot) streams {:.2f} [vtxcopy {:.2f}] const {:.2f} [float {:.2f} bind {:.2f}, {} file hits, {} mask-fast, {} mask-miss] rec {:.2f} [state {:.2f} vbind {:.2f}]; idx {:.2f} outside) resolve {:.2f} ({}; {} copies, {} handed, {} noop, {} dead, {} refresh, {} twin, {:.1f} alias deferred, {:.2f} alias copied; mirror {:.2f} fb {:.2f} bind {:.2f} alias {:.2f} msaa {:.2f}) upload {:.2f} ({}) link "
             "{:.2f} ({}) pso {:.2f} ({}) | guest d3d {:.2f} ({} calls) winmiss {} (@{:#x}) | idxcache hit {} miss {} evict {} vtxcache hit {} miss {} vram {}/{} "
             "| hostbind/f vb {:.1f}/{:.1f} (1s {:.1f}) ib {:.1f}/{:.1f} fb reuse {:.1f} tgtmemo {:.1f} (miss g{:.0f} w{:.0f} s{:.0f}) sorted {:.0f}/{:.0f} tex hit {:.1f}/{:.1f} pso/vp/sc/st {:.1f} (hit {:.1f})/{:.1f}/{:.1f}/{:.1f} barrier {:.1f}/{:.1f} "
             "| present acquire {:.2f} blit {:.2f} submit {:.2f} fence {:.2f} house {:.2f} pace {:.2f} | KB/frame vtx {} "
-            "idx {} const {} | gpu {}{}",
+            "idx {} const {} | gpu {}{}{}",
             p.frames, p.frame_ms / n, wall_p50, wall_p95, wall_p99, wall_max, p.capture_ms / n, p.present_wait_ms / n, p.worker_idle_ms / n,
             p.draw_ms / n, p.draws / p.frames, p.draws_skipped / p.frames,
             p.setup_ms / n, p.replay_targets_ms / n,
@@ -815,7 +831,7 @@ void LogPerfLocked(VideoState &s) {
             p.present_house_ms / n, g_pace_ms / n,
             p.vertex_bytes / p.frames / 1024,
             p.index_bytes / p.frames / 1024, p.constant_bytes / p.frames / 1024,
-            GpuTimingSummary(p), copy_reasons);
+            GpuTimingSummary(p), copy_reasons, fg_summary);
   if (p.uploads || p.uploads_skipped)
     EOT_DEBUG("[uploads] {} ({} new, {} made again ({} reloaded by the game), {} of changed memory) in {:.1f} ms: {:.2f} M blocks at "
               "{:.1f} ns, CPU mip chains {:.1f} ms | worst frame {} uploads in {:.1f} ms | new textures the "
@@ -885,10 +901,15 @@ void FrameLimitWait(const VideoState &s) {
   static i32 cadence_fps = 0;
   const i32 refresh = static_cast<i32>(s.display_refresh_hz);
   i32 fps = Settings::FpsLimit();
-  if (MoviePresenting())
-    fps = fps > 0 ? std::min(fps, refresh) : refresh;
-  if (Settings::Vsync() && fps >= refresh)
-    fps = 0;
+  if (FrameGenIsActiveMode()) {
+    const i32 half_hz = std::max(1, refresh / 2);
+    fps = fps > 0 ? std::min(fps, half_hz) : half_hz;
+  } else {
+    if (MoviePresenting())
+      fps = fps > 0 ? std::min(fps, refresh) : refresh;
+    if (Settings::Vsync() && fps >= refresh)
+      fps = 0;
+  }
   const auto now = clock::now();
   if (fps <= 0) {
     deadline = clock::time_point{};
@@ -916,6 +937,14 @@ void FrameLimitWait(const VideoState &s) {
 
 void PresentLocked(VideoState &s, u32 front_buffer_texture_va) {
   EOT_CPU_ZONE("PresentLocked");
+  static std::chrono::steady_clock::time_point s_last_real_entry{};
+  const auto present_entry_now = std::chrono::steady_clock::now();
+  const double real_frame_ms =
+      (s_last_real_entry != std::chrono::steady_clock::time_point{})
+          ? std::chrono::duration<double, std::milli>(present_entry_now - s_last_real_entry)
+                .count()
+          : 0.0;
+  s_last_real_entry = present_entry_now;
   taa::EndFrame(s);
   velocity::EndFrame(s);
   s.guest_frames++;
@@ -968,6 +997,10 @@ void PresentLocked(VideoState &s, u32 front_buffer_texture_va) {
       front = nullptr;
   }
   PreloadAnnouncedTextures(s, PsoCacheInLoadingScreen() ? 8.0 : 1.0);
+#if !defined(EOT_D3D12)
+  static_cast<plume::VulkanSwapChain *>(s.swap_chain.get())
+      ->setForceFifoPresentMode(Settings::FrameGenEnabled() && FrameGenIsAvailable());
+#endif
   s.swap_chain->setVsyncEnabled(Settings::Vsync());
   if (!HandleResize(s)) {
     if (!s.ready)
@@ -1020,7 +1053,59 @@ void PresentLocked(VideoState &s, u32 front_buffer_texture_va) {
       return;
   }
 
+  // Prepare front-buffer SRV, gamma LUT, and viewport aspect before acquireTexture so Frame
+  // Generation can lazily initialize/resize outside any acquired swapchain image or open pass.
+  u32 pre_src_index = kInvalidDescriptorIndex;
+  if (front) {
+    TransitionLocked(s, front->host, plume::RenderTextureLayout::SHADER_READ);
+    pre_src_index = BindTextureSRVSwizzledLocked(s, front->host,
+                                                 SamplingSwizzle(*front, front->fetch[3] >> 1));
+    front->lastUseFrame = s.guest_frames;
+  }
+  const u32 pre_lut_index = front ? EnsureGammaLutLocked(s) : kInvalidDescriptorIndex;
+
+  const float pre_out_w = static_cast<float>(s.swap_chain->getWidth());
+  const float pre_out_h = static_cast<float>(s.swap_chain->getHeight());
+  float pre_fit_w = pre_out_w, pre_fit_h = pre_out_h;
+  float pre_fit_x = 0.0f, pre_fit_y = 0.0f;
+  if (pre_src_index != kInvalidDescriptorIndex) {
+    ApplyAspectRatio();
+    if (TakeMovieDrawnFlag())
+      g_movie_presented_ns.store(std::chrono::steady_clock::now().time_since_epoch().count(),
+                                 std::memory_order_release);
+    if (!ConfiguredStretchMode()) {
+      const float aspect = std::clamp(ConfiguredAspectRatio(), 0.5f, 4.5f);
+      pre_fit_h = pre_out_w / aspect;
+      if (pre_fit_h > pre_out_h) {
+        pre_fit_h = pre_out_h;
+        pre_fit_w = pre_out_h * aspect;
+      }
+      pre_fit_x = (pre_out_w - pre_fit_w) * 0.5f;
+      pre_fit_y = (pre_out_h - pre_fit_h) * 0.5f;
+    }
+  }
+  float pre_color_adjust[4] = {
+      static_cast<float>(std::clamp(Settings::Brightness(), -0.5, 0.5)),
+      static_cast<float>(std::clamp(Settings::Contrast(), 0.25, 3.0)),
+      static_cast<float>(std::clamp(Settings::Saturation(), 0.0, 3.0)),
+      static_cast<float>(std::clamp(Settings::Gamma(), 0.4, 2.5)),
+  };
+  if (pre_color_adjust[0] == 0.0f && pre_color_adjust[1] == 1.0f && pre_color_adjust[2] == 1.0f &&
+      pre_color_adjust[3] == 1.0f) {
+    pre_color_adjust[3] = 0.0f;
+  }
+
   const u32 cur = s.recording_slot();
+  FgFrameResult fg_res;
+  if (front && pre_src_index != kInvalidDescriptorIndex &&
+      (Settings::FrameGenEnabled() || FrameGenIsActiveMode())) {
+    fg_res = FrameGenProcessFrame(s, front->host, pre_src_index, pre_lut_index, pre_fit_w,
+                                  pre_fit_h, pre_color_adjust, Settings::Fxaa(), cur,
+                                  real_frame_ms);
+    if (!s.command_list_open)
+      return;
+  }
+
   u32 image = 0;
   bool acquired = false;
   {
@@ -1057,35 +1142,21 @@ void PresentLocked(VideoState &s, u32 front_buffer_texture_va) {
   plume::RenderTexture *back = s.swap_chain->getTexture(image);
   plume::RenderTextureBarrier to_rt(back, plume::RenderTextureLayout::COLOR_WRITE);
   cmd->barriers(plume::RenderBarrierStage::GRAPHICS, &to_rt, 1);
-  u32 src_index = kInvalidDescriptorIndex;
-  if (front) {
-    TransitionLocked(s, front->host, plume::RenderTextureLayout::SHADER_READ);
-    src_index = BindTextureSRVSwizzledLocked(s, front->host,
-                                             SamplingSwizzle(*front, front->fetch[3] >> 1));
-    front->lastUseFrame = s.guest_frames;
+  u32 src_index = pre_src_index;
+  if (fg_res.did_generate && fg_res.gen_texture) {
+    TransitionLocked(s, *fg_res.gen_texture, plume::RenderTextureLayout::SHADER_READ);
+    src_index = fg_res.gen_texture->descriptorIndex != kInvalidDescriptorIndex
+                    ? fg_res.gen_texture->descriptorIndex
+                    : BindTextureSRVLocked(s, *fg_res.gen_texture);
+    GpuTimingMark(s, cmd, kGpuCatPresent);
+  } else if (front) {
     GpuTimingMark(s, cmd, kGpuCatPresent);
   }
-  const u32 lut_index = front ? EnsureGammaLutLocked(s) : kInvalidDescriptorIndex;
+  const u32 lut_index = fg_res.did_generate ? kInvalidDescriptorIndex : pre_lut_index;
 
-  const float out_w = static_cast<float>(s.swap_chain->getWidth());
-  const float out_h = static_cast<float>(s.swap_chain->getHeight());
-  float fit_w = out_w, fit_h = out_h, fit_x = 0.0f, fit_y = 0.0f;
-  if (src_index != kInvalidDescriptorIndex) {
-    ApplyAspectRatio();
-    if (TakeMovieDrawnFlag())
-      g_movie_presented_ns.store(std::chrono::steady_clock::now().time_since_epoch().count(),
-                                 std::memory_order_release);
-    if (!ConfiguredStretchMode()) {
-      const float aspect = std::clamp(ConfiguredAspectRatio(), 0.5f, 4.5f);
-      fit_h = out_w / aspect;
-      if (fit_h > out_h) {
-        fit_h = out_h;
-        fit_w = out_h * aspect;
-      }
-      fit_x = (out_w - fit_w) * 0.5f;
-      fit_y = (out_h - fit_h) * 0.5f;
-    }
-  }
+  const float out_w = pre_out_w;
+  const float out_h = pre_out_h;
+  float fit_w = pre_fit_w, fit_h = pre_fit_h, fit_x = pre_fit_x, fit_y = pre_fit_y;
 
   cmd->setFramebuffer(s.swap_framebuffers[image].get());
   s.bound_framebuffer = nullptr;
@@ -1117,16 +1188,22 @@ void PresentLocked(VideoState &s, u32 front_buffer_texture_va) {
     pc.resourceDescriptorIndex = src_index;
     pc.resourceDescriptorIndex2 = lut_index != kInvalidDescriptorIndex ? lut_index : 0u;
     pc.param0 = 1.0f;
-    SelectPresentBlitMode(front->host.width, front->host.height, fit_w, fit_h, pc.extra);
-    pc.extra[3] = Settings::Fxaa() ? 1.0f : 0.0f;
-    pc.colorAdjust[0] = static_cast<float>(std::clamp(Settings::Brightness(), -0.5, 0.5));
-    pc.colorAdjust[1] = static_cast<float>(std::clamp(Settings::Contrast(), 0.25, 3.0));
-    pc.colorAdjust[2] = static_cast<float>(std::clamp(Settings::Saturation(), 0.0, 3.0));
-    pc.colorAdjust[3] = static_cast<float>(std::clamp(Settings::Gamma(), 0.4, 2.5));
-    if (pc.colorAdjust[0] == 0.0f && pc.colorAdjust[1] == 1.0f && pc.colorAdjust[2] == 1.0f &&
-        pc.colorAdjust[3] == 1.0f)
+    if (fg_res.did_generate) {
+      pc.extra[0] = pc.extra[1] = pc.extra[2] = pc.extra[3] = 0.0f;
+      pc.colorAdjust[0] = 0.0f;
+      pc.colorAdjust[1] = 1.0f;
+      pc.colorAdjust[2] = 1.0f;
       pc.colorAdjust[3] = 0.0f;
-    pc.param1 = lut_index != kInvalidDescriptorIndex ? 2.0f : 1.0f;
+      pc.param1 = 1.0f;  // Linear passthrough (gen_texture is already tonemapped/gamma/FXAA)
+    } else {
+      SelectPresentBlitMode(front->host.width, front->host.height, fit_w, fit_h, pc.extra);
+      pc.extra[3] = Settings::Fxaa() ? 1.0f : 0.0f;
+      pc.colorAdjust[0] = pre_color_adjust[0];
+      pc.colorAdjust[1] = pre_color_adjust[1];
+      pc.colorAdjust[2] = pre_color_adjust[2];
+      pc.colorAdjust[3] = pre_color_adjust[3];
+      pc.param1 = lut_index != kInvalidDescriptorIndex ? 2.0f : 1.0f;
+    }
     pc.rect[0] = 0.0f;
     pc.rect[1] = 0.0f;
     pc.rect[2] = 1.0f;
@@ -1223,6 +1300,15 @@ void PresentLocked(VideoState &s, u32 front_buffer_texture_va) {
         return;
       }
       s.resize_requested.store(true, std::memory_order_release);
+    } else if (fg_res.did_generate && fg_res.real_texture) {
+      // Midpoint-paced second present for the real frame with replayed touch/UI overlay on top.
+      if (!FrameGenPresentRealAfterMidpoint(s, *fg_res.real_texture, cur, fit_x, fit_y, fit_w,
+                                            fit_h, s.swap_chain->getWidth(),
+                                            s.swap_chain->getHeight(), real_frame_ms)) {
+        s.resize_requested.store(true, std::memory_order_release);
+      } else {
+        s.presented_frames++;
+      }
     }
   }
   s.presented_frames++;

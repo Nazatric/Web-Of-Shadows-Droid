@@ -19,6 +19,7 @@
 #include "gpu/render_thread.h"
 #include "gpu/device.h"
 #include "gpu/draw.h"
+#include "gpu/frame_gen.h"
 #include "gpu/gpu_timing.h"
 #include "gpu/memory_report.h"
 #include "gpu/format.h"
@@ -151,6 +152,7 @@ void AdvanceAndWaitReused(VideoState &s) {
     }
 #endif
   }
+  FrameGenWaitSlotFence(s, slot);
   s.view_graveyard[slot].clear();
   s.framebuffer_graveyard[slot].clear();
   s.texture_graveyard[slot].clear();
@@ -163,11 +165,12 @@ void WaitAllSubmittedFramesLocked(VideoState &s) {
   if (!s.queue)
     return;
   for (u32 slot = 0; slot < kNumFrames; ++slot) {
-    if (!s.command_list_submitted[slot])
-      continue;
-    s.queue->waitForCommandFence(s.fences[slot].get());
-    s.command_list_submitted[slot] = false;
-    GpuTimingCollect(s, slot);
+    if (s.command_list_submitted[slot]) {
+      s.queue->waitForCommandFence(s.fences[slot].get());
+      s.command_list_submitted[slot] = false;
+      GpuTimingCollect(s, slot);
+    }
+    FrameGenWaitSlotFence(s, slot);
     s.view_graveyard[slot].clear();
     s.framebuffer_graveyard[slot].clear();
     s.texture_graveyard[slot].clear();

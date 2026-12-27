@@ -73,6 +73,10 @@ class VideoSettings final : public rex::SettingOwner {
               rex::Range(25, 100));
   REX_SETTING(bool, motion_blur, true,
               "Enable camera/object motion blur pass");
+  REX_SETTING(std::string, frame_gen, "off",
+              "2X Frame Generation (off or 2x; auto-selects ZeroFG on Vulkan 1.3 or Win-FG on "
+              "Vulkan 1.1/1.2)",
+              rex::Allowed("off", "2x"));
   REX_SETTING(std::string, renderer,
 #if defined(__ANDROID__)
               "native_vulkan",

@@ -77,6 +77,9 @@ REXCVAR_DEFINE_INT32(wos_vrs_mode, 0, "WoS",
                      "Hardware VRS mode on full 16f+z world draws when supported "
                      "(0=OFF, 1=VFX 2x2 blended, 2=BALANCED 2x1/2x2, 3=MAX 2x2)")
     .range(0, 3);
+REXCVAR_DEFINE_STRING(wos_frame_gen, "off", "Renderer/Video",
+                      "2X Frame Generation mode: off or 2x")
+    .allowed({"off", "2x"});
 REXCVAR_DEFINE_BOOL(eot_motion_vectors, false, "Renderer/Graphics", "Per-object motion vectors");
 REXCVAR_DEFINE_BOOL(eot_bloom, true, "Renderer/Graphics", "Glow around bright lights");
 REXCVAR_DEFINE_BOOL(eot_depth_of_field, true, "Renderer/Graphics", "Depth of field blur");
@@ -243,6 +246,8 @@ bool Settings::ResolveClamp7e3() { return REXCVAR_GET(eot_resolve_clamp_7e3); }
 bool Settings::HdrR11G11B10() { return REXCVAR_GET(wos_hdr_r11g11b10); }
 bool Settings::ShadowD32() { return REXCVAR_GET(wos_shadow_d32); }
 i32 Settings::VrsMode() { return REXCVAR_GET(wos_vrs_mode); }
+std::string Settings::FrameGen() { return std::string(REXCVAR_GET(wos_frame_gen)); }
+bool Settings::FrameGenEnabled() { return REXCVAR_GET(wos_frame_gen) == "2x"; }
 
 namespace {
 

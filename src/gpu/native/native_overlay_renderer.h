@@ -3,6 +3,7 @@
 #include <deque>
 #include <memory>
 #include <unordered_map>
+#include <vector>
 
 #include <rex/overlay_renderer.h>
 #include <rex/types.h>
@@ -33,12 +34,18 @@ class NativeOverlayRenderer final : public rex::IOverlayRenderer {
   }
 
   void RenderOverlays(ImDrawData& draw_data) override;
+  void ReplayLastOverlays();
   void ReleaseTextures();
 
  private:
   struct RetiredTexture {
     u64 frame = 0;
     std::unique_ptr<rex::ui::ImmediateTexture> texture;
+  };
+  struct CachedDrawList {
+    std::vector<rex::ui::ImmediateVertex> vertices;
+    std::vector<u16> indices;
+    std::vector<rex::ui::ImmediateDraw> draws;
   };
 
   bool UploadTexture(ImTextureData& texture);
@@ -54,6 +61,10 @@ class NativeOverlayRenderer final : public rex::IOverlayRenderer {
   plume::RenderFramebuffer* framebuffer_ = nullptr;
   u32 width_ = 0;
   u32 height_ = 0;
+
+  std::vector<CachedDrawList> cached_lists_;
+  float cached_display_w_ = 0.0f;
+  float cached_display_h_ = 0.0f;
 };
 
 }  // namespace wos::native_renderer

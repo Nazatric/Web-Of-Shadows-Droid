@@ -752,6 +752,11 @@ bool TouchOverlay::Draw(ImGuiIO& io) {
   controls_.SetEditingLayout(edit_mode);
 
   const wos::hooks::GameUiMode observed_mode = wos::hooks::CurrentGameUiMode();
+#if defined(WOS_ENABLE_NATIVE_RENDERER)
+  if (native_renderer::Enabled()) {
+    native_renderer::SetFrameGenUiState(static_cast<int>(observed_mode), in_options);
+  }
+#endif
   const bool bink_movie =
       observed_mode == wos::hooks::GameUiMode::kCutscene && wos::hooks::IsMoviePlaying(snapshot);
   const bool boot_curtain = observed_mode == wos::hooks::GameUiMode::kUnknown ||
@@ -3257,6 +3262,36 @@ void TouchOverlay::DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool na
                       selected_row_, nav_delta_x, nav_confirm, is_focused,
                       "Soft blur while swinging or turning fast. Turn OFF for a sharper image.")) {
       (void)Video().motion_blur.Set(!Video().motion_blur.Get());
+#if defined(WOS_ENABLE_NATIVE_RENDERER)
+      native_renderer::SyncSettings();
+#endif
+      SaveAllSettingsToConfig();
+    }
+
+#if defined(WOS_ENABLE_NATIVE_RENDERER)
+    const bool fg_available = native_renderer::FrameGenAvailable();
+#else
+    const bool fg_available = false;
+#endif
+    static constexpr const char* kFgValues[] = {"off", "2x"};
+    static constexpr const char* kFgLabels[] = {"OFF", "2X"};
+    const std::string cur_fg = Video().frame_gen.Get();
+    int fg_idx = (cur_fg == "2x") ? 1 : 0;
+    if (!fg_available) {
+      ImGui::BeginDisabled(true);
+      (void)DrawChoiceRow("##v_frame_gen", "FRAME GEN", "UNSUPPORTED", row_cursor, selected_row_,
+                          0, false, false,
+                          "2X Frame Generation could not initialize on this GPU driver.");
+      ImGui::EndDisabled();
+    } else if (const int step = DrawChoiceRow(
+                   "##v_frame_gen", "FRAME GEN", kFgLabels[fg_idx], row_cursor, selected_row_,
+                   nav_delta_x, nav_confirm, is_focused,
+                   "Generates an intermediate frame for smoother 2X motion using ZeroFG (Vulkan "
+                   "1.3) or Win-FG (Vulkan 1.1/1.2). Forces FIFO pacing and adds ~1 frame of "
+                   "latency. Auto-bypasses in menus, loading, and below 22 FPS.");
+               step != 0) {
+      fg_idx = WrapIndex(fg_idx, step, 2);
+      (void)Video().frame_gen.Set(kFgValues[fg_idx]);
 #if defined(WOS_ENABLE_NATIVE_RENDERER)
       native_renderer::SyncSettings();
 #endif

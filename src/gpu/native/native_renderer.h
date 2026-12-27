@@ -46,6 +46,15 @@ void SetTouchPrompts(bool touch) noexcept;
 /** Reports whether the guest is currently in active 3D gameplay (not menus/cutscenes). */
 void SetGameplayActive(bool active) noexcept;
 
+/** Updates Frame Generation's UI bypass/history-reset state (GameUiMode int + Port Options open). */
+void SetFrameGenUiState(int ui_mode, bool options_open) noexcept;
+
+/** False only if Frame Gen init was attempted and neither ZeroFG nor Win-FG succeeded. */
+bool FrameGenAvailable() noexcept;
+
+/** Active Frame Gen backend label ("zerofg-auto", "zerofg-compat", "winfg", "none", "off"). */
+const char* FrameGenBackendName() noexcept;
+
 struct ShaderPrewarmProgress {
   bool active = false;
   bool finished = false;

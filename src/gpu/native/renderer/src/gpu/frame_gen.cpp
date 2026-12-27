@@ -1,0 +1,1082 @@
+// gpu/frame_gen.cpp
+#include "gpu/frame_gen.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <memory>
+#include <thread>
+#include <vector>
+
+#if !defined(EOT_D3D12)
+#include <plume_vulkan.h>
+#include <zerofg/zerofg.h>
+#include <framegen.hpp>
+#include <vk_dispatch.hpp>
+#endif
+
+#include "core/logging.h"
+#include "gpu/backend.h"
+#include "gpu/device.h"
+#include "gpu/gpu_timing.h"
+#include "gpu/imgui_overlay.h"
+#include "gpu/resources.h"
+#include "gpu/settings.h"
+
+namespace eot::gpu {
+
+void UploadRingFlushSlot(u32 slot);
+
+namespace {
+
+// Must match wos::hooks::GameUiMode::kGameplay (4) without pulling host headers into eot::gpu.
+constexpr int kUiModeGameplay = 4;
+constexpr u32 kRealHistoryCount = 3;   // >= kNumFrames + 1 so prev is never overwritten in flight
+constexpr u32 kFgContextCount = 3;     // ZeroFG frame_context_count & Win-FG kGmSlots
+constexpr double kBypassBelowFps = 22.0;
+constexpr double kRecoverAboveFps = 24.0;
+constexpr float kZeroFgPhase = 0.5f;
+constexpr float kWinFgAlpha = 0.35f;   // Snappier 2X responsiveness on Win-FG
+
+std::atomic<int> g_ui_mode{0};
+std::atomic<bool> g_options_open{false};
+std::atomic<bool> g_history_reset_pending{false};
+std::atomic<bool> g_fg_available{true};
+std::atomic<bool> g_fg_active_mode{false};
+std::atomic<u8> g_backend_kind{static_cast<u8>(FgBackend::kNone)};
+std::atomic<u64> g_perf_gen{0};
+std::atomic<u64> g_perf_bypass{0};
+
+const char *BackendToString(FgBackend b) noexcept {
+  switch (b) {
+    case FgBackend::kZeroFgAuto:
+      return "zerofg-auto";
+    case FgBackend::kZeroFgCompat:
+      return "zerofg-compat";
+    case FgBackend::kWinFg:
+      return "winfg";
+    case FgBackend::kNone:
+    default:
+      return "none";
+  }
+}
+
+#if !defined(EOT_D3D12)
+const char *VkFormatShortName(VkFormat fmt) noexcept {
+  switch (fmt) {
+    case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+      return "A2B10G10R10";
+    case VK_FORMAT_R8G8B8A8_UNORM:
+      return "RGBA8";
+    case VK_FORMAT_B8G8R8A8_UNORM:
+      return "BGRA8";
+    default:
+      return "OTHER";
+  }
+}
+
+struct FgState {
+  bool init_attempted = false;
+  bool ready = false;
+  FgBackend backend = FgBackend::kNone;
+  bool init_logged = false;
+
+  u32 fg_width = 0;
+  u32 fg_height = 0;
+  VkFormat in_format = VK_FORMAT_UNDEFINED;
+  VkFormat out_format = VK_FORMAT_UNDEFINED;
+  plume::RenderFormat plume_in_format = plume::RenderFormat::R8G8B8A8_UNORM;
+  plume::RenderFormat plume_out_format = plume::RenderFormat::R8G8B8A8_UNORM;
+
+  std::unique_ptr<zerofg::Interpolator> zerofg;
+  winfg::InstanceDispatch winfg_id{};
+  winfg::DeviceDispatch winfg_dd{};
+  std::unique_ptr<winfg::FrameGen> winfg;
+
+  // Offscreen real-frame history ring (captured BEFORE touch overlay / UI) and generated target.
+  HostTexture real_tex[kRealHistoryCount];
+  std::unique_ptr<plume::RenderFramebuffer> real_fb[kRealHistoryCount];
+  HostTexture gen_tex;
+  u32 real_write_idx = 0;
+  u32 real_history_count = 0;
+  u64 sequence_counter = 1;
+  u64 real_sequence[kRealHistoryCount] = {};
+  u32 fg_ctx_idx = 0;
+  u32 fg_ctx_last_slot[kFgContextCount] = {0, 0, 0};
+  bool fg_ctx_used[kFgContextCount] = {false, false, false};
+
+  // Secondary command lists for presenting the real frame after the midpoint delay.
+  std::unique_ptr<plume::RenderCommandList> real_cmd[kNumFrames];
+  std::unique_ptr<plume::RenderCommandFence> real_fence[kNumFrames];
+  std::unique_ptr<plume::RenderCommandSemaphore> real_acquire_sem[kNumFrames];
+  std::vector<std::unique_ptr<plume::RenderCommandSemaphore>> real_render_sem;
+  bool real_cmd_submitted[kNumFrames] = {};
+
+  // Low-FPS hysteresis & midpoint pacing state.
+  double real_ms_ema = 0.0;
+  bool low_fps_bypass = false;
+  std::chrono::steady_clock::time_point last_real_present{};
+
+  // Cached per-frame push constants for capturing front->real_tex cleanly.
+  bool did_last_frame_bypass = false;
+};
+
+FgState g_fg;
+
+bool HasOptimalFormatFeatures(VkPhysicalDevice phys, VkFormat fmt, VkFormatFeatureFlags want) {
+  VkFormatProperties props{};
+  vkGetPhysicalDeviceFormatProperties(phys, fmt, &props);
+  return (props.optimalTilingFeatures & want) == want;
+}
+
+bool PopulateWinFgDispatch(winfg::InstanceDispatch &id, winfg::DeviceDispatch &dd,
+                           VkInstance instance, VkDevice device) {
+  if (!vkGetInstanceProcAddr || !vkGetDeviceProcAddr || !instance || !device) {
+    return false;
+  }
+  id = {};
+  id.GetInstanceProcAddr = vkGetInstanceProcAddr;
+  id.DestroyInstance =
+      reinterpret_cast<PFN_vkDestroyInstance>(vkGetInstanceProcAddr(instance, "vkDestroyInstance"));
+  id.GetPhysicalDeviceMemoryProperties =
+      reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(
+          vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceMemoryProperties"));
+  id.GetPhysicalDeviceQueueFamilyProperties =
+      reinterpret_cast<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(
+          vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceQueueFamilyProperties"));
+  id.GetPhysicalDeviceProperties = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(
+      vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceProperties"));
+  id.GetPhysicalDeviceProperties2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
+      vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceProperties2"));
+  if (!id.GetPhysicalDeviceMemoryProperties || !id.GetPhysicalDeviceProperties) {
+    return false;
+  }
+
+  dd = {};
+  dd.GetDeviceProcAddr = vkGetDeviceProcAddr;
+  winfg::load(dd.DestroyDevice, vkGetDeviceProcAddr, device, "vkDestroyDevice");
+  winfg::load(dd.GetDeviceQueue, vkGetDeviceProcAddr, device, "vkGetDeviceQueue");
+  winfg::load(dd.QueueSubmit, vkGetDeviceProcAddr, device, "vkQueueSubmit");
+  winfg::load(dd.QueueSubmit2, vkGetDeviceProcAddr, device, "vkQueueSubmit2");
+  winfg::load(dd.QueueSubmit2KHR, vkGetDeviceProcAddr, device, "vkQueueSubmit2KHR");
+  winfg::load(dd.QueueWaitIdle, vkGetDeviceProcAddr, device, "vkQueueWaitIdle");
+  winfg::load(dd.DeviceWaitIdle, vkGetDeviceProcAddr, device, "vkDeviceWaitIdle");
+  winfg::load(dd.CreateImage, vkGetDeviceProcAddr, device, "vkCreateImage");
+  winfg::load(dd.DestroyImage, vkGetDeviceProcAddr, device, "vkDestroyImage");
+  winfg::load(dd.CreateImageView, vkGetDeviceProcAddr, device, "vkCreateImageView");
+  winfg::load(dd.DestroyImageView, vkGetDeviceProcAddr, device, "vkDestroyImageView");
+  winfg::load(dd.AllocateMemory, vkGetDeviceProcAddr, device, "vkAllocateMemory");
+  winfg::load(dd.FreeMemory, vkGetDeviceProcAddr, device, "vkFreeMemory");
+  winfg::load(dd.BindImageMemory, vkGetDeviceProcAddr, device, "vkBindImageMemory");
+  winfg::load(dd.GetImageMemoryRequirements, vkGetDeviceProcAddr, device,
+              "vkGetImageMemoryRequirements");
+  winfg::load(dd.CreateBuffer, vkGetDeviceProcAddr, device, "vkCreateBuffer");
+  winfg::load(dd.DestroyBuffer, vkGetDeviceProcAddr, device, "vkDestroyBuffer");
+  winfg::load(dd.GetBufferMemoryRequirements, vkGetDeviceProcAddr, device,
+              "vkGetBufferMemoryRequirements");
+  winfg::load(dd.BindBufferMemory, vkGetDeviceProcAddr, device, "vkBindBufferMemory");
+  winfg::load(dd.MapMemory, vkGetDeviceProcAddr, device, "vkMapMemory");
+  winfg::load(dd.UnmapMemory, vkGetDeviceProcAddr, device, "vkUnmapMemory");
+  winfg::load(dd.CreateSampler, vkGetDeviceProcAddr, device, "vkCreateSampler");
+  winfg::load(dd.DestroySampler, vkGetDeviceProcAddr, device, "vkDestroySampler");
+  winfg::load(dd.CreateShaderModule, vkGetDeviceProcAddr, device, "vkCreateShaderModule");
+  winfg::load(dd.DestroyShaderModule, vkGetDeviceProcAddr, device, "vkDestroyShaderModule");
+  winfg::load(dd.CreateDescriptorSetLayout, vkGetDeviceProcAddr, device,
+              "vkCreateDescriptorSetLayout");
+  winfg::load(dd.DestroyDescriptorSetLayout, vkGetDeviceProcAddr, device,
+              "vkDestroyDescriptorSetLayout");
+  winfg::load(dd.CreatePipelineLayout, vkGetDeviceProcAddr, device, "vkCreatePipelineLayout");
+  winfg::load(dd.DestroyPipelineLayout, vkGetDeviceProcAddr, device, "vkDestroyPipelineLayout");
+  winfg::load(dd.CreateComputePipelines, vkGetDeviceProcAddr, device, "vkCreateComputePipelines");
+  winfg::load(dd.DestroyPipeline, vkGetDeviceProcAddr, device, "vkDestroyPipeline");
+  winfg::load(dd.CreateDescriptorPool, vkGetDeviceProcAddr, device, "vkCreateDescriptorPool");
+  winfg::load(dd.DestroyDescriptorPool, vkGetDeviceProcAddr, device, "vkDestroyDescriptorPool");
+  winfg::load(dd.ResetDescriptorPool, vkGetDeviceProcAddr, device, "vkResetDescriptorPool");
+  winfg::load(dd.AllocateDescriptorSets, vkGetDeviceProcAddr, device, "vkAllocateDescriptorSets");
+  winfg::load(dd.UpdateDescriptorSets, vkGetDeviceProcAddr, device, "vkUpdateDescriptorSets");
+  winfg::load(dd.CreateCommandPool, vkGetDeviceProcAddr, device, "vkCreateCommandPool");
+  winfg::load(dd.DestroyCommandPool, vkGetDeviceProcAddr, device, "vkDestroyCommandPool");
+  winfg::load(dd.AllocateCommandBuffers, vkGetDeviceProcAddr, device, "vkAllocateCommandBuffers");
+  winfg::load(dd.FreeCommandBuffers, vkGetDeviceProcAddr, device, "vkFreeCommandBuffers");
+  winfg::load(dd.BeginCommandBuffer, vkGetDeviceProcAddr, device, "vkBeginCommandBuffer");
+  winfg::load(dd.EndCommandBuffer, vkGetDeviceProcAddr, device, "vkEndCommandBuffer");
+  winfg::load(dd.CmdBindPipeline, vkGetDeviceProcAddr, device, "vkCmdBindPipeline");
+  winfg::load(dd.CmdBindDescriptorSets, vkGetDeviceProcAddr, device, "vkCmdBindDescriptorSets");
+  winfg::load(dd.CmdDispatch, vkGetDeviceProcAddr, device, "vkCmdDispatch");
+  winfg::load(dd.CmdPipelineBarrier, vkGetDeviceProcAddr, device, "vkCmdPipelineBarrier");
+  winfg::load(dd.CmdCopyImage, vkGetDeviceProcAddr, device, "vkCmdCopyImage");
+  winfg::load(dd.CmdBlitImage, vkGetDeviceProcAddr, device, "vkCmdBlitImage");
+  winfg::load(dd.CmdClearColorImage, vkGetDeviceProcAddr, device, "vkCmdClearColorImage");
+
+  return dd.DeviceWaitIdle && dd.CreateImage && dd.DestroyImage && dd.CreateImageView &&
+         dd.DestroyImageView && dd.AllocateMemory && dd.FreeMemory && dd.BindImageMemory &&
+         dd.GetImageMemoryRequirements && dd.CreateBuffer && dd.DestroyBuffer &&
+         dd.GetBufferMemoryRequirements && dd.BindBufferMemory && dd.MapMemory && dd.UnmapMemory &&
+         dd.CreateSampler && dd.DestroySampler && dd.CreateShaderModule && dd.DestroyShaderModule &&
+         dd.CreateDescriptorSetLayout && dd.DestroyDescriptorSetLayout &&
+         dd.CreatePipelineLayout && dd.DestroyPipelineLayout && dd.CreateComputePipelines &&
+         dd.DestroyPipeline && dd.CreateDescriptorPool && dd.DestroyDescriptorPool &&
+         dd.AllocateDescriptorSets && dd.UpdateDescriptorSets && dd.CmdBindPipeline &&
+         dd.CmdBindDescriptorSets && dd.CmdDispatch && dd.CmdPipelineBarrier && dd.CmdCopyImage &&
+         dd.CmdClearColorImage;
+}
+
+void DestroyWorkingImages(VideoState &s) {
+  for (u32 i = 0; i < kRealHistoryCount; ++i) {
+    g_fg.real_fb[i].reset();
+    DestroyHostTexture(s, g_fg.real_tex[i]);
+    g_fg.real_sequence[i] = 0;
+  }
+  DestroyHostTexture(s, g_fg.gen_tex);
+  g_fg.real_write_idx = 0;
+  g_fg.real_history_count = 0;
+}
+
+bool CreateWorkingImages(VideoState &s, u32 width, u32 height) {
+  DestroyWorkingImages(s);
+  auto make_tex = [&](HostTexture &out, plume::RenderFormat fmt, plume::RenderTextureFlags flags,
+                      const char *tag) -> bool {
+    plume::RenderTextureDesc desc;
+    desc.dimension = plume::RenderTextureDimension::TEXTURE_2D;
+    desc.width = width;
+    desc.height = height;
+    desc.depth = 1;
+    desc.mipLevels = 1;
+    desc.arraySize = 1;
+    desc.format = fmt;
+    desc.flags = flags;
+    desc.committed = true;
+    out.texture = CreateHostTexture(s.device.get(), desc, tag);
+    if (!out.texture) {
+      return false;
+    }
+    out.desc = desc;
+    out.format = fmt;
+    out.viewDimension = plume::RenderTextureViewDimension::TEXTURE_2D;
+    out.width = width;
+    out.height = height;
+    out.depth = 1;
+    out.mipLevels = 1;
+    out.arraySize = 1;
+    out.layout = plume::RenderTextureLayout::UNKNOWN;
+    out.renderable = (flags & plume::RenderTextureFlag::RENDER_TARGET) != 0;
+    return true;
+  };
+
+  for (u32 i = 0; i < kRealHistoryCount; ++i) {
+    if (!make_tex(g_fg.real_tex[i], g_fg.plume_in_format,
+                  plume::RenderTextureFlag::RENDER_TARGET, "fg-real")) {
+      DestroyWorkingImages(s);
+      return false;
+    }
+    const plume::RenderTexture *colors[1] = {g_fg.real_tex[i].texture.get()};
+    plume::RenderFramebufferDesc fb_desc(colors, 1);
+    fb_desc.discardInitialColor = true;
+    g_fg.real_fb[i] = s.device->createFramebuffer(fb_desc);
+    if (!g_fg.real_fb[i]) {
+      DestroyWorkingImages(s);
+      return false;
+    }
+  }
+  // gen_tex must support STORAGE (ZeroFG direct / Win-FG rgba8 write), SAMPLED (final blit),
+  // and COPY_DEST (ZeroFG format-fallback blit when output isn't A2B10G10R10).
+  const plume::RenderTextureFlags gen_flags =
+      plume::RenderTextureFlag::STORAGE | plume::RenderTextureFlag::RENDER_TARGET;
+  if (!make_tex(g_fg.gen_tex, g_fg.plume_out_format, gen_flags, "fg-gen")) {
+    DestroyWorkingImages(s);
+    return false;
+  }
+  // Ensure gen_tex and real_tex have Vulkan image views (Plume creates imageView on VulkanTexture
+  // automatically, verify non-null).
+  for (u32 i = 0; i < kRealHistoryCount; ++i) {
+    if (static_cast<plume::VulkanTexture *>(g_fg.real_tex[i].texture.get())->imageView ==
+        VK_NULL_HANDLE) {
+      DestroyWorkingImages(s);
+      return false;
+    }
+  }
+  if (static_cast<plume::VulkanTexture *>(g_fg.gen_tex.texture.get())->imageView ==
+      VK_NULL_HANDLE) {
+    DestroyWorkingImages(s);
+    return false;
+  }
+  // Pre-bind SRVs while GPU is idle so non-bindless Vulkan 1.1 drivers never mutate descriptor
+  // sets mid-frame during the secondary real-frame present.
+  for (u32 i = 0; i < kRealHistoryCount; ++i) {
+    if (BindTextureSRVLocked(s, g_fg.real_tex[i]) == kInvalidDescriptorIndex) {
+      DestroyWorkingImages(s);
+      return false;
+    }
+  }
+  if (BindTextureSRVLocked(s, g_fg.gen_tex) == kInvalidDescriptorIndex) {
+    DestroyWorkingImages(s);
+    return false;
+  }
+  return true;
+}
+
+bool EnsureSecondarySync(VideoState &s) {
+  for (u32 i = 0; i < kNumFrames; ++i) {
+    if (!g_fg.real_cmd[i]) {
+      g_fg.real_cmd[i] = s.queue->createCommandList();
+    }
+    if (!g_fg.real_fence[i]) {
+      g_fg.real_fence[i] = s.device->createCommandFence();
+    }
+    if (!g_fg.real_acquire_sem[i]) {
+      g_fg.real_acquire_sem[i] = s.device->createCommandSemaphore();
+    }
+    if (!g_fg.real_cmd[i] || !g_fg.real_fence[i] || !g_fg.real_acquire_sem[i]) {
+      return false;
+    }
+  }
+  const u32 swap_count = s.swap_chain ? s.swap_chain->getTextureCount() : 0;
+  if (g_fg.real_render_sem.size() != swap_count) {
+    g_fg.real_render_sem.clear();
+    g_fg.real_render_sem.reserve(swap_count);
+    for (u32 i = 0; i < swap_count; ++i) {
+      auto sem = s.device->createCommandSemaphore();
+      if (!sem) {
+        g_fg.real_render_sem.clear();
+        return false;
+      }
+      g_fg.real_render_sem.push_back(std::move(sem));
+    }
+  }
+  return true;
+}
+
+zerofg::Capabilities BuildZeroFgCapabilities(const plume::VulkanDevice *vk_dev) {
+  zerofg::Capabilities caps;
+  caps.effective_api_version = vk_dev->effectiveApiVersion;
+  caps.synchronization2_enabled = vk_dev->synchronization2Enabled;
+  caps.shader_storage_image_extended_formats_enabled =
+      vk_dev->shaderStorageImageExtendedFormatsEnabled;
+  caps.shader_float16_enabled = vk_dev->shaderFloat16Enabled;
+  caps.maintenance4_enabled = vk_dev->maintenance4Enabled;
+  caps.filter_cubic_enabled = vk_dev->filterCubicEnabled;
+  caps.subgroup_size = vk_dev->subgroupProperties.subgroupSize;
+  caps.subgroup_min_size = vk_dev->subgroupMinSize;
+  caps.subgroup_max_size = vk_dev->subgroupMaxSize;
+  caps.max_compute_workgroup_subgroups = vk_dev->maxComputeWorkgroupSubgroups;
+  caps.subgroup_supported_stages = vk_dev->subgroupProperties.supportedStages;
+  caps.subgroup_supported_operations = vk_dev->subgroupProperties.supportedOperations;
+  caps.required_subgroup_size_stages = vk_dev->requiredSubgroupSizeStages;
+  return caps;
+}
+
+bool TryInitZeroFg(plume::VulkanDevice *vk_dev, u32 width, u32 height, zerofg::Backend backend,
+                   VkFormat in_fmt, VkFormat out_fmt) {
+  zerofg::CreateInfo info;
+  info.vulkan.instance = vk_dev->renderInterface->instance;
+  info.vulkan.physical_device = vk_dev->physicalDevice;
+  info.vulkan.device = vk_dev->vk;
+  info.vulkan.get_instance_proc_addr = vkGetInstanceProcAddr;
+  info.mode = zerofg::Mode::kReallyZero;
+  info.backend = backend;
+  info.frame_context_count = kFgContextCount;
+  info.capabilities = BuildZeroFgCapabilities(vk_dev);
+
+  zerofg::Status status = zerofg::Status::kSuccess;
+  auto interp = zerofg::Interpolator::Create(info, &status);
+  if (!interp || status != zerofg::Status::kSuccess) {
+    EOT_WARN("[fg] ZeroFG Create({}) failed (status={})",
+             backend == zerofg::Backend::kAuto ? "auto" : "compat", static_cast<int>(status));
+    return false;
+  }
+  status = interp->Resize(width, height, in_fmt, out_fmt);
+  if (status != zerofg::Status::kSuccess) {
+    EOT_WARN("[fg] ZeroFG Resize({}, {}x{}) failed (status={})",
+             backend == zerofg::Backend::kAuto ? "auto" : "compat", width, height,
+             static_cast<int>(status));
+    return false;
+  }
+  g_fg.zerofg = std::move(interp);
+  g_fg.backend = (backend == zerofg::Backend::kAuto) ? FgBackend::kZeroFgAuto
+                                                     : FgBackend::kZeroFgCompat;
+  return true;
+}
+
+bool TryInitWinFg(plume::VulkanDevice *vk_dev, plume::VulkanCommandQueue *vk_queue, u32 width,
+                  u32 height) {
+  if (!vk_queue || !vk_queue->queue) {
+    return false;
+  }
+  if (!PopulateWinFgDispatch(g_fg.winfg_id, g_fg.winfg_dd, vk_dev->renderInterface->instance,
+                             vk_dev->vk)) {
+    EOT_WARN("[fg] Win-FG dispatch load failed");
+    return false;
+  }
+  auto fg = std::make_unique<winfg::FrameGen>();
+  winfg::Config cfg;
+  cfg.enabled = true;
+  cfg.model = 3;       // Fast symmetric optical flow (~2 ms)
+  cfg.multiplier = 2;
+  cfg.perfPreset = 1;  // Balanced (1/4-res solved flow)
+  cfg.gmMode = 0;      // Auto global-motion prewarp
+  cfg.frMode = 0;      // Auto TV-L1 flow regularization
+  cfg.sanitize();
+  fg->configure(cfg);
+  if (!fg->init(&g_fg.winfg_dd, &g_fg.winfg_id, vk_dev->physicalDevice, vk_dev->vk,
+                vk_queue->familyIndex, vk_queue->queue->vk)) {
+    EOT_WARN("[fg] Win-FG init failed");
+    return false;
+  }
+  if (!fg->onResize({width, height}, VK_FORMAT_R8G8B8A8_UNORM, true)) {
+    EOT_WARN("[fg] Win-FG onResize({}x{}) failed", width, height);
+    fg->destroy();
+    return false;
+  }
+  g_fg.winfg = std::move(fg);
+  g_fg.backend = FgBackend::kWinFg;
+  return true;
+}
+
+void WaitQueueIdleLocked(VideoState &s) {
+  if (s.command_list_open) {
+    SubmitOpenListLocked(s);
+  }
+  WaitAllSubmittedFramesLocked(s);
+  FrameGenWaitAllSlotFences(s);
+  auto *vk_queue = static_cast<plume::VulkanCommandQueue *>(s.queue.get());
+  if (vk_queue && vk_queue->queue) {
+    const std::scoped_lock queue_lock(*vk_queue->queue->mutex);
+    vkQueueWaitIdle(vk_queue->queue->vk);
+  }
+}
+
+void LogInitOnce(const plume::VulkanDevice *vk_dev) {
+  if (g_fg.init_logged) {
+    return;
+  }
+  g_fg.init_logged = true;
+  const uint32_t api = vk_dev ? vk_dev->effectiveApiVersion : VK_API_VERSION_1_0;
+  EOT_INFO("[fg] init backend={} vk_api={}.{}.{} size={}x{} formats=in:{},out:{}",
+           BackendToString(g_fg.backend), VK_API_VERSION_MAJOR(api), VK_API_VERSION_MINOR(api),
+           VK_API_VERSION_PATCH(api), g_fg.fg_width, g_fg.fg_height,
+           VkFormatShortName(g_fg.in_format), VkFormatShortName(g_fg.out_format));
+}
+
+bool InitializeOrResizeLocked(VideoState &s, u32 width, u32 height) {
+  auto *vk_dev = static_cast<plume::VulkanDevice *>(s.device.get());
+  auto *vk_queue = static_cast<plume::VulkanCommandQueue *>(s.queue.get());
+  if (!vk_dev || !vk_queue) {
+    return false;
+  }
+  width = std::max(64u, width & ~1u);
+  height = std::max(64u, height & ~1u);
+
+  if (g_fg.ready && g_fg.fg_width == width && g_fg.fg_height == height) {
+    return EnsureSecondarySync(s);
+  }
+
+  // Always resize/recreate outside any active command list or in-flight GPU work.
+  WaitQueueIdleLocked(s);
+
+  if (g_fg.ready) {
+    // Resolution changed on an already-initialized backend.
+    DestroyWorkingImages(s);
+    g_fg.fg_width = width;
+    g_fg.fg_height = height;
+    bool ok = false;
+    if (g_fg.backend == FgBackend::kZeroFgAuto || g_fg.backend == FgBackend::kZeroFgCompat) {
+      zerofg::Status st = g_fg.zerofg->Resize(width, height, g_fg.in_format, g_fg.out_format);
+      if (st != zerofg::Status::kSuccess && g_fg.backend == FgBackend::kZeroFgAuto) {
+        g_fg.zerofg.reset();
+        ok = TryInitZeroFg(vk_dev, width, height, zerofg::Backend::kCompat, g_fg.in_format,
+                           g_fg.out_format);
+      } else {
+        ok = (st == zerofg::Status::kSuccess);
+      }
+      if (!ok) {
+        g_fg.zerofg.reset();
+        g_fg.in_format = VK_FORMAT_R8G8B8A8_UNORM;
+        g_fg.out_format = VK_FORMAT_R8G8B8A8_UNORM;
+        g_fg.plume_in_format = plume::RenderFormat::R8G8B8A8_UNORM;
+        g_fg.plume_out_format = plume::RenderFormat::R8G8B8A8_UNORM;
+        ok = TryInitWinFg(vk_dev, vk_queue, width, height);
+      }
+    } else if (g_fg.backend == FgBackend::kWinFg && g_fg.winfg) {
+      ok = g_fg.winfg->onResize({width, height}, VK_FORMAT_R8G8B8A8_UNORM, true);
+      if (ok) {
+        g_fg.winfg->resetHistory();
+      }
+    }
+    if (ok && CreateWorkingImages(s, width, height) && EnsureSecondarySync(s)) {
+      g_backend_kind.store(static_cast<u8>(g_fg.backend), std::memory_order_release);
+      EOT_INFO("[fg] resized backend={} size={}x{}", BackendToString(g_fg.backend), width, height);
+      BeginCommandList(s);
+      return true;
+    }
+    g_fg.ready = false;
+    g_fg.backend = FgBackend::kNone;
+    g_fg_available.store(false, std::memory_order_release);
+    g_fg_active_mode.store(false, std::memory_order_release);
+    g_backend_kind.store(static_cast<u8>(FgBackend::kNone), std::memory_order_release);
+    BeginCommandList(s);
+    return false;
+  }
+
+  if (g_fg.init_attempted) {
+    BeginCommandList(s);
+    return false;
+  }
+  g_fg.init_attempted = true;
+  g_fg.fg_width = width;
+  g_fg.fg_height = height;
+
+  const bool zfg_eligible = vk_dev->effectiveApiVersion >= VK_API_VERSION_1_3 &&
+                            vk_dev->synchronization2Enabled &&
+                            vk_dev->shaderStorageImageExtendedFormatsEnabled;
+  bool ok = false;
+  if (zfg_eligible) {
+    // Plume uses R8G8B8A8_UNORM (universally supported across Mali/Adreno/PowerVR); ZeroFG
+    // handles R8G8B8A8_UNORM cleanly via its internal fallback blit into TRANSFER_DST output.
+    g_fg.in_format = VK_FORMAT_R8G8B8A8_UNORM;
+    g_fg.out_format = VK_FORMAT_R8G8B8A8_UNORM;
+    g_fg.plume_in_format = plume::RenderFormat::R8G8B8A8_UNORM;
+    g_fg.plume_out_format = plume::RenderFormat::R8G8B8A8_UNORM;
+
+    ok = TryInitZeroFg(vk_dev, width, height, zerofg::Backend::kAuto, g_fg.in_format,
+                       g_fg.out_format);
+    if (!ok) {
+      ok = TryInitZeroFg(vk_dev, width, height, zerofg::Backend::kCompat, g_fg.in_format,
+                         g_fg.out_format);
+    }
+  }
+
+  if (!ok) {
+    // Win-FG's wfg_synth.comp writes layout(rgba8), so input/output use R8G8B8A8_UNORM.
+    g_fg.in_format = VK_FORMAT_R8G8B8A8_UNORM;
+    g_fg.out_format = VK_FORMAT_R8G8B8A8_UNORM;
+    g_fg.plume_in_format = plume::RenderFormat::R8G8B8A8_UNORM;
+    g_fg.plume_out_format = plume::RenderFormat::R8G8B8A8_UNORM;
+    ok = TryInitWinFg(vk_dev, vk_queue, width, height);
+  }
+
+  if (ok && CreateWorkingImages(s, width, height) && EnsureSecondarySync(s)) {
+    g_fg.ready = true;
+    g_backend_kind.store(static_cast<u8>(g_fg.backend), std::memory_order_release);
+    g_fg_available.store(true, std::memory_order_release);
+    LogInitOnce(vk_dev);
+    BeginCommandList(s);
+    return true;
+  }
+
+  if (g_fg.winfg) {
+    g_fg.winfg->destroy();
+    g_fg.winfg.reset();
+  }
+  g_fg.zerofg.reset();
+  DestroyWorkingImages(s);
+  g_fg.ready = false;
+  g_fg.backend = FgBackend::kNone;
+  g_backend_kind.store(static_cast<u8>(FgBackend::kNone), std::memory_order_release);
+  g_fg_available.store(false, std::memory_order_release);
+  g_fg_active_mode.store(false, std::memory_order_release);
+  LogInitOnce(vk_dev);
+  BeginCommandList(s);
+  return false;
+}
+
+void FlushResetIfPending() {
+  if (!g_history_reset_pending.exchange(false, std::memory_order_acq_rel)) {
+    return;
+  }
+  g_fg.real_history_count = 0;
+  for (u32 i = 0; i < kRealHistoryCount; ++i) {
+    g_fg.real_sequence[i] = 0;
+  }
+  g_fg.last_real_present = {};
+  if (g_fg.winfg) {
+    g_fg.winfg->resetHistory();
+  }
+}
+
+void SleepUntilMidpoint(std::chrono::steady_clock::time_point when) {
+  using clock = std::chrono::steady_clock;
+  constexpr auto kSpinTail = std::chrono::microseconds(400);
+  const auto now = clock::now();
+  if (when <= now) {
+    return;
+  }
+  if (when - now > kSpinTail) {
+    std::this_thread::sleep_until(when - kSpinTail);
+  }
+  while (clock::now() < when) {
+    std::this_thread::yield();
+  }
+}
+#endif
+
+}  // namespace
+
+void FrameGenSetUiState(int ui_mode, bool options_open) noexcept {
+  const int prev_mode = g_ui_mode.exchange(ui_mode, std::memory_order_acq_rel);
+  const bool prev_opt = g_options_open.exchange(options_open, std::memory_order_acq_rel);
+  if (prev_mode != ui_mode || prev_opt != options_open) {
+    g_history_reset_pending.store(true, std::memory_order_release);
+  }
+}
+
+bool FrameGenIsActiveMode() noexcept {
+  return Settings::FrameGenEnabled() && g_fg_available.load(std::memory_order_acquire) &&
+         g_fg_active_mode.load(std::memory_order_acquire);
+}
+
+bool FrameGenIsAvailable() noexcept {
+  return g_fg_available.load(std::memory_order_acquire);
+}
+
+const char *FrameGenBackendName() noexcept {
+  if (!Settings::FrameGenEnabled()) {
+    return "off";
+  }
+  return BackendToString(static_cast<FgBackend>(g_backend_kind.load(std::memory_order_acquire)));
+}
+
+FgPerfStats FrameGenTakePerfStats() noexcept {
+  FgPerfStats out;
+  out.generated = g_perf_gen.exchange(0, std::memory_order_acq_rel);
+  out.bypassed = g_perf_bypass.exchange(0, std::memory_order_acq_rel);
+  return out;
+}
+
+void FrameGenResetHistory() noexcept {
+  g_history_reset_pending.store(true, std::memory_order_release);
+}
+
+void FrameGenWaitSlotFence(VideoState &s, u32 slot) {
+#if !defined(EOT_D3D12)
+  if (slot >= kNumFrames || !g_fg.real_cmd_submitted[slot] || !s.queue ||
+      !g_fg.real_fence[slot]) {
+    return;
+  }
+  s.queue->waitForCommandFence(g_fg.real_fence[slot].get());
+  g_fg.real_cmd_submitted[slot] = false;
+#else
+  (void)s;
+  (void)slot;
+#endif
+}
+
+void FrameGenWaitAllSlotFences(VideoState &s) {
+  for (u32 i = 0; i < kNumFrames; ++i) {
+    FrameGenWaitSlotFence(s, i);
+  }
+}
+
+void FrameGenReleaseSwapchainSync() {
+#if !defined(EOT_D3D12)
+  g_fg.real_render_sem.clear();
+#endif
+}
+
+void FrameGenShutdown(VideoState &s) {
+#if !defined(EOT_D3D12)
+  FrameGenWaitAllSlotFences(s);
+  g_fg.zerofg.reset();
+  if (g_fg.winfg) {
+    g_fg.winfg->destroy();
+    g_fg.winfg.reset();
+  }
+  DestroyWorkingImages(s);
+  g_fg.real_render_sem.clear();
+  for (u32 i = 0; i < kNumFrames; ++i) {
+    g_fg.real_acquire_sem[i].reset();
+    g_fg.real_fence[i].reset();
+    g_fg.real_cmd[i].reset();
+    g_fg.real_cmd_submitted[i] = false;
+  }
+  g_fg.ready = false;
+  g_fg.init_attempted = false;
+  g_fg.init_logged = false;
+  g_fg.backend = FgBackend::kNone;
+  g_fg_active_mode.store(false, std::memory_order_release);
+  g_backend_kind.store(static_cast<u8>(FgBackend::kNone), std::memory_order_release);
+#else
+  (void)s;
+#endif
+}
+
+FgFrameResult FrameGenProcessFrame(VideoState &s, HostTexture &front, u32 src_srv_index,
+                                   u32 lut_srv_index, float fit_w, float fit_h,
+                                   const float color_adjust[4], bool fxaa, u32 cur_slot,
+                                   double real_frame_ms) {
+  FgFrameResult res;
+#if defined(EOT_D3D12)
+  (void)s;
+  (void)front;
+  (void)src_srv_index;
+  (void)lut_srv_index;
+  (void)fit_w;
+  (void)fit_h;
+  (void)color_adjust;
+  (void)fxaa;
+  (void)cur_slot;
+  (void)real_frame_ms;
+  return res;
+#else
+  const bool want_fg = Settings::FrameGenEnabled();
+  if (!want_fg) {
+    g_fg_active_mode.store(false, std::memory_order_release);
+    if (g_fg.ready) {
+      // User toggled FG OFF live: tear down cleanly so OFF holds zero extra memory.
+      WaitQueueIdleLocked(s);
+      FrameGenShutdown(s);
+      BeginCommandList(s);
+    }
+    return res;
+  }
+
+  // Track smoothed real gameplay frame time for <22 FPS auto-bypass hysteresis.
+  const int ui_mode = g_ui_mode.load(std::memory_order_acquire);
+  const bool options_open = g_options_open.load(std::memory_order_acquire);
+  const bool ui_bypass = (ui_mode != kUiModeGameplay) || options_open;
+  if (!ui_bypass && real_frame_ms > 1.0 && real_frame_ms < 500.0) {
+    g_fg.real_ms_ema =
+        (g_fg.real_ms_ema <= 0.0) ? real_frame_ms : (g_fg.real_ms_ema * 0.85 + real_frame_ms * 0.15);
+    const double fps = 1000.0 / g_fg.real_ms_ema;
+    if (!g_fg.low_fps_bypass && fps < kBypassBelowFps) {
+      g_fg.low_fps_bypass = true;
+    } else if (g_fg.low_fps_bypass && fps >= kRecoverAboveFps) {
+      g_fg.low_fps_bypass = false;
+    }
+  }
+
+  const u32 target_w =
+      std::max(64u, std::min(front.width, static_cast<u32>(std::max(64.0f, fit_w))) & ~1u);
+  const u32 target_h =
+      std::max(64u, std::min(front.height, static_cast<u32>(std::max(64.0f, fit_h))) & ~1u);
+  if (!InitializeOrResizeLocked(s, target_w, target_h)) {
+    g_fg_active_mode.store(false, std::memory_order_release);
+    res.did_bypass = true;
+    g_perf_bypass.fetch_add(1, std::memory_order_relaxed);
+    return res;
+  }
+  g_fg_active_mode.store(true, std::memory_order_release);
+  FlushResetIfPending();
+
+  if (ui_bypass || g_fg.low_fps_bypass) {
+    if (!g_fg.did_last_frame_bypass) {
+      g_fg.real_history_count = 0;
+      if (g_fg.winfg) {
+        g_fg.winfg->resetHistory();
+      }
+      g_fg.did_last_frame_bypass = true;
+    }
+    res.did_bypass = true;
+    g_perf_bypass.fetch_add(1, std::memory_order_relaxed);
+    return res;
+  }
+  g_fg.did_last_frame_bypass = false;
+
+  if (!s.command_list_open || !s.command_list) {
+    res.did_bypass = true;
+    g_perf_bypass.fetch_add(1, std::memory_order_relaxed);
+    return res;
+  }
+
+  // Ensure the current command list's graphics descriptor heaps are bound before the blit capture.
+  auto *cmd = s.command_list;
+  const u32 curr_idx = g_fg.real_write_idx;
+  const u32 prev_idx = (curr_idx + kRealHistoryCount - 1) % kRealHistoryCount;
+  HostTexture &curr_tex = g_fg.real_tex[curr_idx];
+  HostTexture &prev_tex = g_fg.real_tex[prev_idx];
+
+  // 1) Capture the tone-mapped, gamma-corrected real frame into curr_tex (NO UI/touch overlay!).
+  TransitionLocked(s, curr_tex, plume::RenderTextureLayout::COLOR_WRITE);
+  cmd->setFramebuffer(g_fg.real_fb[curr_idx].get());
+  s.bound_framebuffer = nullptr;
+  const plume::RenderViewport vp(0.0f, 0.0f, static_cast<float>(g_fg.fg_width),
+                                 static_cast<float>(g_fg.fg_height), 0.0f, 1.0f);
+  const plume::RenderRect sc(0, 0, static_cast<i32>(g_fg.fg_width),
+                             static_cast<i32>(g_fg.fg_height));
+  cmd->setScissors(&sc, 1);
+  cmd->setViewports(&vp, 1);
+  CopyPushConstants pc;
+  pc.resourceDescriptorIndex = src_srv_index;
+  pc.resourceDescriptorIndex2 = lut_srv_index != kInvalidDescriptorIndex ? lut_srv_index : 0u;
+  pc.param0 = 1.0f;
+  SelectPresentBlitMode(front.width, front.height, static_cast<float>(g_fg.fg_width),
+                        static_cast<float>(g_fg.fg_height), pc.extra);
+  pc.extra[3] = fxaa ? 1.0f : 0.0f;
+  pc.colorAdjust[0] = color_adjust[0];
+  pc.colorAdjust[1] = color_adjust[1];
+  pc.colorAdjust[2] = color_adjust[2];
+  pc.colorAdjust[3] = color_adjust[3];
+  pc.param1 = lut_srv_index != kInvalidDescriptorIndex ? 2.0f : 1.0f;
+  pc.rect[0] = 0.0f;
+  pc.rect[1] = 0.0f;
+  pc.rect[2] = 1.0f;
+  pc.rect[3] = 1.0f;
+  const bool use_fast_blit =
+      pc.extra[0] == 0.0f && pc.extra[3] == 0.0f && pc.colorAdjust[3] == 0.0f;
+  plume::RenderPipeline *pso = use_fast_blit ? GetFastBlitPipeline(s, g_fg.plume_in_format)
+                                             : GetBlitPipeline(s, g_fg.plume_in_format);
+  if (!pso) {
+    res.did_bypass = true;
+    g_perf_bypass.fetch_add(1, std::memory_order_relaxed);
+    return res;
+  }
+  cmd->setPipeline(pso);
+  s.bound_pipeline = nullptr;
+  cmd->discardOnNextPass();
+  cmd->setGraphicsPushConstants(kCopyPushConstantRangeIndex, &pc, kCopyPushConstantByteOffset,
+                                sizeof(pc));
+  cmd->drawInstanced(3, 1, 0, 0);
+  TransitionLocked(s, curr_tex, plume::RenderTextureLayout::SHADER_READ);
+
+  // Assign a strictly increasing sequence id so ZeroFG reuses prepared pyramids on consecutive pairs.
+  g_fg.real_sequence[curr_idx] = g_fg.sequence_counter++;
+  g_fg.real_write_idx = (curr_idx + 1) % kRealHistoryCount;
+  if (g_fg.real_history_count < 2) {
+    g_fg.real_history_count++;
+    res.did_bypass = true;
+    g_perf_bypass.fetch_add(1, std::memory_order_relaxed);
+    return res;
+  }
+
+  // 2) Ensure the chosen FG context / Win-FG gmSlot fence has completed before reusing it.
+  const u32 ctx_idx = g_fg.fg_ctx_idx;
+  g_fg.fg_ctx_idx = (ctx_idx + 1) % kFgContextCount;
+  if (g_fg.fg_ctx_used[ctx_idx]) {
+    const u32 prev_slot = g_fg.fg_ctx_last_slot[ctx_idx];
+    if (prev_slot != cur_slot && s.command_list_submitted[prev_slot] && s.fences[prev_slot]) {
+      s.queue->waitForCommandFence(s.fences[prev_slot].get());
+      GpuTimingCollect(s, prev_slot);
+      s.command_list_submitted[prev_slot] = false;
+    }
+  }
+  g_fg.fg_ctx_used[ctx_idx] = true;
+  g_fg.fg_ctx_last_slot[ctx_idx] = cur_slot;
+
+  // Close any active render pass before recording compute interpolation commands.
+  auto *vk_cmd = static_cast<plume::VulkanCommandList *>(cmd);
+  vk_cmd->endActiveRenderPass();
+
+  auto *vk_prev = static_cast<plume::VulkanTexture *>(prev_tex.texture.get());
+  auto *vk_curr = static_cast<plume::VulkanTexture *>(curr_tex.texture.get());
+  auto *vk_gen = static_cast<plume::VulkanTexture *>(g_fg.gen_tex.texture.get());
+
+  GpuTimingMark(s, cmd, kGpuCatFrameGen);
+  GpuTimingDiagMark(s, cmd, "framegen");
+
+  bool generated = false;
+  if ((g_fg.backend == FgBackend::kZeroFgAuto || g_fg.backend == FgBackend::kZeroFgCompat) &&
+      g_fg.zerofg) {
+    zerofg::Image img_prev;
+    img_prev.image = vk_prev->vk;
+    img_prev.view = vk_prev->imageView;
+    img_prev.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    img_prev.format = g_fg.in_format;
+    img_prev.width = g_fg.fg_width;
+    img_prev.height = g_fg.fg_height;
+    img_prev.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    img_prev.tiling = VK_IMAGE_TILING_OPTIMAL;
+    img_prev.view_type = VK_IMAGE_VIEW_TYPE_2D;
+    img_prev.creation_facts_known = true;
+    img_prev.sequence = g_fg.real_sequence[prev_idx];
+
+    zerofg::Image img_curr = img_prev;
+    img_curr.image = vk_curr->vk;
+    img_curr.view = vk_curr->imageView;
+    img_curr.sequence = g_fg.real_sequence[curr_idx];
+
+    // ZeroFG requires a known non-UNDEFINED input layout on output (it transitions out and back).
+    if (g_fg.gen_tex.layout == plume::RenderTextureLayout::UNKNOWN) {
+      TransitionLocked(s, g_fg.gen_tex, plume::RenderTextureLayout::GENERAL);
+    }
+    zerofg::Image img_out;
+    img_out.image = vk_gen->vk;
+    img_out.view = vk_gen->imageView;
+    img_out.layout =
+        (g_fg.gen_tex.layout == plume::RenderTextureLayout::SHADER_READ)
+            ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+            : VK_IMAGE_LAYOUT_GENERAL;
+    img_out.format = g_fg.out_format;
+    img_out.width = g_fg.fg_width;
+    img_out.height = g_fg.fg_height;
+    img_out.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                    VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    img_out.tiling = VK_IMAGE_TILING_OPTIMAL;
+    img_out.view_type = VK_IMAGE_VIEW_TYPE_2D;
+    img_out.creation_facts_known = true;
+
+    const zerofg::Status st = g_fg.zerofg->Interpolate(vk_cmd->vk, ctx_idx, img_prev, img_curr,
+                                                       kZeroFgPhase, img_out);
+    if (st == zerofg::Status::kSuccess) {
+      // ZeroFG returns img_out in img_out.layout; sync Plume's tracked layout to match.
+      g_fg.gen_tex.layout = (img_out.layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+                                ? plume::RenderTextureLayout::SHADER_READ
+                                : plume::RenderTextureLayout::GENERAL;
+      generated = true;
+    } else {
+      EOT_WARN("[fg] ZeroFG Interpolate failed (status={}); bypassing frame",
+               static_cast<int>(st));
+    }
+  } else if (g_fg.backend == FgBackend::kWinFg && g_fg.winfg) {
+    TransitionLocked(s, g_fg.gen_tex, plume::RenderTextureLayout::GENERAL);
+    g_fg.winfg->record(vk_cmd->vk, vk_prev->imageView, vk_curr->imageView, vk_gen->imageView,
+                       kWinFgAlpha, ctx_idx);
+    // Win-FG writes gen_tex in GENERAL; transition to SHADER_READ before final blit.
+    TransitionLocked(s, g_fg.gen_tex, plume::RenderTextureLayout::SHADER_READ);
+    generated = true;
+  }
+
+  // Re-bind Plume's graphics pipeline layout and descriptor sets after external compute passes.
+  cmd->setGraphicsPipelineLayout(s.pipeline_layout.get());
+  cmd->setGraphicsDescriptorSet(s.texture_descriptor_set.get(), 0);
+  if (!s.use_dynamic_ssbo && s.dummy_descriptor_set) {
+    cmd->setGraphicsDescriptorSet(s.dummy_descriptor_set.get(), 1);
+  }
+  cmd->setGraphicsDescriptorSet(s.texture_descriptor_set.get(), 2);
+  cmd->setGraphicsDescriptorSet(s.sampler_descriptor_set.get(), 3);
+  s.bound_pipeline = nullptr;
+  s.bound_framebuffer = nullptr;
+  s.bound_ssbo_set = nullptr;
+
+  if (!generated) {
+    res.did_bypass = true;
+    g_perf_bypass.fetch_add(1, std::memory_order_relaxed);
+    return res;
+  }
+  TransitionLocked(s, g_fg.gen_tex, plume::RenderTextureLayout::SHADER_READ);
+  res.did_generate = true;
+  res.gen_texture = &g_fg.gen_tex;
+  res.real_texture = &curr_tex;
+  g_perf_gen.fetch_add(1, std::memory_order_relaxed);
+  return res;
+#endif
+}
+
+bool FrameGenPresentRealAfterMidpoint(VideoState &s, HostTexture &real_tex, u32 cur_slot,
+                                      float fit_x, float fit_y, float fit_w, float fit_h,
+                                      u32 out_w, u32 out_h, double real_frame_ms) {
+#if defined(EOT_D3D12)
+  (void)s;
+  (void)real_tex;
+  (void)cur_slot;
+  (void)fit_x;
+  (void)fit_y;
+  (void)fit_w;
+  (void)fit_h;
+  (void)out_w;
+  (void)out_h;
+  (void)real_frame_ms;
+  return false;
+#else
+  if (!g_fg.ready || !s.swap_chain || !s.queue || cur_slot >= kNumFrames ||
+      !g_fg.real_cmd[cur_slot] || !g_fg.real_fence[cur_slot] ||
+      !g_fg.real_acquire_sem[cur_slot] || g_fg.real_render_sem.empty()) {
+    return false;
+  }
+
+  // Switch swapchain to FIFO when FG active? Handled before HandleResize in PresentLocked.
+  const auto now = std::chrono::steady_clock::now();
+  const double period_ms =
+      std::clamp(real_frame_ms > 1.0 ? real_frame_ms : (g_fg.real_ms_ema > 1.0 ? g_fg.real_ms_ema : 16.67),
+                 8.0, 50.0);
+  const auto half_period =
+      std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+          std::chrono::duration<double, std::milli>(period_ms * 0.5));
+  if (g_fg.last_real_present != std::chrono::steady_clock::time_point{}) {
+    const auto target_real = g_fg.last_real_present + half_period * 2;
+    const auto min_gap = now + half_period;
+    const auto wake_at = std::min(target_real, min_gap);
+    SleepUntilMidpoint(wake_at);
+  } else {
+    SleepUntilMidpoint(now + half_period);
+  }
+
+  // Ensure the previous real present in this slot has finished before re-recording real_cmd[cur_slot].
+  FrameGenWaitSlotFence(s, cur_slot);
+
+  u32 image = 0;
+  if (s.present_wait) {
+    s.swap_chain->wait();
+  }
+  if (!s.swap_chain->acquireTexture(g_fg.real_acquire_sem[cur_slot].get(), &image) ||
+      image >= s.swap_framebuffers.size() || image >= g_fg.real_render_sem.size()) {
+    return false;
+  }
+
+  plume::RenderCommandList *cmd = g_fg.real_cmd[cur_slot].get();
+  cmd->begin();
+  cmd->setGraphicsPipelineLayout(s.pipeline_layout.get());
+  cmd->setGraphicsDescriptorSet(s.texture_descriptor_set.get(), 0);
+  if (!s.use_dynamic_ssbo && s.dummy_descriptor_set) {
+    cmd->setGraphicsDescriptorSet(s.dummy_descriptor_set.get(), 1);
+  }
+  cmd->setGraphicsDescriptorSet(s.texture_descriptor_set.get(), 2);
+  cmd->setGraphicsDescriptorSet(s.sampler_descriptor_set.get(), 3);
+
+  plume::RenderTexture *back = s.swap_chain->getTexture(image);
+  plume::RenderTextureBarrier to_rt(back, plume::RenderTextureLayout::COLOR_WRITE);
+  cmd->barriers(plume::RenderBarrierStage::GRAPHICS, &to_rt, 1);
+
+  cmd->setFramebuffer(s.swap_framebuffers[image].get());
+  const bool uncovered = fit_w < static_cast<float>(out_w) || fit_h < static_cast<float>(out_h);
+  if (uncovered) {
+    cmd->clearColor(0, plume::RenderColor(0, 0, 0, 1), nullptr, 0);
+  }
+
+  // Pre-allocated SRV index cached at CreateWorkingImages time.
+  const u32 real_srv = real_tex.descriptorIndex != kInvalidDescriptorIndex
+                           ? real_tex.descriptorIndex
+                           : BindTextureSRVLocked(s, real_tex);
+  if (real_srv != kInvalidDescriptorIndex) {
+    const plume::RenderViewport vp(fit_x, fit_y, fit_w, fit_h, 0.0f, 1.0f);
+    const plume::RenderRect sc(static_cast<i32>(fit_x), static_cast<i32>(fit_y),
+                               static_cast<i32>(fit_x + fit_w),
+                               static_cast<i32>(fit_y + fit_h));
+    cmd->setScissors(&sc, 1);
+    cmd->setViewports(&vp, 1);
+    CopyPushConstants pc;
+    pc.resourceDescriptorIndex = real_srv;
+    pc.resourceDescriptorIndex2 = 0u;
+    pc.param0 = 1.0f;
+    pc.param1 = 1.0f;  // Linear passthrough (already gamma/tonemap/FXAA processed)
+    pc.rect[0] = 0.0f;
+    pc.rect[1] = 0.0f;
+    pc.rect[2] = 1.0f;
+    pc.rect[3] = 1.0f;
+    pc.colorAdjust[3] = 0.0f;
+    if (plume::RenderPipeline *pso = GetFastBlitPipeline(s, s.swap_chain->getFormat())) {
+      cmd->setPipeline(pso);
+      if (!uncovered) {
+        cmd->discardOnNextPass();
+      }
+      cmd->setGraphicsPushConstants(kCopyPushConstantRangeIndex, &pc, kCopyPushConstantByteOffset,
+                                    sizeof(pc));
+      cmd->drawInstanced(3, 1, 0, 0);
+    }
+  }
+
+  // Composite the exact same fresh overlay/touch UI on top of the REAL frame (zero double-ticking!).
+  const plume::RenderViewport full_vp(0.0f, 0.0f, static_cast<float>(out_w),
+                                      static_cast<float>(out_h), 0.0f, 1.0f);
+  const plume::RenderRect full_sc(0, 0, static_cast<i32>(out_w), static_cast<i32>(out_h));
+  cmd->setScissors(&full_sc, 1);
+  cmd->setViewports(&full_vp, 1);
+  RunOverlayReplayHook(cmd, s.swap_framebuffers[image].get(), out_w, out_h);
+
+  plume::RenderTextureBarrier to_present(back, plume::RenderTextureLayout::PRESENT);
+  cmd->barriers(plume::RenderBarrierStage::NONE, &to_present, 1);
+  cmd->end();
+
+  UploadRingFlushSlot(cur_slot);
+  const plume::RenderCommandList *lists[] = {cmd};
+  plume::RenderCommandSemaphore *wait[] = {g_fg.real_acquire_sem[cur_slot].get()};
+  plume::RenderCommandSemaphore *signal[] = {g_fg.real_render_sem[image].get()};
+  s.queue->executeCommandLists(lists, 1, wait, 1, signal, 1, g_fg.real_fence[cur_slot].get());
+  g_fg.real_cmd_submitted[cur_slot] = true;
+  const bool presented = s.swap_chain->present(image, signal, 1);
+  g_fg.last_real_present = std::chrono::steady_clock::now();
+  return presented;
+#endif
+}
+
+}  // namespace eot::gpu

@@ -51,5 +51,8 @@ using OverlayDrawHook = std::function<void(plume::RenderCommandList *, plume::Re
 void SetOverlayDrawHook(OverlayDrawHook hook);
 void RunOverlayDrawHook(plume::RenderCommandList *cmd, plume::RenderFramebuffer *framebuffer,
                         u32 width, u32 height);
+void SetOverlayReplayHook(OverlayDrawHook hook);
+void RunOverlayReplayHook(plume::RenderCommandList *cmd, plume::RenderFramebuffer *framebuffer,
+                          u32 width, u32 height);
 
 }

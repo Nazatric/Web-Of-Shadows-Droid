@@ -346,8 +346,41 @@ if (WOS_ENABLE_NATIVE_RENDERER)
   target_compile_definitions(wos_renderer_zstd PRIVATE ZSTD_DISABLE_ASM ZSTD_TRACE=0 XXH_NAMESPACE=ZSTD_)
   target_compile_options(wos_renderer_zstd PRIVATE -O3 -w -fvisibility=hidden)
 
+  set(wos_zerofg_dir "${CMAKE_CURRENT_SOURCE_DIR}/third_party/zerofg")
+  add_library(
+    wos_zerofg OBJECT
+    "${wos_zerofg_dir}/src/zerofg.cc"
+    "${wos_zerofg_dir}/src/df/df_context.cc"
+    "${wos_zerofg_dir}/src/rc7/rc7_context.cc"
+    "${wos_zerofg_dir}/src/hud/hud_layer.cc")
+  target_include_directories(
+    wos_zerofg PRIVATE
+    "${wos_zerofg_dir}/include"
+    "${wos_zerofg_dir}/src"
+    "${wos_zerofg_dir}/shaders/prebuilt/rc3"
+    "${wos_plume_dir}/contrib/Vulkan-Headers/include")
+  target_compile_features(wos_zerofg PRIVATE cxx_std_20)
+  target_compile_definitions(wos_zerofg PRIVATE VK_NO_PROTOTYPES=1)
+  if (ANDROID)
+    target_compile_definitions(wos_zerofg PRIVATE VK_USE_PLATFORM_ANDROID_KHR)
+  endif ()
+  target_compile_options(wos_zerofg PRIVATE -O3 -w -fvisibility=hidden)
+
+  set(wos_winfg_dir "${CMAKE_CURRENT_SOURCE_DIR}/third_party/winfg")
+  add_library(wos_winfg OBJECT "${wos_winfg_dir}/src/framegen.cpp")
+  target_include_directories(
+    wos_winfg PRIVATE
+    "${wos_winfg_dir}/src"
+    "${wos_plume_dir}/contrib/Vulkan-Headers/include")
+  target_compile_features(wos_winfg PRIVATE cxx_std_17)
+  target_compile_definitions(wos_winfg PRIVATE VK_NO_PROTOTYPES=1)
+  if (ANDROID)
+    target_compile_definitions(wos_winfg PRIVATE VK_USE_PLATFORM_ANDROID_KHR)
+  endif ()
+  target_compile_options(wos_winfg PRIVATE -O3 -w -fvisibility=hidden)
+
   set(wos_renderer_sources
-      gpu/settings.cpp gpu/device.cpp gpu/frame_ring.cpp gpu/present.cpp gpu/imgui_overlay.cpp
+      gpu/settings.cpp gpu/device.cpp gpu/frame_ring.cpp gpu/frame_gen.cpp gpu/present.cpp gpu/imgui_overlay.cpp
       gpu/format.cpp gpu/textures.cpp gpu/touch_prompt_sheets.cpp gpu/surfaces.cpp
       gpu/vertex_layout.cpp gpu/draw.cpp
       gpu/render_thread.cpp gpu/resolve.cpp gpu/trace.cpp gpu/pipeline/pipeline_cache.cpp
@@ -376,6 +409,8 @@ if (WOS_ENABLE_NATIVE_RENDERER)
       "${wos_plume_dir}/contrib/volk"
       "${wos_plume_dir}/contrib/Vulkan-Headers/include"
       "${wos_plume_dir}/contrib/VulkanMemoryAllocator/include"
+      "${wos_zerofg_dir}/include"
+      "${wos_winfg_dir}/src"
       "${REXSDK_DIR}/include"
       "${REXSDK_DIR}/thirdparty/xxHash"
       "${REXSDK_DIR}/thirdparty/fmt/include")
@@ -452,6 +487,8 @@ if (WOS_BUILD_TITLE)
         $<TARGET_OBJECTS:wos_plume>
         $<TARGET_OBJECTS:wos_renderer>
         $<TARGET_OBJECTS:wos_renderer_zstd>
+        $<TARGET_OBJECTS:wos_zerofg>
+        $<TARGET_OBJECTS:wos_winfg>
         $<TARGET_OBJECTS:wos_renderer_shader_cache>)
       target_compile_definitions(main PRIVATE WOS_ENABLE_NATIVE_RENDERER=1)
     endif ()

@@ -22,6 +22,7 @@
 #include "gpu/native/compat/rex/ui/window.h"
 
 #include "gpu/device.h"
+#include "gpu/frame_gen.h"
 #include "gpu/imgui_overlay.h"
 #include "gpu/native/native_overlay_renderer.h"
 #include "gpu/patches/aspect_ratio.h"
@@ -216,6 +217,7 @@ void ApplyLiveEotTargetsAndTuning(bool mark_dirty) {
   rex::cvar::SetFlagByName("eot_pip_scale",
                            std::to_string(std::clamp(wos::Video().pip_scale.Get(), 25, 100)));
   rex::cvar::SetFlagByName("eot_motion_blur", wos::Video().motion_blur.Get() ? "true" : "false");
+  rex::cvar::SetFlagByName("wos_frame_gen", wos::Video().frame_gen.Get());
   // Keep post-UI swapchain color adjustments neutral so they never wash out menus/HUD.
   rex::cvar::SetFlagByName("eot_brightness", "0.0");
   rex::cvar::SetFlagByName("eot_gamma", "1.0");
@@ -342,6 +344,14 @@ bool Start(rex::ui::IUISystem& ui) {
         g_overlay_renderer->SetFrameContext(cmd, fb, width, height);
         ui.DrawOverlays(*g_overlay_renderer);
       });
+  eot::gpu::SetOverlayReplayHook(
+      [](plume::RenderCommandList* cmd, plume::RenderFramebuffer* fb, u32 width, u32 height) {
+        if (!g_overlay_renderer || g_surface_suspended.load(std::memory_order_acquire)) {
+          return;
+        }
+        g_overlay_renderer->SetFrameContext(cmd, fb, width, height);
+        g_overlay_renderer->ReplayLastOverlays();
+      });
 
 #if defined(__ANDROID__)
   g_registered_ui = &ui;
@@ -363,6 +373,7 @@ bool Start(rex::ui::IUISystem& ui) {
 void Shutdown() {
   const bool was_enabled = g_enabled.exchange(false, std::memory_order_acq_rel);
   eot::gpu::SetOverlayDrawHook({});
+  eot::gpu::SetOverlayReplayHook({});
 #if defined(__ANDROID__)
   if (g_event_watch_installed) {
     if (auto* rem_watch =
@@ -439,6 +450,20 @@ void SetGameplayActive(bool active) noexcept {
   if (Enabled()) {
     eot::gpu::Video::SetGameplayActive(active);
   }
+}
+
+void SetFrameGenUiState(int ui_mode, bool options_open) noexcept {
+  if (Enabled()) {
+    eot::gpu::FrameGenSetUiState(ui_mode, options_open);
+  }
+}
+
+bool FrameGenAvailable() noexcept {
+  return !Enabled() || eot::gpu::FrameGenIsAvailable();
+}
+
+const char* FrameGenBackendName() noexcept {
+  return Enabled() ? eot::gpu::FrameGenBackendName() : "off";
 }
 
 ShaderPrewarmProgress GetShaderPrewarmProgress() noexcept {

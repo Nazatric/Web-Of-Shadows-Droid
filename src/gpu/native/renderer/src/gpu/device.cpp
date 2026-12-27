@@ -3,6 +3,7 @@
 // BSD 3-Clause
 
 #include "gpu/device.h"
+#include "gpu/frame_gen.h"
 #include "gpu/gpu_timing.h"
 #include "gpu/memory_report.h"
 #include "gpu/pipeline/pipeline_cache.h"
@@ -2400,6 +2401,7 @@ void Video::Shutdown() {
 #if !defined(EOT_D3D12)
   GuestSsboCacheResetAll(s);
 #endif
+  FrameGenShutdown(s);
   s.swap_framebuffers.clear();
   s.render_semaphores.clear();
   s.swap_chain.reset();
@@ -2446,6 +2448,9 @@ void Video::SuspendSurface() {
 #if !defined(EOT_D3D12)
   GuestSsboCacheResetAll(s);
 #endif
+  FrameGenWaitAllSlotFences(s);
+  FrameGenReleaseSwapchainSync();
+  FrameGenResetHistory();
   s.swap_framebuffers.clear();
   s.render_semaphores.clear();
   s.swap_chain.reset();
@@ -2541,6 +2546,9 @@ void Video::ResumeSurface(rex::ui::Window *window) {
 #if !defined(EOT_D3D12)
   GuestSsboCacheResetAll(s);
 #endif
+  FrameGenWaitAllSlotFences(s);
+  FrameGenReleaseSwapchainSync();
+  FrameGenResetHistory();
   s.swap_framebuffers.clear();
   s.render_semaphores.clear();
   s.swap_chain.reset();
@@ -2549,6 +2557,10 @@ void Video::ResumeSurface(rex::ui::Window *window) {
                                   s.present_wait, kMaxFrameLatency);
   s.swap_chain = s.queue->createSwapChain(desc);
   if (s.swap_chain) {
+#if !defined(EOT_D3D12)
+    static_cast<plume::VulkanSwapChain *>(s.swap_chain.get())
+        ->setForceFifoPresentMode(Settings::FrameGenEnabled() && FrameGenIsAvailable());
+#endif
     s.swap_chain->setVsyncEnabled(Settings::Vsync());
     if (s.swap_chain->needsResize() || s.swap_chain->getWidth() == 0)
       s.swap_chain->resize();

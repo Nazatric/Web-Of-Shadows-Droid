@@ -34,6 +34,7 @@ void DestroyHostTexture(VideoState &s, HostTexture &host);
 namespace {
 
 OverlayDrawHook g_hook;
+OverlayDrawHook g_replay_hook;
 thread_local bool g_video_lock_borrowed = false;
 
 struct PendingTextureRetirements {
@@ -401,6 +402,14 @@ void RunOverlayDrawHook(plume::RenderCommandList *cmd, plume::RenderFramebuffer 
   DrainTextureRetirementsLocked(state());
   if (g_hook)
     g_hook(cmd, framebuffer, width, height);
+}
+
+void SetOverlayReplayHook(OverlayDrawHook hook) { g_replay_hook = std::move(hook); }
+
+void RunOverlayReplayHook(plume::RenderCommandList *cmd, plume::RenderFramebuffer *framebuffer,
+                          u32 width, u32 height) {
+  if (g_replay_hook)
+    g_replay_hook(cmd, framebuffer, width, height);
 }
 
 }

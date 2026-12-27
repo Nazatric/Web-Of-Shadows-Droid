@@ -126,6 +126,8 @@ std::string GpuCategoryName(u32 cat) {
     return "broadcast";
   case kGpuCatTaa:
     return "taa";
+  case kGpuCatFrameGen:
+    return "framegen";
   default:
     break;
   }

@@ -167,6 +167,8 @@ namespace plume {
         VK_KHR_PRESENT_ID_EXTENSION_NAME,
         VK_KHR_PRESENT_WAIT_EXTENSION_NAME,
         VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME,
+        VK_EXT_FILTER_CUBIC_EXTENSION_NAME,
+        VK_IMG_FILTER_CUBIC_EXTENSION_NAME,
         // Vulkan spec requires this to be enabled if supported by the driver.
         VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME,
     };
@@ -3053,20 +3055,28 @@ namespace plume {
     }
 
     void VulkanSwapChain::setVsyncEnabled(bool vsyncEnabled) {
+        lastVsyncEnabled = vsyncEnabled;
         // Prefer IMMEDIATE, then MAILBOX (non-blocking triple buffering, supported on many
         // Android Mali/Adreno drivers where IMMEDIATE is absent) when vsync is disabled.
+        // Frame Generation forces FIFO for paced midpoint presentation.
         // needsResize() stays true until createdPresentMode matches requiredPresentMode.
-        if (!vsyncEnabled) {
-            if (immediatePresentModeSupported) {
-                requiredPresentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
-            } else if (mailboxPresentModeSupported) {
-                requiredPresentMode = VK_PRESENT_MODE_MAILBOX_KHR;
-            } else {
-                requiredPresentMode = VK_PRESENT_MODE_FIFO_KHR;
-            }
+        if (forceFifoPresentMode || vsyncEnabled) {
+            requiredPresentMode = VK_PRESENT_MODE_FIFO_KHR;
+        } else if (immediatePresentModeSupported) {
+            requiredPresentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+        } else if (mailboxPresentModeSupported) {
+            requiredPresentMode = VK_PRESENT_MODE_MAILBOX_KHR;
         } else {
             requiredPresentMode = VK_PRESENT_MODE_FIFO_KHR;
         }
+    }
+
+    void VulkanSwapChain::setForceFifoPresentMode(bool forceFifo) {
+        if (forceFifoPresentMode == forceFifo) {
+            return;
+        }
+        forceFifoPresentMode = forceFifo;
+        setVsyncEnabled(lastVsyncEnabled);
     }
 
     bool VulkanSwapChain::isVsyncEnabled() const {
@@ -4755,13 +4765,29 @@ namespace plume {
 
         // Store properties.
         vkGetPhysicalDeviceProperties(physicalDevice, &physicalDeviceProperties);
+        effectiveApiVersion = std::min(renderInterface->appInfo.apiVersion, physicalDeviceProperties.apiVersion);
 
         // Check for supported features.
         void *featuresChain = nullptr;
+        VkPhysicalDeviceVulkan13Features vulkan13Query = {};
+        if (effectiveApiVersion >= VK_API_VERSION_1_3) {
+            vulkan13Query.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+            vulkan13Query.pNext = featuresChain;
+            featuresChain = &vulkan13Query;
+        }
+
+        VkPhysicalDeviceShaderFloat16Int8Features float16Int8Query = {};
+        if (effectiveApiVersion >= VK_API_VERSION_1_2) {
+            float16Int8Query.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
+            float16Int8Query.pNext = featuresChain;
+            featuresChain = &float16Int8Query;
+        }
+
         VkPhysicalDeviceDescriptorIndexingFeatures indexingFeatures = {};
         const bool descriptorIndexingFound = supportedOptionalExtensions.find(VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME) != supportedOptionalExtensions.end();
         if (descriptorIndexingFound) {
             indexingFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES;
+            indexingFeatures.pNext = featuresChain;
             featuresChain = &indexingFeatures;
         }
 
@@ -4859,6 +4885,54 @@ namespace plume {
 
         // Build the device creation chain.
         void *createDeviceChain = nullptr;
+        // Enable only the specific Vulkan 1.3 and float16 features needed by optional backends
+        // (ZeroFG), never unrelated 1.3 toggles that could alter driver behavior.
+        VkPhysicalDeviceVulkan13Features vulkan13Enable = {};
+        const bool wantVulkan13Sync2 = (effectiveApiVersion >= VK_API_VERSION_1_3) && (vulkan13Query.synchronization2 == VK_TRUE);
+        const bool wantVulkan13Maint4 = (effectiveApiVersion >= VK_API_VERSION_1_3) && (vulkan13Query.maintenance4 == VK_TRUE);
+        if (wantVulkan13Sync2 || wantVulkan13Maint4) {
+            vulkan13Enable.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+            vulkan13Enable.synchronization2 = wantVulkan13Sync2 ? VK_TRUE : VK_FALSE;
+            vulkan13Enable.maintenance4 = wantVulkan13Maint4 ? VK_TRUE : VK_FALSE;
+            vulkan13Enable.pNext = createDeviceChain;
+            createDeviceChain = &vulkan13Enable;
+        }
+
+        VkPhysicalDeviceShaderFloat16Int8Features float16Int8Enable = {};
+        const bool wantShaderFloat16 = (effectiveApiVersion >= VK_API_VERSION_1_2) && (float16Int8Query.shaderFloat16 == VK_TRUE);
+        if (wantShaderFloat16) {
+            float16Int8Enable.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
+            float16Int8Enable.shaderFloat16 = VK_TRUE;
+            float16Int8Enable.pNext = createDeviceChain;
+            createDeviceChain = &float16Int8Enable;
+        }
+
+        // Read-only subgroup properties for ZeroFG's capability handshake.
+        subgroupProperties = {};
+        subgroupProperties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
+        subgroupMinSize = 0;
+        subgroupMaxSize = 0;
+        maxComputeWorkgroupSubgroups = 0;
+        requiredSubgroupSizeStages = 0;
+        if (effectiveApiVersion >= VK_API_VERSION_1_1) {
+            VkPhysicalDeviceSubgroupSizeControlProperties subgroupSizeCtrlProps = {};
+            VkPhysicalDeviceProperties2 subgroupProps2 = {};
+            subgroupProps2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+            subgroupProps2.pNext = &subgroupProperties;
+            if (effectiveApiVersion >= VK_API_VERSION_1_3) {
+                subgroupSizeCtrlProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES;
+                subgroupProperties.pNext = &subgroupSizeCtrlProps;
+            }
+            vkGetPhysicalDeviceProperties2(physicalDevice, &subgroupProps2);
+            subgroupProperties.pNext = nullptr;
+            if (effectiveApiVersion >= VK_API_VERSION_1_3) {
+                subgroupMinSize = subgroupSizeCtrlProps.minSubgroupSize;
+                subgroupMaxSize = subgroupSizeCtrlProps.maxSubgroupSize;
+                maxComputeWorkgroupSubgroups = subgroupSizeCtrlProps.maxComputeWorkgroupSubgroups;
+                requiredSubgroupSizeStages = subgroupSizeCtrlProps.requiredSubgroupSizeStages;
+            }
+        }
+
         const bool rayTracingSupported = rayTracingPipelineFeatures.rayTracingPipeline && accelerationStructureFeatures.accelerationStructure;
         if (rayTracingSupported) {
             rayTracingPipelineFeatures.pNext = createDeviceChain;
@@ -5064,6 +5138,15 @@ namespace plume {
             return;
         }
 
+        // Record features actually enabled on the logical VkDevice after vkCreateDevice succeeds.
+        synchronization2Enabled = wantVulkan13Sync2;
+        maintenance4Enabled = wantVulkan13Maint4;
+        shaderFloat16Enabled = wantShaderFloat16;
+        shaderStorageImageExtendedFormatsEnabled = (deviceFeatures.features.shaderStorageImageExtendedFormats != VK_FALSE);
+        filterCubicEnabled =
+            (supportedOptionalExtensions.find(VK_EXT_FILTER_CUBIC_EXTENSION_NAME) != supportedOptionalExtensions.end()) ||
+            (supportedOptionalExtensions.find(VK_IMG_FILTER_CUBIC_EXTENSION_NAME) != supportedOptionalExtensions.end());
+
         // WoS port: volkLoadInstance() also loads device-level entry points through
         // vkGetInstanceProcAddr(), which returns non-null loader trampolines for functions the
         // device never enabled (e.g. core Vulkan 1.2 vkGetBufferDeviceAddress on a Vulkan 1.1
@@ -5105,7 +5188,7 @@ namespace plume {
         allocatorInfo.device = vk;
         allocatorInfo.pVulkanFunctions = &vmaFunctions;
         allocatorInfo.instance = renderInterface->instance;
-        allocatorInfo.vulkanApiVersion = renderInterface->appInfo.apiVersion;
+        allocatorInfo.vulkanApiVersion = effectiveApiVersion;
 
         res = vmaCreateAllocator(&allocatorInfo, &allocator);
         if (res != VK_SUCCESS) {
@@ -5829,7 +5912,7 @@ namespace plume {
         if (vkEnumerateInstanceVersion != nullptr) {
             uint32_t instanceVersion = VK_API_VERSION_1_0;
             if (vkEnumerateInstanceVersion(&instanceVersion) == VK_SUCCESS) {
-                desiredApiVersion = std::min(instanceVersion, VK_API_VERSION_1_2);
+                desiredApiVersion = std::min(instanceVersion, VK_API_VERSION_1_3);
             }
         }
         appInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
