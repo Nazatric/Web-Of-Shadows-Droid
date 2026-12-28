@@ -2923,13 +2923,6 @@ void TouchOverlay::DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool na
           if (prev_shadow != 2048 || prev_d32)
             restart_needed_ = true;
 #endif
-#if defined(__ANDROID__)
-          const int32_t prev_shadow = ReadStagedInt(Video().shadow_map_size);
-          (void)Video().vrs_mode.Set(0);
-          (void)Video().shadow_map_size.Set(2048);
-          if (prev_shadow != 2048)
-            restart_needed_ = true;
-#endif
         }
 #if defined(WOS_ENABLE_NATIVE_RENDERER)
         native_renderer::SyncSettings();
