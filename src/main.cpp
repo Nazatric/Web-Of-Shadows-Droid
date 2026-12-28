@@ -222,7 +222,7 @@ void CrashSignalHandler(int sig, siginfo_t* info, void* uctx_raw) noexcept {
 }
 
 void InstallCrashSignalHandler() noexcept {
-  static alignas(16) unsigned char alt_stack[64 * 1024];
+  alignas(16) static unsigned char alt_stack[64 * 1024];
   stack_t ss{};
   ss.ss_sp = alt_stack;
   ss.ss_size = sizeof(alt_stack);
