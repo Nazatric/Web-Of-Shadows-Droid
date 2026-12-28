@@ -5,8 +5,10 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -54,6 +56,7 @@ std::atomic<bool> g_history_reset_pending{false};
 std::atomic<bool> g_fg_available{true};
 std::atomic<bool> g_fg_wants_fifo{false};
 std::atomic<bool> g_fg_pacing_active{false};
+std::atomic<bool> g_fg_generating_now{false};
 std::atomic<u8> g_backend_kind{static_cast<u8>(FgBackend::kNone)};
 std::atomic<u8> g_perf_backend_kind{static_cast<u8>(FgBackend::kNone)};
 std::atomic<u64> g_perf_gen{0};
@@ -149,6 +152,29 @@ struct FgState {
   std::chrono::steady_clock::time_point last_real_present{};
 
   bool did_last_frame_bypass = false;
+
+  // Lightweight async present thread: keeps both FIFO vkQueuePresentKHR calls (gen + real) off
+  // the render thread so frame N+1 overlaps cleanly with frame N's display pacing.
+  struct PresentJob {
+    plume::RenderSwapChain *swap_chain = nullptr;
+    u32 gen_image = 0;
+    plume::RenderCommandSemaphore *gen_sem = nullptr;
+    u32 real_image = 0;
+    plume::RenderCommandSemaphore *real_sem = nullptr;
+    u32 hz = 60;
+    double real_work_ms = 0.0;
+  };
+  std::mutex present_mu;
+  std::condition_variable present_cv;
+  std::thread present_thread;
+  bool present_thread_started = false;
+  bool present_stop = false;
+  bool present_pending = false;
+  bool present_busy = false;
+  std::atomic<bool> present_any_inflight{false};
+  PresentJob present_job{};
+  PresentJob active_job{};
+  std::atomic<bool> present_failed{false};
 };
 
 FgState g_fg;
@@ -703,6 +729,11 @@ bool FrameGenIsPacingActive() noexcept {
          g_fg_pacing_active.load(std::memory_order_acquire);
 }
 
+bool FrameGenIsCurrentlyGenerating() noexcept {
+  return Settings::FrameGenEnabled() && g_fg_available.load(std::memory_order_acquire) &&
+         g_fg_generating_now.load(std::memory_order_acquire);
+}
+
 bool FrameGenIsAvailable() noexcept {
   return g_fg_available.load(std::memory_order_acquire);
 }
@@ -746,7 +777,106 @@ void FrameGenWaitSlotFence(VideoState &s, u32 slot) {
 #endif
 }
 
+void EnsurePresentThreadLocked() {
+#if !defined(EOT_D3D12)
+  if (g_fg.present_thread_started) {
+    return;
+  }
+  g_fg.present_stop = false;
+  g_fg.present_thread_started = true;
+  g_fg.present_thread = std::thread([]() {
+    for (;;) {
+      FgState::PresentJob job;
+      {
+        std::unique_lock<std::mutex> lock(g_fg.present_mu);
+        g_fg.present_cv.wait(lock, []() { return g_fg.present_stop || g_fg.present_pending; });
+        if (g_fg.present_stop && !g_fg.present_pending) {
+          break;
+        }
+        job = g_fg.present_job;
+        g_fg.active_job = job;
+        g_fg.present_pending = false;
+        g_fg.present_busy = true;
+      }
+
+      bool ok = true;
+      if (job.swap_chain && job.gen_sem) {
+        plume::RenderCommandSemaphore *gsem = job.gen_sem;
+        ok = job.swap_chain->present(job.gen_image, &gsem, 1);
+      }
+      // On 60 Hz FIFO panels, FIFO spaces consecutive vkQueuePresentKHR calls by 1 vblank
+      // (16.67 ms), so sleeping here would double-pace. Only sleep on >65 Hz panels.
+      if (ok && job.hz > 65u) {
+        const auto sleep_t0 = std::chrono::steady_clock::now();
+        const double base_period_ms =
+            std::clamp(job.real_work_ms > 1.0 ? job.real_work_ms : 16.67,
+                       1000.0 / static_cast<double>(job.hz / 2u), 50.0);
+        const double target_gap_ms = std::max(0.0, base_period_ms * 0.5 - 1.5);
+        if (target_gap_ms > 0.5) {
+          SleepUntilMidpoint(
+              sleep_t0 + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                             std::chrono::duration<double, std::milli>(target_gap_ms)));
+          const double slept_ms =
+              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - sleep_t0)
+                  .count();
+          g_last_midpoint_sleep_ms.store(slept_ms, std::memory_order_release);
+        }
+      }
+      if (ok && job.swap_chain && job.real_sem) {
+        plume::RenderCommandSemaphore *rsem = job.real_sem;
+        ok = job.swap_chain->present(job.real_image, &rsem, 1);
+      }
+      if (!ok) {
+        g_fg.present_failed.store(true, std::memory_order_release);
+      }
+
+      {
+        std::lock_guard<std::mutex> lock(g_fg.present_mu);
+        g_fg.present_busy = false;
+        if (!g_fg.present_pending) {
+          g_fg.present_any_inflight.store(false, std::memory_order_release);
+        }
+      }
+      g_fg.present_cv.notify_all();
+    }
+  });
+#endif
+}
+
+void FrameGenFlushPresentThread() {
+#if !defined(EOT_D3D12)
+  if (!g_fg.present_any_inflight.load(std::memory_order_acquire)) {
+    return;
+  }
+  std::unique_lock<std::mutex> lock(g_fg.present_mu);
+  g_fg.present_cv.wait(lock, []() { return !g_fg.present_pending && !g_fg.present_busy; });
+#endif
+}
+
+void FrameGenWaitImageNotInFlight(u32 image_index) {
+#if !defined(EOT_D3D12)
+  if (!g_fg.present_any_inflight.load(std::memory_order_acquire)) {
+    return;
+  }
+  std::unique_lock<std::mutex> lock(g_fg.present_mu);
+  g_fg.present_cv.wait(lock, [image_index]() {
+    if (g_fg.present_pending &&
+        (g_fg.present_job.gen_image == image_index || g_fg.present_job.real_image == image_index)) {
+      return false;
+    }
+    if (g_fg.present_busy &&
+        (g_fg.active_job.gen_image == image_index || g_fg.active_job.real_image == image_index)) {
+      return false;
+    }
+    return true;
+  });
+#else
+  (void)image_index;
+#endif
+}
+
 void FrameGenWaitAllSlotFences(VideoState &s) {
+  FrameGenFlushPresentThread();
   for (u32 i = 0; i < kNumFrames; ++i) {
     FrameGenWaitSlotFence(s, i);
   }
@@ -754,12 +884,27 @@ void FrameGenWaitAllSlotFences(VideoState &s) {
 
 void FrameGenReleaseSwapchainSync() {
 #if !defined(EOT_D3D12)
+  FrameGenFlushPresentThread();
   g_fg.real_render_sem.clear();
 #endif
 }
 
 void FrameGenShutdown(VideoState &s) {
 #if !defined(EOT_D3D12)
+  FrameGenFlushPresentThread();
+  {
+    std::lock_guard<std::mutex> lock(g_fg.present_mu);
+    if (g_fg.present_thread_started) {
+      g_fg.present_stop = true;
+    }
+  }
+  g_fg.present_cv.notify_all();
+  if (g_fg.present_thread.joinable()) {
+    g_fg.present_thread.join();
+  }
+  g_fg.present_thread_started = false;
+  g_fg.present_stop = false;
+  g_fg.present_failed.store(false, std::memory_order_release);
   FrameGenWaitAllSlotFences(s);
   g_fg.zerofg.reset();
   if (g_fg.winfg) {
@@ -785,6 +930,7 @@ void FrameGenShutdown(VideoState &s) {
   g_fg.bypass_above_streak = 0;
   g_fg_wants_fifo.store(false, std::memory_order_release);
   g_fg_pacing_active.store(false, std::memory_order_release);
+  g_fg_generating_now.store(false, std::memory_order_release);
   g_backend_kind.store(static_cast<u8>(FgBackend::kNone), std::memory_order_release);
 #else
   (void)s;
@@ -813,6 +959,7 @@ FgFrameResult FrameGenProcessFrame(VideoState &s, HostTexture &front, u32 src_sr
   if (!want_fg) {
     g_fg_wants_fifo.store(false, std::memory_order_release);
     g_fg_pacing_active.store(false, std::memory_order_release);
+    g_fg_generating_now.store(false, std::memory_order_release);
     if (g_fg.ready) {
       // User toggled FG OFF live: tear down cleanly so OFF holds zero extra memory.
       WaitQueueIdleLocked(s);
@@ -878,6 +1025,7 @@ FgFrameResult FrameGenProcessFrame(VideoState &s, HostTexture &front, u32 src_sr
     // Only pace base FPS to hz/2 while actively generating frames (never throttle menus or
     // bypassed low-FPS gameplay!).
     g_fg_pacing_active.store(false, std::memory_order_release);
+    g_fg_generating_now.store(false, std::memory_order_release);
     if (!g_fg.did_last_frame_bypass) {
       g_fg.real_history_count = 0;
       if (g_fg.winfg) {
@@ -1053,11 +1201,13 @@ FgFrameResult FrameGenProcessFrame(VideoState &s, HostTexture &front, u32 src_sr
   s.bound_ssbo_set = nullptr;
 
   if (!generated) {
+    g_fg_generating_now.store(false, std::memory_order_release);
     res.did_bypass = true;
     g_perf_bypass.fetch_add(1, std::memory_order_relaxed);
     return res;
   }
   TransitionLocked(s, g_fg.gen_tex, plume::RenderTextureLayout::SHADER_READ);
+  g_fg_generating_now.store(true, std::memory_order_release);
   res.did_generate = true;
   res.gen_texture = &g_fg.gen_tex;
   g_perf_gen.fetch_add(1, std::memory_order_relaxed);
@@ -1067,8 +1217,10 @@ FgFrameResult FrameGenProcessFrame(VideoState &s, HostTexture &front, u32 src_sr
 
 bool FrameGenPresentRealAfterMidpoint(VideoState &s, HostTexture &front_tex, u32 front_srv_index,
                                       u32 lut_srv_index, const float color_adjust[4], bool fxaa,
-                                      u32 cur_slot, float fit_x, float fit_y, float fit_w,
-                                      float fit_h, u32 out_w, u32 out_h, double real_work_ms) {
+                                      u32 cur_slot, u32 gen_image,
+                                      plume::RenderCommandSemaphore *gen_signal_sem, float fit_x,
+                                      float fit_y, float fit_w, float fit_h, u32 out_w, u32 out_h,
+                                      double real_work_ms) {
 #if defined(EOT_D3D12)
   (void)s;
   (void)front_tex;
@@ -1077,6 +1229,8 @@ bool FrameGenPresentRealAfterMidpoint(VideoState &s, HostTexture &front_tex, u32
   (void)color_adjust;
   (void)fxaa;
   (void)cur_slot;
+  (void)gen_image;
+  (void)gen_signal_sem;
   (void)fit_x;
   (void)fit_y;
   (void)fit_w;
@@ -1086,32 +1240,20 @@ bool FrameGenPresentRealAfterMidpoint(VideoState &s, HostTexture &front_tex, u32
   (void)real_work_ms;
   return false;
 #else
-  if (!g_fg.ready || !s.swap_chain || !s.queue || cur_slot >= kNumFrames ||
+  if (!g_fg.ready || !s.swap_chain || !s.queue || cur_slot >= kNumFrames || !gen_signal_sem ||
       !g_fg.real_cmd[cur_slot] || !g_fg.real_fence[cur_slot] ||
       !g_fg.real_acquire_sem[cur_slot] || g_fg.real_render_sem.empty()) {
     return false;
   }
 
-  // On 60 Hz FIFO panels, FIFO itself spaces consecutive vkQueuePresentKHR calls by exactly 1
-  // vblank (16.67 ms), so sleeping here would double-pace and starve the next real frame. Only
-  // run a bounded CPU midpoint sleep on >65 Hz panels (90/120 Hz) where FIFO alone is too fast.
-  const u32 hz = s.display_refresh_hz > 0 ? s.display_refresh_hz : 60u;
-  if (hz > 65u) {
-    const auto sleep_t0 = std::chrono::steady_clock::now();
-    const double base_period_ms =
-        std::clamp(real_work_ms > 1.0 ? real_work_ms
-                                      : (g_fg.real_work_ms_ema > 1.0 ? g_fg.real_work_ms_ema : 16.67),
-                   1000.0 / static_cast<double>(hz / 2u), 50.0);
-    const double target_gap_ms = std::max(0.0, base_period_ms * 0.5 - 1.5);
-    if (target_gap_ms > 0.5) {
-      SleepUntilMidpoint(sleep_t0 + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                                        std::chrono::duration<double, std::milli>(target_gap_ms)));
-      const double slept_ms =
-          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - sleep_t0)
-              .count();
-      g_last_midpoint_sleep_ms.store(slept_ms, std::memory_order_release);
-    }
+  // Surface any async present failure reported by the previous pair.
+  if (g_fg.present_failed.exchange(false, std::memory_order_acq_rel)) {
+    // Still release gen_image so it is never orphaned on failure.
+    s.swap_chain->present(gen_image, &gen_signal_sem, 1);
+    return false;
   }
+
+  const u32 hz = s.display_refresh_hz > 0 ? s.display_refresh_hz : 60u;
 
   FrameGenWaitSlotFence(s, cur_slot);
 
@@ -1121,8 +1263,11 @@ bool FrameGenPresentRealAfterMidpoint(VideoState &s, HostTexture &front_tex, u32
   }
   if (!s.swap_chain->acquireTexture(g_fg.real_acquire_sem[cur_slot].get(), &image) ||
       image >= s.swap_framebuffers.size() || image >= g_fg.real_render_sem.size()) {
+    s.swap_chain->present(gen_image, &gen_signal_sem, 1);
     return false;
   }
+  // Ensure the previous in-flight pair isn't still presenting this exact swapchain image slot.
+  FrameGenWaitImageNotInFlight(image);
 
   plume::RenderCommandList *cmd = g_fg.real_cmd[cur_slot].get();
   cmd->begin();
@@ -1200,9 +1345,28 @@ bool FrameGenPresentRealAfterMidpoint(VideoState &s, HostTexture &front_tex, u32
   plume::RenderCommandSemaphore *signal[] = {g_fg.real_render_sem[image].get()};
   s.queue->executeCommandLists(lists, 1, wait, 1, signal, 1, g_fg.real_fence[cur_slot].get());
   g_fg.real_cmd_submitted[cur_slot] = true;
-  const bool presented = s.swap_chain->present(image, signal, 1);
+
+  // Hand BOTH FIFO presents (gen, then real) to the lightweight FG present thread so the render
+  // thread can immediately start recording frame N+1 instead of stalling ~26 ms in submit_ms.
+  {
+    std::unique_lock<std::mutex> lock(g_fg.present_mu);
+    EnsurePresentThreadLocked();
+    g_fg.present_cv.wait(lock, []() { return !g_fg.present_pending; });
+    g_fg.present_job = FgState::PresentJob{
+        .swap_chain = s.swap_chain.get(),
+        .gen_image = gen_image,
+        .gen_sem = gen_signal_sem,
+        .real_image = image,
+        .real_sem = g_fg.real_render_sem[image].get(),
+        .hz = hz,
+        .real_work_ms = real_work_ms > 1.0 ? real_work_ms : g_fg.real_work_ms_ema,
+    };
+    g_fg.present_pending = true;
+    g_fg.present_any_inflight.store(true, std::memory_order_release);
+  }
+  g_fg.present_cv.notify_one();
   g_fg.last_real_present = std::chrono::steady_clock::now();
-  return presented;
+  return true;
 #endif
 }
 

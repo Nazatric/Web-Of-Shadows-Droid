@@ -2259,7 +2259,8 @@ bool Video::CreateHostDevice(rex::ui::Window *window) {
   s.present_wait = s.device->getCapabilities().presentWait;
   if (!s.present_wait)
     EOT_INFO("[gpu] no present wait on this driver; the frame's fence paces the presents");
-  plume::RenderSwapChainDesc desc(render_window, plume::RenderFormat::B8G8R8A8_UNORM, kNumFrames + 1,
+  const uint32_t swap_image_count = Settings::FrameGenEnabled() ? 4u : (kNumFrames + 1);
+  plume::RenderSwapChainDesc desc(render_window, plume::RenderFormat::B8G8R8A8_UNORM, swap_image_count,
                                   s.present_wait, kMaxFrameLatency);
   s.swap_chain = s.queue->createSwapChain(desc);
   if (s.swap_chain) {
@@ -2553,7 +2554,8 @@ void Video::ResumeSurface(rex::ui::Window *window) {
   s.render_semaphores.clear();
   s.swap_chain.reset();
   constexpr uint32_t kMaxFrameLatency = 2;
-  plume::RenderSwapChainDesc desc(rw, plume::RenderFormat::B8G8R8A8_UNORM, kNumFrames + 1,
+  const uint32_t swap_image_count = Settings::FrameGenEnabled() ? 4u : (kNumFrames + 1);
+  plume::RenderSwapChainDesc desc(rw, plume::RenderFormat::B8G8R8A8_UNORM, swap_image_count,
                                   s.present_wait, kMaxFrameLatency);
   s.swap_chain = s.queue->createSwapChain(desc);
   if (s.swap_chain) {

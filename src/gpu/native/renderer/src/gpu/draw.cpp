@@ -748,17 +748,18 @@ bool UploadFloatFile(VideoState &s, DeviceView dev, u32 offset, u32 stage, u32 r
   }
 
   ConstFileCache &dst_c = way_arr[victim];
-  // Always byte-swap & sanitize 0xBE in L1/L2 cached scratch memory (fused into one pass), then
-  // issue a single write-only streaming memcpy into write-combined staging.
-  std::memcpy(dst_c.bytes, src, bytes);
+  // Fuse raw cache capture + byte-swap + 0xBE sanitize into one read pass over `src` in L1/L2
+  // cache, then issue a single write-only streaming memcpy into write-combined staging.
   static const bool kZeroBe = wos_stack_garbage_zero();
   if (kZeroBe) {
     u32 fixed = 0;
     const u32 n32 = regs * 4;
+    auto *raw32 = reinterpret_cast<u32 *>(dst_c.bytes);
     auto *out32 = reinterpret_cast<u32 *>(dst_c.swapped);
     for (u32 i = 0; i < n32; ++i) {
       u32 raw = 0;
       std::memcpy(&raw, src + i * 4, 4);
+      raw32[i] = raw;
       u32 swapped = __builtin_bswap32(raw);
       if (__builtin_expect(swapped == 0xBEBEBEBEu, 0)) {
         swapped = 0u;
@@ -773,7 +774,8 @@ bool UploadFloatFile(VideoState &s, DeviceView dev, u32 offset, u32 stage, u32 r
                  fixed, stage ? "pixel" : "vertex");
     }
   } else {
-    rex::memory::copy_and_swap_32_unaligned(dst_c.swapped, reinterpret_cast<const u32 *>(src),
+    std::memcpy(dst_c.bytes, src, bytes);
+    rex::memory::copy_and_swap_32_unaligned(dst_c.swapped, reinterpret_cast<const u32 *>(dst_c.bytes),
                                             regs * 4);
   }
   if (!UploadAllocate(bytes, std::max<u64>(kConstantBufferAlignment, s.ssbo_offset_alignment), out))

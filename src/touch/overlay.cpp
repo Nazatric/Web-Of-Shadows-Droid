@@ -1020,9 +1020,17 @@ void TouchOverlay::DrawFpsHud(const ImGuiIO& io) {
     return;
   }
   const rex::gpu::FrameStats stats = QueryActiveFrameStats();
-  const double fps = stats.fps > 0.1 ? stats.fps : static_cast<double>(io.Framerate);
-  const double ft_ms = stats.frame_time_ms > 0.0 ? stats.frame_time_ms
-                                                 : (fps > 0.1 ? 1000.0 / fps : 0.0);
+  const double real_fps = stats.fps > 0.1 ? stats.fps : static_cast<double>(io.Framerate);
+  const double real_ft_ms = stats.frame_time_ms > 0.0 ? stats.frame_time_ms
+                                                      : (real_fps > 0.1 ? 1000.0 / real_fps : 0.0);
+  const bool fg_active =
+#if defined(WOS_ENABLE_NATIVE_RENDERER)
+      wos::native_renderer::FrameGenGenerating();
+#else
+      false;
+#endif
+  const double display_fps = fg_active ? (real_fps * 2.0) : real_fps;
+  const double display_ft_ms = fg_active ? (real_ft_ms * 0.5) : real_ft_ms;
 
   ImDrawList& dl = *ImGui::GetForegroundDrawList();
   ImFont* font = ImGui::GetFont();
@@ -1030,10 +1038,17 @@ void TouchOverlay::DrawFpsHud(const ImGuiIO& io) {
   const float fps_scale = std::clamp(cur_layout.hud_fps.scale, 0.60f, 1.50f);
   const float font_sz = std::max(12.0f, ImGui::GetFontSize() * 0.94f * fps_scale);
   char buf[64];
-  if (style == "fps") {
-    std::snprintf(buf, sizeof(buf), "%.0f FPS", fps);
+  if (fg_active) {
+    if (style == "fps") {
+      std::snprintf(buf, sizeof(buf), "%.0f FPS (%.0fx2)", display_fps, real_fps);
+    } else {
+      std::snprintf(buf, sizeof(buf), "%.0f FPS (%.0fx2) | %.1f ms", display_fps, real_fps,
+                    display_ft_ms);
+    }
+  } else if (style == "fps") {
+    std::snprintf(buf, sizeof(buf), "%.0f FPS", display_fps);
   } else {
-    std::snprintf(buf, sizeof(buf), "%.0f FPS | %.1f ms", fps, ft_ms);
+    std::snprintf(buf, sizeof(buf), "%.0f FPS | %.1f ms", display_fps, display_ft_ms);
   }
   const ImVec2 tsz = font->CalcTextSizeA(font_sz, FLT_MAX, 0.0f, buf);
   const float pad_x = 11.0f * fps_scale;
@@ -1050,8 +1065,9 @@ void TouchOverlay::DrawFpsHud(const ImGuiIO& io) {
   const float y1 = y0 + box_h;
 
   const ImU32 accent =
-      fps >= 45.0 ? IM_COL32(72, 224, 130, 255)
-                  : (fps >= 25.0 ? IM_COL32(250, 195, 65, 255) : IM_COL32(235, 75, 85, 255));
+      display_fps >= 45.0 ? IM_COL32(72, 224, 130, 255)
+                          : (display_fps >= 25.0 ? IM_COL32(250, 195, 65, 255)
+                                                 : IM_COL32(235, 75, 85, 255));
   dl.AddRectFilled(ImVec2(x0, y0), ImVec2(x1, y1), IM_COL32(9, 11, 16, 220), 0.0f);
   dl.AddRect(ImVec2(x0, y0), ImVec2(x1, y1), IM_COL32(150, 168, 194, 150), 0.0f, 0, 1.0f);
   dl.AddRectFilled(ImVec2(x0, y0), ImVec2(x0 + 3.0f * fps_scale, y1), accent);

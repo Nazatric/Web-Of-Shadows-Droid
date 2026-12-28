@@ -11,6 +11,7 @@
 
 namespace plume {
 struct RenderCommandList;
+struct RenderCommandSemaphore;
 struct RenderFramebuffer;
 struct RenderTexture;
 }  // namespace plume
@@ -50,6 +51,9 @@ bool FrameGenWantsFifo() noexcept;
 /** True ONLY when FG is actively generating frames (gameplay, not bypassed) so base FPS caps at hz/2. */
 bool FrameGenIsPacingActive() noexcept;
 
+/** True when FG generated frames in the recent HUD window (so HUD shows displayed 2X FPS). */
+bool FrameGenIsCurrentlyGenerating() noexcept;
+
 /** True while either backend has not failed initialization on this device. */
 bool FrameGenIsAvailable() noexcept;
 
@@ -77,6 +81,12 @@ void FrameGenWaitAllSlotFences(VideoState &s);
 /** Releases FG swapchain-sized render semaphores before swapchain teardown/recreate. */
 void FrameGenReleaseSwapchainSync();
 
+/** Drains any in-flight async pair present on the FG present thread (before resize/teardown/bypass). */
+void FrameGenFlushPresentThread();
+
+/** Ensures an image index is not currently queued on the FG present thread before reusing its semaphore. */
+void FrameGenWaitImageNotInFlight(u32 image_index);
+
 /**
  * Ensures FG is initialized/resized lazily when enabled, captures `front` downscaled to the FG
  * working size (<= 1280x720, aspect-preserving, BEFORE any overlay/UI draws), and runs 2X
@@ -92,13 +102,16 @@ FgFrameResult FrameGenProcessFrame(VideoState &s, HostTexture &front, u32 src_sr
                                    double real_work_ms);
 
 /**
- * Submits the secondary command list that presents the REAL `front` frame at full crisp native
- * resolution (with replayed overlay UI) following the generated frame's present.
- * On 60 Hz FIFO displays, FIFO naturally spaces S and R by 1 vblank (zero extra sleep).
+ * Records & submits the secondary command list for the REAL `front` frame at full crisp native
+ * resolution (with replayed overlay UI), then queues BOTH the generated frame's present and the
+ * real frame's present onto the lightweight FG present thread so `submit` never stalls on FIFO.
+ * On 60 Hz FIFO displays, FIFO naturally spaces G and R by 1 vblank (zero extra sleep).
  */
 bool FrameGenPresentRealAfterMidpoint(VideoState &s, HostTexture &front_tex, u32 front_srv_index,
                                       u32 lut_srv_index, const float color_adjust[4], bool fxaa,
-                                      u32 cur_slot, float fit_x, float fit_y, float fit_w,
-                                      float fit_h, u32 out_w, u32 out_h, double real_work_ms);
+                                      u32 cur_slot, u32 gen_image,
+                                      plume::RenderCommandSemaphore *gen_signal_sem, float fit_x,
+                                      float fit_y, float fit_w, float fit_h, u32 out_w, u32 out_h,
+                                      double real_work_ms);
 
 }  // namespace eot::gpu

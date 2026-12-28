@@ -66,7 +66,11 @@ REXCVAR_DEFINE_DOUBLE(eot_taa_feedback, 0.8, "Renderer/Graphics", "TAA history s
     .range(0.3, 0.95);
 REXCVAR_DEFINE_BOOL(eot_resolve_clamp_7e3, false, "Renderer/Graphics",
                     "Force [0, 31.875] HelperBlit clamp on 7e3 (cfmt 3/12) resolves");
+#if defined(__ANDROID__)
+REXCVAR_DEFINE_BOOL(wos_hdr_r11g11b10, true, "WoS",
+#else
 REXCVAR_DEFINE_BOOL(wos_hdr_r11g11b10, false, "WoS",
+#endif
                     "Use 32-bit R11G11B10_FLOAT instead of 64-bit RGBA16F for 7e3 HDR targets "
                     "(cfmt 3/12 only; keeps cfmt 7 RGBA16F alpha intact)")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);

@@ -252,6 +252,11 @@ namespace plume {
         bool mailboxPresentModeSupported = false;
         bool forceFifoPresentMode = false;
         bool lastVsyncEnabled = false;
+        uint32_t desiredImageCount = 0;
+        uint32_t createdImageCount = 0;
+        uint32_t surfaceMinImageCount = 0;
+        uint32_t surfaceMaxImageCount = 0;
+        VkSurfaceTransformFlagBitsKHR currentPreTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
 
         VulkanSwapChain(VulkanCommandQueue *commandQueue, const RenderSwapChainDesc &desc);
         ~VulkanSwapChain() override;
@@ -261,6 +266,7 @@ namespace plume {
         bool needsResize() const override;
         void setVsyncEnabled(bool vsyncEnabled) override;
         void setForceFifoPresentMode(bool forceFifo);
+        void setDesiredImageCount(uint32_t count);
         bool isVsyncEnabled() const override;
         uint32_t getWidth() const override;
         uint32_t getHeight() const override;

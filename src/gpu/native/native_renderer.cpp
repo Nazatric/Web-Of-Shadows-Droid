@@ -466,6 +466,10 @@ const char* FrameGenBackendName() noexcept {
   return Enabled() ? eot::gpu::FrameGenBackendName() : "off";
 }
 
+bool FrameGenGenerating() noexcept {
+  return Enabled() && eot::gpu::FrameGenIsCurrentlyGenerating();
+}
+
 ShaderPrewarmProgress GetShaderPrewarmProgress() noexcept {
   ShaderPrewarmProgress out{};
   if (!Enabled()) {

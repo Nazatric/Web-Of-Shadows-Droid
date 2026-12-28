@@ -782,8 +782,11 @@ void LogPerfLocked(VideoState &s) {
         it != p.gpu_cats.end() && fg.generated > 0) {
       fg_gpu_avg_ms = it->second.first / static_cast<f64>(fg.generated);
     }
-    return std::format(" | fg backend={} gen={} bypass={} gpu={:.2f}ms",
-                       fg.backend_name, fg.generated, fg.bypassed, fg_gpu_avg_ms);
+    const f64 out_fps = p.frame_ms > 0.0
+                            ? (static_cast<f64>(p.frames + fg.generated) * 1000.0 / p.frame_ms)
+                            : 0.0;
+    return std::format(" | fg backend={} gen={} bypass={} gpu={:.2f}ms out_fps={:.1f}",
+                       fg.backend_name, fg.generated, fg.bypassed, fg_gpu_avg_ms, out_fps);
   }();
   EOT_INFO("[perf] {} frames, {:.2f} ms/frame wall (p50 {:.2f} p95 {:.2f} p99 {:.2f} max {:.2f}) | cpu ms/frame: capture {:.2f} wait {:.2f} idle {:.2f} draw {:.2f} ({} draws, {} noop; "
             "setup {:.2f} tgt {:.2f} psolk {:.2f} ({} memo, {} hot) streams {:.2f} [vtxcopy {:.2f}] const {:.2f} [float {:.2f} bind {:.2f}, {} file hits, {} mask-fast, {} mask-miss] rec {:.2f} [state {:.2f} vbind {:.2f}]; idx {:.2f} outside) resolve {:.2f} ({}; {} copies, {} handed, {} noop, {} dead, {} refresh, {} twin, {:.1f} alias deferred, {:.2f} alias copied; mirror {:.2f} fb {:.2f} bind {:.2f} alias {:.2f} msaa {:.2f}) upload {:.2f} ({}) link "
@@ -1009,10 +1012,15 @@ void PresentLocked(VideoState &s, u32 front_buffer_texture_va) {
   }
   PreloadAnnouncedTextures(s, PsoCacheInLoadingScreen() ? 8.0 : 1.0);
 #if !defined(EOT_D3D12)
-  static_cast<plume::VulkanSwapChain *>(s.swap_chain.get())
-      ->setForceFifoPresentMode(Settings::FrameGenEnabled() && FrameGenIsAvailable());
+  const bool fg_swap_mode = Settings::FrameGenEnabled() && FrameGenIsAvailable();
+  auto *vk_sc = static_cast<plume::VulkanSwapChain *>(s.swap_chain.get());
+  vk_sc->setForceFifoPresentMode(fg_swap_mode);
+  vk_sc->setDesiredImageCount(fg_swap_mode ? 4u : (kNumFrames + 1));
 #endif
   s.swap_chain->setVsyncEnabled(Settings::Vsync());
+  if (s.swap_chain->needsResize() || s.resize_requested.load(std::memory_order_acquire)) {
+    FrameGenFlushPresentThread();
+  }
   if (!HandleResize(s)) {
     if (!s.ready)
       return;
@@ -1128,6 +1136,9 @@ void PresentLocked(VideoState &s, u32 front_buffer_texture_va) {
       s.swap_chain->wait();
     acquired = s.swap_chain->acquireTexture(s.acquire_semaphores[cur].get(), &image) &&
                image < s.swap_framebuffers.size();
+    if (acquired) {
+      FrameGenWaitImageNotInFlight(image);
+    }
   }
   if (!acquired) {
     u32 n;
@@ -1297,13 +1308,6 @@ void PresentLocked(VideoState &s, u32 front_buffer_texture_va) {
     const bool presented =
         sync_interval ? SUCCEEDED(static_cast<plume::D3D12SwapChain *>(s.swap_chain.get())->d3d->Present(sync_interval, 0))
                       : s.swap_chain->present(image, signal, 1);
-#else
-    const bool presented = s.swap_chain->present(image, signal, 1);
-#if defined(__PROSPERO__)
-    if (presented)
-      wos_pace_presented();  // WoS port
-#endif
-#endif
     if (!presented) {
       const bool device_removed = ReportSwapChainFailure(s, "swap-chain present");
       if (device_removed) {
@@ -1311,17 +1315,37 @@ void PresentLocked(VideoState &s, u32 front_buffer_texture_va) {
         return;
       }
       s.resize_requested.store(true, std::memory_order_release);
-    } else if (fg_res.did_generate && front) {
-      // Present the real frame at full native resolution with replayed touch/UI overlay on top.
+    }
+#else
+    if (fg_res.did_generate && front) {
+      // Queue BOTH gen and full-res real presents onto the lightweight FG present thread so
+      // `submit_ms` never stalls ~26 ms waiting on FIFO vblanks.
       if (!FrameGenPresentRealAfterMidpoint(s, front->host, pre_src_index, pre_lut_index,
-                                            pre_color_adjust, Settings::Fxaa(), cur, fit_x, fit_y,
-                                            fit_w, fit_h, s.swap_chain->getWidth(),
-                                            s.swap_chain->getHeight(), real_work_ms)) {
+                                            pre_color_adjust, Settings::Fxaa(), cur, image,
+                                            signal[0], fit_x, fit_y, fit_w, fit_h,
+                                            s.swap_chain->getWidth(), s.swap_chain->getHeight(),
+                                            real_work_ms)) {
         s.resize_requested.store(true, std::memory_order_release);
       } else {
         s.presented_frames++;
       }
+    } else {
+      FrameGenFlushPresentThread();
+      const bool presented = s.swap_chain->present(image, signal, 1);
+#if defined(__PROSPERO__)
+      if (presented)
+        wos_pace_presented();  // WoS port
+#endif
+      if (!presented) {
+        const bool device_removed = ReportSwapChainFailure(s, "swap-chain present");
+        if (device_removed) {
+          DisableFailedDevice(s);
+          return;
+        }
+        s.resize_requested.store(true, std::memory_order_release);
+      }
     }
+#endif
   }
   s.presented_frames++;
   trace::PresentMarker(s.presented_frames);

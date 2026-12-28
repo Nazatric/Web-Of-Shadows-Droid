@@ -55,6 +55,9 @@ bool FrameGenAvailable() noexcept;
 /** Active Frame Gen backend label ("zerofg-auto", "zerofg-compat", "winfg", "none", "off"). */
 const char* FrameGenBackendName() noexcept;
 
+/** True when Frame Gen is actively generating 2X frames (so HUD shows displayed 2X FPS). */
+bool FrameGenGenerating() noexcept;
+
 struct ShaderPrewarmProgress {
   bool active = false;
   bool finished = false;

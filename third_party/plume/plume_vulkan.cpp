@@ -2776,11 +2776,14 @@ namespace plume {
             return;
         }
 
-        // Make sure maxImageCount is never below minImageCount, as it's allowed to be zero.
-        surfaceCapabilities.maxImageCount = std::max(surfaceCapabilities.minImageCount, surfaceCapabilities.maxImageCount);
-
-        // Clamp the requested buffer count between the bounds of the surface capabilities.
-        this->desc.textureCount = std::clamp(desc.textureCount, surfaceCapabilities.minImageCount, surfaceCapabilities.maxImageCount);
+        // In Vulkan, maxImageCount == 0 means no upper limit (do NOT clamp it down to minImageCount!).
+        surfaceMinImageCount = surfaceCapabilities.minImageCount;
+        surfaceMaxImageCount = surfaceCapabilities.maxImageCount;
+        const uint32_t effectiveMaxImages = surfaceCapabilities.maxImageCount > 0
+            ? std::max(surfaceCapabilities.minImageCount, surfaceCapabilities.maxImageCount)
+            : std::max(desc.textureCount, surfaceCapabilities.minImageCount);
+        desiredImageCount = desc.textureCount;
+        this->desc.textureCount = std::clamp(desc.textureCount, surfaceCapabilities.minImageCount, effectiveMaxImages);
 
         uint32_t surfaceFormatCount = 0;
         vkGetPhysicalDeviceSurfaceFormatsKHR(physicalDevice, surface, &surfaceFormatCount, nullptr);
@@ -2960,6 +2963,14 @@ namespace plume {
         width = std::clamp(width, surfaceCapabilities.minImageExtent.width, surfaceCapabilities.maxImageExtent.width);
         height = std::clamp(height, surfaceCapabilities.minImageExtent.height, surfaceCapabilities.maxImageExtent.height);
 
+        surfaceMinImageCount = surfaceCapabilities.minImageCount;
+        surfaceMaxImageCount = surfaceCapabilities.maxImageCount;
+        const uint32_t reqImages = desiredImageCount > 0 ? desiredImageCount : desc.textureCount;
+        const uint32_t effectiveMaxImages = surfaceCapabilities.maxImageCount > 0
+            ? std::max(surfaceCapabilities.minImageCount, surfaceCapabilities.maxImageCount)
+            : std::max(reqImages, surfaceCapabilities.minImageCount);
+        desc.textureCount = std::clamp(reqImages, surfaceCapabilities.minImageCount, effectiveMaxImages);
+
         createInfo.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
         createInfo.surface = surface;
         createInfo.minImageCount = desc.textureCount;
@@ -2976,6 +2987,7 @@ namespace plume {
         createInfo.preTransform = (surfaceCapabilities.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)
             ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
             : surfaceCapabilities.currentTransform;
+        currentPreTransform = createInfo.preTransform;
         createInfo.compositeAlpha = pickedAlphaFlag;
         createInfo.presentMode = requiredPresentMode;
         createInfo.clipped = VK_TRUE;
@@ -3006,6 +3018,12 @@ namespace plume {
                                 mailboxPresentModeSupported ? 1 : 0);
         }
         createdPresentMode = requiredPresentMode;
+        createdImageCount = desc.textureCount;
+        logVulkanDiagnostic("Swapchain ready: %ux%u images=%u (req=%u min=%u max=%u) preTransform=0x%X currentTransform=0x%X",
+                            width, height, createdImageCount, reqImages,
+                            surfaceCapabilities.minImageCount, surfaceCapabilities.maxImageCount,
+                            static_cast<uint32_t>(createInfo.preTransform),
+                            static_cast<uint32_t>(surfaceCapabilities.currentTransform));
 
         // Reset present counter.
         presentCount = 1;
@@ -3055,7 +3073,15 @@ namespace plume {
     bool VulkanSwapChain::needsResize() const {
         uint32_t windowWidth, windowHeight;
         getWindowSize(windowWidth, windowHeight);
-        return (vk == VK_NULL_HANDLE) || (windowWidth != width) || (windowHeight != height) || (requiredPresentMode != createdPresentMode);
+        const uint32_t effectiveMax = surfaceMaxImageCount > 0
+            ? std::max(surfaceMinImageCount, surfaceMaxImageCount)
+            : std::max(desiredImageCount, surfaceMinImageCount);
+        const uint32_t targetImages = (desiredImageCount > 0 && surfaceMinImageCount > 0)
+            ? std::clamp(desiredImageCount, surfaceMinImageCount, effectiveMax)
+            : desc.textureCount;
+        return (vk == VK_NULL_HANDLE) || (windowWidth != width) || (windowHeight != height) ||
+               (requiredPresentMode != createdPresentMode) ||
+               (createdImageCount > 0 && targetImages != createdImageCount);
     }
 
     void VulkanSwapChain::setVsyncEnabled(bool vsyncEnabled) {
@@ -3081,6 +3107,10 @@ namespace plume {
         }
         forceFifoPresentMode = forceFifo;
         setVsyncEnabled(lastVsyncEnabled);
+    }
+
+    void VulkanSwapChain::setDesiredImageCount(uint32_t count) {
+        desiredImageCount = count;
     }
 
     bool VulkanSwapChain::isVsyncEnabled() const {

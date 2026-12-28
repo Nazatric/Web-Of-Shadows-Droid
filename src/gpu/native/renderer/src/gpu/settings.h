@@ -113,7 +113,13 @@ inline u32 ScaleDimX(u32 v) {
 inline f32 ShadowMapTargetScale() {
   const i32 size = Settings::ShadowMapSize();
   const f32 want = size > 0 ? static_cast<f32>(size) / 1024.0f : RenderScaleFactor();
-  return static_cast<f32>(std::clamp<i32>(static_cast<i32>(std::lround(want)), 1, 8));
+#if defined(__ANDROID__)
+  // Cap auto shadow scale to 2x (2048x2048) on mobile so shadows do not balloon to 4096x4096.
+  const i32 max_scale = size > 0 ? 4 : 2;
+#else
+  const i32 max_scale = 8;
+#endif
+  return static_cast<f32>(std::clamp<i32>(static_cast<i32>(std::lround(want)), 1, max_scale));
 }
 
 }

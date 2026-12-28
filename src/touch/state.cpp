@@ -60,9 +60,12 @@ bool PillContains(const UiPill& p, float nx, float ny) {
 // tap go?" for the next device run, which is what tells a missed hit-test from a dropped press.
 void LogPointer(const char* direction, wos::hooks::GameUiMode mode, std::string_view target,
                 int64_t now_ms) {
-  static std::atomic<int64_t> last_ms{0};
+  static std::atomic<int64_t> last_down_ms{0};
+  static std::atomic<int64_t> last_up_ms{0};
+  const bool is_down = (direction && direction[0] == 'd');
+  std::atomic<int64_t>& last_ms = is_down ? last_down_ms : last_up_ms;
   const int64_t previous = last_ms.load(std::memory_order_relaxed);
-  if (now_ms - previous < 150) {
+  if (now_ms - previous < 120) {
     return;
   }
   last_ms.store(now_ms, std::memory_order_relaxed);
@@ -1127,7 +1130,23 @@ void ControlState::PointerDown(uint32_t pointer_id, float x, float y, int64_t no
     return;
   }
 
-  active_.erase(pointer_id);
+  if (const auto old_it = active_.find(pointer_id); old_it != active_.end()) {
+    // Never leak a held press count if a platform reuses/collides a pointer ID without an up event.
+    const Active old = old_it->second;
+    active_.erase(old_it);
+    if (old.stick) {
+      if (const Control* c = layout_.Find(old.control)) {
+        sticks_[static_cast<size_t>(StickIndex(*c))] = {};
+      }
+      stick_by_control_.erase(old.control);
+    } else {
+      auto p = presses_.find(old.control);
+      if (p != presses_.end() && --p->second <= 0) {
+        presses_.erase(p);
+        press_reads_.erase(old.control);
+      }
+    }
+  }
   last_gameplay_action_ms_ = now_ms;
   const GameplayContext ctx = ActiveGameplayContextLocked();
 

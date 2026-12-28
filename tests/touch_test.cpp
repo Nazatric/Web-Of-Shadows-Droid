@@ -209,6 +209,39 @@ void TestState() {
   s = state.Read();
   Check(s.buttons == 0 && s.thumb_lx == 0, "release all is neutral");
 
+  // Multi-touch: hold Swing (RT) with finger 1 while pressing Attack (X) with finger 2.
+  const Control& swing_btn = *layout.Find("swing");
+  const Control& attack_btn = *layout.Find("attack");
+  state.PointerDown(10, swing_btn.x * w, swing_btn.y * h);
+  s = state.Read();
+  Check(s.right_trigger == 255 && s.buttons == 0, "swing asserts RT alone");
+
+  state.PointerDown(11, attack_btn.x * w, attack_btn.y * h);
+  s = state.Read();
+  Check(s.right_trigger == 255 && (s.buttons & kX) == kX,
+        "holding swing (RT) + pressing attack (X) asserts BOTH simultaneously");
+
+  state.PointerUp(11);
+  s = state.Read();
+  Check(s.right_trigger == 255 && (s.buttons & kX) == 0,
+        "releasing attack keeps swing (RT) held until finger 1 lifts");
+
+  state.PointerUp(10);
+  s = state.Read();
+  Check(s.right_trigger == 0 && s.buttons == 0,
+        "releasing swing returns RT and buttons to neutral");
+
+  // Duplicate pointer ID reuse must not leak a stuck button count.
+  state.PointerDown(12, swing_btn.x * w, swing_btn.y * h);
+  state.PointerDown(12, attack_btn.x * w, attack_btn.y * h);
+  s = state.Read();
+  Check(s.right_trigger == 0 && (s.buttons & kX) == kX,
+        "reused pointer ID cleanly releases previous button before pressing new one");
+  state.PointerUp(12);
+  s = state.Read();
+  Check(s.right_trigger == 0 && s.buttons == 0,
+        "releasing reused pointer ID leaves zero stuck inputs");
+
   // Triggers.
   const Control& lt = *layout.Find("sense");
   state.PointerDown(6, lt.x * w, lt.y * h);
