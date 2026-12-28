@@ -2891,10 +2891,12 @@ void TouchOverlay::DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool na
 #if defined(__ANDROID__)
           const int32_t prev_shadow = ReadStagedInt(Video().shadow_map_size);
           const bool prev_d32 = ReadStagedBool(Video().shadow_d32);
+          const bool prev_r11 = ReadStagedBool(Video().hdr_r11g11b10);
           (void)Video().vrs_mode.Set(0);
           (void)Video().shadow_map_size.Set(1024);
           (void)Video().shadow_d32.Set(false);
-          if (prev_shadow != 1024 || prev_d32)
+          (void)Video().hdr_r11g11b10.Set(true);
+          if (prev_shadow != 1024 || prev_d32 || !prev_r11)
             restart_needed_ = true;
 #endif
         } else if (idx == 1) {  // CONSOLE (Xbox 360 baseline, mobile-friendly TBDR)
@@ -2904,23 +2906,31 @@ void TouchOverlay::DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool na
 #if defined(__ANDROID__)
           const int32_t prev_shadow = ReadStagedInt(Video().shadow_map_size);
           const bool prev_d32 = ReadStagedBool(Video().shadow_d32);
+          const bool prev_r11 = ReadStagedBool(Video().hdr_r11g11b10);
           (void)Video().vrs_mode.Set(0);
           (void)Video().shadow_map_size.Set(1024);
           (void)Video().shadow_d32.Set(false);
-          if (prev_shadow != 1024 || prev_d32)
+          (void)Video().hdr_r11g11b10.Set(true);
+          if (prev_shadow != 1024 || prev_d32 || !prev_r11)
             restart_needed_ = true;
 #endif
-        } else {  // HIGH (opt-in 4x MSAA / FXAA remain available in individual rows)
+        } else {  // HIGH (opt-in MSAA / FXAA remain available in individual rows)
+#if defined(__ANDROID__)
+          (void)Video().msaa.Set(0);
+#else
           (void)Video().msaa.Set(2);
+#endif
           (void)Video().host_aa.Set("off");
           (void)Video().anisotropy.Set(16);
 #if defined(__ANDROID__)
           const int32_t prev_shadow = ReadStagedInt(Video().shadow_map_size);
           const bool prev_d32 = ReadStagedBool(Video().shadow_d32);
+          const bool prev_r11 = ReadStagedBool(Video().hdr_r11g11b10);
           (void)Video().vrs_mode.Set(0);
           (void)Video().shadow_map_size.Set(2048);
           (void)Video().shadow_d32.Set(false);
-          if (prev_shadow != 2048 || prev_d32)
+          (void)Video().hdr_r11g11b10.Set(true);
+          if (prev_shadow != 2048 || prev_d32 || !prev_r11)
             restart_needed_ = true;
 #endif
         }

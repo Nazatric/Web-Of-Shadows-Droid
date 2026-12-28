@@ -4306,13 +4306,243 @@ bool StripDeadBiasSintSrgb(std::vector<u8> &spirv) {
 bool StripDeadBiasSintSrgb(std::vector<u8> &) { return false; }
 #endif
 
+bool StripDeadAlphaTestSpec(std::vector<u8> &spirv) {
+  constexpr u32 kSpirvMagic = 0x07230203u;
+  constexpr u32 kOpName = 5;
+  constexpr u32 kOpEntryPoint = 15;
+  constexpr u32 kOpTypeInt = 21;
+  constexpr u32 kOpConstant = 43;
+  constexpr u32 kOpSpecConstant = 50;
+  constexpr u32 kOpSpecConstantOp = 52;
+  constexpr u32 kOpFunction = 54;
+  constexpr u32 kOpFunctionParameter = 55;
+  constexpr u32 kOpStore = 62;
+  constexpr u32 kOpDecorate = 71;
+  constexpr u32 kOpIEqual = 170;
+  constexpr u32 kOpINotEqual = 171;
+  constexpr u32 kOpBitwiseAnd = 199;
+  constexpr u32 kOpPhi = 245;
+  constexpr u32 kOpLoopMerge = 246;
+  constexpr u32 kOpSelectionMerge = 247;
+  constexpr u32 kOpLabel = 248;
+  constexpr u32 kOpBranch = 249;
+  constexpr u32 kOpBranchConditional = 250;
+  constexpr u32 kOpSwitch = 251;
+  constexpr u32 kOpKill = 252;
+  constexpr u32 kOpReturn = 253;
+  constexpr u32 kOpReturnValue = 254;
+  constexpr u32 kDecorationSpecId = 1;
+
+  if (spirv.size() < 20 || (spirv.size() & 3u) != 0)
+    return false;
+  const size_t count = spirv.size() / 4;
+  std::vector<u32> in(count);
+  std::memcpy(in.data(), spirv.data(), spirv.size());
+  if (in[0] != kSpirvMagic)
+    return false;
+
+  u32 uint_ty = 0;
+  bool is_frag = false;
+  size_t first_fn = count;
+  std::unordered_set<u32> spec0_ids, zero_ids, two_ids, atest_and_ids;
+  for (size_t i = 5; i < count;) {
+    const u32 wc = in[i] >> 16;
+    const u32 op = in[i] & 0xFFFFu;
+    if (wc == 0 || wc > count - i)
+      return false;
+    if (op == kOpEntryPoint && wc >= 2 && in[i + 1] == 4u)
+      is_frag = true;
+    else if (op == kOpTypeInt && wc == 4 && in[i + 2] == 32 && in[i + 3] == 0)
+      uint_ty = in[i + 1];
+    else if (op == kOpDecorate && wc == 4 && in[i + 2] == kDecorationSpecId && in[i + 3] == 0)
+      spec0_ids.insert(in[i + 1]);
+    else if (op == kOpConstant && wc == 4 && in[i + 1] == uint_ty) {
+      if (in[i + 3] == 0) zero_ids.insert(in[i + 2]);
+      else if (in[i + 3] == kSpecAlphaTest) two_ids.insert(in[i + 2]);
+    } else if (op == kOpSpecConstantOp && wc == 6 && in[i + 1] == uint_ty &&
+               in[i + 3] == kOpBitwiseAnd) {
+      if ((spec0_ids.count(in[i + 4]) && two_ids.count(in[i + 5])) ||
+          (spec0_ids.count(in[i + 5]) && two_ids.count(in[i + 4]))) {
+        atest_and_ids.insert(in[i + 2]);
+      }
+    } else if (op == kOpFunction && first_fn == count) {
+      first_fn = i;
+    }
+    i += wc;
+  }
+  (void)kOpSpecConstant;
+  if (!is_frag || atest_and_ids.empty() || zero_ids.empty() || first_fn == count)
+    return false;
+
+  std::unordered_set<u32> cond_false, cond_true;
+  struct Block {
+    u32 label = 0;
+    std::vector<std::vector<u32>> ins;
+    bool reachable = false;
+  };
+  std::vector<std::vector<u32>> fn_hdr;
+  std::vector<Block> blocks;
+  for (size_t i = first_fn; i < count;) {
+    const u32 wc = in[i] >> 16;
+    const u32 op = in[i] & 0xFFFFu;
+    if (wc == 0 || wc > count - i)
+      return false;
+    std::vector<u32> words(in.begin() + i, in.begin() + i + wc);
+    if (op == kOpINotEqual && wc == 5 &&
+        ((atest_and_ids.count(words[3]) && zero_ids.count(words[4])) ||
+         (atest_and_ids.count(words[4]) && zero_ids.count(words[3])))) {
+      cond_false.insert(words[2]);
+    } else if (op == kOpIEqual && wc == 5 &&
+               ((atest_and_ids.count(words[3]) && zero_ids.count(words[4])) ||
+                (atest_and_ids.count(words[4]) && zero_ids.count(words[3])))) {
+      cond_true.insert(words[2]);
+    }
+    if (op == kOpLabel && wc >= 2) {
+      Block b;
+      b.label = words[1];
+      b.ins.push_back(std::move(words));
+      blocks.push_back(std::move(b));
+    } else if (blocks.empty()) {
+      fn_hdr.push_back(std::move(words));
+    } else {
+      blocks.back().ins.push_back(std::move(words));
+    }
+    i += wc;
+  }
+  if (blocks.empty() || (cond_false.empty() && cond_true.empty()))
+    return false;
+
+  u32 folded = 0;
+  std::unordered_map<u32, size_t> label_to_idx;
+  for (size_t bi = 0; bi < blocks.size(); ++bi)
+    label_to_idx[blocks[bi].label] = bi;
+  std::vector<std::vector<u32>> succs(blocks.size());
+  for (size_t bi = 0; bi < blocks.size(); ++bi) {
+    auto &ins = blocks[bi].ins;
+    if (ins.empty())
+      continue;
+    auto &term = ins.back();
+    const u32 top = term[0] & 0xFFFFu;
+    if (top == kOpBranchConditional && term.size() >= 4) {
+      const bool take_true = cond_true.count(term[1]) != 0;
+      const bool take_false = cond_false.count(term[1]) != 0;
+      if (take_true || take_false) {
+        const u32 target = take_true ? term[2] : term[3];
+        term = {(2u << 16) | kOpBranch, target};
+        if (ins.size() >= 2 && (ins[ins.size() - 2][0] & 0xFFFFu) == kOpSelectionMerge)
+          ins.erase(ins.end() - 2);
+        succs[bi].push_back(target);
+        ++folded;
+        continue;
+      }
+      succs[bi].push_back(term[2]);
+      succs[bi].push_back(term[3]);
+    } else if (top == kOpBranch && term.size() >= 2) {
+      succs[bi].push_back(term[1]);
+    } else if (top == kOpSwitch && term.size() >= 3) {
+      succs[bi].push_back(term[2]);
+      for (size_t k = 4; k < term.size(); k += 2)
+        succs[bi].push_back(term[k]);
+    }
+  }
+  if (folded == 0)
+    return false;
+
+  std::deque<size_t> q;
+  blocks[0].reachable = true;
+  q.push_back(0);
+  while (!q.empty()) {
+    const size_t u = q.front();
+    q.pop_front();
+    for (u32 vl : succs[u]) {
+      auto it = label_to_idx.find(vl);
+      if (it != label_to_idx.end() && !blocks[it->second].reachable) {
+        blocks[it->second].reachable = true;
+        q.push_back(it->second);
+      }
+    }
+  }
+
+  auto is_no_result = [](u32 op) {
+    return op == kOpStore || op == kOpLoopMerge || op == kOpSelectionMerge || op == kOpBranch ||
+           op == kOpBranchConditional || op == kOpSwitch || op == kOpKill || op == kOpReturn ||
+           op == kOpReturnValue;
+  };
+  std::unordered_set<u32> reach_labels, def_ids, dropped_ids;
+  for (const Block &b : blocks)
+    if (b.reachable) reach_labels.insert(b.label);
+  for (const auto &ins : fn_hdr)
+    if ((ins[0] & 0xFFFFu) == kOpFunctionParameter && ins.size() >= 3) def_ids.insert(ins[2]);
+  for (Block &b : blocks) {
+    if (b.reachable) {
+      for (auto &ins : b.ins) {
+        const u32 op = ins[0] & 0xFFFFu;
+        if (op == kOpPhi && ins.size() >= 5) {
+          std::vector<u32> pruned;
+          pruned.reserve(ins.size());
+          pruned.push_back(ins[0]);
+          pruned.push_back(ins[1]);
+          pruned.push_back(ins[2]);
+          for (size_t k = 3; k + 1 < ins.size(); k += 2) {
+            if (reach_labels.count(ins[k + 1])) {
+              pruned.push_back(ins[k]);
+              pruned.push_back(ins[k + 1]);
+            }
+          }
+          if (pruned.size() >= 5) {
+            pruned[0] = (static_cast<u32>(pruned.size()) << 16) | kOpPhi;
+            ins.swap(pruned);
+          }
+        }
+        if (op == kOpLabel && ins.size() >= 2) def_ids.insert(ins[1]);
+        else if (!is_no_result(op) && ins.size() >= 3) def_ids.insert(ins[2]);
+      }
+    } else {
+      dropped_ids.insert(b.label);
+      for (const auto &ins : b.ins) {
+        const u32 op = ins[0] & 0xFFFFu;
+        if (op == kOpLabel && ins.size() >= 2) dropped_ids.insert(ins[1]);
+        else if (!is_no_result(op) && ins.size() >= 3) dropped_ids.insert(ins[2]);
+      }
+    }
+  }
+  for (u32 id : def_ids)
+    dropped_ids.erase(id);
+
+  std::vector<u32> out;
+  out.reserve(count);
+  out.insert(out.end(), in.begin(), in.begin() + 5);
+  for (size_t i = 5; i < first_fn;) {
+    const u32 wc = in[i] >> 16;
+    const u32 op = in[i] & 0xFFFFu;
+    if ((op == kOpDecorate || op == kOpName) && wc >= 2 && dropped_ids.count(in[i + 1])) {
+      i += wc;
+      continue;
+    }
+    out.insert(out.end(), in.begin() + i, in.begin() + i + wc);
+    i += wc;
+  }
+  for (const auto &ins : fn_hdr)
+    out.insert(out.end(), ins.begin(), ins.end());
+  for (const Block &b : blocks) {
+    if (!b.reachable)
+      continue;
+    for (const auto &ins : b.ins)
+      out.insert(out.end(), ins.begin(), ins.end());
+  }
+  spirv.resize(out.size() * 4);
+  std::memcpy(spirv.data(), out.data(), spirv.size());
+  return true;
+}
+
 plume::RenderShader *GetSlimPixelShaderByHash(VideoState &s, u64 hash, u32 spec_mask,
-                                              bool worker) {
+                                              bool worker, bool strip_alpha_test) {
 #if defined(EOT_D3D12)
   (void)s;
   (void)hash;
   (void)spec_mask;
   (void)worker;
+  (void)strip_alpha_test;
   return nullptr;
 #else
   auto &c = cache();
@@ -4320,9 +4550,11 @@ plume::RenderShader *GetSlimPixelShaderByHash(VideoState &s, u64 hash, u32 spec_
   if (!entry || !s.device)
     return nullptr;
   const bool use_dynamic_ssbo = UsesDynamicSsboPath(s.device.get());
+  const bool do_strip_atest = strip_alpha_test && !use_dynamic_ssbo;
   const u32 effective = use_dynamic_ssbo ? (spec_mask & entry->specConstantsMask) : 0u;
   const u64 salt = (u64(effective) << 3) | 1u;
-  const u64 key = hash ^ kSlimUnbiasedPsSalt ^ (salt * 0x9E3779B97F4A7C15ull);
+  const u64 base_salt = do_strip_atest ? kSlimNoAlphaTestPsSalt : kSlimUnbiasedPsSalt;
+  const u64 key = hash ^ base_salt ^ (salt * 0x9E3779B97F4A7C15ull);
   {
     std::lock_guard lock(c.host_mutex);
     auto it = c.host.find(key);
@@ -4338,7 +4570,10 @@ plume::RenderShader *GetSlimPixelShaderByHash(VideoState &s, u64 hash, u32 spec_
     return nullptr;
   const size_t orig_bytes = decoded.size();
   std::unique_ptr<plume::RenderShader> host;
-  if (StripDeadBiasSintSrgb(decoded)) {
+  bool slimmed = StripDeadBiasSintSrgb(decoded);
+  if (do_strip_atest)
+    slimmed |= StripDeadAlphaTestSpec(decoded);
+  if (slimmed) {
 #if defined(EOT_MVK)
     StrictMathForMetal(decoded);
 #endif
@@ -4361,11 +4596,12 @@ plume::RenderShader *GetSlimPixelShaderByHash(VideoState &s, u64 hash, u32 spec_
                                     GuestEntryPoint(decoded.data(), decoded.size()).c_str(),
                                     kHostShaderFormat);
       if (host) {
-        host->setName(std::format("{:016x}_slim", hash));
+        host->setName(do_strip_atest ? std::format("{:016x}_slim_noat", hash)
+                                     : std::format("{:016x}_slim", hash));
         static std::atomic<u32> slim_logs{0};
         if (slim_logs.fetch_add(1, std::memory_order_relaxed) < 8)
-          EOT_INFO("[fast-shader] slim PS {:016x}: {} -> {} bytes ({:+.0f}%)",
-                   hash, orig_bytes, decoded.size(),
+          EOT_INFO("[fast-shader] slim PS {:016x} (noat={}): {} -> {} bytes ({:+.0f}%)",
+                   hash, do_strip_atest ? 1 : 0, orig_bytes, decoded.size(),
                    100.0 * (static_cast<double>(decoded.size()) - static_cast<double>(orig_bytes)) /
                        std::max<double>(1.0, static_cast<double>(orig_bytes)));
       }
@@ -4377,12 +4613,29 @@ plume::RenderShader *GetSlimPixelShaderByHash(VideoState &s, u64 hash, u32 spec_
 #endif
 }
 
-plume::RenderShader *ResolveSlimPixelShader(VideoState &s, GuestShader &shader, u32 spec_mask) {
-  if (!shader.entry || !shader.isPixel || shader.slimUnavailable)
+plume::RenderShader *ResolveSlimPixelShader(VideoState &s, GuestShader &shader, u32 spec_mask,
+                                            bool strip_alpha_test) {
+  if (!shader.entry || !shader.isPixel)
+    return nullptr;
+  if (strip_alpha_test) {
+    if (shader.slimNoAtestUnavailable)
+      return nullptr;
+    if (shader.lastSlimNoAtestHost && shader.lastSlimNoAtestSpecMask == spec_mask)
+      return shader.lastSlimNoAtestHost;
+    plume::RenderShader *slim = GetSlimPixelShaderByHash(s, shader.hash, spec_mask, false, true);
+    if (slim) {
+      shader.lastSlimNoAtestSpecMask = spec_mask;
+      shader.lastSlimNoAtestHost = slim;
+    } else {
+      shader.slimNoAtestUnavailable = true;
+    }
+    return slim;
+  }
+  if (shader.slimUnavailable)
     return nullptr;
   if (shader.lastSlimHost && shader.lastSlimSpecMask == spec_mask)
     return shader.lastSlimHost;
-  plume::RenderShader *slim = GetSlimPixelShaderByHash(s, shader.hash, spec_mask, false);
+  plume::RenderShader *slim = GetSlimPixelShaderByHash(s, shader.hash, spec_mask, false, false);
   if (slim) {
     shader.lastSlimSpecMask = spec_mask;
     shader.lastSlimHost = slim;
@@ -4572,7 +4825,8 @@ void GuestShadersStartPrewarm(VideoState &s) {
       (void)GetHostShaderByHash(s, job.hash, job.spec, job.is_pixel, true, job.variant);
       if (job.is_pixel && job.variant == VsVariant::Trimmed &&
           job.hash != kFastTonemap539fc9f0Hash) {
-        (void)GetSlimPixelShaderByHash(s, job.hash, job.spec, true);
+        const bool strip_atest = (job.spec & kSpecAlphaTest) == 0 && !HostShaderSpecConstantsBaked(s);
+        (void)GetSlimPixelShaderByHash(s, job.hash, job.spec, true, strip_atest);
       }
       pw_ref.done.store(++completed, std::memory_order_release);
     }

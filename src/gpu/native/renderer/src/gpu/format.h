@@ -16,6 +16,7 @@ plume::RenderFormat ConvertColorRenderTargetFormat(u32 xenos_color_format);
 void SetHardwareFormatCaps(bool hdr_r11g11b10_supported, bool shadow_d32_supported) noexcept;
 bool HdrR11G11B10Enabled() noexcept;
 bool ShadowD32Enabled() noexcept;
+bool ShadowD32HardwareSupported() noexcept;
 
 inline plume::RenderFormat DepthRenderTargetFormat() {
   return plume::RenderFormat::D32_FLOAT_S8_UINT;
@@ -25,8 +26,12 @@ inline plume::RenderFormat ShadowDepthFormat() {
 #if defined(EOT_D3D12)
   return plume::RenderFormat::D32_FLOAT;
 #else
-  return ShadowD32Enabled() ? plume::RenderFormat::D32_FLOAT
-                            : DepthRenderTargetFormat();
+  // Shadow maps never use stencil. Always prefer stencil-free D32_FLOAT (4 B/px, exact 32-bit
+  // precision, zero acne risk) over D32_FLOAT_S8_UINT (8 B/px) whenever hardware supports it,
+  // halving shadow bandwidth on mobile tilers even when the legacy shadow_d32 toggle is off.
+  return (ShadowD32Enabled() || ShadowD32HardwareSupported())
+             ? plume::RenderFormat::D32_FLOAT
+             : DepthRenderTargetFormat();
 #endif
 }
 

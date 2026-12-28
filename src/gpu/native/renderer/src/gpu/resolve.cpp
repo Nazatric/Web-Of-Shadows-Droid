@@ -516,7 +516,9 @@ void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
       const bool pure_bloom_blur_or_up =
           surf->lastDrawPs == 0x6811817f35e83fecull ||
           surf->lastDrawPs == 0x06ec6133c7103323ull ||
-          surf->lastDrawPs == 0x2773a0f76e1bfd30ull;
+          surf->lastDrawPs == 0x2773a0f76e1bfd30ull ||
+          surf->lastDrawPs == 0x13db8eca70a7303aull ||
+          surf->lastDrawPs == 0x071334874089be9cull;
       const bool clamp_entry =
           (target.width == 1 && target.height == 1) ||
           ((target.width >= 512 || target.height >= 256) && !pure_bloom_blur_or_up);

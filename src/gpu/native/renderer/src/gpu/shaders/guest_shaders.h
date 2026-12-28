@@ -82,10 +82,15 @@ plume::RenderShader *ResolveFastTonemap539fc9f0Shader(VideoState &s);
 // software cube-map forward/inverse face-selection (716/716 PS, -60.3% bytes vs orig, -91.2%
 // branches, -99.97% OpPhi, -79.9% QuerySizeLod, -58.1% FDiv, 2,148/2,148 spirv-val PASS).
 constexpr u64 kSlimUnbiasedPsSalt = 0x534c494d5f505331ull;
+constexpr u64 kSlimNoAlphaTestPsSalt = 0x534c494d5f4e4f41ull;
 bool StripDeadBiasSintSrgb(std::vector<u8> &spirv);
+// Removes dead `if ((SpecId0 & kSpecAlphaTest) != 0) { ... OpKill; }` blocks when
+// `(spec & kSpecAlphaTest) == 0`, restoring Early-Z/FPK on Mali & HSR/LRZ on Adreno.
+bool StripDeadAlphaTestSpec(std::vector<u8> &spirv);
 plume::RenderShader *GetSlimPixelShaderByHash(VideoState &s, u64 hash, u32 spec_mask,
-                                              bool worker = false);
-plume::RenderShader *ResolveSlimPixelShader(VideoState &s, GuestShader &shader, u32 spec_mask);
+                                              bool worker = false, bool strip_alpha_test = false);
+plume::RenderShader *ResolveSlimPixelShader(VideoState &s, GuestShader &shader, u32 spec_mask,
+                                            bool strip_alpha_test = false);
 
 struct ShaderPrewarmStats {
   bool active = false;

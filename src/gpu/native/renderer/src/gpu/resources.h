@@ -255,6 +255,9 @@ struct GuestShader {
   u32 lastSlimSpecMask = ~0u;
   bool slimUnavailable = false;
   plume::RenderShader *lastSlimHost = nullptr;
+  u32 lastSlimNoAtestSpecMask = ~0u;
+  bool slimNoAtestUnavailable = false;
+  plume::RenderShader *lastSlimNoAtestHost = nullptr;
   u32 lastDeclVa = 0;
   u32 lastDeclCount = 0;
   const InputLayout *lastLayout = nullptr;

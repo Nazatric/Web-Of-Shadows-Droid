@@ -2137,6 +2137,12 @@ bool Video::CreateHostDevice(rex::ui::Window *window) {
                vk_dev->loadStoreOpNoneSupported ? 1 : 0,
                vk_dev->capabilities.uma ? 1 : 0, vrs_ok ? 1 : 0,
                vk_dev->fragmentShadingRateSupported ? 1 : 0, Settings::VrsMode());
+      if (Settings::Msaa() > 1 || Settings::ShadowMapSize() > 2048 ||
+          (hdr_r11g11b10_ok && !HdrR11G11B10Enabled())) {
+        EOT_WARN("[gpu] heavy mobile config active: msaa={} shadow_map_size={} hdr_r11g11b10={} "
+                 "(select FAST/CONSOLE/HIGH preset to reset for locked 60 FPS)",
+                 Settings::Msaa(), Settings::ShadowMapSize(), HdrR11G11B10Enabled() ? 1 : 0);
+      }
       // WoS port: include every active capability / effective pipeline-affecting setting in
       // the v4 VkPipelineCache key. Bumping the cache version and keying by these states makes
       // a poisoned cross-build/driver blob (the stock Adreno 735 v3 cache) unreachable while

@@ -37,6 +37,10 @@ bool ShadowD32Enabled() noexcept {
   return g_shadow_d32_hw.load(std::memory_order_acquire) && Settings::ShadowD32();
 }
 
+bool ShadowD32HardwareSupported() noexcept {
+  return g_shadow_d32_hw.load(std::memory_order_acquire);
+}
+
 plume::RenderFormat ConvertColorRenderTargetFormat(u32 f) {
   using F = plume::RenderFormat;
   switch (static_cast<xe::ColorRenderTargetFormat>(f)) {
