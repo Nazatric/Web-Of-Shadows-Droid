@@ -218,6 +218,7 @@ void ApplyLiveEotTargetsAndTuning(bool mark_dirty) {
                            std::to_string(std::clamp(wos::Video().pip_scale.Get(), 25, 100)));
   rex::cvar::SetFlagByName("eot_motion_blur", wos::Video().motion_blur.Get() ? "true" : "false");
   rex::cvar::SetFlagByName("wos_frame_gen", wos::Video().frame_gen.Get());
+  rex::cvar::SetFlagByName("wos_fg_quality", wos::Video().fg_quality.Get());
   // Keep post-UI swapchain color adjustments neutral so they never wash out menus/HUD.
   rex::cvar::SetFlagByName("eot_brightness", "0.0");
   rex::cvar::SetFlagByName("eot_gamma", "1.0");

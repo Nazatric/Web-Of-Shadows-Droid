@@ -3002,7 +3002,17 @@ namespace plume {
         }
         VkResult res = vkCreateSwapchainKHR(commandQueue->device->vk, &createInfo, nullptr, &vk);
         if (res != VK_SUCCESS) {
-            logVulkanDiagnostic("vkCreateSwapchainKHR failed with error code 0x%X.", res);
+            const char *errName =
+                res == VK_ERROR_SURFACE_LOST_KHR ? "VK_ERROR_SURFACE_LOST_KHR" :
+                res == VK_ERROR_NATIVE_WINDOW_IN_USE_KHR ? "VK_ERROR_NATIVE_WINDOW_IN_USE_KHR" :
+                res == VK_ERROR_OUT_OF_DATE_KHR ? "VK_ERROR_OUT_OF_DATE_KHR" :
+                res == VK_ERROR_DEVICE_LOST ? "VK_ERROR_DEVICE_LOST" :
+                "VK_ERROR";
+            logVulkanDiagnostic("vkCreateSwapchainKHR failed: %s (0x%X).", errName, res);
+            if (res == VK_ERROR_SURFACE_LOST_KHR && createInfo.oldSwapchain != VK_NULL_HANDLE) {
+                vkDestroySwapchainKHR(commandQueue->device->vk, createInfo.oldSwapchain, nullptr);
+                vk = VK_NULL_HANDLE;
+            }
             return false;
         }
 

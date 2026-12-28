@@ -87,6 +87,7 @@ struct Settings {
   static i32 VrsMode();
   static std::string FrameGen();
   static bool FrameGenEnabled();
+  static std::string FrameGenQuality();
 };
 
 // WoS port: Web of Shadows renders its scene at 1280x720 (Edge of Time: 1120x632).

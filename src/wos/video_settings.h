@@ -82,6 +82,10 @@ class VideoSettings final : public rex::SettingOwner {
               "2X Frame Generation (off or 2x; auto-selects ZeroFG on Vulkan 1.3 or Win-FG on "
               "Vulkan 1.1/1.2)",
               rex::Allowed("off", "2x"));
+  REX_SETTING(std::string, fg_quality, "balanced",
+              "ZeroFG interpolation quality: fast (ReallyZero dense flow), balanced (Zero Light "
+              "layered), or quality (full Zero layered)",
+              rex::Allowed("fast", "balanced", "quality"));
   REX_SETTING(std::string, renderer,
 #if defined(__ANDROID__)
               "native_vulkan",

@@ -114,6 +114,8 @@ struct FgState {
 
   u32 fg_width = 0;
   u32 fg_height = 0;
+  std::string active_quality = "balanced";
+  std::string active_mode_name = "none";
   VkFormat in_format = VK_FORMAT_UNDEFINED;
   VkFormat out_format = VK_FORMAT_UNDEFINED;
   plume::RenderFormat plume_in_format = plume::RenderFormat::R8G8B8A8_UNORM;
@@ -420,13 +422,15 @@ zerofg::Capabilities BuildZeroFgCapabilities(const plume::VulkanDevice *vk_dev) 
 }
 
 bool TryInitZeroFg(plume::VulkanDevice *vk_dev, u32 width, u32 height, zerofg::Backend backend,
+                   zerofg::Mode mode, uint32_t zero_options, const char *mode_name,
                    VkFormat in_fmt, VkFormat out_fmt) {
   zerofg::CreateInfo info;
   info.vulkan.instance = vk_dev->renderInterface->instance;
   info.vulkan.physical_device = vk_dev->physicalDevice;
   info.vulkan.device = vk_dev->vk;
   info.vulkan.get_instance_proc_addr = vkGetInstanceProcAddr;
-  info.mode = zerofg::Mode::kReallyZero;
+  info.mode = mode;
+  info.zero_options = zero_options;
   info.backend = backend;
   info.frame_context_count = kFgContextCount;
   info.capabilities = BuildZeroFgCapabilities(vk_dev);
@@ -434,21 +438,57 @@ bool TryInitZeroFg(plume::VulkanDevice *vk_dev, u32 width, u32 height, zerofg::B
   zerofg::Status status = zerofg::Status::kSuccess;
   auto interp = zerofg::Interpolator::Create(info, &status);
   if (!interp || status != zerofg::Status::kSuccess) {
-    EOT_WARN("[fg] ZeroFG Create({}) failed (status={})",
-             backend == zerofg::Backend::kAuto ? "auto" : "compat", static_cast<int>(status));
+    EOT_WARN("[fg] ZeroFG Create({}, {}) failed (status={})",
+             backend == zerofg::Backend::kAuto ? "auto" : "compat", mode_name,
+             static_cast<int>(status));
     return false;
   }
   status = interp->Resize(width, height, in_fmt, out_fmt);
   if (status != zerofg::Status::kSuccess) {
-    EOT_WARN("[fg] ZeroFG Resize({}, {}x{}) failed (status={})",
-             backend == zerofg::Backend::kAuto ? "auto" : "compat", width, height,
+    EOT_WARN("[fg] ZeroFG Resize({}, {}, {}x{}) failed (status={})",
+             backend == zerofg::Backend::kAuto ? "auto" : "compat", mode_name, width, height,
              static_cast<int>(status));
     return false;
   }
   g_fg.zerofg = std::move(interp);
+  g_fg.active_mode_name = mode_name;
   g_fg.backend = (backend == zerofg::Backend::kAuto) ? FgBackend::kZeroFgAuto
                                                      : FgBackend::kZeroFgCompat;
   return true;
+}
+
+bool TryInitZeroFgForQuality(plume::VulkanDevice *vk_dev, u32 width, u32 height,
+                             const std::string &quality, VkFormat in_fmt, VkFormat out_fmt) {
+  // Ordered fallback chain so fast-swinging motion gets layered object mattes (kZero / kZeroLight)
+  // whenever supported, dropping to kReallyZero only if requested or unsupported.
+  struct Attempt {
+    zerofg::Mode mode;
+    uint32_t opts;
+    const char *name;
+  };
+  Attempt attempts[3];
+  int n = 0;
+  if (quality == "quality") {
+    attempts[n++] = {zerofg::Mode::kZero, 0u, "zero"};
+    attempts[n++] = {zerofg::Mode::kZero, zerofg::ZeroOption::kZeroLight, "zero-light"};
+    attempts[n++] = {zerofg::Mode::kReallyZero, 0u, "really-zero"};
+  } else if (quality == "fast") {
+    attempts[n++] = {zerofg::Mode::kReallyZero, 0u, "really-zero"};
+  } else {
+    attempts[n++] = {zerofg::Mode::kZero, zerofg::ZeroOption::kZeroLight, "zero-light"};
+    attempts[n++] = {zerofg::Mode::kReallyZero, 0u, "really-zero"};
+  }
+  for (int i = 0; i < n; ++i) {
+    if (TryInitZeroFg(vk_dev, width, height, zerofg::Backend::kAuto, attempts[i].mode,
+                      attempts[i].opts, attempts[i].name, in_fmt, out_fmt)) {
+      return true;
+    }
+    if (TryInitZeroFg(vk_dev, width, height, zerofg::Backend::kCompat, attempts[i].mode,
+                      attempts[i].opts, attempts[i].name, in_fmt, out_fmt)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 bool TryInitWinFg(plume::VulkanDevice *vk_dev, plume::VulkanCommandQueue *vk_queue, u32 width,
@@ -517,9 +557,10 @@ void LogInitOnce(const plume::VulkanDevice *vk_dev) {
   const bool use_sg64 =
       (g_fg.backend == FgBackend::kZeroFgAuto) && sg >= 64 && (sg_min == 0 || sg_min >= 64) &&
       ((sg_ops & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0) && sg_compute;
-  EOT_INFO("[fg] init backend={} vk_api={}.{}.{} size={}x{} formats=in:{},out:{} direct={} "
+  EOT_INFO("[fg] init backend={} mode={} quality={} vk_api={}.{}.{} size={}x{} formats=in:{},out:{} direct={} "
            "sg={}({}-{}) ops={:#x} quad={} sg64={} f16={}",
-           BackendToString(g_fg.backend), VK_API_VERSION_MAJOR(api), VK_API_VERSION_MINOR(api),
+           BackendToString(g_fg.backend), g_fg.active_mode_name, g_fg.active_quality,
+           VK_API_VERSION_MAJOR(api), VK_API_VERSION_MINOR(api),
            VK_API_VERSION_PATCH(api), g_fg.fg_width, g_fg.fg_height,
            VkFormatShortName(g_fg.in_format), VkFormatShortName(g_fg.out_format),
            g_fg.direct_10bit ? 1 : 0, sg, sg_min, sg_max, sg_ops, use_quad ? 1 : 0,
@@ -535,7 +576,9 @@ bool InitializeOrResizeLocked(VideoState &s, u32 width, u32 height) {
   width = std::max(64u, width & ~1u);
   height = std::max(64u, height & ~1u);
 
-  if (g_fg.ready && g_fg.fg_width == width && g_fg.fg_height == height) {
+  const std::string want_quality = Settings::FrameGenQuality();
+  if (g_fg.ready && g_fg.fg_width == width && g_fg.fg_height == height &&
+      (g_fg.backend == FgBackend::kWinFg || g_fg.active_quality == want_quality)) {
     return EnsureSecondarySync(s);
   }
 
@@ -543,18 +586,27 @@ bool InitializeOrResizeLocked(VideoState &s, u32 width, u32 height) {
   WaitQueueIdleLocked(s);
 
   if (g_fg.ready) {
+    const bool quality_changed = (g_fg.backend != FgBackend::kWinFg &&
+                                  g_fg.active_quality != want_quality);
     DestroyWorkingImages(s);
     g_fg.fg_width = width;
     g_fg.fg_height = height;
+    g_fg.active_quality = want_quality;
     bool ok = false;
     if (g_fg.backend == FgBackend::kZeroFgAuto || g_fg.backend == FgBackend::kZeroFgCompat) {
-      zerofg::Status st = g_fg.zerofg->Resize(width, height, g_fg.in_format, g_fg.out_format);
-      if (st != zerofg::Status::kSuccess && g_fg.backend == FgBackend::kZeroFgAuto) {
+      if (quality_changed) {
         g_fg.zerofg.reset();
-        ok = TryInitZeroFg(vk_dev, width, height, zerofg::Backend::kCompat, g_fg.in_format,
-                           g_fg.out_format);
+        ok = TryInitZeroFgForQuality(vk_dev, width, height, want_quality, g_fg.in_format,
+                                     g_fg.out_format);
       } else {
-        ok = (st == zerofg::Status::kSuccess);
+        zerofg::Status st = g_fg.zerofg->Resize(width, height, g_fg.in_format, g_fg.out_format);
+        if (st != zerofg::Status::kSuccess && g_fg.backend == FgBackend::kZeroFgAuto) {
+          g_fg.zerofg.reset();
+          ok = TryInitZeroFgForQuality(vk_dev, width, height, want_quality, g_fg.in_format,
+                                       g_fg.out_format);
+        } else {
+          ok = (st == zerofg::Status::kSuccess);
+        }
       }
       if (!ok) {
         g_fg.zerofg.reset();
@@ -618,12 +670,9 @@ bool InitializeOrResizeLocked(VideoState &s, u32 width, u32 height) {
                                      : plume::RenderFormat::R8G8B8A8_UNORM;
     g_fg.plume_out_format = g_fg.plume_in_format;
 
-    ok = TryInitZeroFg(vk_dev, width, height, zerofg::Backend::kAuto, g_fg.in_format,
-                       g_fg.out_format);
-    if (!ok) {
-      ok = TryInitZeroFg(vk_dev, width, height, zerofg::Backend::kCompat, g_fg.in_format,
-                         g_fg.out_format);
-    }
+    g_fg.active_quality = want_quality;
+    ok = TryInitZeroFgForQuality(vk_dev, width, height, want_quality, g_fg.in_format,
+                                 g_fg.out_format);
     if (!ok && use_a2b10) {
       // Retry ZeroFG once with RGBA8 fallback before dropping to Win-FG.
       g_fg.direct_10bit = false;
@@ -631,12 +680,8 @@ bool InitializeOrResizeLocked(VideoState &s, u32 width, u32 height) {
       g_fg.out_format = VK_FORMAT_R8G8B8A8_UNORM;
       g_fg.plume_in_format = plume::RenderFormat::R8G8B8A8_UNORM;
       g_fg.plume_out_format = plume::RenderFormat::R8G8B8A8_UNORM;
-      ok = TryInitZeroFg(vk_dev, width, height, zerofg::Backend::kAuto, g_fg.in_format,
-                         g_fg.out_format);
-      if (!ok) {
-        ok = TryInitZeroFg(vk_dev, width, height, zerofg::Backend::kCompat, g_fg.in_format,
-                           g_fg.out_format);
-      }
+      ok = TryInitZeroFgForQuality(vk_dev, width, height, want_quality, g_fg.in_format,
+                                   g_fg.out_format);
     }
   }
 

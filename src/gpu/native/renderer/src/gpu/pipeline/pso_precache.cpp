@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <deque>
 #include <mutex>
 #include <thread>
@@ -206,8 +207,23 @@ void PsoPrecacheStart() {
   const u32 physical = PhysicalCoreCount();
   u32 count = std::clamp(physical > 2 ? physical - 2 : 1u, kPsoMinThreads, kPsoMaxThreads);
   // PowerVR (0x1010, e.g. Dimensity 7025) has a non-thread-safe libufwriter.so shader compiler
-  // (serialized in plume_vulkan.cpp), and stock Adreno GLNext stalls gameplay when 6 workers
-  // fight the render thread for the serialized compiler lock.
+  // (serialized in plume_vulkan.cpp). Stock Adreno GLNext stalls gameplay when 6 workers fight
+  // the compiler lock, and <= 8 GB RAM / custom Adreno drivers (e.g. SD865/Adreno 650) can OOM
+  // or crash compiling thousands of PSOs concurrently.
+  u64 total_ram_mb = 0;
+#if defined(__linux__)
+  if (FILE *fp = std::fopen("/proc/meminfo", "r")) {
+    char line[128];
+    while (std::fgets(line, sizeof(line), fp)) {
+      unsigned long kb = 0;
+      if (std::sscanf(line, "MemTotal: %lu kB", &kb) == 1) {
+        total_ram_mb = kb / 1024u;
+        break;
+      }
+    }
+    std::fclose(fp);
+  }
+#endif
   auto *dev = state().device.get();
   if (dev) {
     const u32 vendor = static_cast<u32>(dev->getDescription().vendor);
@@ -215,10 +231,15 @@ void PsoPrecacheStart() {
       count = 1u;
     else if (IsStockAdrenoDevice(dev))
       count = std::min(count, 2u);
+    else if (vendor == 0x5143u || (total_ram_mb > 0 && total_ram_mb <= 8704u))
+      count = std::min(count, 3u);
+  } else if (total_ram_mb > 0 && total_ram_mb <= 8704u) {
+    count = std::min(count, 3u);
   }
   for (u32 i = 0; i < count; ++i)
     p.threads.emplace_back(WorkerLoop, i);
-  EOT_INFO("[pso] {} pipeline worker thread(s) for {} physical cores", count, physical);
+  EOT_INFO("[pso] {} pipeline worker thread(s) for {} physical cores (ram={} MB)", count, physical,
+           total_ram_mb);
 }
 
 void PsoPrecacheStop() {

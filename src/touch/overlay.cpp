@@ -2890,9 +2890,11 @@ void TouchOverlay::DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool na
           (void)Video().anisotropy.Set(1);
 #if defined(__ANDROID__)
           const int32_t prev_shadow = ReadStagedInt(Video().shadow_map_size);
+          const bool prev_d32 = ReadStagedBool(Video().shadow_d32);
           (void)Video().vrs_mode.Set(0);
           (void)Video().shadow_map_size.Set(1024);
-          if (prev_shadow != 1024)
+          (void)Video().shadow_d32.Set(false);
+          if (prev_shadow != 1024 || prev_d32)
             restart_needed_ = true;
 #endif
         } else if (idx == 1) {  // CONSOLE (Xbox 360 baseline, mobile-friendly TBDR)
@@ -2901,15 +2903,26 @@ void TouchOverlay::DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool na
           (void)Video().anisotropy.Set(4);
 #if defined(__ANDROID__)
           const int32_t prev_shadow = ReadStagedInt(Video().shadow_map_size);
+          const bool prev_d32 = ReadStagedBool(Video().shadow_d32);
           (void)Video().vrs_mode.Set(0);
           (void)Video().shadow_map_size.Set(1024);
-          if (prev_shadow != 1024)
+          (void)Video().shadow_d32.Set(false);
+          if (prev_shadow != 1024 || prev_d32)
             restart_needed_ = true;
 #endif
         } else {  // HIGH (opt-in 4x MSAA / FXAA remain available in individual rows)
           (void)Video().msaa.Set(2);
           (void)Video().host_aa.Set("off");
           (void)Video().anisotropy.Set(16);
+#if defined(__ANDROID__)
+          const int32_t prev_shadow = ReadStagedInt(Video().shadow_map_size);
+          const bool prev_d32 = ReadStagedBool(Video().shadow_d32);
+          (void)Video().vrs_mode.Set(0);
+          (void)Video().shadow_map_size.Set(2048);
+          (void)Video().shadow_d32.Set(false);
+          if (prev_shadow != 2048 || prev_d32)
+            restart_needed_ = true;
+#endif
 #if defined(__ANDROID__)
           const int32_t prev_shadow = ReadStagedInt(Video().shadow_map_size);
           (void)Video().vrs_mode.Set(0);
@@ -3312,6 +3325,25 @@ void TouchOverlay::DrawGraphicsSection(int& row_cursor, int nav_delta_x, bool na
       native_renderer::SyncSettings();
 #endif
       SaveAllSettingsToConfig();
+    }
+    if (fg_available && cur_fg == "2x") {
+      static constexpr const char* kFgQualValues[] = {"fast", "balanced", "quality"};
+      static constexpr const char* kFgQualLabels[] = {"FAST", "BALANCED", "QUALITY"};
+      const std::string cur_q = Video().fg_quality.Get();
+      int q_idx = (cur_q == "fast") ? 0 : (cur_q == "quality" ? 2 : 1);
+      if (const int step = DrawChoiceRow(
+              "##v_fg_quality", "FG QUALITY", kFgQualLabels[q_idx], row_cursor, selected_row_,
+              nav_delta_x, nav_confirm, is_focused,
+              "ZeroFG interpolation engine: BALANCED (Zero Light layered, stops swinging ghosting), "
+              "QUALITY (full Zero layered, heavier GPU cost), or FAST (ReallyZero dense flow).");
+          step != 0) {
+        q_idx = WrapIndex(q_idx, step, 3);
+        (void)Video().fg_quality.Set(kFgQualValues[q_idx]);
+#if defined(WOS_ENABLE_NATIVE_RENDERER)
+        native_renderer::SyncSettings();
+#endif
+        SaveAllSettingsToConfig();
+      }
     }
   }
 

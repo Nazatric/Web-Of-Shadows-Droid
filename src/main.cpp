@@ -24,6 +24,14 @@
 #include "wos/port.h"
 #if defined(__ANDROID__)
 #include <SDL3/SDL_main.h>
+#include <android/log.h>
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/prctl.h>
+#include <ucontext.h>
+#include <unistd.h>
+#include <unwind.h>
 #endif
 
 namespace {
@@ -88,7 +96,150 @@ int RunApp(WoSApp& app, const rex::CLIArgList& args) {
 }  // namespace
 
 #if defined(__ANDROID__)
+namespace {
+
+struct CrashBacktraceState {
+  int fd = -1;
+  int depth = 0;
+  static constexpr int kMaxDepth = 24;
+};
+
+void WriteStr(int fd, const char* s) noexcept {
+  if (fd < 0 || !s) return;
+  size_t len = 0;
+  while (s[len]) ++len;
+  (void)::write(fd, s, len);
+}
+
+void WriteHex(int fd, uintptr_t v) noexcept {
+  char buf[2 + sizeof(uintptr_t) * 2];
+  buf[0] = '0';
+  buf[1] = 'x';
+  static constexpr char kHex[] = "0123456789abcdef";
+  for (size_t i = 0; i < sizeof(uintptr_t) * 2; ++i) {
+    const unsigned shift = static_cast<unsigned>((sizeof(uintptr_t) * 2 - 1 - i) * 4);
+    buf[2 + i] = kHex[(v >> shift) & 0xFu];
+  }
+  (void)::write(fd, buf, sizeof(buf));
+}
+
+_Unwind_Reason_Code CrashUnwindCallback(struct _Unwind_Context* ctx, void* arg) noexcept {
+  auto* st = static_cast<CrashBacktraceState*>(arg);
+  if (st->depth >= CrashBacktraceState::kMaxDepth) return _URC_END_OF_STACK;
+  const uintptr_t pc = _Unwind_GetIP(ctx);
+  if (!pc) return _URC_END_OF_STACK;
+  Dl_info info{};
+  const bool has_info = (dladdr(reinterpret_cast<void*>(pc), &info) != 0);
+  WriteStr(st->fd, "  #");
+  char idx[3] = {static_cast<char>('0' + (st->depth / 10)),
+                 static_cast<char>('0' + (st->depth % 10)), ' '};
+  (void)::write(st->fd, idx, 3);
+  WriteHex(st->fd, pc);
+  if (has_info && info.dli_fname) {
+    WriteStr(st->fd, " ");
+    WriteStr(st->fd, info.dli_fname);
+    if (info.dli_sname) {
+      WriteStr(st->fd, " (");
+      WriteStr(st->fd, info.dli_sname);
+      WriteStr(st->fd, "+");
+      WriteHex(st->fd, pc - reinterpret_cast<uintptr_t>(info.dli_saddr));
+      WriteStr(st->fd, ")");
+    } else if (info.dli_fbase) {
+      WriteStr(st->fd, " (+");
+      WriteHex(st->fd, pc - reinterpret_cast<uintptr_t>(info.dli_fbase));
+      WriteStr(st->fd, ")");
+    }
+  }
+  WriteStr(st->fd, "\n");
+  ++st->depth;
+  return _URC_NO_REASON;
+}
+
+struct sigaction g_prev_sa[4]{};
+constexpr int kCrashSignals[4] = {SIGSEGV, SIGABRT, SIGBUS, SIGFPE};
+const char* CrashSignalName(int sig) noexcept {
+  switch (sig) {
+    case SIGSEGV: return "SIGSEGV";
+    case SIGABRT: return "SIGABRT";
+    case SIGBUS:  return "SIGBUS";
+    case SIGFPE:  return "SIGFPE";
+    default:      return "SIGNAL";
+  }
+}
+
+void CrashSignalHandler(int sig, siginfo_t* info, void* uctx_raw) noexcept {
+  static volatile sig_atomic_t in_handler = 0;
+  if (in_handler) _exit(128 + sig);
+  in_handler = 1;
+
+  char thread_name[32]{};
+  prctl(PR_GET_NAME, thread_name, 0, 0, 0);
+  const uintptr_t fault = info ? reinterpret_cast<uintptr_t>(info->si_addr) : 0;
+  uintptr_t pc = 0, lr = 0;
+#if defined(__aarch64__)
+  if (auto* uctx = static_cast<ucontext_t*>(uctx_raw)) {
+    pc = static_cast<uintptr_t>(uctx->uc_mcontext.pc);
+    lr = static_cast<uintptr_t>(uctx->uc_mcontext.regs[30]);
+  }
+#else
+  (void)uctx_raw;
+#endif
+
+  __android_log_print(ANDROID_LOG_FATAL, "WoSCrash",
+                      "FATAL %s (%d) thread=%s fault=0x%lx pc=0x%lx lr=0x%lx",
+                      CrashSignalName(sig), sig, thread_name,
+                      static_cast<unsigned long>(fault),
+                      static_cast<unsigned long>(pc),
+                      static_cast<unsigned long>(lr));
+
+  const int fd = ::open("/storage/emulated/0/WOB/LOGS/crash_last.log",
+                        O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  if (fd >= 0) {
+    WriteStr(fd, "=== WoS NATIVE CRASH ===\nsignal: ");
+    WriteStr(fd, CrashSignalName(sig));
+    WriteStr(fd, "\nthread: ");
+    WriteStr(fd, thread_name);
+    WriteStr(fd, "\nfault_addr: ");
+    WriteHex(fd, fault);
+    WriteStr(fd, "\npc: ");
+    WriteHex(fd, pc);
+    WriteStr(fd, "\nlr: ");
+    WriteHex(fd, lr);
+    WriteStr(fd, "\nbacktrace:\n");
+    CrashBacktraceState st{fd, 0};
+    _Unwind_Backtrace(CrashUnwindCallback, &st);
+    ::fsync(fd);
+    ::close(fd);
+  }
+
+  for (size_t i = 0; i < 4; ++i) {
+    if (kCrashSignals[i] == sig) {
+      ::sigaction(sig, &g_prev_sa[i], nullptr);
+      break;
+    }
+  }
+  ::raise(sig);
+}
+
+void InstallCrashSignalHandler() noexcept {
+  static alignas(16) unsigned char alt_stack[64 * 1024];
+  stack_t ss{};
+  ss.ss_sp = alt_stack;
+  ss.ss_size = sizeof(alt_stack);
+  (void)::sigaltstack(&ss, nullptr);
+  struct sigaction sa{};
+  sa.sa_sigaction = CrashSignalHandler;
+  sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;
+  sigemptyset(&sa.sa_mask);
+  for (size_t i = 0; i < 4; ++i) {
+    (void)::sigaction(kCrashSignals[i], &sa, &g_prev_sa[i]);
+  }
+}
+
+}  // namespace
+
 extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** argv) {
+  InstallCrashSignalHandler();
   wos::boot::Mark("SDL_main entered");
   wos::LogStartupSelfTest(argc, argv);
   wos::boot::Mark("startup self-test done");
