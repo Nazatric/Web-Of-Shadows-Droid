@@ -106,6 +106,11 @@ if (WOS_TOUCH_TESTS_ONLY)
   target_compile_features(wos_runtime_test PRIVATE cxx_std_23)
   add_test(NAME wos_runtime_test COMMAND wos_runtime_test)
 
+  add_executable(wos_bind_memo_test tests/bind_memo_test.cpp)
+  target_include_directories(wos_bind_memo_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_compile_features(wos_bind_memo_test PRIVATE cxx_std_23)
+  add_test(NAME wos_bind_memo_test COMMAND wos_bind_memo_test)
+
   wos_add_texture_bc_test()
   wos_add_fiber_switch_test()
   return()
@@ -567,6 +572,11 @@ if (WOS_BUILD_TESTS)
   target_include_directories(wos_runtime_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_compile_features(wos_runtime_test PRIVATE cxx_std_23)
   add_test(NAME wos_runtime_test COMMAND wos_runtime_test)
+
+  add_executable(wos_bind_memo_test tests/bind_memo_test.cpp)
+  target_include_directories(wos_bind_memo_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_compile_features(wos_bind_memo_test PRIVATE cxx_std_23)
+  add_test(NAME wos_bind_memo_test COMMAND wos_bind_memo_test)
 
   wos_add_texture_bc_test()
   wos_add_fiber_switch_test()

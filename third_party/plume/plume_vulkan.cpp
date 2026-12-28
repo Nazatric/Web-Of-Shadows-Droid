@@ -3749,7 +3749,7 @@ namespace plume {
 
         const bool geometryEnabled = queue->device->capabilities.geometryShader;
         const bool rtEnabled = queue->device->capabilities.raytracing;
-        VkPipelineStageFlags srcStageMask = 0;
+        VkPipelineStageFlags srcStageMask = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
         VkPipelineStageFlags dstStageMask = bufferBarriersCount > 0 ? toStageFlags(stages, geometryEnabled, rtEnabled) : 0;
         thread_local std::vector<VkBufferMemoryBarrier> bufferMemoryBarriers;
         thread_local std::vector<VkImageMemoryBarrier> imageMemoryBarriers;
@@ -3801,9 +3801,6 @@ namespace plume {
             interfaceTexture->barrierStages = stages;
         }
 
-        if (srcStageMask == 0) {
-            srcStageMask = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
-        }
         if (dstStageMask == 0) {
             dstStageMask = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
         }

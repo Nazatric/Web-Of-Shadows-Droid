@@ -723,14 +723,31 @@ public class LauncherActivity extends Activity {
         return lastError.length() > 160 ? lastError.substring(0, 160) + "..." : lastError;
     }
 
-    /** Whether the device's log names a fatal signal or an abort: what a native crash leaves. */
+    /** Whether the device's log names a fatal signal or an abort belonging to our app process. */
     private static boolean mentionsCrash(File logcat) {
         try {
             // ISO-8859-1 never fails on a byte: a log can hold anything, and it must still be read.
+            // Ignore unrelated system/app_process64 aborts (e.g. dalvik-cache permission errors
+            // left in logcat from earlier runs) unless the crash window names our package/libs.
+            boolean inCrashBlock = false;
+            int blockLines = 0;
             for (String line : Files.readAllLines(logcat.toPath(), StandardCharsets.ISO_8859_1)) {
+                if (line.contains("WoSCrash")) {
+                    return true;
+                }
                 if (line.contains("Fatal signal") || line.contains("*** *** ***")
                         || line.contains("Abort message:")) {
-                    return true;
+                    inCrashBlock = true;
+                    blockLines = 0;
+                }
+                if (inCrashBlock) {
+                    if (line.contains("io.github.nazatric.wos") || line.contains("libmain.so")
+                            || line.contains("librex") || line.contains("MainActivity")) {
+                        return true;
+                    }
+                    if (++blockLines > 40) {
+                        inCrashBlock = false;
+                    }
                 }
             }
         } catch (IOException | RuntimeException ignored) {
