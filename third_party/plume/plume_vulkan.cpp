@@ -2762,7 +2762,11 @@ namespace plume {
         }
 
         VkSurfaceCapabilitiesKHR surfaceCapabilities = {};
-        vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physicalDevice, surface, &surfaceCapabilities);
+        res = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physicalDevice, surface, &surfaceCapabilities);
+        if (res != VK_SUCCESS) {
+            logVulkanDiagnostic("vkGetPhysicalDeviceSurfaceCapabilitiesKHR failed with error code 0x%X.", res);
+            return;
+        }
 
         // Pick an alpha compositing mode
         if (surfaceCapabilities.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR) {
@@ -2786,16 +2790,34 @@ namespace plume {
         this->desc.textureCount = std::clamp(desc.textureCount, surfaceCapabilities.minImageCount, effectiveMaxImages);
 
         uint32_t surfaceFormatCount = 0;
-        vkGetPhysicalDeviceSurfaceFormatsKHR(physicalDevice, surface, &surfaceFormatCount, nullptr);
+        res = vkGetPhysicalDeviceSurfaceFormatsKHR(physicalDevice, surface, &surfaceFormatCount, nullptr);
+        if (res != VK_SUCCESS || surfaceFormatCount == 0) {
+            logVulkanDiagnostic("vkGetPhysicalDeviceSurfaceFormatsKHR failed: res=0x%X count=%u.", res, surfaceFormatCount);
+            return;
+        }
 
         std::vector<VkSurfaceFormatKHR> surfaceFormats(surfaceFormatCount);
-        vkGetPhysicalDeviceSurfaceFormatsKHR(physicalDevice, surface, &surfaceFormatCount, surfaceFormats.data());
+        res = vkGetPhysicalDeviceSurfaceFormatsKHR(physicalDevice, surface, &surfaceFormatCount, surfaceFormats.data());
+        if (res != VK_SUCCESS || surfaceFormatCount == 0) {
+            logVulkanDiagnostic("vkGetPhysicalDeviceSurfaceFormatsKHR(data) failed: res=0x%X count=%u.", res, surfaceFormatCount);
+            return;
+        }
+        surfaceFormats.resize(surfaceFormatCount);
 
         uint32_t presentModeCount = 0;
-        vkGetPhysicalDeviceSurfacePresentModesKHR(physicalDevice, surface, &presentModeCount, nullptr);
+        res = vkGetPhysicalDeviceSurfacePresentModesKHR(physicalDevice, surface, &presentModeCount, nullptr);
+        if (res != VK_SUCCESS || presentModeCount == 0) {
+            logVulkanDiagnostic("vkGetPhysicalDeviceSurfacePresentModesKHR failed: res=0x%X count=%u.", res, presentModeCount);
+            return;
+        }
 
         std::vector<VkPresentModeKHR> presentModes(presentModeCount);
-        vkGetPhysicalDeviceSurfacePresentModesKHR(physicalDevice, surface, &presentModeCount, presentModes.data());
+        res = vkGetPhysicalDeviceSurfacePresentModesKHR(physicalDevice, surface, &presentModeCount, presentModes.data());
+        if (res != VK_SUCCESS || presentModeCount == 0) {
+            logVulkanDiagnostic("vkGetPhysicalDeviceSurfacePresentModesKHR(data) failed: res=0x%X count=%u.", res, presentModeCount);
+            return;
+        }
+        presentModes.resize(presentModeCount);
         immediatePresentModeSupported = std::find(presentModes.begin(), presentModes.end(), VK_PRESENT_MODE_IMMEDIATE_KHR) != presentModes.end();
         mailboxPresentModeSupported = std::find(presentModes.begin(), presentModes.end(), VK_PRESENT_MODE_MAILBOX_KHR) != presentModes.end();
 
@@ -2955,7 +2977,11 @@ namespace plume {
 
         // Query surface capabilities to get the valid extent bounds.
         VkSurfaceCapabilitiesKHR surfaceCapabilities = {};
-        vkGetPhysicalDeviceSurfaceCapabilitiesKHR(commandQueue->device->physicalDevice, surface, &surfaceCapabilities);
+        VkResult capsRes = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(commandQueue->device->physicalDevice, surface, &surfaceCapabilities);
+        if (capsRes != VK_SUCCESS) {
+            logVulkanDiagnostic("vkGetPhysicalDeviceSurfaceCapabilitiesKHR(resize) failed with error code 0x%X.", capsRes);
+            return false;
+        }
 
         // Clamp the extent to the surface capabilities' min/max bounds.
         // This is required because the window size may differ from the valid surface extent
@@ -3723,7 +3749,7 @@ namespace plume {
 
         const bool geometryEnabled = queue->device->capabilities.geometryShader;
         const bool rtEnabled = queue->device->capabilities.raytracing;
-        VkPipelineStageFlags srcStageMask = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+        VkPipelineStageFlags srcStageMask = 0;
         VkPipelineStageFlags dstStageMask = bufferBarriersCount > 0 ? toStageFlags(stages, geometryEnabled, rtEnabled) : 0;
         thread_local std::vector<VkBufferMemoryBarrier> bufferMemoryBarriers;
         thread_local std::vector<VkImageMemoryBarrier> imageMemoryBarriers;
@@ -3775,6 +3801,9 @@ namespace plume {
             interfaceTexture->barrierStages = stages;
         }
 
+        if (srcStageMask == 0) {
+            srcStageMask = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+        }
         if (dstStageMask == 0) {
             dstStageMask = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
         }

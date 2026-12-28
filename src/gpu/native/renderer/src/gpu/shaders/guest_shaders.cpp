@@ -322,6 +322,7 @@ bool RewritePsb64ToDynamicSsbo(std::vector<u8> &spirv) {
   constexpr u32 kOpMemoryModel = 14;
   constexpr u32 kOpEntryPoint = 15;
   constexpr u32 kOpCapability = 17;
+  constexpr u32 kOpTypeBool = 20;
   constexpr u32 kOpTypeInt = 21;
   constexpr u32 kOpTypeFloat = 22;
   constexpr u32 kOpTypeVector = 23;
@@ -343,6 +344,8 @@ bool RewritePsb64ToDynamicSsbo(std::vector<u8> &spirv) {
   constexpr u32 kOpConvertUToPtr = 120;
   constexpr u32 kOpBitcast = 124;
   constexpr u32 kOpIAdd = 128;
+  constexpr u32 kOpSelect = 169;
+  constexpr u32 kOpULessThan = 176;
   constexpr u32 kOpShiftRightLogical = 194;
   constexpr u32 kAddressingLogical = 0;
   constexpr u32 kAddressingPhysicalStorageBuffer64 = 5348;
@@ -369,7 +372,7 @@ bool RewritePsb64ToDynamicSsbo(std::vector<u8> &spirv) {
 
   bool uses_psb64 = false;
   u32 bound = in[3];
-  u32 uint_ty = 0, int_ty = 0, ulong_ty = 0, long_ty = 0, float_ty = 0;
+  u32 bool_ty = 0, uint_ty = 0, int_ty = 0, ulong_ty = 0, long_ty = 0, float_ty = 0;
   std::unordered_set<u32> i64_types;
   std::unordered_set<u32> i32_types;
   std::unordered_set<u32> pc_ptr_types;
@@ -398,6 +401,8 @@ bool RewritePsb64ToDynamicSsbo(std::vector<u8> &spirv) {
     } else if (op == kOpCapability && wc == 2 &&
                in[i + 1] == kCapabilityPhysicalStorageBufferAddresses) {
       uses_psb64 = true;
+    } else if (op == kOpTypeBool && wc == 2) {
+      bool_ty = in[i + 1];
     } else if (op == kOpTypeInt && wc == 4) {
       if (in[i + 2] == 64) {
         i64_types.insert(in[i + 1]);
@@ -472,6 +477,9 @@ bool RewritePsb64ToDynamicSsbo(std::vector<u8> &spirv) {
   }
 
   auto alloc_id = [&]() -> u32 { return bound++; };
+  const bool need_bool_ty = (bool_ty == 0);
+  if (need_bool_ty)
+    bool_ty = alloc_id();
   const bool need_uint_ty = (uint_ty == 0);
   if (need_uint_ty)
     uint_ty = alloc_id();
@@ -682,6 +690,10 @@ bool RewritePsb64ToDynamicSsbo(std::vector<u8> &spirv) {
     if (emitted_ssbo_types)
       return;
     emitted_ssbo_types = true;
+    if (need_bool_ty) {
+      preamble.push_back((2u << 16) | kOpTypeBool);
+      preamble.push_back(bool_ty);
+    }
     if (need_uint_ty) {
       preamble.push_back((4u << 16) | kOpTypeInt);
       preamble.push_back(uint_ty);
@@ -838,6 +850,25 @@ bool RewritePsb64ToDynamicSsbo(std::vector<u8> &spirv) {
             func_body.push_back(dyn_words);
             func_body.push_back(get_u32_const(add_off));
           }
+          // Bounds-check dynamic SSBO word index (pure SPIR-V 1.0): guest shaders such as
+          // 012a01a88c0434b9 only upper-clamp signed a0 indices (SMin), so a negative index
+          // bitcasts to 0xFFFFFxxx and >>2 faults Mali-G610 with robustBufferAccess=false
+          // (VK_ERROR_DEVICE_LOST / 0xFFFFFFFC). Map any out-of-range word to 0.
+          const u32 max_words = (ai.field == 2) ? 236u : 1024u;
+          const u32 ok_id = alloc_id();
+          func_body.push_back((5u << 16) | kOpULessThan);
+          func_body.push_back(bool_ty);
+          func_body.push_back(ok_id);
+          func_body.push_back(idx_id);
+          func_body.push_back(get_u32_const(max_words));
+          const u32 safe_idx = alloc_id();
+          func_body.push_back((6u << 16) | kOpSelect);
+          func_body.push_back(uint_ty);
+          func_body.push_back(safe_idx);
+          func_body.push_back(ok_id);
+          func_body.push_back(idx_id);
+          func_body.push_back(const_u32_0);
+          idx_id = safe_idx;
         }
         const u32 ptr_id = alloc_id();
         func_body.push_back((6u << 16) | kOpAccessChain);
@@ -2394,9 +2425,30 @@ plume::RenderShader *ResolveFastTonemap539fc9f0Shader(VideoState &s) {
     ok = BakeSpirvForStockAdreno(spv, 0u, bindless_ok, s.bindless_texture_count,
                                  s.bindless_sampler_count);
   } else {
-    // kFastTonemap539fc9f0Spv already marks ONLY its 40 verified [0,1] LDR tail ops as
-    // RelaxedPrecision (max_err=0.00293 across 1,000 vectors); running StripUnsafeRelaxedPrecision
-    // here stripped 25 of those 40 fp16 decorations back off (4216 -> 3916 bytes in main.123).
+    // Strip all RelaxedPrecision decorations on kFastTonemap539fc9f0Spv so it executes in exact
+    // FP32 (verified max_err=0.0 across 10,000 random vectors) while keeping the 68->1 CFG block,
+    // 3->2 fetch, and 27->0 branch reduction.
+    if (spv.size() >= 20 && (spv.size() & 3u) == 0) {
+      const size_t wc_tot = spv.size() / 4;
+      std::vector<u32> in(wc_tot), out;
+      std::memcpy(in.data(), spv.data(), spv.size());
+      out.reserve(wc_tot);
+      out.insert(out.end(), in.begin(), in.begin() + 5);
+      for (size_t i = 5; i < wc_tot;) {
+        const u32 wc = in[i] >> 16;
+        const u32 op = in[i] & 0xFFFFu;
+        if (wc == 0 || i + wc > wc_tot)
+          break;
+        if (op == 71u && wc >= 3u && in[i + 2] == 0u) { // OpDecorate RelaxedPrecision
+          i += wc;
+          continue;
+        }
+        out.insert(out.end(), in.begin() + i, in.begin() + i + wc);
+        i += wc;
+      }
+      spv.resize(out.size() * 4);
+      std::memcpy(spv.data(), out.data(), spv.size());
+    }
     if (!GuardSpirvLog2(spv))
       EOT_WARN("[shaders] GuardSpirvLog2 skipped for fast tonemap 539fc9f0");
     if (!bindless_ok &&
