@@ -728,8 +728,11 @@ public class LauncherActivity extends Activity {
         try {
             // ISO-8859-1 never fails on a byte: a log can hold anything, and it must still be read.
             // Ignore unrelated system/app_process64 aborts (e.g. dalvik-cache permission errors
-            // left in logcat from earlier runs) unless the crash window names our package/libs.
+            // left in logcat from earlier runs). Only inspect lines belonging to the crash block
+            // itself (libc / DEBUG) so subsequent unrelated lines (e.g. ViewRootImplStubImpl naming
+            // MainActivity 18 lines later) never trigger a false crash banner.
             boolean inCrashBlock = false;
+            boolean skipBlock = false;
             int blockLines = 0;
             for (String line : Files.readAllLines(logcat.toPath(), StandardCharsets.ISO_8859_1)) {
                 if (line.contains("WoSCrash")) {
@@ -738,15 +741,27 @@ public class LauncherActivity extends Activity {
                 if (line.contains("Fatal signal") || line.contains("*** *** ***")
                         || line.contains("Abort message:")) {
                     inCrashBlock = true;
+                    skipBlock = line.contains("(app_process64)")
+                            || line.contains("dalvik-cache ownership");
                     blockLines = 0;
+                } else if (inCrashBlock && !line.contains(" F DEBUG") && !line.contains(" F libc")) {
+                    inCrashBlock = false;
+                    skipBlock = false;
+                    continue;
                 }
-                if (inCrashBlock) {
+                if (inCrashBlock && !skipBlock) {
+                    if (line.contains("Cmdline: /system/bin/app_process64")
+                            || line.contains("dalvik-cache ownership")) {
+                        skipBlock = true;
+                        continue;
+                    }
                     if (line.contains("io.github.nazatric.wos") || line.contains("libmain.so")
                             || line.contains("librex") || line.contains("MainActivity")) {
                         return true;
                     }
                     if (++blockLines > 40) {
                         inCrashBlock = false;
+                        skipBlock = false;
                     }
                 }
             }

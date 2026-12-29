@@ -8,10 +8,6 @@
 #include <cstdint>
 #include <cstring>
 
-#if defined(__aarch64__)
-#include <arm_neon.h>
-#endif
-
 namespace eot::gpu::memo {
 
 // Strict 1-way texture-bind memo: represents only the immediately preceding draw's exact inputs.
@@ -60,6 +56,23 @@ struct SingleBindMemo {
   }
 };
 
+// Compile-time enforced 320-byte copy of all 5 contiguous descriptor arrays inside
+// SharedConstants (texture2D[16], texture3D[16], textureCube[16], texture1D[16], sampler[16]).
+// Prevents accidental 64-byte truncation (sizeof(sc.texture2DIndices)) that zeroed cube maps and
+// samplers on consecutive draw hits in commit 9566d24.
+inline void CopyDescriptorIndices(uint32_t (&dst)[80], const uint32_t *src) noexcept {
+  std::memcpy(dst, src, sizeof(dst));
+}
+inline void CopyDescriptorIndices(uint32_t *dst, const uint32_t (&src)[80]) noexcept {
+  std::memcpy(dst, src, sizeof(src));
+}
+
+// Per Vulkan spec §20.4, copying only VK_IMAGE_ASPECT_DEPTH_BIT from D32_SFLOAT_S8_UINT packs
+// tightly as 4-byte float32 texels (not 8-byte depth+stencil blocks). Only RGBA16F uses 8 Bpp.
+inline constexpr uint32_t DepthAspectReadbackBpp(bool is_rgba16f) noexcept {
+  return is_rgba16f ? 8u : 4u;
+}
+
 // Conservative pipeline barrier source stage mask: always keeps `baseline` (e.g.
 // VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT) OR'd with all real stages from prior layouts so mobile
 // tilers never receive a zero stage mask.
@@ -68,30 +81,14 @@ inline uint32_t MergeBarrierSrcStage(uint32_t baseline, uint32_t stage_bits) noe
 }
 
 // Fuses raw constant-file capture, big-endian->little-endian 32-bit byte swap, and 0xBEBEBEBEu
-// Xbox 360 stack-fill sanitization into a single pass (ARM64 NEON vectorized: 4 dwords / 16 bytes
-// per iteration). Returns the count of sanitized dwords.
+// Xbox 360 stack-fill sanitization into a single pass. Uses the scalar loop because ARM64
+// benchmarks proved the explicit NEON vmaxvq_u32 loop was 2.29x slower at 4 KB (275.1 vs 120.1 ns)
+// and 6.1x slower at 256 B (16.4 vs 2.7 ns) than Clang-scheduled scalar code.
 inline uint32_t CopyAndSwapConstsSanitize(uint8_t *raw_dst, uint8_t *swapped_dst,
                                           const uint8_t *src, uint32_t dwords) noexcept {
   constexpr uint32_t kStackFill = 0xBEBEBEBEu;
   uint32_t fixed = 0;
-  uint32_t i = 0;
-#if defined(__aarch64__)
-  const uint32x4_t fill_vec = vdupq_n_u32(kStackFill);
-  const uint32x4_t zero_vec = vdupq_n_u32(0u);
-  for (; i + 4u <= dwords; i += 4u) {
-    const uint8x16_t raw = vld1q_u8(src + static_cast<size_t>(i) * 4u);
-    vst1q_u8(raw_dst + static_cast<size_t>(i) * 4u, raw);
-    const uint32x4_t swapped = vreinterpretq_u32_u8(vrev32q_u8(raw));
-    const uint32x4_t is_fill = vceqq_u32(swapped, fill_vec);
-    const uint32x4_t clean = vbslq_u32(is_fill, zero_vec, swapped);
-    vst1q_u8(swapped_dst + static_cast<size_t>(i) * 4u, vreinterpretq_u8_u32(clean));
-    if (vmaxvq_u32(is_fill) != 0u) {
-      fixed += (vgetq_lane_u32(is_fill, 0) != 0u) + (vgetq_lane_u32(is_fill, 1) != 0u) +
-               (vgetq_lane_u32(is_fill, 2) != 0u) + (vgetq_lane_u32(is_fill, 3) != 0u);
-    }
-  }
-#endif
-  for (; i < dwords; ++i) {
+  for (uint32_t i = 0; i < dwords; ++i) {
     uint32_t raw = 0;
     std::memcpy(&raw, src + static_cast<size_t>(i) * 4u, 4u);
     std::memcpy(raw_dst + static_cast<size_t>(i) * 4u, &raw, 4u);

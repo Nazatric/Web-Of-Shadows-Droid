@@ -104,6 +104,46 @@ void TestCopyAndSwapConstsSanitize() {
   }
 }
 
+void TestDescriptorIndicesFull320Bytes() {
+  using Memo = eot::gpu::memo::SingleBindMemo<FakeTex *>;
+  struct FakeShared {
+    uint32_t tex2d[16];
+    uint32_t tex3d[16];
+    uint32_t cube[16];
+    uint32_t tex1d[16];
+    uint32_t samplers[16];
+  };
+  static_assert(sizeof(FakeShared) == 80u * sizeof(uint32_t));
+
+  FakeShared src{};
+  for (uint32_t i = 0; i < 16; ++i) {
+    src.tex2d[i] = 100u + i;
+    src.tex3d[i] = 200u + i;
+    src.cube[i] = 300u + i;
+    src.tex1d[i] = 400u + i;
+    src.samplers[i] = 500u + i;
+  }
+
+  Memo m;
+  eot::gpu::memo::CopyDescriptorIndices(m.indices, src.tex2d);
+  FakeShared dst{};
+  eot::gpu::memo::CopyDescriptorIndices(dst.tex2d, m.indices);
+
+  // Guard against commit 9566d24's 64-byte truncation that zeroed 3D/Cube/1D/Sampler arrays.
+  for (uint32_t i = 0; i < 16; ++i) {
+    assert(dst.tex2d[i] == 100u + i);
+    assert(dst.tex3d[i] == 200u + i);
+    assert(dst.cube[i] == 300u + i);
+    assert(dst.tex1d[i] == 400u + i);
+    assert(dst.samplers[i] == 500u + i);
+  }
+}
+
+void TestDepthAspectReadbackBpp() {
+  assert(eot::gpu::memo::DepthAspectReadbackBpp(/*is_rgba16f=*/false) == 4u);
+  assert(eot::gpu::memo::DepthAspectReadbackBpp(/*is_rgba16f=*/true) == 8u);
+}
+
 }  // namespace
 
 int main() {
@@ -111,6 +151,8 @@ int main() {
   TestHeaderMismatchGuards();
   TestBarrierBaselineStageMask();
   TestCopyAndSwapConstsSanitize();
+  TestDescriptorIndicesFull320Bytes();
+  TestDepthAspectReadbackBpp();
   std::puts("bind_memo_test: all checks passed");
   return 0;
 }

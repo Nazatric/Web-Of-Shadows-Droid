@@ -3,6 +3,7 @@
 // BSD 3-Clause
 
 #include "gpu/device.h"
+#include "gpu/bind_memo_logic.h"
 #include "gpu/frame_gen.h"
 #include "gpu/gpu_timing.h"
 #include "gpu/memory_report.h"
@@ -573,11 +574,11 @@ void ProbeHostTextureRegionLocked(VideoState &s, HostTexture &host, const char *
   y = std::min(y, host.height - 1);
   const u32 w = std::max(1u, std::min(req_w, host.width - x));
   const u32 h = std::max(1u, std::min(req_h, host.height - y));
-  // D32_SFLOAT_S8_UINT has an 8-byte texel block size (depth in bytes 0..3, stencil in 4..7),
-  // even when the copy selects only the depth aspect. Sizing this as 4 bytes both read garbage
-  // and under-allocated the copy buffer.
-  const bool d32s8 = host.format == plume::RenderFormat::D32_FLOAT_S8_UINT;
-  const u32 bpp = (half || d32s8) ? 8u : 4u;
+  // Per Vulkan spec (Copying Data Between Images and Buffers), copying ONLY
+  // VK_IMAGE_ASPECT_DEPTH_BIT from D32_SFLOAT_S8_UINT packs tightly as 4-byte float32 texels,
+  // not 8-byte depth+stencil blocks. Using 8 bytes skipped every odd pixel and read trailing
+  // zeros (producing exact W*H/2 zeros and avg 0.49005 in depth32 pixel-probe logs).
+  const u32 bpp = memo::DepthAspectReadbackBpp(half);
   auto readback = CreateHostBuffer(s.device.get(), plume::RenderBufferDesc::ReadbackBuffer(u64(w) * h * bpp),
                                    "pixel-probe-readback");
   if (!readback) {

@@ -2188,7 +2188,9 @@ void BindTexturesAndSamplers(VideoState &s, DeviceView dev, u32 texture_mask,
       ++bind_reqs;
     }
     if (ok) {
-      std::memcpy(sc.texture2DIndices, last_bind.indices, sizeof(last_bind.indices));
+      static_assert(sizeof(last_bind.indices) == 80u * sizeof(u32));
+      static_assert(sizeof(last_bind.textures) == sizeof(s.draw_bound_textures));
+      memo::CopyDescriptorIndices(sc.texture2DIndices, last_bind.indices);
       std::memcpy(s.draw_bound_textures, last_bind.textures, sizeof(last_bind.textures));
       sc.biasedTextures |= last_bind.biased;
       sc.sintTexcoords |= last_bind.sint_hi;
@@ -2554,7 +2556,10 @@ void BindTexturesAndSamplers(VideoState &s, DeviceView dev, u32 texture_mask,
     std::memcpy(last_bind.fc, memo_fc, sizeof(memo_fc));
     std::memcpy(last_bind.resource_gen, memo_res_gen, sizeof(memo_res_gen));
     std::memcpy(last_bind.textures, s.draw_bound_textures, sizeof(s.draw_bound_textures));
-    std::memcpy(last_bind.indices, sc.texture2DIndices, sizeof(sc.texture2DIndices));
+    // Must copy all 80 descriptor words (2D/3D/Cube/1D/Sampler = 320 bytes), NOT just
+    // texture2DIndices (64 bytes): commit 9566d24 truncated this copy, zeroing cube maps and
+    // samplers on every consecutive draw hit (pitch-black walls/grates & flat olive roads).
+    memo::CopyDescriptorIndices(last_bind.indices, sc.texture2DIndices);
     last_bind.biased = memo_biased;
     last_bind.sint_hi = memo_sint_hi;
     last_bind.cube0_index = memo_cube0_index;
