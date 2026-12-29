@@ -190,7 +190,6 @@ endif ()
 # ---------------------------------------------------------------------------
 add_library(
   wos_common OBJECT
-  src/hooks/crt_lifts.cpp
   src/hooks/game_state.cpp
   src/hooks/game_state_model.cpp
   src/hooks/hash_table.cpp

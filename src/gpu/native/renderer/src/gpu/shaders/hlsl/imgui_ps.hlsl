@@ -4,7 +4,7 @@ SamplerState      g_SamplerDescriptorHeap[]   : register(s0, space1);
 #ifdef __spirv__
 struct SlotData
 {
-    [[vk::offset(16)]] uint textureSlot;
+    [[vk::offset(24)]] uint textureSlot;
     uint samplerSlot;
 };
 [[vk::push_constant]] ConstantBuffer<SlotData> g_Slots : register(b1, space2);

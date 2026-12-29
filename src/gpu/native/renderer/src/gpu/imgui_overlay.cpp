@@ -70,10 +70,12 @@ struct Ortho {
   float row1[2];
   float translate[2];
 };
+static_assert(sizeof(Ortho) == 24, "imgui_ps.hlsl SlotData uses [[vk::offset(24)]]");
 struct Slots {
   u32 texture;
   u32 sampler;
 };
+static_assert(sizeof(Slots) == 8);
 
 class OverlayTexture final : public rex::ui::ImmediateTexture {
 public:
