@@ -191,6 +191,44 @@ void TestMultiBindMemoInvalidateAll() {
     assert(!mm.ways[i].valid);
 }
 
+void TestSetAssociativeBindMemo() {
+  eot::gpu::memo::SetAssociativeBindMemo<FakeTex *, 8, 4> sam;
+  FakeTex tex[24];
+  for (uint32_t i = 0; i < 24; ++i) {
+    tex[i].id = i + 1;
+    const uint32_t mask = 0x3u | ((i & 3u) << 2);
+    const uint32_t first_va = 0x100000u + i * 0x100u;
+    auto &set = sam.SetFor(mask, first_va);
+    auto &w = set.PickVictim(7);
+    w.mask = mask;
+    w.frame = 7;
+    w.generation = 1;
+    w.textures[0] = &tex[i];
+    w.tex_va[0] = first_va;
+    w.has_small_resolve = (i % 3 == 0);
+    w.resolve_seq = 42;
+    w.indices[79] = 5000u + i;
+    set.FinalizeStore(set.mru, true, false);
+  }
+
+  // Verify resolve_seq gating field is stored and preserved, and InvalidateAll clears all 8 sets.
+  bool found_small = false;
+  for (size_t s = 0; s < 8; ++s) {
+    for (size_t w = 0; w < 4; ++w) {
+      if (sam.sets[s].ways[w].valid && sam.sets[s].ways[w].has_small_resolve) {
+        assert(sam.sets[s].ways[w].resolve_seq == 42);
+        found_small = true;
+      }
+    }
+  }
+  assert(found_small);
+
+  sam.InvalidateAll();
+  for (size_t s = 0; s < 8; ++s)
+    for (size_t w = 0; w < 4; ++w)
+      assert(!sam.sets[s].ways[w].valid);
+}
+
 }  // namespace
 
 int main() {
@@ -201,6 +239,7 @@ int main() {
   TestDescriptorIndicesFull320Bytes();
   TestDepthAspectReadbackBpp();
   TestMultiBindMemoInvalidateAll();
+  TestSetAssociativeBindMemo();
   std::puts("bind_memo_test: all checks passed");
   return 0;
 }

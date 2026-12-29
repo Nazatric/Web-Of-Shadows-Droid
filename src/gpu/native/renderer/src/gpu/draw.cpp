@@ -704,7 +704,7 @@ bool UploadFloatFile(VideoState &s, DeviceView dev, u32 offset, u32 stage, u32 r
     *raw_out = false;
   (void)dirty;
   static ConstFileCache caches[2][kConstFileWays];
-  static alignas(16) u8 swapped_scratch[256 * 16];
+  alignas(16) static u8 swapped_scratch[256 * 16];
   static u32 mru[2] = {0, 0};
   static u64 seq_counter = 0;
   regs = std::clamp(regs, 16u, 256u);
@@ -983,7 +983,14 @@ struct IndexCacheChunk {
   u64 accounted = 0;
   u64 lastUseFrame = 0;
 };
-constexpr size_t kIndexCacheSeenCap = 16384;
+constexpr size_t kIndexCacheSeenCap = 65536;
+struct IndexFrameMemo {
+  u32 ib_va = 0, data_va = 0, start = 0, count = 0, prim = 0;
+  u64 seq = 0, frame = ~0ull, gen = 0;
+  const CachedIndexRange *range = nullptr;
+};
+IndexFrameMemo g_index_memo[4096];
+u64 g_index_memo_gen = 1;
 struct IndexCache {
   std::unordered_map<IndexCacheKey, CachedIndexRange, IndexCacheKeyHash> map;
   std::unordered_map<IndexCacheKey, u64, IndexCacheKeyHash> seen;
@@ -1333,6 +1340,8 @@ bool IndexCacheAllocate(VideoState &s, u64 bytes, plume::RenderBuffer **buffer, 
       it = cache.map.erase(it);
       ++erased;
     }
+    if (erased)
+      ++g_index_memo_gen;
     const u64 released = victim->accounted;
     const bool gpu_idle = victim->lastUseFrame + kNumFrames < s.guest_frames;
     IndexCacheChunk recycled;
@@ -1364,8 +1373,10 @@ bool IndexCacheAllocate(VideoState &s, u64 bytes, plume::RenderBuffer **buffer, 
   const bool ok = PoolAllocate(s, pool, kIndexCacheBudgetBytes, kIndexCacheChunkBytes,
                                plume::RenderBufferFlag::INDEX, "index-cache", bytes, 4, buffer,
                                offset, cpu, &reset);
-  if (reset)
+  if (reset) {
     cache.map.clear();
+    ++g_index_memo_gen;
+  }
   if (ok) {
     for (auto &chunk : pool.chunks) {
       if (chunk.buffer.get() == *buffer) {
@@ -1616,14 +1627,27 @@ const CachedIndexRange *GetCachedIndexRange(VideoState &s, u32 ib_va, u32 prim, 
     range_bytes = range_start < size ? size - range_start : 0;
   if (!range_bytes)
     return nullptr;
-  IndexCacheKey key;
   const bool dynamic_ib_obj = ib_va >= 0xE0000000u;
+  const u64 seq = dynamic_ib_obj ? 0ull : ResourceUnlockSeq(ib_va);
+  IndexFrameMemo *im = nullptr;
+  if (!dynamic_ib_obj) {
+    const u32 h = (ib_va >> 3) ^ (data_va >> 4) ^ (start_index * 0x9E3779B1u) ^
+                  (count * 0x85EBCA77u) ^ (prim * 0xC2B2AE3Du);
+    im = &g_index_memo[h & 4095u];
+    if (im->range && im->ib_va == ib_va && im->data_va == data_va && im->start == start_index &&
+        im->count == count && im->prim == prim && im->seq == seq &&
+        im->frame == s.guest_frames && im->gen == g_index_memo_gen) {
+      s.perf.index_cache_hits++;
+      return im->range;
+    }
+  }
+  IndexCacheKey key;
   key.ib_va = dynamic_ib_obj ? 0u : ib_va;
   key.data_va = data_va;
   key.start = start_index;
   key.count = count;
   key.prim = prim;
-  key.seq = dynamic_ib_obj ? 0ull : ResourceUnlockSeq(ib_va);
+  key.seq = seq;
   key.sample = SampleGuestBytes(data_va + static_cast<u32>(range_start), static_cast<u32>(range_bytes));
 
   auto &c = index_cache();
@@ -1645,12 +1669,24 @@ const CachedIndexRange *GetCachedIndexRange(VideoState &s, u32 ib_va, u32 prim, 
                    "{} of {} checked hits stale; refreshed",
                    data_va + static_cast<u32>(range_start), range_bytes, count, stale, checked);
         c.map.erase(it);
+        ++g_index_memo_gen;
       }
     }
     if (fresh) {
       if (it->second.lastUseFrame != s.guest_frames) {
         it->second.lastUseFrame = s.guest_frames;
         TouchIndexCacheBuffer(it->second.buffer, s.guest_frames);
+      }
+      if (im) {
+        im->ib_va = ib_va;
+        im->data_va = data_va;
+        im->start = start_index;
+        im->count = count;
+        im->prim = prim;
+        im->seq = seq;
+        im->frame = s.guest_frames;
+        im->gen = g_index_memo_gen;
+        im->range = &it->second;
       }
       s.perf.index_cache_hits++;
       return &it->second;
@@ -1670,7 +1706,8 @@ const CachedIndexRange *GetCachedIndexRange(VideoState &s, u32 ib_va, u32 prim, 
   c.seen.erase(seen_it);
   s.perf.index_cache_misses++;
 
-  std::vector<u32> idx;
+  static thread_local std::vector<u32> idx;
+  idx.clear();
   if (!ReadGuestIndices(ib_va, start_index, count, idx))
     return nullptr;
   bool expand = false;
@@ -1715,7 +1752,19 @@ const CachedIndexRange *GetCachedIndexRange(VideoState &s, u32 ib_va, u32 prim, 
   r.lastUseFrame = s.guest_frames;
   if (const u8 *guest = mem::gpu<u8>(data_va + static_cast<u32>(range_start)))
     r.full = XXH3_64bits(guest, static_cast<size_t>(range_bytes));
-  return &(c.map[key] = r);
+  const CachedIndexRange *stored = &(c.map[key] = r);
+  if (im) {
+    im->ib_va = ib_va;
+    im->data_va = data_va;
+    im->start = start_index;
+    im->count = count;
+    im->prim = prim;
+    im->seq = seq;
+    im->frame = s.guest_frames;
+    im->gen = g_index_memo_gen;
+    im->range = stored;
+  }
+  return stored;
 }
 
 struct RectExpansion {
@@ -2146,34 +2195,46 @@ void BindTexturesAndSamplers(VideoState &s, DeviceView dev, u32 texture_mask,
 
   // Consecutive-draw texture binding memo: skips memcpy(320), memset(128), per-slot page-table
   // lookups, and kTextureSlotWays scans when consecutive draws share identical active bindings.
-  // Safe 4-way MRU/LRU texture binding memo: eliminates A->B->A->B thrashing across alternating
-  // world materials while preserving full 320-byte CopyDescriptorIndices AND clearing ALL 4 ways
-  // on copied_while_binding / !memo_can_store / masked_tex == 0 (preventing both bugs from 9566d24).
+  // Safe 8-set x 4-way (32-entry) MRU/LRU texture binding memo: eliminates material thrashing
+  // across alternating world draws while scanning only 4 ways per draw, preserving full 320-byte
+  // CopyDescriptorIndices AND clearing ALL 32 entries on copied_while_binding / !memo_can_store /
+  // masked_tex == 0. Small resolve-owned textures track resolve_write_seq so fix101 stale-alias
+  // white substitution stays exact without thrashing slot_cache or nuking bind_memo every draw.
+  constexpr size_t kBindMemoSets = 8;
   constexpr size_t kBindMemoWays = 4;
-  static memo::MultiBindMemo<GuestTexture *, kBindMemoWays> bind_memo;
+  static memo::SetAssociativeBindMemo<GuestTexture *, kBindMemoSets, kBindMemoWays> bind_memo;
   if (masked_tex == 0u) {
     std::memcpy(sc.texture2DIndices, kDefaultTexAndSamplers, sizeof(kDefaultTexAndSamplers));
     std::memset(s.draw_bound_textures, 0, sizeof(s.draw_bound_textures));
     bind_memo.InvalidateAll();
     return;
   }
+  const u32 first_slot = static_cast<u32>(std::countr_zero(masked_tex));
+  const u32 first_va = texobj_base ? rex::memory::load_and_swap<u32>(texobj_base + 4 * first_slot)
+                                   : dev.U32(dev::kTextureObject0 + 4 * first_slot);
+  auto &bm_set = bind_memo.SetFor(masked_tex, first_va);
   if (!no_shadow_maps && !null_slots) {
     u32 raw_va_tmp[16] = {};
     u64 fc_tmp[16][3] = {};
     bool fc_valid[16] = {};
     bool preloaded = false;
     for (size_t step = 0; step < kBindMemoWays; ++step) {
-      const size_t way = (bind_memo.mru + step) & (kBindMemoWays - 1);
-      auto &lb = bind_memo.ways[way];
+      const size_t way = (bm_set.mru + step) & (kBindMemoWays - 1);
+      auto &lb = bm_set.ways[way];
       if (!lb.MatchesHeader(masked_tex, generation, s.guest_frames, sampler_policy, is_bloom_ps,
                             refresh_copies, vs_hash, false)) {
+        continue;
+      }
+      if (lb.has_small_resolve && lb.resolve_seq != s.resolve_write_seq) {
         continue;
       }
       if (!preloaded) {
         for (u32 tm = masked_tex; tm; tm &= tm - 1) {
           const u32 slot = static_cast<u32>(std::countr_zero(tm));
-          raw_va_tmp[slot] = texobj_base ? rex::memory::load_and_swap<u32>(texobj_base + 4 * slot)
-                                         : dev.U32(dev::kTextureObject0 + 4 * slot);
+          raw_va_tmp[slot] = (slot == first_slot)
+                                 ? first_va
+                                 : (texobj_base ? rex::memory::load_and_swap<u32>(texobj_base + 4 * slot)
+                                                : dev.U32(dev::kTextureObject0 + 4 * slot));
           const u8 *fc_raw =
               fc_table ? (fc_table + 24 * slot) : dev.Bytes(dev::kFetchConstants + 24 * slot, 24);
           if (fc_raw && (fc_raw[3] & 3) == 2) {
@@ -2202,8 +2263,6 @@ void BindTexturesAndSamplers(VideoState &s, DeviceView dev, u32 texture_mask,
         if (!gt || gt->bindingGeneration != lb.resource_gen[slot] || gt->aliasPending ||
             (refresh_copies && gt->lastResolve) ||
             (gt->contentHash && gt->contentCheckFrame != s.guest_frames) ||
-            (gt->resolveOwned && white_stale && gt->width <= 512 && gt->height <= 512 &&
-             gt->dimension != xe::DataDimension::k3D && gt->dimension != xe::DataDimension::kCube) ||
             gt->host.layout != plume::RenderTextureLayout::SHADER_READ) {
           ok = false;
           break;
@@ -2232,7 +2291,7 @@ void BindTexturesAndSamplers(VideoState &s, DeviceView dev, u32 texture_mask,
             gt->perfSamples++;
           }
         }
-        bind_memo.MarkHit(way);
+        bm_set.MarkHit(way);
         s.perf.texture_bind_requests += bind_reqs;
         s.perf.texture_bind_hits += bind_reqs;
         return;
@@ -2251,6 +2310,7 @@ void BindTexturesAndSamplers(VideoState &s, DeviceView dev, u32 texture_mask,
   u32 memo_sint_hi = 0;
   bool memo_can_store = !no_shadow_maps && !null_slots;
   bool memo_has_cube = false;
+  bool memo_has_small_resolve = false;
   u32 memo_cube0_index = kInvalidDescriptorIndex;
   u32 memo_cube0_sampler = 0;
   for (u32 tm = masked_tex; tm; tm &= tm - 1) {
@@ -2413,13 +2473,10 @@ void BindTexturesAndSamplers(VideoState &s, DeviceView dev, u32 texture_mask,
       }
       if (sign_w == 2)
         biased_bits |= 4;
-      // Do not cache resolve-owned small 2D textures eligible for fix101 stale-alias white
-      // substitution: slot_cache hits bypass the fix101 check below and return stale black bloom.
-      const bool fix101_eligible =
-          white_stale && gt->resolveOwned && gt->width <= 512 && gt->height <= 512 &&
-          dimension != static_cast<u8>(xe::DataDimension::k3D) &&
-          dimension != static_cast<u8>(xe::DataDimension::kCube);
-      if (!fix101_eligible) {
+      // Always cache resolve-owned small 2D textures with their real descriptor index; fix101
+      // stale-alias white substitution runs below on both slot_cache hits and misses, avoiding
+      // ~300 redundant GetGuestTexture/PrepareTextureForSampling calls per frame.
+      {
         u8 &next = s.slot_cache_next[slot];
         const u32 way_idx = set_base + (next & (VideoState::kTextureSlotSetWays - 1));
         VideoState::TextureSlotCache &cs = s.slot_cache[slot][way_idx];
@@ -2482,7 +2539,7 @@ void BindTexturesAndSamplers(VideoState &s, DeviceView dev, u32 texture_mask,
         dimension != static_cast<u8>(xe::DataDimension::kCube) &&
         gt->width <= 512 && gt->height <= 512) {
       if (white_stale) {
-        memo_can_store = false;
+        memo_has_small_resolve = true;
         auto it = s.resolve_writes.find(gt->baseAddress);
         if (it != s.resolve_writes.end() && it->second.first > gt->resolveWriteSeq &&
             it->second.second != static_cast<u32>(gt->format)) {
@@ -2573,7 +2630,7 @@ void BindTexturesAndSamplers(VideoState &s, DeviceView dev, u32 texture_mask,
       if (GuestTexture *bound = s.draw_bound_textures[slot])
         TransitionLocked(s, bound->host, plume::RenderTextureLayout::SHADER_READ);
   if (memo_can_store && !copied_while_binding) {
-    auto &lb = bind_memo.PickVictim(s.guest_frames);
+    auto &lb = bm_set.PickVictim(s.guest_frames);
     lb.mask = masked_tex;
     lb.generation = s.texture_generation.load(std::memory_order_relaxed);
     lb.frame = s.guest_frames;
@@ -2582,6 +2639,8 @@ void BindTexturesAndSamplers(VideoState &s, DeviceView dev, u32 texture_mask,
     lb.refresh_copies = refresh_copies;
     lb.vs_hash = vs_hash;
     lb.has_cube = memo_has_cube;
+    lb.has_small_resolve = memo_has_small_resolve;
+    lb.resolve_seq = s.resolve_write_seq;
     std::memcpy(lb.tex_va, memo_raw_va, sizeof(memo_raw_va));
     std::memcpy(lb.fc, memo_fc, sizeof(memo_fc));
     std::memcpy(lb.resource_gen, memo_res_gen, sizeof(memo_res_gen));
@@ -2592,7 +2651,7 @@ void BindTexturesAndSamplers(VideoState &s, DeviceView dev, u32 texture_mask,
     lb.sint_hi = memo_sint_hi;
     lb.cube0_index = memo_cube0_index;
     lb.cube0_sampler = memo_cube0_sampler;
-    bind_memo.FinalizeStore(bind_memo.mru, true, false);
+    bm_set.FinalizeStore(bm_set.mru, true, false);
   } else {
     bind_memo.InvalidateAll();
   }

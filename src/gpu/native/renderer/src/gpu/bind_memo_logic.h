@@ -34,6 +34,8 @@ struct SingleBindMemo {
   uint32_t sint_hi = 0;
   uint32_t cube0_index = ~0u;
   uint32_t cube0_sampler = 0;
+  bool has_small_resolve = false;
+  uint64_t resolve_seq = 0;
 
   void Invalidate() noexcept { valid = false; }
 
@@ -107,6 +109,30 @@ struct MultiBindMemo {
     ways[way].valid = true;
     last_use[way] = ++seq;
     mru = way;
+  }
+};
+
+// Provably safe set-associative (kSets x kWays) texture-bind memo. Gives 8x the capacity of a
+// single 4-way LRU (32 entries instead of 4) while scanning only kWays entries per draw. Any
+// copied_while_binding, !memo_can_store, or masked_tex == 0 clears EVERY entry across ALL sets.
+template <typename TexturePtr, size_t kSets = 8, size_t kWays = 4>
+struct SetAssociativeBindMemo {
+  static_assert((kSets & (kSets - 1)) == 0, "kSets must be a power of two");
+  MultiBindMemo<TexturePtr, kWays> sets[kSets];
+
+  static constexpr size_t SetIndex(uint32_t mask, uint32_t first_va) noexcept {
+    return static_cast<size_t>(((first_va >> 4) ^ (first_va >> 12) ^ (mask * 0x9E3779B1u)) &
+                               (static_cast<uint32_t>(kSets) - 1u));
+  }
+
+  MultiBindMemo<TexturePtr, kWays> &SetFor(uint32_t mask, uint32_t first_va) noexcept {
+    return sets[SetIndex(mask, first_va)];
+  }
+
+  void InvalidateAll() noexcept {
+    for (size_t s = 0; s < kSets; ++s) {
+      sets[s].InvalidateAll();
+    }
   }
 };
 

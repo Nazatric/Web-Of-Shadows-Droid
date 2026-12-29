@@ -1079,9 +1079,9 @@ u64 ResourceUnlockSeq(u32 resource_va) {
     u64 seq = 0;
     u64 global = ~0ull;
   };
-  static thread_local Cached cache[8];
+  static thread_local Cached cache[256];
   const u64 global = u.global.load(std::memory_order_acquire);
-  Cached &c = cache[(resource_va >> 5) & 7];
+  Cached &c = cache[((resource_va >> 5) ^ (resource_va >> 13)) & 255];
   if (c.va == resource_va && c.global == global)
     return c.seq;
   u64 seq = 0;
