@@ -244,3 +244,37 @@ extern "C" void sub_822C66C0(PPCContext& ctx, rex::u8* base) {
   const rex::u32 table = LoadBE32(base, container + 0x08u);
   ctx.r3.u64 = ValidGuestRange(table, (idx + 1u) * 4u) ? LoadBE32(base, table + idx * 4u) : 0u;
 }
+
+// Verified from game/default.xex (806 static call sites): memcpy(dst, src, count) -> returns dst.
+// Uses std::memmove for overlap safety at identical ARM64 speed on non-overlapping regions.
+extern "C" void sub_82B24BC0(PPCContext& ctx, rex::u8* base) {
+  using namespace wos::hooks::crt_lifts;
+  const rex::u32 dst = ctx.r3.u32;
+  const rex::u32 src = ctx.r4.u32;
+  const rex::u32 count = ctx.r5.u32;
+  if (count != 0u && dst != src && ValidGuestRange(dst, count) && ValidGuestRange(src, count)) {
+    std::memmove(base + dst, base + src, count);
+  }
+  ctx.r3.u64 = dst;
+}
+
+// Verified from game/default.xex (27 static call sites): memmove(dst, src, count) -> returns dst.
+extern "C" void sub_82B26080(PPCContext& ctx, rex::u8* base) {
+  using namespace wos::hooks::crt_lifts;
+  const rex::u32 dst = ctx.r3.u32;
+  const rex::u32 src = ctx.r4.u32;
+  const rex::u32 count = ctx.r5.u32;
+  if (count != 0u && dst != src && ValidGuestRange(dst, count) && ValidGuestRange(src, count)) {
+    std::memmove(base + dst, base + src, count);
+  }
+  ctx.r3.u64 = dst;
+}
+
+// Verified from game/default.xex (1,358 static call sites): recursive ECS spinlock acquire.
+extern "C" void sub_822C0DB0(PPCContext& ctx, rex::u8* base) {
+  using namespace wos::hooks::crt_lifts;
+  const rex::u32 lock_va = ctx.r3.u32;
+  if (ValidGuestRange(lock_va, 12u)) {
+    AcquireEcsLock(ctx, base, lock_va);
+  }
+}

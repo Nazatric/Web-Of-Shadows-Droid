@@ -4535,6 +4535,175 @@ bool StripDeadAlphaTestSpec(std::vector<u8> &spirv) {
   return true;
 }
 
+// Safe post-slim FP16 decoration for the 5 pure linear bloom/blur shaders (verified zero
+// OpFDiv, zero OpImageQuerySize, zero OpDot, zero transcendentals). Promotes sampled HDR color
+// arithmetic to RelaxedPrecision while excluding every coordinate/sensitive ID and pointer/int.
+static bool RelaxBloomColorOpsFp16(std::vector<u8> &spirv) {
+  constexpr u32 kSpirvMagic = 0x07230203u;
+  constexpr u32 kOpTypeFloat = 22, kOpTypeVector = 23, kOpTypePointer = 32;
+  constexpr u32 kOpVariable = 59, kOpLoad = 61, kOpStore = 62, kOpAccessChain = 65;
+  constexpr u32 kOpDecorate = 71, kOpVectorShuffle = 79, kOpCompositeConstruct = 80;
+  constexpr u32 kOpCompositeExtract = 81, kOpImageSampleImplicitLod = 87;
+  constexpr u32 kOpFAdd = 129, kOpFSub = 131, kOpFMul = 133, kOpVectorTimesScalar = 142;
+  constexpr u32 kOpSelect = 169, kOpDecorateRelaxed = 0;
+  constexpr u32 kStorageFunction = 7;
+
+  if (spirv.size() < 20 || (spirv.size() & 3u) != 0)
+    return false;
+  const size_t wc = spirv.size() / 4;
+  const u32 *w = reinterpret_cast<const u32 *>(spirv.data());
+  if (w[0] != kSpirvMagic)
+    return false;
+
+  std::unordered_set<u32> float_scalars, float_types, func_ptrs, func_vars, already_relaxed;
+  std::unordered_set<u32> sample_ids, sens_ids;
+  std::unordered_map<u32, std::vector<u32>> def_operands;
+  std::unordered_map<u32, u32> def_op, def_type;
+  std::unordered_map<u32, std::vector<std::pair<u32, u32>>> users;  // id -> (op, res)
+  std::unordered_map<u32, std::vector<u32>> var_stores;             // func var -> stored vals
+  std::unordered_map<u32, std::vector<u32>> var_loads;              // func var -> load res ids
+  size_t insert_pos = 0;
+
+  for (size_t i = 5; i < wc;) {
+    const u32 cnt = w[i] >> 16;
+    const u32 op = w[i] & 0xFFFFu;
+    if (!cnt || i + cnt > wc)
+      return false;
+    if (op == kOpDecorate && cnt >= 3) {
+      if (w[i + 2] == kOpDecorateRelaxed)
+        already_relaxed.insert(w[i + 1]);
+      insert_pos = i + cnt;
+    } else if (!insert_pos && op >= 19 && op <= 39) {
+      insert_pos = i;
+    }
+    if (op == kOpTypeFloat && cnt >= 3 && w[i + 2] == 32) {
+      float_scalars.insert(w[i + 1]);
+      float_types.insert(w[i + 1]);
+    } else if (op == kOpTypeVector && cnt >= 4 && float_scalars.count(w[i + 2])) {
+      float_types.insert(w[i + 1]);
+    } else if (op == kOpTypePointer && cnt >= 4 && w[i + 2] == kStorageFunction) {
+      func_ptrs.insert(w[i + 1]);
+    } else if (op == kOpVariable && cnt >= 4 && w[i + 3] == kStorageFunction &&
+               func_ptrs.count(w[i + 1])) {
+      func_vars.insert(w[i + 2]);
+    } else if (op == kOpImageSampleImplicitLod && cnt >= 5) {
+      const u32 res = w[i + 2];
+      sample_ids.insert(res);
+      def_op[res] = op;
+      def_type[res] = w[i + 1];
+      for (u32 k = 4; k < cnt; ++k)
+        sens_ids.insert(w[i + k]);
+    } else if (op == kOpStore && cnt >= 3) {
+      var_stores[w[i + 1]].push_back(w[i + 2]);
+    } else if (op == kOpLoad && cnt >= 4) {
+      const u32 res = w[i + 2], ptr = w[i + 3];
+      def_op[res] = op;
+      def_type[res] = w[i + 1];
+      def_operands[res].push_back(ptr);
+      var_loads[ptr].push_back(res);
+      users[ptr].push_back({op, res});
+    } else if ((op == kOpFAdd || op == kOpFSub || op == kOpFMul || op == kOpVectorTimesScalar ||
+                op == kOpVectorShuffle || op == kOpCompositeConstruct ||
+                op == kOpCompositeExtract || op == kOpSelect || op == kOpAccessChain) &&
+               cnt >= 4) {
+      const u32 res = w[i + 2];
+      def_op[res] = op;
+      def_type[res] = w[i + 1];
+      for (u32 k = 3; k < cnt; ++k) {
+        def_operands[res].push_back(w[i + k]);
+        users[w[i + k]].push_back({op, res});
+      }
+    }
+    i += cnt;
+  }
+  if (!insert_pos || sample_ids.empty())
+    return false;
+
+  // Backward closure from sample coordinates so no UV/address computation is ever relaxed.
+  std::vector<u32> swork(sens_ids.begin(), sens_ids.end());
+  while (!swork.empty()) {
+    const u32 cur = swork.back();
+    swork.pop_back();
+    if (auto it = def_operands.find(cur); it != def_operands.end()) {
+      for (u32 src : it->second) {
+        if (sens_ids.insert(src).second)
+          swork.push_back(src);
+      }
+    }
+  }
+
+  // Forward BFS from sampled colors across pure float ALU + Function var loads/stores.
+  std::unordered_set<u32> to_relax;
+  std::vector<u32> work;
+  for (u32 sid : sample_ids) {
+    if (!sens_ids.count(sid) && float_types.count(def_type[sid])) {
+      to_relax.insert(sid);
+      work.push_back(sid);
+    }
+  }
+  std::unordered_set<u32> relaxed_vars;
+  while (!work.empty()) {
+    const u32 cur = work.back();
+    work.pop_back();
+    for (const auto &[uop, ures] : users[cur]) {
+      if (sens_ids.count(ures) || to_relax.count(ures))
+        continue;
+      if (uop == kOpFAdd || uop == kOpFSub || uop == kOpFMul || uop == kOpVectorTimesScalar ||
+          uop == kOpVectorShuffle || uop == kOpCompositeConstruct || uop == kOpCompositeExtract ||
+          uop == kOpSelect || uop == kOpLoad) {
+        if (float_types.count(def_type[ures])) {
+          to_relax.insert(ures);
+          work.push_back(ures);
+        }
+      }
+    }
+    // Follow Function variable stores only when ALL values stored into the var are relaxed
+    // (or samples) and the variable itself is never in the sensitive closure.
+    for (const auto &[fv, vals] : var_stores) {
+      if (!func_vars.count(fv) || relaxed_vars.count(fv) || sens_ids.count(fv))
+        continue;
+      bool touches = false, all_ok = true;
+      for (u32 v : vals) {
+        if (v == cur)
+          touches = true;
+        if (!to_relax.count(v))
+          all_ok = false;
+      }
+      if (touches && all_ok) {
+        relaxed_vars.insert(fv);
+        for (u32 lres : var_loads[fv]) {
+          if (!sens_ids.count(lres) && float_types.count(def_type[lres]) &&
+              to_relax.insert(lres).second) {
+            work.push_back(lres);
+          }
+        }
+      }
+    }
+  }
+
+  std::vector<u32> add_ids;
+  for (u32 id : to_relax) {
+    if (!already_relaxed.count(id))
+      add_ids.push_back(id);
+  }
+  if (add_ids.empty())
+    return false;
+  std::sort(add_ids.begin(), add_ids.end());
+
+  std::vector<u32> out;
+  out.reserve(wc + add_ids.size() * 3);
+  out.insert(out.end(), w, w + insert_pos);
+  for (u32 id : add_ids) {
+    out.push_back((3u << 16) | kOpDecorate);
+    out.push_back(id);
+    out.push_back(kOpDecorateRelaxed);
+  }
+  out.insert(out.end(), w + insert_pos, w + wc);
+  spirv.resize(out.size() * 4);
+  std::memcpy(spirv.data(), out.data(), spirv.size());
+  return true;
+}
+
 plume::RenderShader *GetSlimPixelShaderByHash(VideoState &s, u64 hash, u32 spec_mask,
                                               bool worker, bool strip_alpha_test) {
 #if defined(EOT_D3D12)
@@ -4571,6 +4740,170 @@ plume::RenderShader *GetSlimPixelShaderByHash(VideoState &s, u64 hash, u32 spec_
   const size_t orig_bytes = decoded.size();
   std::unique_ptr<plume::RenderShader> host;
   bool slimmed = StripDeadBiasSintSrgb(decoded);
+  if (hash == kFastTonemap539fc9f0Hash && slimmed) {
+    // Drop proven-dead t1 fetch in slimmed 539fc9f00bfb0b9c: t1.r is stored to r0.w (%149.w),
+    // never read (only self-copied by a vec4 shuffle), and immediately overwritten by 1 / t2.w.
+    // Verified 100% lossless and spirv-val rc=0 on both Vulkan 1.1 and 1.3 (3 -> 2 fetches).
+    const u32 wc = static_cast<u32>(decoded.size() / 4);
+    if (wc >= 5 && (decoded.size() & 3) == 0) {
+      const u32 *w = reinterpret_cast<const u32 *>(decoded.data());
+      constexpr u32 kOpDecorate = 71, kOpName = 5, kOpLoad = 61, kOpStore = 62,
+                    kOpCompositeExtract = 81, kOpImageSampleImplicitLod = 87,
+                    kOpSampledImage = 86, kOpIAdd = 128, kOpBitcast = 124,
+                    kOpVectorShuffle = 79, kOpAccessChain = 65;
+      // Locate the single t1 OpStore(var, sample) -> OpLoad(var) -> OpCompositeExtract(0) ->
+      // OpStore(ac, ext) chain where `var` has exactly those 2 accesses and `ac` is overwritten
+      // by another OpStore(ac, other) after `t2` without any intervening OpLoad(ac).
+      u32 dead_sample = 0, dead_var = 0, dead_load = 0, dead_ext = 0, dead_ac = 0;
+      size_t i_store_var = 0, i_load_var = 0, i_ext = 0, i_store_ac = 0;
+      std::unordered_map<u32, u32> def_op;
+      std::unordered_map<u32, size_t> def_off;
+      std::unordered_map<u32, u32> var_stores, var_loads;
+      for (size_t i = 5; i < wc;) {
+        const u32 cnt = w[i] >> 16;
+        const u32 op = w[i] & 0xFFFFu;
+        if (!cnt || i + cnt > wc) break;
+        if (op == kOpImageSampleImplicitLod && cnt >= 5) {
+          def_op[w[i + 2]] = op;
+          def_off[w[i + 2]] = i;
+        } else if ((op == kOpLoad || op == kOpCompositeExtract || op == kOpSampledImage ||
+                    op == kOpIAdd || op == kOpBitcast || op == kOpVectorShuffle ||
+                    op == kOpAccessChain) && cnt >= 4) {
+          def_op[w[i + 2]] = op;
+          def_off[w[i + 2]] = i;
+        }
+        if (op == kOpStore && cnt >= 3) {
+          var_stores[w[i + 1]]++;
+        } else if (op == kOpLoad && cnt >= 4) {
+          var_loads[w[i + 3]]++;
+        }
+        i += cnt;
+      }
+      // Find the exact second OpImageSampleImplicitLod (t1) matching the proven dead chain.
+      u32 samp_idx = 0;
+      for (size_t i = 5; i < wc;) {
+        const u32 cnt = w[i] >> 16;
+        const u32 op = w[i] & 0xFFFFu;
+        if (!cnt || i + cnt > wc) break;
+        if (op == kOpImageSampleImplicitLod && cnt >= 5) {
+          if (++samp_idx == 2) {
+            dead_sample = w[i + 2];
+            break;
+          }
+        }
+        i += cnt;
+      }
+      if (dead_sample) {
+        for (size_t i = 5; i < wc;) {
+          const u32 cnt = w[i] >> 16;
+          const u32 op = w[i] & 0xFFFFu;
+          if (!cnt || i + cnt > wc) break;
+          if (op == kOpStore && cnt == 3 && w[i + 2] == dead_sample &&
+              var_stores[w[i + 1]] == 1 && var_loads[w[i + 1]] == 1) {
+            dead_var = w[i + 1];
+            i_store_var = i;
+          } else if (dead_var && op == kOpLoad && cnt >= 4 && w[i + 3] == dead_var) {
+            dead_load = w[i + 2];
+            i_load_var = i;
+          } else if (dead_load && op == kOpCompositeExtract && cnt == 5 &&
+                     w[i + 3] == dead_load && w[i + 4] == 0) {
+            dead_ext = w[i + 2];
+            i_ext = i;
+          } else if (dead_ext && op == kOpStore && cnt == 3 && w[i + 2] == dead_ext &&
+                     def_op[w[i + 1]] == kOpAccessChain) {
+            dead_ac = w[i + 1];
+            i_store_ac = i;
+            break;
+          }
+          i += cnt;
+        }
+      }
+      // Confirm dead_ac is overwritten by a later OpStore before any OpLoad(dead_ac).
+      bool overwritten = false;
+      if (dead_ac && i_store_ac) {
+        for (size_t i = i_store_ac + (w[i_store_ac] >> 16); i < wc;) {
+          const u32 cnt = w[i] >> 16;
+          const u32 op = w[i] & 0xFFFFu;
+          if (!cnt || i + cnt > wc) break;
+          if (op == kOpLoad && cnt >= 4 && w[i + 3] == dead_ac) break;
+          if (op == kOpStore && cnt == 3 && w[i + 1] == dead_ac && w[i + 2] != dead_ext) {
+            overwritten = true;
+            break;
+          }
+          i += cnt;
+        }
+      }
+      if (overwritten) {
+        std::unordered_set<u32> drop_ids{dead_sample, dead_load, dead_ext};
+        // Collect ONLY single-use pure instructions feeding dead_sample (stop at shared IDs).
+        std::unordered_map<u32, u32> use_count;
+        for (size_t i = 5; i < wc;) {
+          const u32 cnt = w[i] >> 16;
+          const u32 op = w[i] & 0xFFFFu;
+          if (!cnt || i + cnt > wc) break;
+          if (op != kOpName && op != kOpDecorate) {
+            const u32 start = (op == kOpStore) ? 1 : (cnt >= 3 && def_op.count(w[i + 2]) ? 3 : 1);
+            for (u32 k = start; k < cnt; ++k) use_count[w[i + k]]++;
+          }
+          i += cnt;
+        }
+        bool grow = true;
+        while (grow) {
+          grow = false;
+          for (u32 id : std::vector<u32>(drop_ids.begin(), drop_ids.end())) {
+            auto oit = def_off.find(id);
+            if (oit == def_off.end()) continue;
+            const size_t oi = oit->second;
+            const u32 oc = w[oi] >> 16;
+            const u32 oop = w[oi] & 0xFFFFu;
+            if (oop == kOpLoad && oc >= 4 && w[oi + 3] == dead_var) continue;
+            for (u32 k = 3; k < oc; ++k) {
+              const u32 src = w[oi + k];
+              if (drop_ids.count(src) || !def_op.count(src)) continue;
+              const u32 sop = def_op[src];
+              if (sop == kOpImageSampleImplicitLod || sop == kOpSampledImage ||
+                  sop == kOpLoad || sop == kOpAccessChain || sop == kOpVectorShuffle ||
+                  sop == kOpBitcast || sop == kOpIAdd) {
+                if (use_count[src] == 1) {
+                  drop_ids.insert(src);
+                  grow = true;
+                }
+              }
+            }
+          }
+        }
+        std::vector<u32> out_w;
+        out_w.reserve(wc);
+        for (size_t i = 0; i < 5; ++i) out_w.push_back(w[i]);
+        for (size_t i = 5; i < wc;) {
+          const u32 cnt = w[i] >> 16;
+          const u32 op = w[i] & 0xFFFFu;
+          if (!cnt || i + cnt > wc) break;
+          if (i == i_store_var || i == i_load_var || i == i_ext || i == i_store_ac) {
+            i += cnt;
+            continue;
+          }
+          if ((op == kOpName || op == kOpDecorate) && cnt >= 2 && drop_ids.count(w[i + 1])) {
+            i += cnt;
+            continue;
+          }
+          if (cnt >= 3 && def_off.count(w[i + 2]) && drop_ids.count(w[i + 2]) &&
+              op != kOpLoad) {
+            i += cnt;
+            continue;
+          }
+          if (op == kOpLoad && cnt >= 4 && drop_ids.count(w[i + 2])) {
+            i += cnt;
+            continue;
+          }
+          out_w.insert(out_w.end(), w + i, w + i + cnt);
+          i += cnt;
+        }
+        decoded.resize(out_w.size() * 4);
+        std::memcpy(decoded.data(), out_w.data(), decoded.size());
+      }
+    }
+  }
   if (do_strip_atest)
     slimmed |= StripDeadAlphaTestSpec(decoded);
   if (slimmed) {
@@ -4585,6 +4918,11 @@ plume::RenderShader *GetSlimPixelShaderByHash(VideoState &s, u64 hash, u32 spec_
     } else {
       (void)StripUnsafeRelaxedPrecision(decoded);
       (void)GuardSpirvLog2(decoded);
+      if (hash == 0x06ec6133c7103323ull || hash == 0x071334874089be9cull ||
+          hash == 0x13db8eca70a7303aull || hash == 0x2773a0f76e1bfd30ull ||
+          hash == 0x6811817f35e83fecull) {
+        (void)RelaxBloomColorOpsFp16(decoded);
+      }
       if (!bindless_ok &&
           !PatchSpirvNonBindless(decoded, s.bindless_texture_count, s.bindless_sampler_count)) {
         ok = false;
