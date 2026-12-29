@@ -883,7 +883,8 @@ void SurfacesReleaseMirror(VideoState &s, const GuestTexture &t) {
   }
 }
 
-bool SurfaceTakeBack(VideoState &s, GuestSurface &surf, bool lender_overwritten) {
+bool SurfaceTakeBack(VideoState &s, GuestSurface &surf, bool lender_overwritten,
+                     const char *reason) {
   if (surf.content != GuestSurface::Content::Borrowed)
     return true;
   std::shared_ptr<GuestTexture> lender = surf.borrowed.lock();
@@ -937,9 +938,10 @@ bool SurfaceTakeBack(VideoState &s, GuestSurface &surf, bool lender_overwritten)
     if (s.gameplay_active.load(std::memory_order_acquire) && s.guest_frames >= 1800 &&
         s_tb_logged < 16) {
       ++s_tb_logged;
-      EOT_INFO("[takeback] t{} surf {:#x} {}x{} cfmt={} depth={} smp={} lender={:#x} lastPs={:016x}",
+      EOT_INFO("[takeback] t{} surf {:#x} {}x{} cfmt={} depth={} smp={} lender={:#x} lastPs={:016x} from={}",
                s.guest_frames, surf.va, surf.width, surf.height, surf.colorFormat,
-               surf.isDepth ? 1 : 0, surf.host.sampleCount, lender->va, surf.lastDrawPs);
+               surf.isDepth ? 1 : 0, surf.host.sampleCount, lender->va, surf.lastDrawPs,
+               reason ? reason : "?");
     }
   }
   // WoS port: when lender->host remains live for other consumers (combat post-fx, tonemap,
@@ -971,7 +973,7 @@ void TextureReleaseBorrower(VideoState &s, GuestTexture &t, bool target_overwrit
   if (!surf)
     return;
   if (surf->content == GuestSurface::Content::Borrowed && surf->borrowed.lock().get() == &t)
-    SurfaceTakeBack(s, *surf, target_overwritten);
+    SurfaceTakeBack(s, *surf, target_overwritten, "release-borrower");
   t.borrower = nullptr;
 }
 
@@ -1042,7 +1044,7 @@ HostTexture *SurfaceImageForDraw(VideoState &s, GuestSurface &surf, u32 samples,
       surf.imagesAgree = false;
       surf.host.needsClear = true;
     } else {
-      SurfaceTakeBack(s, surf);
+      SurfaceTakeBack(s, surf, false, "draw-color");
     }
   }
   if (!writes_color) {
@@ -1076,7 +1078,7 @@ HostTexture *SurfaceDepthSingle(VideoState &s, GuestSurface &surf, bool refresh)
   if (!surf.isDepth || !SurfaceHasImage(surf))
     return nullptr;
   if (surf.content == GuestSurface::Content::Borrowed)
-    SurfaceTakeBack(s, surf);
+    SurfaceTakeBack(s, surf, false, "depth-single");
   if (surf.host.sampleCount == 1)
     return &surf.host;
   if (!surf.host.valid())
@@ -1107,7 +1109,7 @@ HostTexture *SurfaceColorSingle(VideoState &s, GuestSurface &surf) {
   if (!SurfaceHasImage(surf))
     return nullptr;
   if (surf.content == GuestSurface::Content::Borrowed)
-    SurfaceTakeBack(s, surf);
+    SurfaceTakeBack(s, surf, false, "color-single");
   if (surf.host.sampleCount == 1)
     return &surf.host;
   if ((surf.contentInSingle || !surf.host.valid()) && surf.single.valid())

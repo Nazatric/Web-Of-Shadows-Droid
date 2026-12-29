@@ -466,6 +466,38 @@ static float HalfToFloat(u16 h) {
   return f;
 }
 
+// Decodes one unsigned float channel of VK_FORMAT_B10G11R11_UFLOAT_PACK32 (5-bit exponent, bias 15).
+static float UnpackUFloat5(u32 val, u32 man_bits) {
+  const u32 man_mask = (1u << man_bits) - 1u;
+  const u32 exp = (val >> man_bits) & 0x1Fu;
+  const u32 man = val & man_mask;
+  const u32 shift = 23u - man_bits;
+  u32 bits;
+  if (exp == 0u) {
+    if (!man) {
+      bits = 0u;
+    } else {
+      u32 e = 127u - 15u + 1u, m = man;
+      while (!(m & (1u << man_bits))) { m <<= 1; --e; }
+      bits = (e << 23) | ((m & man_mask) << shift);
+    }
+  } else if (exp == 31u) {
+    bits = 0x7F800000u | (man << shift);
+  } else {
+    bits = ((exp - 15u + 127u) << 23) | (man << shift);
+  }
+  float f;
+  std::memcpy(&f, &bits, 4);
+  return f;
+}
+
+static void DecodeR11G11B10Float(u32 packed, float out[4]) {
+  out[0] = UnpackUFloat5(packed & 0x7FFu, 6u);
+  out[1] = UnpackUFloat5((packed >> 11) & 0x7FFu, 6u);
+  out[2] = UnpackUFloat5((packed >> 22) & 0x3FFu, 5u);
+  out[3] = 1.0f;
+}
+
 bool LogHostTextureStatsLocked(VideoState &s, HostTexture &host, const char *label) {
 #if defined(EOT_D3D12)
   (void)s; (void)host; (void)label;
@@ -562,11 +594,12 @@ void ProbeHostTextureRegionLocked(VideoState &s, HostTexture &host, const char *
   if (!s.command_list_open)
     BeginCommandList(s);
   const bool half = host.format == plume::RenderFormat::R16G16B16A16_FLOAT;
+  const bool r11g11b10 = host.format == plume::RenderFormat::R11G11B10_FLOAT;
   const bool unorm8 = host.format == plume::RenderFormat::R8G8B8A8_UNORM ||
                       host.format == plume::RenderFormat::R8G8B8A8_UNORM_SRGB;
   const bool depth32 = host.format == plume::RenderFormat::D32_FLOAT ||
                        host.format == plume::RenderFormat::D32_FLOAT_S8_UINT;
-  if ((!half && !unorm8 && !depth32) || host.sampleCount > 1) {
+  if ((!half && !r11g11b10 && !unorm8 && !depth32) || host.sampleCount > 1) {
     EOT_INFO("[pixel-probe] {}: unsupported host format {} ({}x{} samples {})", label,
              static_cast<u32>(host.format), host.width, host.height, host.sampleCount);
     return;
@@ -650,12 +683,17 @@ void ProbeHostTextureRegionLocked(VideoState &s, HostTexture &host, const char *
         for (u32 xx = 0; xx < w; ++xx) {
           const u8 *p = src + (u64(yy) * w + xx) * bpp;
           float v[4];
+          if (r11g11b10) {
+            u32 packed = 0;
+            std::memcpy(&packed, p, 4);
+            DecodeR11G11B10Float(packed, v);
+          }
           for (int c = 0; c < 4; ++c) {
             if (half) {
               u16 raw = 0;
               std::memcpy(&raw, p + 2 * c, 2);
               v[c] = HalfToFloat(raw);
-            } else {
+            } else if (!r11g11b10) {
               v[c] = p[c] / 255.0f;
             }
             if (std::isnan(v[c])) {

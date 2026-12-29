@@ -409,7 +409,7 @@ void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
   bool redirect_hit = false;
   if (depth_source && surf->redirectMirror) {
     if (surf->content == GuestSurface::Content::Borrowed)
-      SurfaceTakeBack(s, *surf);
+      SurfaceTakeBack(s, *surf, false, "resolve-redirect");
     const i32 hx = ScalePxBy(dx, surf->scaleX), hy = ScalePxBy(dy, surf->scale);
     if (dest == surf->redirectMirror.get() && whole_src && dest_level == 0 &&
         hx == surf->redirectX && hy == surf->redirectY) {
@@ -978,10 +978,10 @@ void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
       }
       if (!peeked_borrow) {
         if (surf->content == GuestSurface::Content::Borrowed)
-          SurfaceTakeBack(s, *surf);
+          SurfaceTakeBack(s, *surf, false, "resolve-src");
         if (alias_src) {
           if (depth_source && alias_src->content == GuestSurface::Content::Borrowed)
-            SurfaceTakeBack(s, *alias_src);
+            SurfaceTakeBack(s, *alias_src, false, "resolve-alias");
           src_host = depth_source ? &alias_src->host : SurfaceContentPeek(s, *alias_src);
           if (!src_host)
             return;

@@ -647,7 +647,7 @@ public class LauncherActivity extends Activity {
         SetupLog.log(logs, "the game exited after %d s", seconds);
         worker.execute(() -> {
             File snapshot = SetupLog.snapshotLogcat(logs);
-            boolean crashed = snapshot != null && mentionsCrash(snapshot);
+            boolean crashed = snapshot != null && mentionsCrash(snapshot, started);
             SetupLog.log(logs, crashed ? "the game's log shows a crash" : "no crash in the game's log");
             String lastError = crashed ? null : lastErrorLine(logs);
             if (lastError != null) {
@@ -723,26 +723,71 @@ public class LauncherActivity extends Activity {
         return lastError.length() > 160 ? lastError.substring(0, 160) + "..." : lastError;
     }
 
+    /**
+     * Parses the leading {@code MM-DD HH:MM:SS.mmm} threadtime timestamp from a logcat line
+     * relative to {@code referenceMs}, returning -1 when absent or unparseable.
+     */
+    private static long parseLogcatTimestampMs(String line, long referenceMs) {
+        if (line.length() < 18 || line.charAt(2) != '-' || line.charAt(5) != ' '
+                || line.charAt(8) != ':' || line.charAt(11) != ':' || line.charAt(14) != '.') {
+            return -1L;
+        }
+        try {
+            int month = Integer.parseInt(line.substring(0, 2));
+            int day = Integer.parseInt(line.substring(3, 5));
+            int hour = Integer.parseInt(line.substring(6, 8));
+            int minute = Integer.parseInt(line.substring(9, 11));
+            int second = Integer.parseInt(line.substring(12, 14));
+            int millis = Integer.parseInt(line.substring(15, 18));
+            if (month < 1 || month > 12 || day < 1 || day > 31 || hour < 0 || hour > 23
+                    || minute < 0 || minute > 59 || second < 0 || second > 59) {
+                return -1L;
+            }
+            java.util.Calendar cal = java.util.Calendar.getInstance();
+            cal.setTimeInMillis(referenceMs);
+            int year = cal.get(java.util.Calendar.YEAR);
+            cal.set(year, month - 1, day, hour, minute, second);
+            cal.set(java.util.Calendar.MILLISECOND, millis);
+            long ts = cal.getTimeInMillis();
+            // Handle late-December logcat lines read just after a Jan 1 rollover.
+            if (ts > referenceMs + 7L * 24L * 3600L * 1000L) {
+                cal.set(java.util.Calendar.YEAR, year - 1);
+                ts = cal.getTimeInMillis();
+            }
+            return ts;
+        } catch (NumberFormatException ignored) {
+            return -1L;
+        }
+    }
+
     /** Whether the device's log names a fatal signal or an abort belonging to our app process. */
-    private static boolean mentionsCrash(File logcat) {
+    private static boolean mentionsCrash(File logcat, long startedAtMs) {
         try {
             // ISO-8859-1 never fails on a byte: a log can hold anything, and it must still be read.
             // Ignore unrelated system/app_process64 aborts (e.g. dalvik-cache permission errors
-            // left in logcat from earlier runs). Only inspect lines belonging to the crash block
-            // itself (libc / DEBUG) so subsequent unrelated lines (e.g. ViewRootImplStubImpl naming
-            // MainActivity 18 lines later) never trigger a false crash banner.
+            // left in logcat from earlier runs) AND ignore stale crash blocks left in the ring
+            // buffer from before this launch started (with 2 s clock slack). Only inspect lines
+            // belonging to the crash block itself (libc / DEBUG) so subsequent unrelated lines
+            // (e.g. ViewRootImplStubImpl naming MainActivity) never trigger a false crash banner.
+            final long cutoffMs = startedAtMs > 2000L ? startedAtMs - 2000L : 0L;
             boolean inCrashBlock = false;
             boolean skipBlock = false;
             int blockLines = 0;
             for (String line : Files.readAllLines(logcat.toPath(), StandardCharsets.ISO_8859_1)) {
                 if (line.contains("WoSCrash")) {
-                    return true;
+                    long ts = parseLogcatTimestampMs(line, startedAtMs);
+                    if (ts < 0L || ts >= cutoffMs) {
+                        return true;
+                    }
+                    continue;
                 }
                 if (line.contains("Fatal signal") || line.contains("*** *** ***")
                         || line.contains("Abort message:")) {
+                    long ts = parseLogcatTimestampMs(line, startedAtMs);
                     inCrashBlock = true;
                     skipBlock = line.contains("(app_process64)")
-                            || line.contains("dalvik-cache ownership");
+                            || line.contains("dalvik-cache ownership")
+                            || (cutoffMs > 0L && ts >= 0L && ts < cutoffMs);
                     blockLines = 0;
                 } else if (inCrashBlock && !line.contains(" F DEBUG") && !line.contains(" F libc")) {
                     inCrashBlock = false;

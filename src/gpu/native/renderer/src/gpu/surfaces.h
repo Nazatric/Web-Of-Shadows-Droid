@@ -52,7 +52,8 @@ void DestroySurfaceImages(VideoState &s, GuestSurface &surf);
 
 void SurfaceTransferToMirror(VideoState &s, GuestSurface &surf, HostTexture &src,
                              GuestTexture &target, const std::shared_ptr<GuestTexture> &target_ref);
-bool SurfaceTakeBack(VideoState &s, GuestSurface &surf, bool lender_overwritten = false);
+bool SurfaceTakeBack(VideoState &s, GuestSurface &surf, bool lender_overwritten = false,
+                     const char *reason = nullptr);
 void SurfaceRedirectBegin(VideoState &s, GuestSurface &surf);
 bool SurfaceRedirectEnd(VideoState &s, GuestSurface &surf);
 void SurfacesReleaseMirror(VideoState &s, const GuestTexture &t);

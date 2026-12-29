@@ -1038,7 +1038,7 @@ void PresentLocked(VideoState &s, u32 front_buffer_texture_va) {
     // is copied back safely instead of calling copyTextureRegion after SubmitOpenListLocked.
     for (auto &[key, owned] : s.surfaces) {
       if (owned && owned->content == GuestSurface::Content::Borrowed)
-        SurfaceTakeBack(s, *owned, false);
+        SurfaceTakeBack(s, *owned, false, "mirror-rebuild");
     }
     FlushPendingResolveCopies(s);
     // Wait for all submitted frame slots before destroying/rebuilding mirrors and framebuffers so
