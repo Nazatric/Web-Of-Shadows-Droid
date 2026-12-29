@@ -229,10 +229,12 @@ void PsoPrecacheStart() {
     const u32 vendor = static_cast<u32>(dev->getDescription().vendor);
     if (vendor == 0x1010u)
       count = 1u;
-    else if (IsStockAdrenoDevice(dev))
+    else if (IsStockAdrenoDevice(dev) || (total_ram_mb > 0 && total_ram_mb <= 4352u))
       count = std::min(count, 2u);
     else if (vendor == 0x5143u || (total_ram_mb > 0 && total_ram_mb <= 8704u))
       count = std::min(count, 3u);
+  } else if (total_ram_mb > 0 && total_ram_mb <= 4352u) {
+    count = std::min(count, 2u);
   } else if (total_ram_mb > 0 && total_ram_mb <= 8704u) {
     count = std::min(count, 3u);
   }
