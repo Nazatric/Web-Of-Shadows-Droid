@@ -24,6 +24,10 @@ using PhysicalControllerSdlType = int32_t;
 /** True for virtual touch pads, phone sensors, and non-gamepad HID names (never real pads). */
 bool IsRejectedControllerDeviceName(std::string_view name) noexcept;
 
+/** True for rejected device names OR known dummy OEM virtual VID/PID pairs (e.g. uinput-xiaomi). */
+bool IsRejectedControllerDevice(std::string_view name, uint16_t vendor_id,
+                                uint16_t product_id) noexcept;
+
 /** Installs the SDL3 event watch, syncs gamepads already connected at boot, and publishes state. */
 void StartPhysicalControllerMonitor();
 

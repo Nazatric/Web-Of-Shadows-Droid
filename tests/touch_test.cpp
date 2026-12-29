@@ -1931,6 +1931,28 @@ void TestPromptSwitchingAndControllerLock() {
         "gyroscope rejected");
   Check(wos::touch::IsRejectedControllerDeviceName("uinput-fpc"),
         "fingerprint input device rejected");
+  Check(wos::touch::IsRejectedControllerDeviceName("uinput-xiaomi"),
+        "Xiaomi internal uinput daemon rejected");
+  Check(wos::touch::IsRejectedControllerDeviceName("UINPUT-XIAOMI"),
+        "Xiaomi internal uinput daemon rejected case-insensitively");
+  Check(wos::touch::IsRejectedControllerDeviceName("uinput_xiaomi"),
+        "Xiaomi underscore uinput daemon rejected");
+  Check(wos::touch::IsRejectedControllerDeviceName("uinput-goodix"),
+        "Goodix fingerprint uinput daemon rejected");
+  Check(wos::touch::IsRejectedControllerDeviceName("uinput-silead"),
+        "Silead fingerprint uinput daemon rejected");
+  Check(wos::touch::IsRejectedControllerDeviceName("fpc1020"),
+        "fpc1020 fingerprint device rejected");
+  Check(wos::touch::IsRejectedControllerDeviceName("xiaomi_touch"),
+        "xiaomi_touch internal node rejected");
+  Check(wos::touch::IsRejectedControllerDevice("Android gamepad", 0x0666u, 0x0888u),
+        "dummy Xiaomi uinput VID/PID 0666:0888 rejected even if renamed");
+  Check(!wos::touch::IsRejectedControllerDevice("Xbox Wireless Controller", 0x045eu, 0x0b13u),
+        "real Xbox controller is not rejected");
+  Check(!wos::touch::IsRejectedControllerDevice("Backbone One", 0x358au, 0x0101u),
+        "real Backbone One controller is not rejected");
+  Check(!wos::touch::IsRejectedControllerDevice("Odin Controller", 0x0000u, 0x0000u),
+        "built-in handheld controller is not rejected");
 }
 
 }  // namespace

@@ -180,8 +180,37 @@ public class MainActivity extends SDLActivity {
                 || lowered.contains("accelerometer") || lowered.contains("gyroscope")
                 || lowered.contains("magnetometer") || lowered.contains("proximity")
                 || lowered.contains("light sensor") || lowered.contains("fingerprint")
-                || lowered.contains("uinput-fpc") || lowered.contains("virtual keyboard")
-                || lowered.contains("virtual mouse");
+                || lowered.contains("uinput-fpc") || lowered.contains("uinput_fpc")
+                || lowered.contains("uinput-fp")
+                || lowered.contains("uinput-xiaomi") || lowered.contains("uinput_xiaomi")
+                || lowered.contains("uinput-goodix") || lowered.contains("uinput-gf")
+                || lowered.contains("uinput-silead") || lowered.contains("uinput-chipone")
+                || lowered.contains("uinput-fortsense") || lowered.contains("uinput-jiiov")
+                || lowered.contains("uinput-egis") || lowered.contains("uinput-elan")
+                || lowered.contains("uinput-synaptics") || lowered.contains("uinput-nav")
+                || lowered.contains("uinput-sar") || lowered.contains("uinput-hall")
+                || lowered.contains("uinput-pen") || lowered.contains("uinput-stylus")
+                || lowered.contains("uinput-folio")
+                || lowered.contains("uinput-vivo") || lowered.contains("uinput-oppo")
+                || lowered.contains("uinput-realme") || lowered.contains("uinput-oneplus")
+                || lowered.contains("uinput-huawei") || lowered.contains("uinput-honor")
+                || lowered.contains("uinput-qti") || lowered.contains("uinput-msm")
+                || lowered.contains("uinput-mtk") || lowered.contains("uinput-thermal")
+                || lowered.contains("uinput-battery") || lowered.contains("uinput-pwrkey")
+                || lowered.contains("uinput-volkey")
+                || lowered.contains("goodix_fp") || lowered.contains("silead_fp")
+                || lowered.contains("fpc1020")
+                || lowered.contains("xiaomi_touch") || lowered.contains("xiaomi-touch")
+                || lowered.contains("virtual keyboard") || lowered.contains("virtual mouse");
+    }
+
+    private static boolean isRejectedAndroidDevice(String name, int vendorId, int productId) {
+        // Known dummy OEM virtual uinput VID/PID (verified in Xiaomi/Adreno 735 logs:
+        // name='uinput-xiaomi' vid=0x0666 pid=0x0888 falsely flagged as SOURCE_GAMEPAD).
+        if (vendorId == 0x0666 && productId == 0x0888) {
+            return true;
+        }
+        return isRejectedAndroidDeviceName(name);
     }
 
     private static boolean isPhysicalGamepadDevice(InputDevice dev) {
@@ -189,16 +218,37 @@ public class MainActivity extends SDLActivity {
             return false;
         }
         int sources = dev.getSources();
-        if ((sources & InputDevice.SOURCE_GAMEPAD) != InputDevice.SOURCE_GAMEPAD) {
-            if ((sources & InputDevice.SOURCE_JOYSTICK) != InputDevice.SOURCE_JOYSTICK) {
+        boolean isGamepad = (sources & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD;
+        boolean isJoystick = (sources & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK;
+        if (!isGamepad && !isJoystick) {
+            return false;
+        }
+        if (isRejectedAndroidDevice(dev.getName(), dev.getVendorId(), dev.getProductId())) {
+            return false;
+        }
+        if (isGamepad) {
+            // Require at least 2 real gamepad keys so 1-key kernel/OEM dummy nodes never hide
+            // touch controls (while keeping arcade sticks, Xbox/PS/Switch pads, and handhelds).
+            boolean[] keys = dev.hasKeys(KeyEvent.KEYCODE_BUTTON_A, KeyEvent.KEYCODE_BUTTON_B,
+                    KeyEvent.KEYCODE_BUTTON_X, KeyEvent.KEYCODE_BUTTON_Y,
+                    KeyEvent.KEYCODE_BUTTON_L1, KeyEvent.KEYCODE_BUTTON_R1,
+                    KeyEvent.KEYCODE_BUTTON_START);
+            int present = 0;
+            if (keys != null) {
+                for (boolean k : keys) {
+                    if (k) present++;
+                }
+            }
+            if (present < 2) {
                 return false;
             }
+        } else {
             boolean[] hasFace = dev.hasKeys(KeyEvent.KEYCODE_BUTTON_A, KeyEvent.KEYCODE_BUTTON_B);
             if (hasFace == null || hasFace.length < 2 || (!hasFace[0] && !hasFace[1])) {
                 return false;
             }
         }
-        return !isRejectedAndroidDeviceName(dev.getName());
+        return true;
     }
 
     private void scanPhysicalGamepads() {
@@ -246,8 +296,16 @@ public class MainActivity extends SDLActivity {
     }
 
     private boolean isLooseGamepad(InputEvent e, int sources) {
-        return nativeBridgeReady && !mBrokenLibraries && (e.getSource() & sources) != 0
-                && !SDLControllerManager.isDeviceSDLJoystick(e.getDeviceId());
+        if (!nativeBridgeReady || mBrokenLibraries || (e.getSource() & sources) == 0
+                || SDLControllerManager.isDeviceSDLJoystick(e.getDeviceId())) {
+            return false;
+        }
+        InputDevice dev = e.getDevice();
+        if (dev != null && (dev.isVirtual()
+                || isRejectedAndroidDevice(dev.getName(), dev.getVendorId(), dev.getProductId()))) {
+            return false;
+        }
+        return true;
     }
 
     private void releaseLooseGamepad() {

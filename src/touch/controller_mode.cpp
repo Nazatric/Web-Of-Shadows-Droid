@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <mutex>
 #include <string>
@@ -36,9 +37,10 @@ bool IsRejectedControllerDeviceName(std::string_view name) noexcept {
   for (const char ch : name) {
     lowered += static_cast<char>((ch >= 'A' && ch <= 'Z') ? (ch - 'A' + 'a') : ch);
   }
-  // Reject only our own virtual touch/bridge drivers and known non-gamepad Android HID devices.
-  // Never reject real controllers whose descriptor mentions "touchpad" (e.g. DualShock 4 /
-  // DualSense Wireless Controller Touchpad) or generic OEM gamepad labels.
+  // Reject only our own virtual touch/bridge drivers and known non-gamepad Android HID / OEM
+  // internal uinput daemon devices. Never reject real controllers whose descriptor mentions
+  // "touchpad" (e.g. DualShock 4 / DualSense Wireless Controller Touchpad) or generic OEM
+  // gamepad labels containing "virtual" (e.g. GameSir G8 Virtual Gamepad).
   return lowered == "touch" || lowered == "touch controls" ||
          lowered == "android controller bridge" ||
          lowered.find("touchscreen") != std::string::npos ||
@@ -50,8 +52,55 @@ bool IsRejectedControllerDeviceName(std::string_view name) noexcept {
          lowered.find("light sensor") != std::string::npos ||
          lowered.find("fingerprint") != std::string::npos ||
          lowered.find("uinput-fpc") != std::string::npos ||
+         lowered.find("uinput_fpc") != std::string::npos ||
+         lowered.find("uinput-fp") != std::string::npos ||
+         lowered.find("uinput-xiaomi") != std::string::npos ||
+         lowered.find("uinput_xiaomi") != std::string::npos ||
+         lowered.find("uinput-goodix") != std::string::npos ||
+         lowered.find("uinput-gf") != std::string::npos ||
+         lowered.find("uinput-silead") != std::string::npos ||
+         lowered.find("uinput-chipone") != std::string::npos ||
+         lowered.find("uinput-fortsense") != std::string::npos ||
+         lowered.find("uinput-jiiov") != std::string::npos ||
+         lowered.find("uinput-egis") != std::string::npos ||
+         lowered.find("uinput-elan") != std::string::npos ||
+         lowered.find("uinput-synaptics") != std::string::npos ||
+         lowered.find("uinput-nav") != std::string::npos ||
+         lowered.find("uinput-sar") != std::string::npos ||
+         lowered.find("uinput-hall") != std::string::npos ||
+         lowered.find("uinput-pen") != std::string::npos ||
+         lowered.find("uinput-stylus") != std::string::npos ||
+         lowered.find("uinput-folio") != std::string::npos ||
+         lowered.find("uinput-vivo") != std::string::npos ||
+         lowered.find("uinput-oppo") != std::string::npos ||
+         lowered.find("uinput-realme") != std::string::npos ||
+         lowered.find("uinput-oneplus") != std::string::npos ||
+         lowered.find("uinput-huawei") != std::string::npos ||
+         lowered.find("uinput-honor") != std::string::npos ||
+         lowered.find("uinput-qti") != std::string::npos ||
+         lowered.find("uinput-msm") != std::string::npos ||
+         lowered.find("uinput-mtk") != std::string::npos ||
+         lowered.find("uinput-thermal") != std::string::npos ||
+         lowered.find("uinput-battery") != std::string::npos ||
+         lowered.find("uinput-pwrkey") != std::string::npos ||
+         lowered.find("uinput-volkey") != std::string::npos ||
+         lowered.find("goodix_fp") != std::string::npos ||
+         lowered.find("silead_fp") != std::string::npos ||
+         lowered.find("fpc1020") != std::string::npos ||
+         lowered.find("xiaomi_touch") != std::string::npos ||
+         lowered.find("xiaomi-touch") != std::string::npos ||
          lowered.find("virtual keyboard") != std::string::npos ||
          lowered.find("virtual mouse") != std::string::npos;
+}
+
+bool IsRejectedControllerDevice(std::string_view name, uint16_t vendor_id,
+                                uint16_t product_id) noexcept {
+  // Known dummy OEM virtual uinput VID/PID pairs (verified on Xiaomi/Adreno 735 logs:
+  // name='uinput-xiaomi' vid=0x0666 pid=0x0888 falsely reported as SOURCE_GAMEPAD).
+  if (vendor_id == 0x0666u && product_id == 0x0888u) {
+    return true;
+  }
+  return IsRejectedControllerDeviceName(name);
 }
 
 namespace {
@@ -287,12 +336,20 @@ void ResolveSdlSymbols() {
 bool IsVirtualJoystick(SDL_JoystickID id) {
   SdlIsJoystickVirtualFn is_virtual = nullptr;
   SdlGetGamepadNameForIDFn get_name = nullptr;
+  SdlGetGamepadVendorForIDFn get_vendor = nullptr;
+  SdlGetGamepadProductForIDFn get_product = nullptr;
   SdlGetJoystickNameForIDFn get_joy_name = nullptr;
+  SdlGetJoystickVendorForIDFn get_joy_vendor = nullptr;
+  SdlGetJoystickProductForIDFn get_joy_product = nullptr;
   {
     std::lock_guard lock(g_mutex);
     is_virtual = g_sdl.is_virtual;
     get_name = g_sdl.get_name;
+    get_vendor = g_sdl.get_vendor;
+    get_product = g_sdl.get_product;
     get_joy_name = g_sdl.get_joy_name;
+    get_joy_vendor = g_sdl.get_joy_vendor;
+    get_joy_product = g_sdl.get_joy_product;
   }
   if (is_virtual != nullptr && is_virtual(id)) {
     return true;
@@ -301,7 +358,32 @@ bool IsVirtualJoystick(SDL_JoystickID id) {
   if ((name == nullptr || name[0] == '\0') && get_joy_name != nullptr) {
     name = get_joy_name(id);
   }
-  return name != nullptr && IsRejectedControllerDeviceName(name);
+  const uint16_t vid = get_vendor ? static_cast<uint16_t>(get_vendor(id))
+                                  : (get_joy_vendor ? static_cast<uint16_t>(get_joy_vendor(id)) : 0u);
+  const uint16_t pid =
+      get_product ? static_cast<uint16_t>(get_product(id))
+                  : (get_joy_product ? static_cast<uint16_t>(get_joy_product(id)) : 0u);
+  if (IsRejectedControllerDevice(name != nullptr ? name : std::string_view{}, vid, pid)) {
+    static std::string last_ignored;
+    std::string key = std::string(name ? name : "") + ":" + std::to_string(vid) + ":" +
+                      std::to_string(pid);
+    bool should_log = false;
+    {
+      std::lock_guard lock(g_mutex);
+      if (last_ignored != key) {
+        last_ignored = std::move(key);
+        should_log = true;
+      }
+    }
+    if (should_log) {
+      char buf[64];
+      std::snprintf(buf, sizeof(buf), " vid=0x%04x pid=0x%04x", vid, pid);
+      ReportDiag(std::string("[input] ignoring non-controller SDL device: name='") +
+                 (name ? name : "") + "'" + buf);
+    }
+    return true;
+  }
+  return false;
 }
 
 bool IsVerifiedPhysicalGamepad(SDL_JoystickID id) {
@@ -662,6 +744,26 @@ void SyncPhysicalControllerMonitor() {
 void SetAndroidGamepadConnected(bool connected, std::string_view name, uint16_t vendor_id,
                                 uint16_t product_id) {
 #if defined(WOS_HAVE_SDL3_CONTROLLER_MONITOR)
+  if (connected && IsRejectedControllerDevice(name, vendor_id, product_id)) {
+    static std::string last_ignored;
+    std::string key = std::string(name) + ":" + std::to_string(vendor_id) + ":" +
+                      std::to_string(product_id);
+    bool should_log = false;
+    {
+      std::lock_guard lock(g_mutex);
+      if (last_ignored != key) {
+        last_ignored = std::move(key);
+        should_log = true;
+      }
+    }
+    if (should_log) {
+      char buf[64];
+      std::snprintf(buf, sizeof(buf), " vid=0x%04x pid=0x%04x", vendor_id, product_id);
+      ReportDiag(std::string("[input] ignoring non-controller Android device: name='") +
+                 std::string(name) + "'" + buf);
+    }
+    connected = false;
+  }
   bool changed = false;
   {
     std::lock_guard lock(g_mutex);
