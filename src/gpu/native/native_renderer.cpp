@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -204,13 +205,15 @@ void ApplyLiveEotTargetsAndTuning(bool mark_dirty) {
   if (!mark_dirty) {
     // Format/scale-defining resources must stay immutable for the active session; mutating them
     // live mismatches already-allocated VkImages/VkPipelines and triggers Mali CSF GPU faults.
-    const int32_t shadow_size = wos::Video().shadow_map_size.Get();
+    // Read staged GetText() values so any one-time boot migration applies on this launch.
+    const int32_t shadow_size = std::atoi(wos::Video().shadow_map_size.GetText().c_str());
     const int32_t clean_shadow =
         (shadow_size == 1024 || shadow_size == 2048 || shadow_size == 4096) ? shadow_size : 0;
+    const bool shadow_d32 = wos::Video().shadow_d32.GetText() == "true";
+    const bool hdr_r11 = wos::Video().hdr_r11g11b10.GetText() == "true";
     rex::cvar::SetFlagByName("eot_shadow_map_size", std::to_string(clean_shadow));
-    rex::cvar::SetFlagByName("wos_shadow_d32", wos::Video().shadow_d32.Get() ? "true" : "false");
-    rex::cvar::SetFlagByName("wos_hdr_r11g11b10",
-                             wos::Video().hdr_r11g11b10.Get() ? "true" : "false");
+    rex::cvar::SetFlagByName("wos_shadow_d32", shadow_d32 ? "true" : "false");
+    rex::cvar::SetFlagByName("wos_hdr_r11g11b10", hdr_r11 ? "true" : "false");
   }
   rex::cvar::SetFlagByName("wos_vrs_mode",
                            std::to_string(std::clamp(wos::Video().vrs_mode.Get(), 0, 3)));
@@ -263,6 +266,45 @@ void SyncInitialEotSettings(rex::ui::WindowSize win_size) {
 
   PushSettingToEot("gpu.vsync", "eot_vsync");
   PushSettingToEot("gpu.frame_limit", "eot_fps_limit");
+#if defined(__ANDROID__)
+  // One-time migration off legacy heavy desktop defaults (main.138 021.log proved msaa=2 +
+  // shadow=4096 + shadow_d32=1 + r11g11b10=0 cost +7.01 ms GPU: 22.85 ms vs 15.84 ms). Users
+  // remain free to override any setting manually afterward.
+  if (!wos::Video().mobile_defaults_v2.Get()) {
+    bool changed = false;
+    const int32_t cur_msaa = wos::Video().msaa.Get();
+    const int32_t cur_shadow = wos::Video().shadow_map_size.Get();
+    const bool cur_d32 = wos::Video().shadow_d32.Get();
+    const bool cur_r11 = wos::Video().hdr_r11g11b10.Get();
+    if (cur_msaa >= 2) {
+      (void)wos::Video().msaa.Set(0);
+      changed = true;
+    }
+    if (cur_shadow > 2048) {
+      (void)wos::Video().shadow_map_size.Set(2048);
+      changed = true;
+    }
+    if (cur_d32) {
+      (void)wos::Video().shadow_d32.Set(false);
+      changed = true;
+    }
+    if (!cur_r11) {
+      (void)wos::Video().hdr_r11g11b10.Set(true);
+      changed = true;
+    }
+    (void)wos::Video().mobile_defaults_v2.Set(true);
+    if (changed) {
+      REXLOG_INFO("wos: migrated legacy mobile config (msaa {}->0, shadow {}->{}, d32 {}->0, "
+                  "r11g11b10 {}->1); users can still override manually",
+                  cur_msaa, cur_shadow, cur_shadow > 2048 ? 2048 : cur_shadow,
+                  cur_d32 ? 1 : 0, cur_r11 ? 1 : 0);
+    }
+    const auto cfg_path = REX_PATHS().config_file.Get();
+    if (!cfg_path.empty()) {
+      (void)REX_SETTINGS().Save(cfg_path);
+    }
+  }
+#endif
   ApplyLiveEotTargetsAndTuning(false);
 }
 
