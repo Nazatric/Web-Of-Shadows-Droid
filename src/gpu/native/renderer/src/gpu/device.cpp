@@ -2361,6 +2361,10 @@ bool Video::CreateHostDevice(rex::ui::Window *window) {
                                   s.present_wait, kMaxFrameLatency);
   s.swap_chain = s.queue->createSwapChain(desc);
   if (s.swap_chain) {
+#if !defined(EOT_D3D12)
+    if (Settings::FrameGenEnabled())
+      static_cast<plume::VulkanSwapChain *>(s.swap_chain.get())->setForceFifoPresentMode(true);
+#endif
     s.swap_chain->setVsyncEnabled(Settings::Vsync());
 #if !defined(EOT_D3D12)
     s.swap_chain->resize();

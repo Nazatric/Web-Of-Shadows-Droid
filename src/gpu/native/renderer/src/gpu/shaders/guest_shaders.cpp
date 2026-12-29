@@ -4541,10 +4541,13 @@ bool StripDeadAlphaTestSpec(std::vector<u8> &spirv) {
 static bool RelaxBloomColorOpsFp16(std::vector<u8> &spirv) {
   constexpr u32 kSpirvMagic = 0x07230203u;
   constexpr u32 kOpTypeFloat = 22, kOpTypeVector = 23, kOpTypePointer = 32;
+  constexpr u32 kOpExtInst = 12;
   constexpr u32 kOpVariable = 59, kOpLoad = 61, kOpStore = 62, kOpAccessChain = 65;
   constexpr u32 kOpDecorate = 71, kOpVectorShuffle = 79, kOpCompositeConstruct = 80;
   constexpr u32 kOpCompositeExtract = 81, kOpImageSampleImplicitLod = 87;
-  constexpr u32 kOpFAdd = 129, kOpFSub = 131, kOpFMul = 133, kOpVectorTimesScalar = 142;
+  constexpr u32 kOpImageSampleExplicitLod = 88;
+  constexpr u32 kOpFAdd = 129, kOpFSub = 131, kOpFMul = 133, kOpFDiv = 136;
+  constexpr u32 kOpVectorTimesScalar = 142, kOpDot = 148;
   constexpr u32 kOpSelect = 169, kOpDecorateRelaxed = 0;
   constexpr u32 kStorageFunction = 7;
 
@@ -4586,13 +4589,22 @@ static bool RelaxBloomColorOpsFp16(std::vector<u8> &spirv) {
     } else if (op == kOpVariable && cnt >= 4 && w[i + 3] == kStorageFunction &&
                func_ptrs.count(w[i + 1])) {
       func_vars.insert(w[i + 2]);
-    } else if (op == kOpImageSampleImplicitLod && cnt >= 5) {
+    } else if ((op == kOpImageSampleImplicitLod || op == kOpImageSampleExplicitLod) && cnt >= 5) {
       const u32 res = w[i + 2];
       sample_ids.insert(res);
       def_op[res] = op;
       def_type[res] = w[i + 1];
       for (u32 k = 4; k < cnt; ++k)
         sens_ids.insert(w[i + k]);
+    } else if ((op == kOpFDiv || op == kOpDot || op == kOpExtInst || (op >= 180 && op <= 195)) &&
+               cnt >= 4) {
+      // Keep divisions, dot products, transcendentals, and FP comparisons (plus inputs) in FP32.
+      sens_ids.insert(w[i + 2]);
+      for (u32 k = 3; k < cnt; ++k) {
+        if (op == kOpExtInst && (k == 3 || k == 4))
+          continue;
+        sens_ids.insert(w[i + k]);
+      }
     } else if (op == kOpStore && cnt >= 3) {
       var_stores[w[i + 1]].push_back(w[i + 2]);
     } else if (op == kOpLoad && cnt >= 4) {
@@ -4920,7 +4932,8 @@ plume::RenderShader *GetSlimPixelShaderByHash(VideoState &s, u64 hash, u32 spec_
       (void)GuardSpirvLog2(decoded);
       if (hash == 0x06ec6133c7103323ull || hash == 0x071334874089be9cull ||
           hash == 0x13db8eca70a7303aull || hash == 0x2773a0f76e1bfd30ull ||
-          hash == 0x6811817f35e83fecull) {
+          hash == 0x6811817f35e83fecull || hash == 0xc447a6667bf82a6dull ||
+          hash == 0xb1e8bc510a0b2145ull || hash == 0xc1a3a0eee02f3cd0ull) {
         (void)RelaxBloomColorOpsFp16(decoded);
       }
       if (!bindless_ok &&

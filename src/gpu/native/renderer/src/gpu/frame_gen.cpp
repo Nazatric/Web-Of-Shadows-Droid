@@ -148,9 +148,13 @@ struct FgState {
 
   // Low-FPS hysteresis (un-paced real work time) & midpoint pacing state.
   double real_work_ms_ema = 0.0;
+  double pre_fg_work_ms = 0.0;
   bool low_fps_bypass = false;
   u32 bypass_below_streak = 0;
   u32 bypass_above_streak = 0;
+  u32 fg_active_frames = 0;
+  u32 fg_slow_trips = 0;
+  u32 bypass_cooldown_frames = 0;
   std::chrono::steady_clock::time_point last_real_present{};
 
   bool did_last_frame_bypass = false;
@@ -733,6 +737,8 @@ void FlushResetIfPending() {
   g_fg.last_real_present = {};
   g_fg.bypass_below_streak = 0;
   g_fg.bypass_above_streak = 0;
+  g_fg.pre_fg_work_ms = 0.0;
+  g_fg.fg_active_frames = 0;
   if (g_fg.winfg) {
     g_fg.winfg->resetHistory();
   }
@@ -970,9 +976,13 @@ void FrameGenShutdown(VideoState &s) {
   g_fg.init_logged = false;
   g_fg.backend = FgBackend::kNone;
   g_fg.real_work_ms_ema = 0.0;
+  g_fg.pre_fg_work_ms = 0.0;
   g_fg.low_fps_bypass = false;
   g_fg.bypass_below_streak = 0;
   g_fg.bypass_above_streak = 0;
+  g_fg.fg_active_frames = 0;
+  g_fg.fg_slow_trips = 0;
+  g_fg.bypass_cooldown_frames = 0;
   g_fg_wants_fifo.store(false, std::memory_order_release);
   g_fg_pacing_active.store(false, std::memory_order_release);
   g_fg_generating_now.store(false, std::memory_order_release);
@@ -1040,23 +1050,39 @@ FgFrameResult FrameGenProcessFrame(VideoState &s, HostTexture &front, u32 src_sr
                                 : (g_fg.real_work_ms_ema * 0.90 + real_work_ms * 0.10);
     const double fps = 1000.0 / g_fg.real_work_ms_ema;
     if (!g_fg.low_fps_bypass) {
+      ++g_fg.fg_active_frames;
       if (fps < kBypassBelowFps) {
         if (++g_fg.bypass_below_streak >= kBypassEnterFrames) {
           g_fg.low_fps_bypass = true;
           g_fg.bypass_below_streak = 0;
           g_fg.bypass_above_streak = 0;
-          EOT_INFO("[fg] low-FPS bypass ON (real {:.1f} fps, unpaced {:.1f} ms)", fps,
-                   g_fg.real_work_ms_ema);
+          if (g_fg.pre_fg_work_ms > 0.0 && g_fg.fg_active_frames <= 240u &&
+              g_fg.real_work_ms_ema > g_fg.pre_fg_work_ms + 10.0) {
+            g_fg.fg_slow_trips = std::min(g_fg.fg_slow_trips + 1u, 3u);
+            g_fg.bypass_cooldown_frames =
+                g_fg.fg_slow_trips == 1u ? 600u : (g_fg.fg_slow_trips == 2u ? 1800u : 3600u);
+            EOT_WARN("[fg] auto-bypass cooldown {} frames: FG slowed frames ({:.1f} ms -> "
+                     "{:.1f} ms on this GPU/driver)",
+                     g_fg.bypass_cooldown_frames, g_fg.pre_fg_work_ms, g_fg.real_work_ms_ema);
+          } else {
+            EOT_INFO("[fg] low-FPS bypass ON (real {:.1f} fps, unpaced {:.1f} ms)", fps,
+                     g_fg.real_work_ms_ema);
+          }
         }
       } else {
         g_fg.bypass_below_streak = 0;
       }
     } else {
-      if (fps >= kRecoverAboveFps) {
+      if (g_fg.bypass_cooldown_frames > 0u) {
+        --g_fg.bypass_cooldown_frames;
+        g_fg.bypass_above_streak = 0;
+      } else if (fps >= kRecoverAboveFps) {
         if (++g_fg.bypass_above_streak >= kBypassExitFrames) {
           g_fg.low_fps_bypass = false;
           g_fg.bypass_below_streak = 0;
           g_fg.bypass_above_streak = 0;
+          g_fg.pre_fg_work_ms = g_fg.real_work_ms_ema;
+          g_fg.fg_active_frames = 0;
           EOT_INFO("[fg] low-FPS bypass OFF (real {:.1f} fps, unpaced {:.1f} ms)", fps,
                    g_fg.real_work_ms_ema);
         }
@@ -1096,6 +1122,11 @@ FgFrameResult FrameGenProcessFrame(VideoState &s, HostTexture &front, u32 src_sr
   const u32 prev_idx = (curr_idx + kRealHistoryCount - 1) % kRealHistoryCount;
   HostTexture &curr_tex = g_fg.real_tex[curr_idx];
   HostTexture &prev_tex = g_fg.real_tex[prev_idx];
+
+  // Attribute the ENTIRE Frame Gen pass (downscale/tonemap blit + barrier + ZeroFG/Win-FG)
+  // to kGpuCatFrameGen instead of hiding downscale cost inside the preceding full 8+z@1x pass.
+  GpuTimingMark(s, cmd, kGpuCatFrameGen);
+  GpuTimingDiagMark(s, cmd, "framegen");
 
   // 1) Downscale & tone-map the real frame into curr_tex (<= 1280x720, NO UI/touch overlay!).
   TransitionLocked(s, curr_tex, plume::RenderTextureLayout::COLOR_WRITE);
@@ -1169,9 +1200,6 @@ FgFrameResult FrameGenProcessFrame(VideoState &s, HostTexture &front, u32 src_sr
   auto *vk_prev = static_cast<plume::VulkanTexture *>(prev_tex.texture.get());
   auto *vk_curr = static_cast<plume::VulkanTexture *>(curr_tex.texture.get());
   auto *vk_gen = static_cast<plume::VulkanTexture *>(g_fg.gen_tex.texture.get());
-
-  GpuTimingMark(s, cmd, kGpuCatFrameGen);
-  GpuTimingDiagMark(s, cmd, "framegen");
 
   bool generated = false;
   if ((g_fg.backend == FgBackend::kZeroFgAuto || g_fg.backend == FgBackend::kZeroFgCompat) &&
