@@ -753,21 +753,7 @@ bool UploadFloatFile(VideoState &s, DeviceView dev, u32 offset, u32 stage, u32 r
   // cache, then issue a single write-only streaming memcpy into write-combined staging.
   static const bool kZeroBe = wos_stack_garbage_zero();
   if (kZeroBe) {
-    u32 fixed = 0;
-    const u32 n32 = regs * 4;
-    auto *raw32 = reinterpret_cast<u32 *>(dst_c.bytes);
-    auto *out32 = reinterpret_cast<u32 *>(dst_c.swapped);
-    for (u32 i = 0; i < n32; ++i) {
-      u32 raw = 0;
-      std::memcpy(&raw, src + i * 4, 4);
-      raw32[i] = raw;
-      u32 swapped = __builtin_bswap32(raw);
-      if (__builtin_expect(swapped == 0xBEBEBEBEu, 0)) {
-        swapped = 0u;
-        ++fixed;
-      }
-      out32[i] = swapped;
-    }
+    const u32 fixed = memo::CopyAndSwapConstsSanitize(dst_c.bytes, dst_c.swapped, src, regs * 4);
     if (fixed) {
       static std::atomic<u32> logged{0};
       if (logged.fetch_add(1, std::memory_order_relaxed) < 16)
@@ -4091,6 +4077,9 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
     u32 spec = 0;
     bool a2c = false;
     plume::RenderPipeline *pipeline = nullptr;
+    plume::RenderPipeline *slimPipeline = nullptr;
+    plume::RenderShader *slimPs = nullptr;
+    bool slimCached = false;
     ViewportInfo vp;
     u32 jitterIndex = 0;
     velocity::Target *velocity = nullptr;
@@ -4471,6 +4460,9 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
     fill.spec = spec;
     fill.a2c = a2c;
     fill.pipeline = pipeline;
+    fill.slimPipeline = nullptr;
+    fill.slimPs = nullptr;
+    fill.slimCached = false;
     fill.vp = vp;
     fill.fixed = sc;
     fill.sharedRing = ~0ull;
@@ -4532,36 +4524,41 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
       }
     }
   }
-  // Re-enable mathematically verified kFastTonemap539fc9f0Spv (FP32, max_err=0.0 across 10k
-  // random vectors, 68->1 CFG blocks, drops dead t2 fetch and 27 dead PWL branches; RelaxedPrecision
-  // stripped in ResolveFastTonemap539fc9f0Shader to eliminate any Mali FP16 darkening quirk).
-  if (ps && ps->hash == kFastTonemap539fc9f0Hash && !targets.velocity && sc.biasedTextures == 0 &&
-      sc.sintTexcoords == 0 && (sc.packedDec3 & 0xC0000000u) == 0x40000000u &&
-      (st.spec & kSpecAlphaTest) == 0 && !SkipByShader(st.vsHash, ps->hash)) {
-    if (plume::RenderShader *fast_ps = ResolveFastTonemap539fc9f0Shader(s)) {
-      PipelineState fast_st = st;
-      fast_st.ps = fast_ps;
-      fast_st.psHash = kFastTonemap539fc9f0PsoHash;
-      bool skip_fast = false;
-      if (plume::RenderPipeline *fast_pso =
-              GetOrCreatePipeline(s, fast_st, false, PsoSource::Draw, 0xFFFF, &skip_fast)) {
-        pipeline = fast_pso;
-        st.ps = fast_ps;
+  // Bypass kFastTonemap539fc9f0Spv and slim_ps on ps=539fc9f00bfb0b9c: device logs 006..019
+  // prove kFastTonemap cuts full8/front brightness by 53-57% (avg rgba 0.432 -> 0.187..0.204)
+  // while providing zero speedup at 2400x1080 msaa=2 (3.67 ms vs 3.44 ms). Use the original
+  // Xbox 360 539fc9f00bfb0b9c shader verbatim.
+  // Keep strip_atest=false so slimmed PS matches the verified 3b705f4 path (no speculative
+  // OpKill/OpPhi pruning), and cache the resolved slim PSO in ReplayMemo to eliminate the
+  // second GetOrCreatePipeline lookup per draw.
+  if (ps && ps->hash != kFastTonemap539fc9f0Hash && !targets.velocity &&
+      sc.biasedTextures == 0 && sc.sintTexcoords == 0 &&
+      (sc.packedDec3 & 0x80000000u) == 0 && !SkipByShader(st.vsHash, ps->hash)) {
+    if (memo && memo->slimCached) {
+      if (memo->slimPipeline) {
+        pipeline = memo->slimPipeline;
+        st.ps = memo->slimPs;
       }
-    }
-  } else if (ps && ps->hash != kFastTonemap539fc9f0Hash && !targets.velocity &&
-             sc.biasedTextures == 0 && sc.sintTexcoords == 0 &&
-             (sc.packedDec3 & 0x80000000u) == 0 && !SkipByShader(st.vsHash, ps->hash)) {
-    const bool strip_atest = (st.spec & kSpecAlphaTest) == 0 && !HostShaderSpecConstantsBaked(s);
-    if (plume::RenderShader *slim_ps = ResolveSlimPixelShader(s, *ps, st.spec, strip_atest)) {
-      PipelineState slim_st = st;
-      slim_st.ps = slim_ps;
-      slim_st.psHash = ps->hash ^ (strip_atest ? kSlimNoAlphaTestPsSalt : kSlimUnbiasedPsSalt);
-      bool skip_slim = false;
-      if (plume::RenderPipeline *slim_pso =
-              GetOrCreatePipeline(s, slim_st, false, PsoSource::Draw, 0xFFFF, &skip_slim)) {
-        pipeline = slim_pso;
-        st.ps = slim_ps;
+    } else {
+      plume::RenderPipeline *resolved_slim_pso = nullptr;
+      plume::RenderShader *resolved_slim_ps = nullptr;
+      if (plume::RenderShader *slim_ps = ResolveSlimPixelShader(s, *ps, st.spec, false)) {
+        PipelineState slim_st = st;
+        slim_st.ps = slim_ps;
+        slim_st.psHash = ps->hash ^ kSlimUnbiasedPsSalt;
+        bool skip_slim = false;
+        if (plume::RenderPipeline *slim_pso =
+                GetOrCreatePipeline(s, slim_st, false, PsoSource::Draw, 0xFFFF, &skip_slim)) {
+          resolved_slim_pso = slim_pso;
+          resolved_slim_ps = slim_ps;
+          pipeline = slim_pso;
+          st.ps = slim_ps;
+        }
+      }
+      if (memo) {
+        memo->slimPipeline = resolved_slim_pso;
+        memo->slimPs = resolved_slim_ps;
+        memo->slimCached = true;
       }
     }
   }

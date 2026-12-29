@@ -4,6 +4,7 @@
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 
 #include "gpu/native/renderer/src/gpu/bind_memo_logic.h"
 
@@ -82,12 +83,34 @@ void TestBarrierBaselineStageMask() {
          (kTopOfPipe | kTransfer | kColorOut));
 }
 
+void TestCopyAndSwapConstsSanitize() {
+  alignas(16) uint8_t src[19 * 4] = {};
+  alignas(16) uint8_t raw_out[19 * 4] = {};
+  alignas(16) uint8_t swap_out[19 * 4] = {};
+  uint32_t expected[19] = {};
+  for (uint32_t i = 0; i < 19; ++i) {
+    uint32_t host_val = (i == 0 || i == 3 || i == 7 || i == 17) ? 0xBEBEBEBEu : (0x3F800000u + i * 0x01020304u);
+    uint32_t be_val = __builtin_bswap32(host_val);
+    std::memcpy(src + i * 4, &be_val, 4);
+    expected[i] = (host_val == 0xBEBEBEBEu) ? 0u : host_val;
+  }
+  const uint32_t fixed = eot::gpu::memo::CopyAndSwapConstsSanitize(raw_out, swap_out, src, 19);
+  assert(fixed == 4u);
+  assert(std::memcmp(raw_out, src, sizeof(src)) == 0);
+  for (uint32_t i = 0; i < 19; ++i) {
+    uint32_t got = 0;
+    std::memcpy(&got, swap_out + i * 4, 4);
+    assert(got == expected[i]);
+  }
+}
+
 }  // namespace
 
 int main() {
   TestAbaAndCopyInvalidation();
   TestHeaderMismatchGuards();
   TestBarrierBaselineStageMask();
+  TestCopyAndSwapConstsSanitize();
   std::puts("bind_memo_test: all checks passed");
   return 0;
 }

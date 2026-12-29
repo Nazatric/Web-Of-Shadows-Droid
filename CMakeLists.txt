@@ -26,7 +26,7 @@ option(WOS_TOUCH_ON_DESKTOP "Offer the touch controls on desktop builds too" OFF
 option(WOS_BUILD_TESTS "Build the touch model tests (tests/, standard library only)" OFF)
 option(WOS_TOUCH_TESTS_ONLY "WOS_BUILD_TESTS without the SDK: the touch model is standard C++" OFF)
 option(WOS_ENABLE_NATIVE_RENDERER "Build the native Plume Vulkan renderer" ${ANDROID})
-option(WOS_ENABLE_LTO "Enable ThinLTO and section GC for Android Release builds" ON)
+option(WOS_ENABLE_LTO "Enable ThinLTO and section GC for Android Release builds" OFF)
 set(WOS_PGO_MODE "OFF" CACHE STRING "Clang PGO mode: OFF, gen, or use")
 set(WOS_PGO_PROFILE "" CACHE FILEPATH "Path to .profdata file when WOS_PGO_MODE=use")
 

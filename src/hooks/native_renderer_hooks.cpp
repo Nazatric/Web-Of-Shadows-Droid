@@ -657,10 +657,8 @@ extern "C" void wos_regs_overlay(uint32_t device, uint8_t* image, uint32_t image
     uint32_t device = 0;
     uint64_t epoch = 0;
     uint64_t gap = 0;
-    uint64_t serial = 0;
     uint16_t tw = 0;
     uint32_t sw = 0;
-    uint64_t last_use = 0;
     uint8_t in_fetch[0x180];
     uint8_t out_fetch[0x180];
     uint16_t fetch_dirty_mask = 0;
@@ -670,10 +668,11 @@ extern "C" void wos_regs_overlay(uint32_t device, uint8_t* image, uint32_t image
     uint32_t dirty_state_count = 0;
     uint32_t texobj_cleared = 0;
   };
-  constexpr size_t kOverlayMemoWays = 4;
-  static OverlayMemo memos[kOverlayMemoWays];
-  static size_t memo_mru = 0;
-  static uint64_t memo_seq = 0;
+  // Strict 1-way OverlayMemo: avoids the 4-way + rm.serial thrashing from 29b40b2 (which doubled
+  // wos_regs_overlay from 1.0-1.4 us/draw to 2.1-2.8 us/draw in logs 018/019). Because A->B->A
+  // always misses on a 1-way memo, rm.shadow_seen / rm.shadow_serial stay exact without checking
+  // rm.serial (which bumps on unrelated ALU constant packet batches).
+  static OverlayMemo memo;
 
   const uint64_t epoch_now = g_overlay_inputs_epoch.load(std::memory_order_relaxed);
   auto state_raw_at = [&](size_t i) -> uint32_t {
@@ -692,17 +691,13 @@ extern "C" void wos_regs_overlay(uint32_t device, uint8_t* image, uint32_t image
     return a0 == b0 && a1 == b1 && a2 == b2;
   };
 
-  for (size_t step = 0; step < kOverlayMemoWays; ++step) {
-    const size_t w = (memo_mru + step) & (kOverlayMemoWays - 1);
-    OverlayMemo& m = memos[w];
-    if (!m.valid || m.device != device || m.epoch != epoch_now || m.gap != rm.gap_serial ||
-        m.serial != rm.serial || m.tw != tw || m.sw != sw) {
-      continue;
-    }
-    bool memo_hit = true;
+  bool memo_hit = false;
+  if (memo.valid && memo.device == device && memo.epoch == epoch_now && memo.gap == rm.gap_serial &&
+      memo.tw == tw && memo.sw == sw) {
+    memo_hit = true;
     for (uint32_t tm = tw; tm; tm &= tm - 1) {
       const uint32_t slot = static_cast<uint32_t>(__builtin_ctz(tm));
-      if (!fetch_eq24(m.in_fetch + 24 * slot, image + 0x480 + 24 * slot)) {
+      if (!fetch_eq24(memo.in_fetch + 24 * slot, image + 0x480 + 24 * slot)) {
         memo_hit = false;
         break;
       }
@@ -710,45 +705,29 @@ extern "C" void wos_regs_overlay(uint32_t device, uint8_t* image, uint32_t image
     if (memo_hit) {
       for (uint32_t sm = sw; sm; sm &= sm - 1) {
         const uint32_t i = static_cast<uint32_t>(__builtin_ctz(sm));
-        if (m.in_state_raw[i] != state_raw_at(i)) {
+        if (memo.in_state_raw[i] != state_raw_at(i)) {
           memo_hit = false;
           break;
         }
       }
     }
-    if (memo_hit) {
-      for (uint32_t fm = m.fetch_dirty_mask; fm; fm &= fm - 1) {
-        const uint32_t slot = static_cast<uint32_t>(__builtin_ctz(fm));
-        std::memcpy(image + 0x480 + 24 * slot, m.out_fetch + 24 * slot, 24);
-      }
-      for (uint32_t k = 0; k < m.dirty_state_count; ++k) {
-        const uint16_t i = m.dirty_state_idx[k];
-        std::memcpy(image + kStateRegs[i].offset, &m.out_state_raw[i], 4);
-      }
-      for (uint32_t cm = m.texobj_cleared; cm; cm &= cm - 1) {
-        const uint32_t slot = static_cast<uint32_t>(__builtin_ctz(cm));
-        PutBe32(image + eot::gpu::dev::kTextureObject0 + 4 * slot, 0);
-      }
-      m.last_use = ++memo_seq;
-      memo_mru = w;
-      return;
+  }
+  if (memo_hit) {
+    for (uint32_t fm = memo.fetch_dirty_mask; fm; fm &= fm - 1) {
+      const uint32_t slot = static_cast<uint32_t>(__builtin_ctz(fm));
+      std::memcpy(image + 0x480 + 24 * slot, memo.out_fetch + 24 * slot, 24);
     }
+    for (uint32_t k = 0; k < memo.dirty_state_count; ++k) {
+      const uint16_t i = memo.dirty_state_idx[k];
+      std::memcpy(image + kStateRegs[i].offset, &memo.out_state_raw[i], 4);
+    }
+    for (uint32_t cm = memo.texobj_cleared; cm; cm &= cm - 1) {
+      const uint32_t slot = static_cast<uint32_t>(__builtin_ctz(cm));
+      PutBe32(image + eot::gpu::dev::kTextureObject0 + 4 * slot, 0);
+    }
+    return;
   }
 
-  size_t victim = 0;
-  uint64_t oldest = UINT64_MAX;
-  for (size_t w = 0; w < kOverlayMemoWays; ++w) {
-    if (!memos[w].valid || memos[w].epoch != epoch_now || memos[w].device != device ||
-        memos[w].gap != rm.gap_serial || memos[w].serial != rm.serial) {
-      victim = w;
-      break;
-    }
-    if (memos[w].last_use < oldest) {
-      oldest = memos[w].last_use;
-      victim = w;
-    }
-  }
-  OverlayMemo& memo = memos[victim];
   memo.valid = false;
   for (uint32_t tm = tw; tm; tm &= tm - 1) {
     const uint32_t slot = static_cast<uint32_t>(__builtin_ctz(tm));
@@ -853,11 +832,8 @@ extern "C" void wos_regs_overlay(uint32_t device, uint8_t* image, uint32_t image
   memo.device = device;
   memo.epoch = epoch_now;
   memo.gap = rm.gap_serial;
-  memo.serial = rm.serial;
   memo.tw = tw;
   memo.sw = sw;
-  memo.last_use = ++memo_seq;
-  memo_mru = victim;
   memo.valid = true;
 }
 

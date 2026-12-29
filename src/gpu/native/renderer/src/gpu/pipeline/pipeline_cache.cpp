@@ -459,12 +459,11 @@ PsoBuildResult BuildPipelineFromRecord(VideoState &s, const PsoRecord &r, PsoSou
   auto pipeline = GetOrCreatePipeline(s, st, true, source, r.templateIndex, &skipped);
   if (pipeline && r.state.psHash && !r.state.velocity &&
       r.state.psHash != kFastTonemap539fc9f0Hash) {
-    const bool strip_atest = (st.spec & kSpecAlphaTest) == 0 && !HostShaderSpecConstantsBaked(s);
     if (plume::RenderShader *slim_ps =
-            GetSlimPixelShaderByHash(s, r.state.psHash, st.spec, true, strip_atest)) {
+            GetSlimPixelShaderByHash(s, r.state.psHash, st.spec, true, false)) {
       PipelineState slim_st = st;
       slim_st.ps = slim_ps;
-      slim_st.psHash = r.state.psHash ^ (strip_atest ? kSlimNoAlphaTestPsSalt : kSlimUnbiasedPsSalt);
+      slim_st.psHash = r.state.psHash ^ kSlimUnbiasedPsSalt;
       bool skip_slim = false;
       (void)GetOrCreatePipeline(s, slim_st, true, source, r.templateIndex, &skip_slim);
     }

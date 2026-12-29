@@ -4825,8 +4825,7 @@ void GuestShadersStartPrewarm(VideoState &s) {
       (void)GetHostShaderByHash(s, job.hash, job.spec, job.is_pixel, true, job.variant);
       if (job.is_pixel && job.variant == VsVariant::Trimmed &&
           job.hash != kFastTonemap539fc9f0Hash) {
-        const bool strip_atest = (job.spec & kSpecAlphaTest) == 0 && !HostShaderSpecConstantsBaked(s);
-        (void)GetSlimPixelShaderByHash(s, job.hash, job.spec, true, strip_atest);
+        (void)GetSlimPixelShaderByHash(s, job.hash, job.spec, true, false);
       }
       pw_ref.done.store(++completed, std::memory_order_release);
     }

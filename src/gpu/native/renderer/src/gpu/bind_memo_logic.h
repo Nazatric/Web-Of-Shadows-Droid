@@ -4,8 +4,13 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
+
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 namespace eot::gpu::memo {
 
@@ -60,6 +65,44 @@ struct SingleBindMemo {
 // tilers never receive a zero stage mask.
 inline uint32_t MergeBarrierSrcStage(uint32_t baseline, uint32_t stage_bits) noexcept {
   return baseline | stage_bits;
+}
+
+// Fuses raw constant-file capture, big-endian->little-endian 32-bit byte swap, and 0xBEBEBEBEu
+// Xbox 360 stack-fill sanitization into a single pass (ARM64 NEON vectorized: 4 dwords / 16 bytes
+// per iteration). Returns the count of sanitized dwords.
+inline uint32_t CopyAndSwapConstsSanitize(uint8_t *raw_dst, uint8_t *swapped_dst,
+                                          const uint8_t *src, uint32_t dwords) noexcept {
+  constexpr uint32_t kStackFill = 0xBEBEBEBEu;
+  uint32_t fixed = 0;
+  uint32_t i = 0;
+#if defined(__aarch64__)
+  const uint32x4_t fill_vec = vdupq_n_u32(kStackFill);
+  const uint32x4_t zero_vec = vdupq_n_u32(0u);
+  for (; i + 4u <= dwords; i += 4u) {
+    const uint8x16_t raw = vld1q_u8(src + static_cast<size_t>(i) * 4u);
+    vst1q_u8(raw_dst + static_cast<size_t>(i) * 4u, raw);
+    const uint32x4_t swapped = vreinterpretq_u32_u8(vrev32q_u8(raw));
+    const uint32x4_t is_fill = vceqq_u32(swapped, fill_vec);
+    const uint32x4_t clean = vbslq_u32(is_fill, zero_vec, swapped);
+    vst1q_u8(swapped_dst + static_cast<size_t>(i) * 4u, vreinterpretq_u8_u32(clean));
+    if (vmaxvq_u32(is_fill) != 0u) {
+      fixed += (vgetq_lane_u32(is_fill, 0) != 0u) + (vgetq_lane_u32(is_fill, 1) != 0u) +
+               (vgetq_lane_u32(is_fill, 2) != 0u) + (vgetq_lane_u32(is_fill, 3) != 0u);
+    }
+  }
+#endif
+  for (; i < dwords; ++i) {
+    uint32_t raw = 0;
+    std::memcpy(&raw, src + static_cast<size_t>(i) * 4u, 4u);
+    std::memcpy(raw_dst + static_cast<size_t>(i) * 4u, &raw, 4u);
+    uint32_t swapped = __builtin_bswap32(raw);
+    if (__builtin_expect(swapped == kStackFill, 0)) {
+      swapped = 0u;
+      ++fixed;
+    }
+    std::memcpy(swapped_dst + static_cast<size_t>(i) * 4u, &swapped, 4u);
+  }
+  return fixed;
 }
 
 }  // namespace eot::gpu::memo
