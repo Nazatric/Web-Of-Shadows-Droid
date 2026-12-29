@@ -29,7 +29,7 @@ plume::RenderFramebuffer *GetFramebuffer(VideoState &s, HostTexture *const color
 HostTexture &SurfaceContentImage(GuestSurface &surf);
 
 HostTexture *SurfaceImageForDraw(VideoState &s, GuestSurface &surf, u32 samples,
-                                 bool writes_color = true);
+                                 bool writes_color = true, bool overwrite_color = false);
 
 HostTexture *SurfaceDepthSingle(VideoState &s, GuestSurface &surf, bool refresh);
 

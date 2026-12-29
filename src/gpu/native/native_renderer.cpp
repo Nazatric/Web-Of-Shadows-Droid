@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -287,9 +288,10 @@ void SyncInitialEotSettings(rex::ui::WindowSize win_size) {
   MobileBootOverrides boot_override;
 #if defined(__ANDROID__)
   // One-time migration off legacy heavy desktop defaults (main.138 021.log proved msaa=2 +
-  // shadow=4096 + shadow_d32=1 + r11g11b10=0 cost +7.01 ms GPU: 22.85 ms vs 15.84 ms). Users
-  // remain free to override any setting manually afterward.
-  if (!wos::Video().mobile_defaults_v2.Get()) {
+  // shadow=4096 + shadow_d32=1 + r11g11b10=0 cost +7.01 ms GPU: 22.85 ms vs 15.84 ms). Bumped to
+  // v3 because main.139 wrote mobile_defaults_v2=true while kRequiresRestart kept the old values
+  // on disk (observed in Spiderman Web Of Shadows.toml and main.140 024.log).
+  if (!wos::Video().mobile_defaults_v3.Get()) {
     bool changed = false;
     const int32_t cur_msaa = wos::Video().msaa.Get();
     const int32_t cur_shadow = wos::Video().shadow_map_size.Get();
@@ -320,13 +322,14 @@ void SyncInitialEotSettings(rex::ui::WindowSize win_size) {
       changed = true;
     }
     (void)wos::Video().mobile_defaults_v2.Set(true);
+    (void)wos::Video().mobile_defaults_v3.Set(true);
     if (changed) {
       boot_override.active = true;
       boot_override.msaa = new_msaa;
       boot_override.shadow_map_size = new_shadow;
       boot_override.shadow_d32 = new_d32;
       boot_override.hdr_r11g11b10 = new_r11;
-      REXLOG_INFO("wos: migrated legacy mobile config (msaa {}->{}, shadow {}->{}, d32 {}->{}, "
+      REXLOG_INFO("wos: migrated legacy mobile config v3 (msaa {}->{}, shadow {}->{}, d32 {}->{}, "
                   "r11g11b10 {}->{}); users can still override manually",
                   cur_msaa, new_msaa, cur_shadow, new_shadow,
                   cur_d32 ? 1 : 0, new_d32 ? 1 : 0, cur_r11 ? 1 : 0, new_r11 ? 1 : 0);
@@ -334,6 +337,36 @@ void SyncInitialEotSettings(rex::ui::WindowSize win_size) {
     const auto cfg_path = REX_PATHS().config_file.Get();
     if (!cfg_path.empty()) {
       (void)REX_SETTINGS().Save(cfg_path);
+      // Guard against Save() persisting pre-restart Get() values for kRequiresRestart keys.
+      if (changed) {
+        std::ifstream in(cfg_path);
+        if (in.is_open()) {
+          std::string content;
+          std::string line;
+          auto replace_key = [&](const char* key, const std::string& val) -> bool {
+            const std::string prefix = std::string(key) + " = ";
+            if (line.rfind(prefix, 0) == 0) {
+              line = prefix + val;
+              return true;
+            }
+            return false;
+          };
+          while (std::getline(in, line)) {
+            if (!replace_key("msaa", std::to_string(new_msaa)) &&
+                !replace_key("shadow_map_size", std::to_string(new_shadow)) &&
+                !replace_key("shadow_d32", new_d32 ? "true" : "false")) {
+              (void)replace_key("hdr_r11g11b10", new_r11 ? "true" : "false");
+            }
+            content += line;
+            content.push_back('\n');
+          }
+          in.close();
+          std::ofstream out(cfg_path, std::ios::trunc);
+          if (out.is_open()) {
+            out.write(content.data(), static_cast<std::streamsize>(content.size()));
+          }
+        }
+      }
     }
   }
 #endif

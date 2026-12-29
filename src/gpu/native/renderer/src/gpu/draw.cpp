@@ -344,7 +344,8 @@ u32 SelectPassSamples(const Targets &t, const DrawClass &c, bool stencil_twin) {
   return c0.content == GuestSurface::Content::Drawn ? ms : 1u;
 }
 
-bool SelectTargetImages(VideoState &s, Targets &t, const DrawClass &c) {
+bool SelectTargetImages(VideoState &s, Targets &t, const DrawClass &c,
+                        bool overwrite_color = false) {
   u32 samples = SelectPassSamples(t, c, s.stencil_ref_supported);
   if (t.depth && t.colorCount && samples > 1 && t.depth->host.sampleCount != samples)
     samples = 1;
@@ -356,8 +357,9 @@ bool SelectTargetImages(VideoState &s, Targets &t, const DrawClass &c) {
         !SurfaceMakeMultisampled(s, *t.depth))
       samples = 1;
   }
+  const bool safe_overwrite = overwrite_color && t.colorCount == 1 && !t.depth && samples == 1;
   for (u32 i = 0; i < t.colorCount; ++i) {
-    t.colorImage[i] = SurfaceImageForDraw(s, *t.color[i], samples, !c.nullPs);
+    t.colorImage[i] = SurfaceImageForDraw(s, *t.color[i], samples, !c.nullPs, safe_overwrite);
     if (!t.colorImage[i])
       return false;
   }
@@ -4236,7 +4238,33 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
       sigs[i] = SignSurface(*targets.color[i]);
     if (targets.depth)
       sigs[4] = SignSurface(*targets.depth);
-    if (!SelectTargetImages(s, targets, cls)) {
+    const u64 ps_h = ps ? ps->hash : 0;
+    const bool is_fullscreen_postfx_ps =
+        ps_h == 0x06ec6133c7103323ull || ps_h == 0x071334874089be9cull ||
+        ps_h == 0x13db8eca70a7303aull || ps_h == 0x2773a0f76e1bfd30ull ||
+        ps_h == 0x58ede5dc21c4d656ull || ps_h == 0x6811817f35e83fecull ||
+        ps_h == 0x539fc9f00bfb0b9cull;
+    const u32 win_tl = dev.U32(dev::kWindowScissorTL), win_br = dev.U32(dev::kWindowScissorBR);
+    const u32 scr_tl = dev.U32(dev::kScreenScissorTL), scr_br = dev.U32(dev::kScreenScissorBR);
+    const bool full_scissor =
+        targets.color[0] &&
+        static_cast<i32>(win_tl & 0x7FFFu) <= 0 &&
+        static_cast<i32>((win_tl >> 16) & 0x7FFFu) <= 0 &&
+        static_cast<i32>(win_br & 0x7FFFu) >= static_cast<i32>(targets.width) &&
+        static_cast<i32>((win_br >> 16) & 0x7FFFu) >= static_cast<i32>(targets.height) &&
+        static_cast<i32>(scr_tl & 0x7FFFu) <= 0 &&
+        static_cast<i32>((scr_tl >> 16) & 0x7FFFu) <= 0 &&
+        static_cast<i32>(scr_br & 0x7FFFu) >= static_cast<i32>(targets.width) &&
+        static_cast<i32>((scr_br >> 16) & 0x7FFFu) >= static_cast<i32>(targets.height);
+    const bool overwrite_color =
+        full_scissor && is_fullscreen_postfx_ps && vs && vs->hash == 0xb3a008449dbb3fa1ull &&
+        targets.colorCount == 1 && !targets.depth && targets.color[0] &&
+        !targets.color[0]->isDepth && targets.color[0]->host.sampleCount == 1 &&
+        !cls.blend && !cls.depthTest && !cls.stencil && !cls.nullPs &&
+        !pk.indexed && !pk.rectList && pk.vertexCount == 3 && pk.prim == 4 &&
+        (dev.U32(dev::kColorControl) & 0x8u) == 0 &&
+        (dev.U32(dev::kColorMask) & 0xFu) == 0xFu;
+    if (!SelectTargetImages(s, targets, cls, overwrite_color)) {
       Dropped("surface image unavailable", 0x6016);
       return;
     }
@@ -4557,8 +4585,8 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
   // Re-enable kill-free Early-Z/FPK/LRZ slimming when alphaTest == 0 (all 13 hottest scene/
   // bloom/tonemap shaders verified 13/13 spirv-val PASS; main.138 black walls were proven to be
   // the 64-byte last_bind.indices truncation fixed in e7e091e, NOT StripDeadAlphaTestSpec).
-  // Keep 539fc9f00bfb0b9c on the original Xbox 360 shader (now FP16-relaxed in shader cache).
-  if (ps && ps->hash != kFastTonemap539fc9f0Hash && !targets.velocity &&
+  // Allow slim_ps (not kFastTonemap539fc9f0Spv, keeping t2 intact) on 539fc9f00bfb0b9c too.
+  if (ps && !targets.velocity &&
       sc.biasedTextures == 0 && sc.sintTexcoords == 0 &&
       (sc.packedDec3 & 0x80000000u) == 0 && !SkipByShader(st.vsHash, ps->hash)) {
     if (memo && memo->slimCached) {

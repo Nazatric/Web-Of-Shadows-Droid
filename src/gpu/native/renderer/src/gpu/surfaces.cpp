@@ -242,6 +242,13 @@ bool IsShadowTile(const GuestSurface &surface) { return ShadowTileShape(surface)
 plume::RenderFormat SurfaceHostFormat(const GuestSurface &surface) {
   if (surface.isDepth)
     return ShadowTileShape(surface) ? ShadowDepthFormat() : DepthRenderTargetFormat();
+  // WoS port: all 6 bloom shaders + tonemap 539fc9f00bfb0b9c have zero alpha reads (verified via
+  // SPIR-V audit across 06ec6133, 07133487, 13db8eca, 2773a0f7, 58ede5dc, 6811817f, 539fc9f0).
+  // Halve bloom bandwidth & tile footprint using R11G11B10_FLOAT while keeping 1x1 eye-adaptation
+  // on full RGBA16F.
+  if (surface.colorFormat == 7 && surface.width <= 512 && surface.height <= 256 &&
+      !(surface.width == 1 && surface.height == 1) && HdrR11G11B10Enabled())
+    return plume::RenderFormat::R11G11B10_FLOAT;
   return ConvertColorRenderTargetFormat(surface.colorFormat);
 }
 
@@ -925,6 +932,16 @@ bool SurfaceTakeBack(VideoState &s, GuestSurface &surf, bool lender_overwritten)
   }
   GpuTimingMark(s, s.command_list, kGpuCatResolve);
   LogTransfer(s, surf, "take back from mirror");
+  {
+    static u32 s_tb_logged = 0;
+    if (s.gameplay_active.load(std::memory_order_acquire) && s.guest_frames >= 1800 &&
+        s_tb_logged < 16) {
+      ++s_tb_logged;
+      EOT_INFO("[takeback] t{} surf {:#x} {}x{} cfmt={} depth={} smp={} lender={:#x} lastPs={:016x}",
+               s.guest_frames, surf.va, surf.width, surf.height, surf.colorFormat,
+               surf.isDepth ? 1 : 0, surf.host.sampleCount, lender->va, surf.lastDrawPs);
+    }
+  }
   // WoS port: when lender->host remains live for other consumers (combat post-fx, tonemap,
   // pause blur), copy pixels back without stealing lender->host.
   FlushPendingResolveCopies(s);
@@ -1007,16 +1024,27 @@ bool FlushAliasCopy(VideoState &s, GuestTexture &t) {
 }
 
 HostTexture *SurfaceImageForDraw(VideoState &s, GuestSurface &surf, u32 samples,
-                                 bool writes_color) {
+                                 bool writes_color, bool overwrite_color) {
   if (!SurfaceHasImage(surf))
     return nullptr;
   const bool want_single = samples == 1 && surf.host.sampleCount > 1;
   if (!want_single && !surf.host.valid() && !SurfaceMakeMultisampled(s, surf))
     return nullptr;
-  // WoS port: a borrowed depth surface (handed to a resolve mirror) must get its image back
-  // before either a direct host bind or the single-sample path below uses it.
-  if (surf.content == GuestSurface::Content::Borrowed)
-    SurfaceTakeBack(s, surf);
+  // WoS port: a borrowed surface overwritten completely by a verified fullscreen opaque post-fx
+  // draw needs no copyTextureRegion take-back — drop the borrow cleanly (leaving lender->host
+  // intact for sampling in this same draw) and discard on next pass.
+  if (surf.content == GuestSurface::Content::Borrowed) {
+    if (overwrite_color && writes_color && !want_single && !surf.isDepth &&
+        surf.host.sampleCount == 1) {
+      DropBorrow(surf);
+      surf.content = GuestSurface::Content::Undefined;
+      surf.contentInSingle = false;
+      surf.imagesAgree = false;
+      surf.host.needsClear = true;
+    } else {
+      SurfaceTakeBack(s, surf);
+    }
+  }
   if (!writes_color) {
     if (!want_single)
       return &surf.host;

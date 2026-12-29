@@ -70,6 +70,8 @@ class VideoSettings final : public rex::SettingOwner {
               "Use 32-bit R11G11B10F for 7e3 HDR color targets (cfmt 3/12) to halve bandwidth",
               rex::kRequiresRestart);
   REX_SETTING(bool, mobile_defaults_v2, false,
+              "Internal marker: legacy v2 migration (superseded by v3)");
+  REX_SETTING(bool, mobile_defaults_v3, false,
               "Internal marker: one-time migration off legacy heavy desktop mobile defaults");
   REX_SETTING(int32_t, vrs_mode, 0,
               "Variable Rate Shading mode on supported GPUs "
