@@ -178,7 +178,16 @@ void PushSettingToEot(std::string_view sdk_key, std::string_view cvar_name) {
   }
 }
 
-void ApplyLiveEotTargetsAndTuning(bool mark_dirty) {
+struct MobileBootOverrides {
+  bool active = false;
+  int32_t msaa = 0;
+  int32_t shadow_map_size = 0;
+  bool shadow_d32 = false;
+  bool hdr_r11g11b10 = true;
+};
+
+void ApplyLiveEotTargetsAndTuning(bool mark_dirty,
+                                  const MobileBootOverrides* boot_override = nullptr) {
   static double last_scale = -1.0;
   static int32_t last_msaa = -1;
   static int32_t last_aniso = -1;
@@ -193,7 +202,9 @@ void ApplyLiveEotTargetsAndTuning(bool mark_dirty) {
     rex::cvar::SetFlagByName("eot_render_scale", std::to_string(std::clamp(scale, 0.5, 2.0)));
   }
 
-  const int32_t msaa = wos::Video().msaa.Get();
+  const int32_t msaa = (boot_override && boot_override->active)
+                           ? boot_override->msaa
+                           : wos::Video().msaa.Get();
   const int32_t clean_msaa = (msaa == 2 || msaa == 4 || msaa == 8) ? msaa : 0;
   rex::cvar::SetFlagByName("wos_msaa", std::to_string(clean_msaa));
 
@@ -205,12 +216,19 @@ void ApplyLiveEotTargetsAndTuning(bool mark_dirty) {
   if (!mark_dirty) {
     // Format/scale-defining resources must stay immutable for the active session; mutating them
     // live mismatches already-allocated VkImages/VkPipelines and triggers Mali CSF GPU faults.
-    // Read staged GetText() values so any one-time boot migration applies on this launch.
-    const int32_t shadow_size = std::atoi(wos::Video().shadow_map_size.GetText().c_str());
+    // Apply explicit migrated boot values immediately (kRequiresRestart settings do not update
+    // Get()/GetText() until the next launch).
+    const int32_t shadow_size = (boot_override && boot_override->active)
+                                    ? boot_override->shadow_map_size
+                                    : wos::Video().shadow_map_size.Get();
     const int32_t clean_shadow =
         (shadow_size == 1024 || shadow_size == 2048 || shadow_size == 4096) ? shadow_size : 0;
-    const bool shadow_d32 = wos::Video().shadow_d32.GetText() == "true";
-    const bool hdr_r11 = wos::Video().hdr_r11g11b10.GetText() == "true";
+    const bool shadow_d32 = (boot_override && boot_override->active)
+                                ? boot_override->shadow_d32
+                                : wos::Video().shadow_d32.Get();
+    const bool hdr_r11 = (boot_override && boot_override->active)
+                             ? boot_override->hdr_r11g11b10
+                             : wos::Video().hdr_r11g11b10.Get();
     rex::cvar::SetFlagByName("eot_shadow_map_size", std::to_string(clean_shadow));
     rex::cvar::SetFlagByName("wos_shadow_d32", shadow_d32 ? "true" : "false");
     rex::cvar::SetFlagByName("wos_hdr_r11g11b10", hdr_r11 ? "true" : "false");
@@ -266,6 +284,7 @@ void SyncInitialEotSettings(rex::ui::WindowSize win_size) {
 
   PushSettingToEot("gpu.vsync", "eot_vsync");
   PushSettingToEot("gpu.frame_limit", "eot_fps_limit");
+  MobileBootOverrides boot_override;
 #if defined(__ANDROID__)
   // One-time migration off legacy heavy desktop defaults (main.138 021.log proved msaa=2 +
   // shadow=4096 + shadow_d32=1 + r11g11b10=0 cost +7.01 ms GPU: 22.85 ms vs 15.84 ms). Users
@@ -276,28 +295,41 @@ void SyncInitialEotSettings(rex::ui::WindowSize win_size) {
     const int32_t cur_shadow = wos::Video().shadow_map_size.Get();
     const bool cur_d32 = wos::Video().shadow_d32.Get();
     const bool cur_r11 = wos::Video().hdr_r11g11b10.Get();
+    int32_t new_msaa = cur_msaa;
+    int32_t new_shadow = cur_shadow;
+    bool new_d32 = cur_d32;
+    bool new_r11 = cur_r11;
     if (cur_msaa >= 2) {
+      new_msaa = 0;
       (void)wos::Video().msaa.Set(0);
       changed = true;
     }
     if (cur_shadow > 2048) {
+      new_shadow = 2048;
       (void)wos::Video().shadow_map_size.Set(2048);
       changed = true;
     }
     if (cur_d32) {
+      new_d32 = false;
       (void)wos::Video().shadow_d32.Set(false);
       changed = true;
     }
     if (!cur_r11) {
+      new_r11 = true;
       (void)wos::Video().hdr_r11g11b10.Set(true);
       changed = true;
     }
     (void)wos::Video().mobile_defaults_v2.Set(true);
     if (changed) {
-      REXLOG_INFO("wos: migrated legacy mobile config (msaa {}->0, shadow {}->{}, d32 {}->0, "
-                  "r11g11b10 {}->1); users can still override manually",
-                  cur_msaa, cur_shadow, cur_shadow > 2048 ? 2048 : cur_shadow,
-                  cur_d32 ? 1 : 0, cur_r11 ? 1 : 0);
+      boot_override.active = true;
+      boot_override.msaa = new_msaa;
+      boot_override.shadow_map_size = new_shadow;
+      boot_override.shadow_d32 = new_d32;
+      boot_override.hdr_r11g11b10 = new_r11;
+      REXLOG_INFO("wos: migrated legacy mobile config (msaa {}->{}, shadow {}->{}, d32 {}->{}, "
+                  "r11g11b10 {}->{}); users can still override manually",
+                  cur_msaa, new_msaa, cur_shadow, new_shadow,
+                  cur_d32 ? 1 : 0, new_d32 ? 1 : 0, cur_r11 ? 1 : 0, new_r11 ? 1 : 0);
     }
     const auto cfg_path = REX_PATHS().config_file.Get();
     if (!cfg_path.empty()) {
@@ -305,7 +337,7 @@ void SyncInitialEotSettings(rex::ui::WindowSize win_size) {
     }
   }
 #endif
-  ApplyLiveEotTargetsAndTuning(false);
+  ApplyLiveEotTargetsAndTuning(false, boot_override.active ? &boot_override : nullptr);
 }
 
 }  // namespace

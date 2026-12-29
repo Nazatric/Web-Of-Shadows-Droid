@@ -144,6 +144,53 @@ void TestDepthAspectReadbackBpp() {
   assert(eot::gpu::memo::DepthAspectReadbackBpp(/*is_rgba16f=*/true) == 8u);
 }
 
+void TestMultiBindMemoInvalidateAll() {
+  eot::gpu::memo::MultiBindMemo<FakeTex *, 4> mm;
+  FakeTex a{1}, b{2};
+  uint32_t desc_a[80] = {};
+  uint32_t desc_b[80] = {};
+  for (uint32_t i = 0; i < 80; ++i) {
+    desc_a[i] = 1000u + i;
+    desc_b[i] = 2000u + i;
+  }
+
+  // Store A into way 0, B into way 1.
+  auto &wa = mm.PickVictim(10);
+  wa.mask = 0x1; wa.frame = 10; wa.generation = 1; wa.textures[0] = &a;
+  eot::gpu::memo::CopyDescriptorIndices(wa.indices, desc_a);
+  mm.FinalizeStore(mm.mru, true, false);
+  const size_t way_a = mm.mru;
+
+  auto &wb = mm.PickVictim(10);
+  wb.mask = 0x2; wb.frame = 10; wb.generation = 1; wb.textures[1] = &b;
+  eot::gpu::memo::CopyDescriptorIndices(wb.indices, desc_b);
+  mm.FinalizeStore(mm.mru, true, false);
+  const size_t way_b = mm.mru;
+  assert(way_a != way_b);
+
+  // Both A and B stay live across alternating draws, with full 320-byte descriptors intact.
+  assert(mm.ways[way_a].MatchesHeader(0x1, 1, 10, 0, false, false, 0, false));
+  assert(mm.ways[way_b].MatchesHeader(0x2, 1, 10, 0, false, false, 0, false));
+  assert(mm.ways[way_a].indices[79] == 1079u);
+  assert(mm.ways[way_b].indices[79] == 2079u);
+
+  // copied_while_binding MUST invalidate ALL 4 ways (not just MRU).
+  mm.FinalizeStore(way_b, true, true);
+  for (size_t i = 0; i < 4; ++i)
+    assert(!mm.ways[i].valid);
+
+  // Re-store A & B, then !memo_can_store MUST invalidate ALL 4 ways.
+  auto &wa2 = mm.PickVictim(10);
+  wa2.mask = 0x1; wa2.frame = 10; wa2.generation = 1;
+  mm.FinalizeStore(mm.mru, true, false);
+  auto &wb2 = mm.PickVictim(10);
+  wb2.mask = 0x2; wb2.frame = 10; wb2.generation = 1;
+  mm.FinalizeStore(mm.mru, true, false);
+  mm.FinalizeStore(mm.mru, false, false);
+  for (size_t i = 0; i < 4; ++i)
+    assert(!mm.ways[i].valid);
+}
+
 }  // namespace
 
 int main() {
@@ -153,6 +200,7 @@ int main() {
   TestCopyAndSwapConstsSanitize();
   TestDescriptorIndicesFull320Bytes();
   TestDepthAspectReadbackBpp();
+  TestMultiBindMemoInvalidateAll();
   std::puts("bind_memo_test: all checks passed");
   return 0;
 }

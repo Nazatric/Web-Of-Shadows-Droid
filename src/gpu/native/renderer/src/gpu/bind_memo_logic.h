@@ -56,6 +56,60 @@ struct SingleBindMemo {
   }
 };
 
+// Provably safe N-way MRU/LRU texture-bind memo. Eliminates A->B->A->B thrashing across
+// alternating world materials while guaranteeing BOTH invariants that commit 9566d24 broke:
+//   1. Callers copy all 80 descriptor words (320 bytes) via CopyDescriptorIndices.
+//   2. Any copied_while_binding, !memo_can_store, or masked_tex == 0 calls InvalidateAll(),
+//      clearing EVERY way so stale descriptor slots can never survive an intervening copy/resolve.
+template <typename TexturePtr, size_t kWays = 4>
+struct MultiBindMemo {
+  SingleBindMemo<TexturePtr> ways[kWays];
+  uint64_t seq = 0;
+  uint64_t last_use[kWays] = {};
+  size_t mru = 0;
+
+  void InvalidateAll() noexcept {
+    for (size_t i = 0; i < kWays; ++i) {
+      ways[i].Invalidate();
+      last_use[i] = 0;
+    }
+  }
+
+  SingleBindMemo<TexturePtr> &PickVictim(uint64_t cur_frame) noexcept {
+    for (size_t i = 0; i < kWays; ++i) {
+      if (!ways[i].valid || ways[i].frame != cur_frame) {
+        mru = i;
+        return ways[i];
+      }
+    }
+    size_t victim = 0;
+    uint64_t oldest = last_use[0];
+    for (size_t i = 1; i < kWays; ++i) {
+      if (last_use[i] < oldest) {
+        oldest = last_use[i];
+        victim = i;
+      }
+    }
+    mru = victim;
+    return ways[victim];
+  }
+
+  void MarkHit(size_t way) noexcept {
+    mru = way;
+    last_use[way] = ++seq;
+  }
+
+  void FinalizeStore(size_t way, bool memo_can_store, bool copied_while_binding) noexcept {
+    if (!memo_can_store || copied_while_binding) {
+      InvalidateAll();
+      return;
+    }
+    ways[way].valid = true;
+    last_use[way] = ++seq;
+    mru = way;
+  }
+};
+
 // Compile-time enforced 320-byte copy of all 5 contiguous descriptor arrays inside
 // SharedConstants (texture2D[16], texture3D[16], textureCube[16], texture1D[16], sampler[16]).
 // Prevents accidental 64-byte truncation (sizeof(sc.texture2DIndices)) that zeroed cube maps and

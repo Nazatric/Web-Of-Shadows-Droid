@@ -216,7 +216,7 @@ RELAX_STOP_PREFIXES = ("OpImageSample", "OpImageFetch", "OpImageRead", "OpImageG
 RELAX_STOP_OPS = frozenset({
     "OpVectorTimesMatrix", "OpMatrixTimesVector", "OpMatrixTimesMatrix", "OpOuterProduct",
     "OpTranspose", "OpDeterminant", "OpMatrixInverse", "OpFunctionCall", "OpFunctionParameter",
-    "OpUndef",
+    "OpUndef", "OpDot", "OpFDiv",  # Xbox 360 dot/div stay FP32 (prevents fog/distance overflow)
 })
 RELAX_INST_RE = re.compile(r"^\s*(?:%(\S+)\s*=\s*)?(Op\w+)\b(.*)$")
 RELAX_ID_RE = re.compile(r"%(\S+?)(?=[\s,=\]]|$)")
@@ -228,6 +228,7 @@ RELAX_EXACT_OUTPUTS = frozenset({
 })
 RELAX_EXT_DENY = ("Interpolate", "Pack", "Unpack", "Modf", "Frexp", "Ldexp", "FindILsb",
                   "FindSMsb", "FindUMsb",  # exactness / packing
+                  "Pow", "Exp", "Log", "Sqrt", "InverseSqrt",  # match StripUnsafeRelaxedPrecision
                   "Normalize", "Reflect", "Refract", "Cross", "FaceForward", "Length", "Distance",
                   "Determinant", "MatrixInverse", "Transpose")  # geometry, not colour
 
@@ -338,12 +339,16 @@ class _Mod:
         def is_local(var: str | None) -> bool:
             return var is not None and self.var_storage.get(var) in ("Function", "Private")
 
-        def store_var(idx: int) -> tuple[str, str] | None:
+        def store_var(idx: int) -> tuple[str, str, bool] | None:
             rid, op, ids, _ = self.body[idx]
             if op != "OpStore" or len(ids) < 2:
                 return None
             var = self.base_var(ids[0])
-            return (var, ids[1]) if is_local(var) else None
+            if not is_local(var):
+                return None
+            # Whole-variable store kills prior defs; partial OpAccessChain store (e.g. writing
+            # only .w = 1.0) MUST union with prior defs so earlier .rgb writes stay visible.
+            return (var, ids[1], ids[0] == var)
 
         succ: dict[str | None, list[str | None]] = {lbl: [] for lbl, _ in blocks}
         order = [lbl for lbl, _ in blocks]
@@ -364,15 +369,15 @@ class _Mod:
             for out in outs:
                 preds[out].append(lbl)
 
-        # gen[b]: the store per variable that reaches the end of block b (last store wins there)
-        gen = {}
+        # block_ops[b]: sequence of (var, val, is_whole) stores in block b
+        block_ops: dict[str | None, list[tuple[str, str, bool]]] = {}
         for lbl, idxs in blocks:
-            written: dict[str, str] = {}
+            ops: list[tuple[str, str, bool]] = []
             for idx in idxs:
                 sv = store_var(idx)
                 if sv is not None:
-                    written[sv[0]] = sv[1]
-            gen[lbl] = written
+                    ops.append(sv)
+            block_ops[lbl] = ops
 
         IN: dict[str | None, dict[str, set[str]]] = {lbl: {} for lbl, _ in blocks}
         OUT: dict[str | None, dict[str, set[str]]] = {lbl: {} for lbl, _ in blocks}
@@ -384,8 +389,11 @@ class _Mod:
                     for var, vals in OUT[p].items():
                         new_in.setdefault(var, set()).update(vals)
                 new_out = {var: set(vals) for var, vals in new_in.items()}
-                for var, val in gen[lbl].items():
-                    new_out[var] = {val}
+                for var, val, is_whole in block_ops[lbl]:
+                    if is_whole:
+                        new_out[var] = {val}
+                    else:
+                        new_out.setdefault(var, set()).add(val)
                 if new_in != IN[lbl] or new_out != OUT[lbl]:
                     IN[lbl], OUT[lbl] = new_in, new_out
                     changed = True
@@ -398,7 +406,11 @@ class _Mod:
                 rid, op, ids, _ = self.body[idx]
                 sv = store_var(idx)
                 if sv is not None:
-                    cur[sv[0]] = {sv[1]}
+                    var, val, is_whole = sv
+                    if is_whole:
+                        cur[var] = {val}
+                    else:
+                        cur.setdefault(var, set()).add(val)
                 elif op == "OpLoad" and rid and len(ids) >= 2:
                     var = self.base_var(ids[1])
                     if is_local(var) and cur.get(var):
