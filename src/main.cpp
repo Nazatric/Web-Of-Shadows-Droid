@@ -167,6 +167,29 @@ const char* CrashSignalName(int sig) noexcept {
   }
 }
 
+extern "C" __attribute__((weak)) const char* plume_last_vk_op() noexcept;
+extern "C" __attribute__((weak)) int plume_last_vk_in_call() noexcept;
+
+void WriteDec(int fd, int64_t v) noexcept {
+  char buf[24];
+  size_t len = 0;
+  uint64_t uv = 0;
+  if (v < 0) {
+    buf[len++] = '-';
+    uv = static_cast<uint64_t>(-(v + 1)) + 1;
+  } else {
+    uv = static_cast<uint64_t>(v);
+  }
+  char tmp[22];
+  size_t n = 0;
+  do {
+    tmp[n++] = static_cast<char>('0' + (uv % 10));
+    uv /= 10;
+  } while (uv != 0);
+  while (n > 0) buf[len++] = tmp[--n];
+  (void)::write(fd, buf, len);
+}
+
 void CrashSignalHandler(int sig, siginfo_t* info, void* uctx_raw) noexcept {
   static volatile sig_atomic_t in_handler = 0;
   if (in_handler) _exit(128 + sig);
@@ -175,28 +198,38 @@ void CrashSignalHandler(int sig, siginfo_t* info, void* uctx_raw) noexcept {
   char thread_name[32]{};
   prctl(PR_GET_NAME, thread_name, 0, 0, 0);
   const uintptr_t fault = info ? reinterpret_cast<uintptr_t>(info->si_addr) : 0;
-  uintptr_t pc = 0, lr = 0;
+  const int si_code = info ? info->si_code : 0;
+  const char* vk_op = (plume_last_vk_op != nullptr) ? plume_last_vk_op() : "unavailable";
+  const int vk_in_call = (plume_last_vk_in_call != nullptr) ? plume_last_vk_in_call() : -1;
+  uintptr_t pc = 0, lr = 0, sp = 0, pstate = 0;
 #if defined(__aarch64__)
-  if (auto* uctx = static_cast<ucontext_t*>(uctx_raw)) {
+  const ucontext_t* uctx = static_cast<const ucontext_t*>(uctx_raw);
+  if (uctx != nullptr) {
     pc = static_cast<uintptr_t>(uctx->uc_mcontext.pc);
     lr = static_cast<uintptr_t>(uctx->uc_mcontext.regs[30]);
+    sp = static_cast<uintptr_t>(uctx->uc_mcontext.sp);
+    pstate = static_cast<uintptr_t>(uctx->uc_mcontext.pstate);
   }
 #else
   (void)uctx_raw;
 #endif
 
   __android_log_print(ANDROID_LOG_FATAL, "WoSCrash",
-                      "FATAL %s (%d) thread=%s fault=0x%lx pc=0x%lx lr=0x%lx",
-                      CrashSignalName(sig), sig, thread_name,
+                      "FATAL %s (%d) si_code=%d thread=%s fault=0x%lx pc=0x%lx lr=0x%lx sp=0x%lx vk=%s in_call=%d",
+                      CrashSignalName(sig), sig, si_code, thread_name,
                       static_cast<unsigned long>(fault),
                       static_cast<unsigned long>(pc),
-                      static_cast<unsigned long>(lr));
+                      static_cast<unsigned long>(lr),
+                      static_cast<unsigned long>(sp),
+                      vk_op ? vk_op : "null", vk_in_call);
 
   const int fd = ::open("/storage/emulated/0/WOB/LOGS/crash_last.log",
                         O_WRONLY | O_CREAT | O_TRUNC, 0644);
   if (fd >= 0) {
     WriteStr(fd, "=== WoS NATIVE CRASH ===\nsignal: ");
     WriteStr(fd, CrashSignalName(sig));
+    WriteStr(fd, "\nsi_code: ");
+    WriteDec(fd, si_code);
     WriteStr(fd, "\nthread: ");
     WriteStr(fd, thread_name);
     WriteStr(fd, "\nfault_addr: ");
@@ -205,6 +238,28 @@ void CrashSignalHandler(int sig, siginfo_t* info, void* uctx_raw) noexcept {
     WriteHex(fd, pc);
     WriteStr(fd, "\nlr: ");
     WriteHex(fd, lr);
+    WriteStr(fd, "\nsp: ");
+    WriteHex(fd, sp);
+    WriteStr(fd, "\npstate: ");
+    WriteHex(fd, pstate);
+    WriteStr(fd, "\nvk_last_op: ");
+    WriteStr(fd, vk_op ? vk_op : "null");
+    WriteStr(fd, "\nvk_in_call: ");
+    WriteDec(fd, vk_in_call);
+#if defined(__aarch64__)
+    if (uctx != nullptr) {
+      WriteStr(fd, "\nregisters:\n");
+      for (int i = 0; i < 31; ++i) {
+        if ((i & 3) == 0) WriteStr(fd, "  ");
+        WriteStr(fd, "x");
+        if (i < 10) WriteStr(fd, "0");
+        WriteDec(fd, i);
+        WriteStr(fd, "=");
+        WriteHex(fd, static_cast<uintptr_t>(uctx->uc_mcontext.regs[i]));
+        WriteStr(fd, ((i & 3) == 3 || i == 30) ? "\n" : " ");
+      }
+    }
+#endif
     WriteStr(fd, "\nbacktrace:\n");
     CrashBacktraceState st{fd, 0};
     _Unwind_Backtrace(CrashUnwindCallback, &st);

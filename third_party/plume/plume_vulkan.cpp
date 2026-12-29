@@ -46,6 +46,31 @@
 // TODO:
 // - Fix resource pools.
 
+namespace {
+    // Async-signal-safe per-thread breadcrumb so CrashSignalHandler reports the exact Vulkan call
+    // running (or most recently returned) when a driver SIGSEGV/SIGABRT hits.
+    thread_local const char *g_last_vk_op = "none";
+    thread_local int g_last_vk_in_call = 0;
+
+    struct VkCallScope {
+        explicit VkCallScope(const char *op) noexcept {
+            g_last_vk_op = op;
+            g_last_vk_in_call = 1;
+        }
+        ~VkCallScope() noexcept {
+            g_last_vk_in_call = 0;
+        }
+    };
+}  // namespace
+
+extern "C" const char *plume_last_vk_op() noexcept {
+    return g_last_vk_op;
+}
+
+extern "C" int plume_last_vk_in_call() noexcept {
+    return g_last_vk_in_call;
+}
+
 namespace plume {
     static bool isStockAdrenoVulkanDevice(const VulkanDevice *device) {
 #if defined(__ANDROID__)
@@ -1213,10 +1238,12 @@ namespace plume {
 
     VulkanTexture::~VulkanTexture() {
         if (imageView != VK_NULL_HANDLE) {
+            VkCallScope vk_scope("vkDestroyImageView(tex)");
             vkDestroyImageView(device->vk, imageView, nullptr);
         }
 
         if (ownership && (vk != VK_NULL_HANDLE)) {
+            VkCallScope vk_scope("vmaDestroyImage");
             vmaDestroyImage(device->allocator, vk, allocation);
         }
     }
@@ -1234,7 +1261,11 @@ namespace plume {
         viewInfo.components.a = VK_COMPONENT_SWIZZLE_IDENTITY;
         viewInfo.subresourceRange = imageSubresourceRange;
         
-        VkResult res = vkCreateImageView(device->vk, &viewInfo, nullptr, &imageView);
+        VkResult res;
+        {
+            VkCallScope vk_scope("vkCreateImageView(tex)");
+            res = vkCreateImageView(device->vk, &viewInfo, nullptr, &imageView);
+        }
         if (res != VK_SUCCESS) {
             logVulkanDiagnostic("vkCreateImageView failed with error code 0x%X.", res);
             return;
@@ -1285,7 +1316,11 @@ namespace plume {
         viewInfo.subresourceRange.baseArrayLayer = desc.arrayIndex;
         viewInfo.subresourceRange.layerCount = arraySize;
 
-        VkResult res = vkCreateImageView(texture->device->vk, &viewInfo, nullptr, &vk);
+        VkResult res;
+        {
+            VkCallScope vk_scope("vkCreateImageView");
+            res = vkCreateImageView(texture->device->vk, &viewInfo, nullptr, &vk);
+        }
         if (res != VK_SUCCESS) {
             logVulkanDiagnostic("vkCreateImageView failed with error code 0x%X.", res);
             return;
@@ -1294,6 +1329,7 @@ namespace plume {
 
     VulkanTextureView::~VulkanTextureView() {
         if (vk != VK_NULL_HANDLE) {
+            VkCallScope vk_scope("vkDestroyImageView");
             vkDestroyImageView(texture->device->vk, vk, nullptr);
         }
     }
@@ -2528,6 +2564,7 @@ namespace plume {
         writeDescriptor.pImageInfo = imageInfo;
         writeDescriptor.pTexelBufferView = texelBufferView;
 
+        VkCallScope vk_scope("vkUpdateDescriptorSets");
         vkUpdateDescriptorSets(device->vk, 1, &writeDescriptor, 0, nullptr);
     }
 
@@ -3622,10 +3659,12 @@ namespace plume {
         if (arm_mali && ++resetsSinceRecreate >= kMaliPoolRecreateEvery) {
             resetsSinceRecreate = 0;
             if (vk != VK_NULL_HANDLE) {
+                VkCallScope vk_scope("vkFreeCommandBuffers(mali)");
                 vkFreeCommandBuffers(queue->device->vk, commandPool, 1, &vk);
                 vk = VK_NULL_HANDLE;
             }
             if (commandPool != VK_NULL_HANDLE) {
+                VkCallScope vk_scope("vkDestroyCommandPool(mali)");
                 vkDestroyCommandPool(queue->device->vk, commandPool, nullptr);
                 commandPool = VK_NULL_HANDLE;
             }
@@ -3639,9 +3678,18 @@ namespace plume {
                 return;
             }
         }
+        if (commandPool == VK_NULL_HANDLE || vk == VK_NULL_HANDLE) {
+            if (!createPoolAndBuffer()) {
+                logVulkanDiagnostic("VulkanCommandList::begin skipped: command pool/buffer is null.");
+                return;
+            }
+        }
         const VkCommandPoolResetFlags resetFlags =
             arm_mali ? VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT : 0;
-        vkResetCommandPool(queue->device->vk, commandPool, resetFlags);
+        {
+            VkCallScope vk_scope("vkResetCommandPool");
+            vkResetCommandPool(queue->device->vk, commandPool, resetFlags);
+        }
         hasCachedViewport = false;
         hasCachedScissor = false;
         discardedFramebufferCount = 0;
@@ -3651,7 +3699,11 @@ namespace plume {
         beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
         beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 
-        VkResult res = vkBeginCommandBuffer(vk, &beginInfo);
+        VkResult res;
+        {
+            VkCallScope vk_scope("vkBeginCommandBuffer");
+            res = vkBeginCommandBuffer(vk, &beginInfo);
+        }
         if (res != VK_SUCCESS) {
             logVulkanDiagnostic("vkBeginCommandBuffer failed with error code 0x%X.", res);
             return;
@@ -3661,7 +3713,11 @@ namespace plume {
     void VulkanCommandList::end() {
         endActiveRenderPass();
 
-        VkResult res = vkEndCommandBuffer(vk);
+        VkResult res;
+        {
+            VkCallScope vk_scope("vkEndCommandBuffer");
+            res = vkEndCommandBuffer(vk);
+        }
         if (res != VK_SUCCESS) {
             logVulkanDiagnostic("vkEndCommandBuffer failed with error code 0x%X.", res);
             return;
@@ -3833,6 +3889,7 @@ namespace plume {
             return;
         }
 
+        VkCallScope vk_scope("vkCmdPipelineBarrier");
         vkCmdPipelineBarrier(vk, srcStageMask, dstStageMask, 0, 0, nullptr, uint32_t(bufferMemoryBarriers.size()), bufferMemoryBarriers.data(), uint32_t(imageMemoryBarriers.size()), imageMemoryBarriers.data());
     }
 
@@ -3880,6 +3937,7 @@ namespace plume {
         assert(activeGraphicsPipelineLayout != nullptr);
         checkActiveRenderPass();
 
+        VkCallScope vk_scope("vkCmdDraw");
         vkCmdDraw(vk, vertexCountPerInstance, instanceCount, startVertexLocation, startInstanceLocation);
     }
     
@@ -3887,6 +3945,7 @@ namespace plume {
         assert(activeGraphicsPipelineLayout != nullptr);
         checkActiveRenderPass();
 
+        VkCallScope vk_scope("vkCmdDrawIndexed");
         vkCmdDrawIndexed(vk, indexCountPerInstance, instanceCount, startIndexLocation, baseVertexLocation, startInstanceLocation);
     }
 
@@ -3902,6 +3961,7 @@ namespace plume {
         }
         case VulkanPipeline::Type::Graphics: {
             const VulkanGraphicsPipeline *graphicsPipeline = static_cast<const VulkanGraphicsPipeline *>(interfacePipeline);
+            VkCallScope vk_scope("vkCmdBindPipeline");
             vkCmdBindPipeline(vk, VK_PIPELINE_BIND_POINT_GRAPHICS, graphicsPipeline->vk);
             break;
         }
@@ -3945,6 +4005,7 @@ namespace plume {
         assert(rangeIndex < activeGraphicsPipelineLayout->pushConstantRanges.size());
 
         const VkPushConstantRange &range = activeGraphicsPipelineLayout->pushConstantRanges[rangeIndex];
+        VkCallScope vk_scope("vkCmdPushConstants");
         vkCmdPushConstants(vk, activeGraphicsPipelineLayout->vk, range.stageFlags & VK_SHADER_STAGE_ALL_GRAPHICS, range.offset + offset, size == 0 ? range.size : size, data);
     }
 
@@ -4035,6 +4096,7 @@ namespace plume {
             hasCachedViewport = true;
 
             VkViewport viewport = VkViewport{ sanitized.x, sanitized.y, sanitized.width, sanitized.height, sanitized.minDepth, sanitized.maxDepth };
+            VkCallScope vk_scope("vkCmdSetViewport");
             vkCmdSetViewport(vk, 0, 1, &viewport);
         }
     }
@@ -4061,6 +4123,7 @@ namespace plume {
             hasCachedScissor = true;
 
             VkRect2D scissor = VkRect2D{ VkOffset2D{ sanitized.left, sanitized.top }, VkExtent2D{ uint32_t(sanitized.right - sanitized.left), uint32_t(sanitized.bottom - sanitized.top) } };
+            VkCallScope vk_scope("vkCmdSetScissor");
             vkCmdSetScissor(vk, 0, 1, &scissor);
         }
     }
@@ -4195,6 +4258,7 @@ namespace plume {
         bufferCopy.dstOffset = dstBuffer.offset;
         bufferCopy.srcOffset = srcBuffer.offset;
         bufferCopy.size = size;
+        VkCallScope vk_scope("vkCmdCopyBuffer(region)");
         vkCmdCopyBuffer(vk, interfaceSrcBuffer->vk, interfaceDstBuffer->vk, 1, &bufferCopy);
     }
 
@@ -4227,6 +4291,7 @@ namespace plume {
             imageCopy.imageExtent.width = srcLocation.placedFootprint.width;
             imageCopy.imageExtent.height = srcLocation.placedFootprint.height;
             imageCopy.imageExtent.depth = srcLocation.placedFootprint.depth;
+            VkCallScope vk_scope("vkCmdCopyBufferToImage");
             vkCmdCopyBufferToImage(vk, srcBuffer->vk, dstTexture->vk, toImageLayout(dstTexture->textureLayout), 1, &imageCopy);
         }
         else {
@@ -4260,6 +4325,7 @@ namespace plume {
                 imageCopy.extent.depth = srcTexture->desc.depth;
             }
 
+            VkCallScope vk_scope("vkCmdCopyImage");
             vkCmdCopyImage(vk, srcTexture->vk, toImageLayout(srcTexture->textureLayout), dstTexture->vk, toImageLayout(dstTexture->textureLayout), 1, &imageCopy);
         }
     }
@@ -4276,6 +4342,7 @@ namespace plume {
         bufferCopy.dstOffset = 0;
         bufferCopy.srcOffset = 0;
         bufferCopy.size = interfaceDstBuffer->desc.size;
+        VkCallScope vk_scope("vkCmdCopyBuffer(full)");
         vkCmdCopyBuffer(vk, interfaceSrcBuffer->vk, interfaceDstBuffer->vk, 1, &bufferCopy);
     }
 
@@ -4312,6 +4379,7 @@ namespace plume {
             imageCopies.emplace_back(imageCopy);
         }
 
+        VkCallScope vk_scope("vkCmdCopyImage(full)");
         vkCmdCopyImage(vk, src->vk, srcLayout, dst->vk, dstLayout, uint32_t(imageCopies.size()), imageCopies.data());
     }
 
@@ -4362,6 +4430,7 @@ namespace plume {
             imageResolves.emplace_back(imageResolve);
         }
 
+        VkCallScope vk_scope("vkCmdResolveImage");
         vkCmdResolveImage(vk, src->vk, srcLayout, dst->vk, dstLayout, uint32_t(imageResolves.size()), imageResolves.data());
     }
     
@@ -4505,6 +4574,7 @@ namespace plume {
             beginInfo.framebuffer = targetFramebuffer->vk;
             beginInfo.renderArea.extent.width = targetFramebuffer->width;
             beginInfo.renderArea.extent.height = targetFramebuffer->height;
+            VkCallScope vk_scope("vkCmdBeginRenderPass");
             vkCmdBeginRenderPass(vk, &beginInfo, VkSubpassContents::VK_SUBPASS_CONTENTS_INLINE);
             activeRenderPass = selectedPass;
         }
@@ -4513,6 +4583,7 @@ namespace plume {
 
     void VulkanCommandList::endActiveRenderPass() {
         if (activeRenderPass != VK_NULL_HANDLE) {
+            VkCallScope vk_scope("vkCmdEndRenderPass");
             vkCmdEndRenderPass(vk);
             activeRenderPass = VK_NULL_HANDLE;
         }
@@ -4525,6 +4596,7 @@ namespace plume {
         assert(setIndex < pipelineLayout->descriptorSetLayouts.size());
 
         const VulkanDescriptorSet *interfaceSet = static_cast<const VulkanDescriptorSet *>(descriptorSet);
+        VkCallScope vk_scope("vkCmdBindDescriptorSets");
         vkCmdBindDescriptorSets(vk, bindPoint, pipelineLayout->vk, setIndex, 1, &interfaceSet->vk, 0, nullptr);
     }
 
@@ -4653,6 +4725,7 @@ namespace plume {
         VkResult res;
         {
             const std::scoped_lock queueLock(*queue->mutex);
+            VkCallScope vk_scope("vkQueueSubmit");
             res = vkQueueSubmit(queue->vk, 1, &submitInfo, submitFence);
         }
 
@@ -4666,7 +4739,11 @@ namespace plume {
         assert(fence != nullptr);
 
         VulkanCommandFence *interfaceFence = static_cast<VulkanCommandFence *>(fence);
-        VkResult res = vkWaitForFences(device->vk, 1, &interfaceFence->vk, VK_TRUE, UINT64_MAX);
+        VkResult res;
+        {
+            VkCallScope vk_scope("vkWaitForFences");
+            res = vkWaitForFences(device->vk, 1, &interfaceFence->vk, VK_TRUE, UINT64_MAX);
+        }
         if (res != VK_SUCCESS) {
             logVulkanDiagnostic("vkWaitForFences failed with error code 0x%X.", res);
             return;

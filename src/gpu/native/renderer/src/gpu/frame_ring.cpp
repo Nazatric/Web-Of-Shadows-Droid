@@ -13,6 +13,8 @@
 
 #if defined(EOT_D3D12)
 #include <plume_d3d12.h>
+#else
+#include <plume_vulkan.h>
 #endif
 
 #include "core/logging.h"
@@ -66,6 +68,12 @@ void BeginCommandList(VideoState &s) {
   const u32 cur = s.frame.load(std::memory_order_relaxed);
   s.command_list = s.command_lists[cur].get();
   s.command_list->begin();
+#if !defined(EOT_D3D12)
+  if (static_cast<plume::VulkanCommandList *>(s.command_list)->vk == VK_NULL_HANDLE) {
+    EOT_ERROR("[gpu] BeginCommandList aborted: VulkanCommandList has null VkCommandBuffer");
+    return;
+  }
+#endif
   if (!s.null_texture_barriers_submitted) {
     plume::RenderTextureBarrier barriers[kNullTextureDescriptorCount];
     for (u32 i = 0; i < kNullTextureDescriptorCount; ++i) {
