@@ -15,16 +15,19 @@ struct VS_OUT
 #ifdef __spirv__
 struct OrthoData
 {
-    float2 scale;
+    float2 row0;
+    float2 row1;
     float2 translate;
 };
 [[vk::push_constant]] ConstantBuffer<OrthoData> g_Ortho : register(b0, space2);
-#define kScale     g_Ortho.scale
+#define kRow0      g_Ortho.row0
+#define kRow1      g_Ortho.row1
 #define kTranslate g_Ortho.translate
 #else
 cbuffer Ortho : register(b0, space2)
 {
-    float2 kScale;
+    float2 kRow0;
+    float2 kRow1;
     float2 kTranslate;
 };
 #endif
@@ -32,7 +35,8 @@ cbuffer Ortho : register(b0, space2)
 VS_OUT main(VS_IN input)
 {
     VS_OUT output;
-    output.position = float4(input.position * kScale + kTranslate, 0.0, 1.0);
+    output.position = float4(dot(kRow0, input.position) + kTranslate.x,
+                             dot(kRow1, input.position) + kTranslate.y, 0.0, 1.0);
     output.color = input.color;
     output.texCoord = input.texCoord;
     return output;

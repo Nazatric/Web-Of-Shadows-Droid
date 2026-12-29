@@ -97,6 +97,7 @@ extern "C" int ps5_pthread_setaffinity_np(pthread_t thread, size_t size, const v
 #include "shaders/copy_depth_ps.hlsl.spirv.h"
 #include "shaders/copy_depth_f24_ps.hlsl.spirv.h"
 #include "shaders/copy_vs.hlsl.spirv.h"
+#include "shaders/present_vs.hlsl.spirv.h"
 #include "shaders/resolve_msaa_color_2x_ps.hlsl.spirv.h"
 #include "shaders/resolve_msaa_color_4x_ps.hlsl.spirv.h"
 #include "shaders/resolve_msaa_color_8x_ps.hlsl.spirv.h"
@@ -1719,6 +1720,9 @@ bool BuildHelperPipelines(VideoState &s) {
   };
 #endif
   s.copy_vs = make_shader(EOT_SHADER_BLOB(copy_vs), "copy_vs");
+#if !defined(EOT_D3D12)
+  s.present_vs = make_shader(EOT_SHADER_BLOB(present_vs), "present_vs");
+#endif
   s.blit_ps = make_shader(EOT_SHADER_BLOB(blit_ps), "blit_ps");
 #if !defined(EOT_D3D12)
   s.blit_fast_ps = make_shader(EOT_SHADER_BLOB(blit_fast_ps), "blit_fast_ps");
@@ -1910,6 +1914,52 @@ plume::RenderPipeline *GetFastBlitPipeline(VideoState &s, plume::RenderFormat rt
   auto *raw = pso.get();
   s.blit_fast_pipelines.emplace(key, std::move(pso));
   return raw;
+}
+
+SwapchainRotation CurrentSwapchainRotation(const VideoState &s) noexcept {
+#if defined(EOT_D3D12)
+  (void)s;
+  return SwapchainRotation::Identity;
+#else
+  if (!s.swap_chain)
+    return SwapchainRotation::Identity;
+  const auto *vk_sc = static_cast<const plume::VulkanSwapChain *>(s.swap_chain.get());
+  return VkTransformToRotation(static_cast<u32>(vk_sc->currentPreTransform));
+#endif
+}
+
+plume::RenderPipeline *GetPresentPipeline(VideoState &s, plume::RenderFormat rt_format, bool fast) {
+#if defined(EOT_D3D12)
+  return fast ? GetFastBlitPipeline(s, rt_format) : GetBlitPipeline(s, rt_format);
+#else
+  if (!s.present_vs)
+    return fast ? GetFastBlitPipeline(s, rt_format) : GetBlitPipeline(s, rt_format);
+  auto &table = (fast && s.blit_fast_ps) ? s.present_fast_pipelines : s.present_pipelines;
+  const u64 key = static_cast<u64>(rt_format);
+  auto it = table.find(key);
+  if (it != table.end())
+    return it->second.get();
+  plume::RenderGraphicsPipelineDesc desc;
+  desc.pipelineLayout = s.pipeline_layout.get();
+  desc.vertexShader = s.present_vs.get();
+  desc.pixelShader = (fast && s.blit_fast_ps) ? s.blit_fast_ps.get() : s.blit_ps.get();
+  desc.depthFunction = plume::RenderComparisonFunction::ALWAYS;
+  desc.depthEnabled = false;
+  desc.depthWriteEnabled = false;
+  desc.primitiveTopology = plume::RenderPrimitiveTopology::TRIANGLE_LIST;
+  desc.cullMode = plume::RenderCullMode::NONE;
+  desc.renderTargetCount = 1;
+  desc.renderTargetFormat[0] = rt_format;
+  desc.renderTargetBlend[0] = plume::RenderBlendDesc::Copy();
+  desc.depthTargetFormat = plume::RenderFormat::UNKNOWN;
+  desc.multisampling.sampleCount = static_cast<plume::RenderSampleCounts>(1);
+  auto pso = CreateHostGraphicsPipeline(s.device.get(), desc, fast ? "present-fast" : "present");
+  if (!pso)
+    return fast ? GetFastBlitPipeline(s, rt_format) : GetBlitPipeline(s, rt_format);
+  auto *raw = pso.get();
+  table.emplace(key, std::move(pso));
+  return raw;
+#endif
 }
 
 plume::RenderPipeline *GetDepthCopyPipeline(VideoState &s, plume::RenderFormat ds_format,

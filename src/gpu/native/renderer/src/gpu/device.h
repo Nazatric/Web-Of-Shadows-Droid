@@ -20,6 +20,7 @@
 
 #include "core/cpu.h"
 #include "gpu/resources.h"
+#include "gpu/swapchain_rotation.h"
 
 namespace rex::ui {
 class Window;
@@ -273,12 +274,15 @@ struct VideoState {
   std::unique_ptr<plume::RenderSampler> point_sampler;
 
   std::unique_ptr<plume::RenderShader> copy_vs;
+  std::unique_ptr<plume::RenderShader> present_vs;
   std::unique_ptr<plume::RenderShader> blit_ps;
   std::unique_ptr<plume::RenderShader> blit_fast_ps;
   std::unique_ptr<plume::RenderShader> copy_depth_ps;
   std::unique_ptr<plume::RenderShader> copy_depth_f24_ps;  // WoS port (fix67)
   std::unordered_map<u64, std::unique_ptr<plume::RenderPipeline>> blit_pipelines;
   std::unordered_map<u64, std::unique_ptr<plume::RenderPipeline>> blit_fast_pipelines;
+  std::unordered_map<u64, std::unique_ptr<plume::RenderPipeline>> present_pipelines;
+  std::unordered_map<u64, std::unique_ptr<plume::RenderPipeline>> present_fast_pipelines;
   std::unordered_map<u64, std::unique_ptr<plume::RenderPipeline>> depth_copy_pipelines;
   u32 host_msaa_samples = 1;
   u32 display_refresh_hz = 60;
@@ -505,6 +509,8 @@ plume::RenderPipeline *GetBlitPipeline(VideoState &s, plume::RenderFormat rt_for
                                        u32 samples = 1);
 plume::RenderPipeline *GetFastBlitPipeline(VideoState &s, plume::RenderFormat rt_format,
                                            u32 samples = 1);
+plume::RenderPipeline *GetPresentPipeline(VideoState &s, plume::RenderFormat rt_format, bool fast);
+SwapchainRotation CurrentSwapchainRotation(const VideoState &s) noexcept;
 plume::RenderPipeline *GetResolveMsaaPipeline(VideoState &s, plume::RenderFormat dst_format,
                                               u32 src_samples, bool depth);
 plume::RenderPipeline *GetDepthCopyPipeline(VideoState &s, plume::RenderFormat ds_format,

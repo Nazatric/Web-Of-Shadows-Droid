@@ -24,6 +24,7 @@
 #include "gpu/backend.h"
 #include "gpu/render_thread.h"
 #include "gpu/device.h"
+#include "gpu/swapchain_rotation.h"
 #include "gpu/shaders/guest_shaders.h"
 #include "gpu/resources.h"
 
@@ -65,7 +66,8 @@ void DrainTextureRetirementsLocked(VideoState &s) {
 }
 
 struct Ortho {
-  float scale[2];
+  float row0[2];
+  float row1[2];
   float translate[2];
 };
 struct Slots {
@@ -297,16 +299,19 @@ void OverlayDrawer::Begin(rex::ui::UIDrawContext &ctx, float coord_width, float 
   target_width_ = ctx.render_target_width();
   target_height_ = ctx.render_target_height();
 
+  const SwapchainRotation rot = CurrentSwapchainRotation(s);
+  const RotatedExtent phys = LogicalToPhysicalExtent(target_width_, target_height_, rot);
   cmd_->setFramebuffer(overlay_ctx.framebuffer());
-  const plume::RenderViewport viewport(0.0f, 0.0f, static_cast<float>(target_width_),
-                                       static_cast<float>(target_height_), 0.0f, 1.0f);
+  const plume::RenderViewport viewport(0.0f, 0.0f, static_cast<float>(phys.width),
+                                       static_cast<float>(phys.height), 0.0f, 1.0f);
   cmd_->setViewports(&viewport, 1);
   cmd_->setGraphicsPipelineLayout(layout_.get());
   cmd_->setPipeline(pipeline_.get());
   cmd_->setGraphicsDescriptorSet(s.texture_descriptor_set.get(), 0);
   cmd_->setGraphicsDescriptorSet(s.sampler_descriptor_set.get(), 1);
 
-  const Ortho ortho{{2.0f / coord_width_, -2.0f / coord_height_}, {-1.0f, 1.0f}};
+  Ortho ortho;
+  BuildImGuiOrthoRotated(coord_width_, coord_height_, rot, ortho.row0, ortho.row1, ortho.translate);
   cmd_->setGraphicsPushConstants(0, &ortho, 0, sizeof(ortho));
 }
 
@@ -362,7 +367,10 @@ void OverlayDrawer::Draw(const rex::ui::ImmediateDraw &draw) {
     if (right <= left || bottom <= top)
       return;
   }
-  const plume::RenderRect scissor(left, top, right, bottom);
+  const RotatedRect rot_sc =
+      RotateRect(left, top, right, bottom, static_cast<i32>(target_width_),
+                 static_cast<i32>(target_height_), CurrentSwapchainRotation(state()));
+  const plume::RenderRect scissor(rot_sc.left, rot_sc.top, rot_sc.right, rot_sc.bottom);
   cmd_->setScissors(&scissor, 1);
 
   const auto *texture = static_cast<const OverlayTexture *>(draw.texture);

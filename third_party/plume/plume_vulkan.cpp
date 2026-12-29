@@ -2983,11 +2983,37 @@ namespace plume {
             return false;
         }
 
-        // Clamp the extent to the surface capabilities' min/max bounds.
-        // This is required because the window size may differ from the valid surface extent
-        // (e.g., due to window decorations, compositor behavior, or timing issues).
-        width = std::clamp(width, surfaceCapabilities.minImageExtent.width, surfaceCapabilities.maxImageExtent.width);
-        height = std::clamp(height, surfaceCapabilities.minImageExtent.height, surfaceCapabilities.maxImageExtent.height);
+        // Match surfaceCapabilities.currentTransform on Android for 0/90/180/270 rotations so
+        // SurfaceFlinger skips its per-frame full-screen GPU rotation blit (pre-rotation).
+        // `width`/`height` remain logical landscape dimensions; only imageExtent & textures[]
+        // use the swapped physical dimensions for 90/270.
+        VkSurfaceTransformFlagBitsKHR desiredTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+#if defined(__ANDROID__)
+        const VkSurfaceTransformFlagBitsKHR ct = surfaceCapabilities.currentTransform;
+        const bool ctSupported = (surfaceCapabilities.supportedTransforms & ct) != 0;
+        if (ctSupported &&
+            (ct == VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR ||
+             ct == VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR ||
+             ct == VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR ||
+             ct == VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR)) {
+            desiredTransform = ct;
+        } else if ((surfaceCapabilities.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) == 0) {
+            desiredTransform = ct;
+        }
+#else
+        desiredTransform = (surfaceCapabilities.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)
+            ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
+            : surfaceCapabilities.currentTransform;
+#endif
+        const bool swapExtents =
+            (desiredTransform == VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR) ||
+            (desiredTransform == VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR);
+        uint32_t physWidth = swapExtents ? height : width;
+        uint32_t physHeight = swapExtents ? width : height;
+        physWidth = std::clamp(physWidth, surfaceCapabilities.minImageExtent.width, surfaceCapabilities.maxImageExtent.width);
+        physHeight = std::clamp(physHeight, surfaceCapabilities.minImageExtent.height, surfaceCapabilities.maxImageExtent.height);
+        width = swapExtents ? physHeight : physWidth;
+        height = swapExtents ? physWidth : physHeight;
 
         surfaceMinImageCount = surfaceCapabilities.minImageCount;
         surfaceMaxImageCount = surfaceCapabilities.maxImageCount;
@@ -3002,17 +3028,15 @@ namespace plume {
         createInfo.minImageCount = desc.textureCount;
         createInfo.imageFormat = pickedSurfaceFormat.format;
         createInfo.imageColorSpace = pickedSurfaceFormat.colorSpace;
-        createInfo.imageExtent.width = width;
-        createInfo.imageExtent.height = height;
+        createInfo.imageExtent.width = physWidth;
+        createInfo.imageExtent.height = physHeight;
         createInfo.imageArrayLayers = 1;
         createInfo.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
         if (surfaceCapabilities.supportedUsageFlags & VK_IMAGE_USAGE_SAMPLED_BIT) {
             createInfo.imageUsage |= VK_IMAGE_USAGE_SAMPLED_BIT;
         }
         createInfo.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
-        createInfo.preTransform = (surfaceCapabilities.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)
-            ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
-            : surfaceCapabilities.currentTransform;
+        createInfo.preTransform = desiredTransform;
         currentPreTransform = createInfo.preTransform;
         createInfo.compositeAlpha = pickedAlphaFlag;
         createInfo.presentMode = requiredPresentMode;
@@ -3093,8 +3117,8 @@ namespace plume {
             textures[i] = VulkanTexture(commandQueue->device, images[i]);
             textures[i].desc.dimension = RenderTextureDimension::TEXTURE_2D;
             textures[i].desc.format = desc.format;
-            textures[i].desc.width = width;
-            textures[i].desc.height = height;
+            textures[i].desc.width = physWidth;
+            textures[i].desc.height = physHeight;
             textures[i].desc.depth = 1;
             textures[i].desc.mipLevels = 1;
             textures[i].desc.arraySize = 1;

@@ -111,6 +111,11 @@ if (WOS_TOUCH_TESTS_ONLY)
   target_compile_features(wos_bind_memo_test PRIVATE cxx_std_23)
   add_test(NAME wos_bind_memo_test COMMAND wos_bind_memo_test)
 
+  add_executable(wos_swapchain_rotation_test tests/swapchain_rotation_test.cpp)
+  target_include_directories(wos_swapchain_rotation_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_compile_features(wos_swapchain_rotation_test PRIVATE cxx_std_23)
+  add_test(NAME wos_swapchain_rotation_test COMMAND wos_swapchain_rotation_test)
+
   wos_add_texture_bc_test()
   wos_add_fiber_switch_test()
   return()
@@ -292,7 +297,7 @@ if (WOS_ENABLE_NATIVE_RENDERER)
   file(GLOB wos_renderer_hlsli "${wos_renderer_hlsl}/*.hlsli")
   set(wos_renderer_shader_headers)
   foreach (shader
-           copy_vs:vs_6_0 imgui_vs:vs_6_0 blit_ps:ps_6_0 blit_fast_ps:ps_6_0 copy_depth_ps:ps_6_0
+           copy_vs:vs_6_0 present_vs:vs_6_0 imgui_vs:vs_6_0 blit_ps:ps_6_0 blit_fast_ps:ps_6_0 copy_depth_ps:ps_6_0
            copy_depth_f24_ps:ps_6_0 imgui_ps:ps_6_0 taa_ps:ps_6_0
            velocity_resolve_2x_ps:ps_6_0 velocity_resolve_4x_ps:ps_6_0 velocity_resolve_8x_ps:ps_6_0
            resolve_msaa_color_2x_ps:ps_6_0 resolve_msaa_color_4x_ps:ps_6_0 resolve_msaa_color_8x_ps:ps_6_0
@@ -577,6 +582,11 @@ if (WOS_BUILD_TESTS)
   target_include_directories(wos_bind_memo_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_compile_features(wos_bind_memo_test PRIVATE cxx_std_23)
   add_test(NAME wos_bind_memo_test COMMAND wos_bind_memo_test)
+
+  add_executable(wos_swapchain_rotation_test tests/swapchain_rotation_test.cpp)
+  target_include_directories(wos_swapchain_rotation_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_compile_features(wos_swapchain_rotation_test PRIVATE cxx_std_23)
+  add_test(NAME wos_swapchain_rotation_test COMMAND wos_swapchain_rotation_test)
 
   wos_add_texture_bc_test()
   wos_add_fiber_switch_test()

@@ -1201,10 +1201,17 @@ void PresentLocked(VideoState &s, u32 front_buffer_texture_va) {
     cmd->setFramebuffer(s.swap_framebuffers[image].get());
   }
   if (src_index != kInvalidDescriptorIndex) {
-    plume::RenderViewport vp(fit_x, fit_y, fit_w, fit_h, 0.0f, 1.0f);
-    plume::RenderRect sc(static_cast<i32>(fit_x), static_cast<i32>(fit_y),
-                         static_cast<i32>(fit_x + fit_w),
-                         static_cast<i32>(fit_y + fit_h));
+    const SwapchainRotation rot = CurrentSwapchainRotation(s);
+    const u32 out_lw = s.swap_chain->getWidth(), out_lh = s.swap_chain->getHeight();
+    const RotatedViewport rvp =
+        RotateViewport(fit_x, fit_y, fit_w, fit_h, static_cast<float>(out_lw),
+                       static_cast<float>(out_lh), rot);
+    const RotatedRect rsc =
+        RotateRect(static_cast<i32>(fit_x), static_cast<i32>(fit_y),
+                   static_cast<i32>(fit_x + fit_w), static_cast<i32>(fit_y + fit_h),
+                   static_cast<i32>(out_lw), static_cast<i32>(out_lh), rot);
+    plume::RenderViewport vp(rvp.x, rvp.y, rvp.width, rvp.height, 0.0f, 1.0f);
+    plume::RenderRect sc(rsc.left, rsc.top, rsc.right, rsc.bottom);
     cmd->setScissors(&sc, 1);
     cmd->setViewports(&vp, 1);
     CopyPushConstants pc;
@@ -1233,14 +1240,15 @@ void PresentLocked(VideoState &s, u32 front_buffer_texture_va) {
     pc.rect[3] = 1.0f;
     const bool use_fast_blit =
         pc.extra[0] == 0.0f && pc.extra[3] == 0.0f && pc.colorAdjust[3] == 0.0f;
-    plume::RenderPipeline *pso = use_fast_blit
-                                     ? GetFastBlitPipeline(s, s.swap_chain->getFormat())
-                                     : GetBlitPipeline(s, s.swap_chain->getFormat());
+    plume::RenderPipeline *pso = GetPresentPipeline(s, s.swap_chain->getFormat(), use_fast_blit);
     if (pso) {
       cmd->setPipeline(pso);
       s.bound_pipeline = nullptr;
       if (!uncovered)
         cmd->discardOnNextPass();
+      const u32 rot_u = static_cast<u32>(rot);
+      if (kCopyPushConstantByteOffset >= sizeof(rot_u))
+        cmd->setGraphicsPushConstants(kCopyPushConstantRangeIndex, &rot_u, 0, sizeof(rot_u));
       cmd->setGraphicsPushConstants(kCopyPushConstantRangeIndex, &pc, kCopyPushConstantByteOffset,
                                     sizeof(pc));
       cmd->drawInstanced(3, 1, 0, 0);
@@ -1277,9 +1285,12 @@ void PresentLocked(VideoState &s, u32 front_buffer_texture_va) {
   }
   {
     const u32 out_w = s.swap_chain->getWidth(), out_h = s.swap_chain->getHeight();
-    const plume::RenderViewport full(0.0f, 0.0f, static_cast<float>(out_w),
-                                     static_cast<float>(out_h), 0.0f, 1.0f);
-    const plume::RenderRect full_scissor(0, 0, static_cast<i32>(out_w), static_cast<i32>(out_h));
+    const RotatedExtent phys =
+        LogicalToPhysicalExtent(out_w, out_h, CurrentSwapchainRotation(s));
+    const plume::RenderViewport full(0.0f, 0.0f, static_cast<float>(phys.width),
+                                     static_cast<float>(phys.height), 0.0f, 1.0f);
+    const plume::RenderRect full_scissor(0, 0, static_cast<i32>(phys.width),
+                                         static_cast<i32>(phys.height));
     cmd->setScissors(&full_scissor, 1);
     cmd->setViewports(&full, 1);
     RunOverlayDrawHook(cmd, s.swap_framebuffers[image].get(), out_w, out_h);

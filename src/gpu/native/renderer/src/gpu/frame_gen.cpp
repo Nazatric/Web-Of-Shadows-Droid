@@ -1335,11 +1335,17 @@ bool FrameGenPresentRealAfterMidpoint(VideoState &s, HostTexture &front_tex, u32
   }
 
   // Present the REAL frame straight from full-res `front_tex` so sharpness matches FG OFF exactly.
+  const SwapchainRotation rot = CurrentSwapchainRotation(s);
   if (front_srv_index != kInvalidDescriptorIndex) {
-    const plume::RenderViewport vp(fit_x, fit_y, fit_w, fit_h, 0.0f, 1.0f);
-    const plume::RenderRect sc(static_cast<i32>(fit_x), static_cast<i32>(fit_y),
-                               static_cast<i32>(fit_x + fit_w),
-                               static_cast<i32>(fit_y + fit_h));
+    const RotatedViewport rvp =
+        RotateViewport(fit_x, fit_y, fit_w, fit_h, static_cast<float>(out_w),
+                       static_cast<float>(out_h), rot);
+    const RotatedRect rsc =
+        RotateRect(static_cast<i32>(fit_x), static_cast<i32>(fit_y),
+                   static_cast<i32>(fit_x + fit_w), static_cast<i32>(fit_y + fit_h),
+                   static_cast<i32>(out_w), static_cast<i32>(out_h), rot);
+    const plume::RenderViewport vp(rvp.x, rvp.y, rvp.width, rvp.height, 0.0f, 1.0f);
+    const plume::RenderRect sc(rsc.left, rsc.top, rsc.right, rsc.bottom);
     cmd->setScissors(&sc, 1);
     cmd->setViewports(&vp, 1);
     CopyPushConstants pc;
@@ -1359,13 +1365,15 @@ bool FrameGenPresentRealAfterMidpoint(VideoState &s, HostTexture &front_tex, u32
     pc.rect[3] = 1.0f;
     const bool use_fast_blit =
         pc.extra[0] == 0.0f && pc.extra[3] == 0.0f && pc.colorAdjust[3] == 0.0f;
-    plume::RenderPipeline *pso = use_fast_blit ? GetFastBlitPipeline(s, s.swap_chain->getFormat())
-                                               : GetBlitPipeline(s, s.swap_chain->getFormat());
+    plume::RenderPipeline *pso = GetPresentPipeline(s, s.swap_chain->getFormat(), use_fast_blit);
     if (pso) {
       cmd->setPipeline(pso);
       if (!uncovered) {
         cmd->discardOnNextPass();
       }
+      const u32 rot_u = static_cast<u32>(rot);
+      if (kCopyPushConstantByteOffset >= sizeof(rot_u))
+        cmd->setGraphicsPushConstants(kCopyPushConstantRangeIndex, &rot_u, 0, sizeof(rot_u));
       cmd->setGraphicsPushConstants(kCopyPushConstantRangeIndex, &pc, kCopyPushConstantByteOffset,
                                     sizeof(pc));
       cmd->drawInstanced(3, 1, 0, 0);
@@ -1373,9 +1381,10 @@ bool FrameGenPresentRealAfterMidpoint(VideoState &s, HostTexture &front_tex, u32
   }
 
   // Composite the exact same fresh overlay/touch UI on top of the REAL frame (zero double-ticking!).
-  const plume::RenderViewport full_vp(0.0f, 0.0f, static_cast<float>(out_w),
-                                      static_cast<float>(out_h), 0.0f, 1.0f);
-  const plume::RenderRect full_sc(0, 0, static_cast<i32>(out_w), static_cast<i32>(out_h));
+  const RotatedExtent phys = LogicalToPhysicalExtent(out_w, out_h, rot);
+  const plume::RenderViewport full_vp(0.0f, 0.0f, static_cast<float>(phys.width),
+                                      static_cast<float>(phys.height), 0.0f, 1.0f);
+  const plume::RenderRect full_sc(0, 0, static_cast<i32>(phys.width), static_cast<i32>(phys.height));
   cmd->setScissors(&full_sc, 1);
   cmd->setViewports(&full_vp, 1);
   RunOverlayReplayHook(cmd, s.swap_framebuffers[image].get(), out_w, out_h);
