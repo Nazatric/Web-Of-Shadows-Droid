@@ -3993,6 +3993,7 @@ void TouchOverlay::DrawModsSection(int& row_cursor, int nav_delta_x, bool nav_co
                                    bool is_focused) {
   DrawNativeSection("MODS");
   const auto mods = wos::mods::ListMods();
+  bool any_model_textures_skipped = false;
   if (mods.empty()) {
     MenuNoteF("NO MODS FOUND.");
     MenuParagraphF(
@@ -4012,8 +4013,20 @@ void TouchOverlay::DrawModsSection(int& row_cursor, int nav_delta_x, bool nav_co
       }
       if (m.texture_count > 0) {
         if (!hint.empty()) hint += "  |  ";
-        hint += std::to_string(m.matched_count) + "/" + std::to_string(m.texture_count) +
-                " textures";
+        const uint32_t eligible =
+            m.texture_count >= m.skipped_count ? m.texture_count - m.skipped_count : 0;
+        if (m.skipped_count > 0) {
+          any_model_textures_skipped = true;
+          hint += std::to_string(m.matched_count) + "/" + std::to_string(eligible) +
+                  " textures  |  " + std::to_string(m.skipped_count) +
+                  " skipped (mesh model)";
+        } else {
+          hint += std::to_string(m.matched_count) + "/" + std::to_string(m.texture_count) +
+                  " textures";
+        }
+      } else if (m.model_override_count > 0) {
+        if (!hint.empty()) hint += "  |  ";
+        hint += "Model mesh overrides not supported";
       }
       if (hint.empty()) {
         hint = m.is_archive ? "Texture mod archive (.wosmod)." : "Texture mod folder.";
@@ -4023,6 +4036,11 @@ void TouchOverlay::DrawModsSection(int& row_cursor, int nav_delta_x, bool nav_co
         wos::mods::SetModEnabled(m.id, !m.enabled);
       }
     }
+  }
+  if (any_model_textures_skipped) {
+    MenuNoteF(
+        "Model mesh overrides are not applied yet; their UV-dependent textures are skipped so "
+        "stock meshes stay clean.");
   }
   if (DrawActionRow("##m_rescan", "Rescan Mods", "RESCAN", row_cursor, selected_row_, nav_delta_x,
                     nav_confirm, is_focused,

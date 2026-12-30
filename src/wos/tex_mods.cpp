@@ -186,6 +186,29 @@ std::string PackNameFromEntry(std::string_view entry_path) {
   return {};
 }
 
+std::string PackNameOrFallback(std::string_view entry_path) {
+  std::string pack = PackNameFromEntry(entry_path);
+  return pack.empty() ? std::string("MEGACITY") : pack;
+}
+
+bool IsModelOverrideFile(std::string_view entry_path) {
+  return EndsWithInsensitive(entry_path, ".mesh") || EndsWithInsensitive(entry_path, ".mat");
+}
+
+bool ShouldSkipModelTexture(std::string_view pack_name,
+                            const std::unordered_set<std::string>& model_override_packs,
+                            bool has_model_overrides) {
+  if (!has_model_overrides) {
+    return false;
+  }
+  if (model_override_packs.empty()) {
+    // No pack folder could be parsed from the mesh/material paths: conservatively treat the
+    // whole mod as model-dependent.
+    return true;
+  }
+  return model_override_packs.count(std::string(pack_name)) > 0;
+}
+
 // ---------------------------------------------------------------------------
 // Minimal ZIP archive reader (STORE + DEFLATE via zlib)
 // ---------------------------------------------------------------------------
@@ -594,20 +617,28 @@ void RegisterRawBinFile(State& s, const std::filesystem::path& file_path, uint32
 }
 
 void IndexPcTexture(State& s, const std::string& entry_name, const std::vector<uint8_t>& file_bytes,
-                    const std::string& mod_id, bool load_pixels,
+                    const std::string& mod_id, bool load_pixels, bool skip_model_texture,
                     std::unordered_set<std::string>& seen_tex_names, uint32_t& total_tex,
-                    uint32_t& matched_tex) {
+                    uint32_t& matched_tex, uint32_t& skipped_tex) {
   const std::string short_name = ShortTexNameFromEntry(entry_name);
-  if (short_name.empty() || seen_tex_names.count(short_name) > 0) {
+  if (short_name.empty()) {
+    return;
+  }
+  const std::string pack_name = PackNameOrFallback(entry_name);
+  if (skip_model_texture) {
+    const std::string skip_key = "model-skip/" + pack_name + "/" + short_name;
+    if (seen_tex_names.insert(skip_key).second) {
+      ++total_tex;
+      ++skipped_tex;
+    }
+    return;
+  }
+  if (seen_tex_names.count(short_name) > 0) {
     return;
   }
   seen_tex_names.insert(short_name);
   ++total_tex;
 
-  std::string pack_name = PackNameFromEntry(entry_name);
-  if (pack_name.empty()) {
-    pack_name = "MEGACITY";
-  }
   const bool has_real_hash = s.hash_fn.load(std::memory_order_acquire) != nullptr;
   const X360TexFingerprint* fp_ptr = nullptr;
   const auto& idx =
@@ -700,10 +731,18 @@ void RebuildLocked(State& s) {
       mod.enabled = (ov == s.enabled_overrides.end()) ? true : ov->second;
 
       std::unordered_set<std::string> seen_tex;
+      std::unordered_set<std::string> model_override_packs;
+      auto record_model_override = [&](std::string_view path) {
+        ++mod.model_override_count;
+        std::string pack = PackNameFromEntry(path);
+        if (!pack.empty()) {
+          model_override_packs.insert(std::move(pack));
+        }
+      };
       if (is_wosmod) {
         ZipArchive zip;
         if (zip.Open(entry.path())) {
-          // 1. Read optional mod.wosmeta.
+          // 1. Read optional mod.wosmeta and detect .mesh/.mat overrides before indexing any .tex.
           for (const auto& ze : zip.Entries()) {
             if (EndsWithInsensitive(ze.name, "mod.wosmeta")) {
               std::vector<uint8_t> meta_bytes;
@@ -717,26 +756,30 @@ void RebuildLocked(State& s) {
                   mod.description = v;
                 if (const auto v = JsonStringField(json, "type"); !v.empty()) mod.type = v;
               }
-              break;
+            } else if (IsModelOverrideFile(ze.name)) {
+              record_model_override(ze.name);
             }
           }
-          // 2. Index .tex replacements.
+          // 2. Index .tex replacements. Textures in a pack with model mesh/material overrides use
+          //    that model's UV layout and cannot be applied to the stock mesh.
           for (const auto& ze : zip.Entries()) {
             if (!EndsWithInsensitive(ze.name, ".tex")) {
               continue;
             }
+            const bool skip_model = ShouldSkipModelTexture(
+                PackNameOrFallback(ze.name), model_override_packs, mod.model_override_count > 0);
             std::vector<uint8_t> bytes;
-            if (mod.enabled) {
+            if (mod.enabled && !skip_model) {
               if (!zip.Extract(ze, bytes)) {
                 continue;
               }
             }
-            IndexPcTexture(s, ze.name, bytes, mod.id, mod.enabled, seen_tex, mod.texture_count,
-                           mod.matched_count);
+            IndexPcTexture(s, ze.name, bytes, mod.id, mod.enabled && !skip_model, skip_model,
+                           seen_tex, mod.texture_count, mod.matched_count, mod.skipped_count);
           }
         }
       } else {
-        // Extracted mod folder: read optional mod.wosmeta and walk recursively.
+        // Extracted mod folder: scan metadata and model overrides first, then index textures.
         for (const auto& fe : std::filesystem::recursive_directory_iterator(entry.path(), ec)) {
           if (!fe.is_regular_file(ec)) {
             continue;
@@ -754,13 +797,24 @@ void RebuildLocked(State& s) {
                 mod.description = v;
               if (const auto v = JsonStringField(json, "type"); !v.empty()) mod.type = v;
             }
-          } else if (EndsWithInsensitive(rel, ".tex")) {
+          } else if (IsModelOverrideFile(rel)) {
+            record_model_override(rel);
+          }
+        }
+        for (const auto& fe : std::filesystem::recursive_directory_iterator(entry.path(), ec)) {
+          if (!fe.is_regular_file(ec)) {
+            continue;
+          }
+          const std::string rel = fe.path().string();
+          if (EndsWithInsensitive(rel, ".tex")) {
+            const bool skip_model = ShouldSkipModelTexture(
+                PackNameOrFallback(rel), model_override_packs, mod.model_override_count > 0);
             std::vector<uint8_t> bytes;
-            if (mod.enabled && !ReadWholeFile(fe.path(), bytes)) {
+            if (mod.enabled && !skip_model && !ReadWholeFile(fe.path(), bytes)) {
               continue;
             }
-            IndexPcTexture(s, rel, bytes, mod.id, mod.enabled, seen_tex, mod.texture_count,
-                           mod.matched_count);
+            IndexPcTexture(s, rel, bytes, mod.id, mod.enabled && !skip_model, skip_model, seen_tex,
+                           mod.texture_count, mod.matched_count, mod.skipped_count);
           } else if (EndsWithInsensitive(rel, ".bin") && mod.enabled) {
             uint32_t raw_cnt = 0;
             RegisterRawBinFile(s, fe.path(), raw_cnt);

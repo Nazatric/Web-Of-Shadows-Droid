@@ -477,8 +477,13 @@ void EnsureModHashRegistered() {
     });
     const auto mods = wos::mods::ListMods();
     for (const auto &m : mods) {
-      EOT_INFO("[texmods] mod '{}' enabled={} matched={}/{} textures", m.id, m.enabled ? 1 : 0,
-               m.matched_count, m.texture_count);
+      const uint32_t eligible = m.texture_count >= m.skipped_count
+                                    ? m.texture_count - m.skipped_count
+                                    : 0;
+      EOT_INFO("[texmods] mod '{}' enabled={} matched={}/{} textures skipped_model={} "
+               "(mesh_files={})",
+               m.id, m.enabled ? 1 : 0, m.matched_count, eligible, m.skipped_count,
+               m.model_override_count);
     }
     // Sync seen_mod_gen AFTER SetHashFunction finishes rebuilding with real XXH3-64 so boot does
     // not immediately trigger a redundant full-cache eviction loop.

@@ -8,6 +8,11 @@
 //   3. Standalone raw Xbox 360 `<16-hex-xxh3>.bin` replacements in `mods/textures/`
 //      (and legacy `<state_root>/mods/textures/`).
 //
+// PC `.mesh`/`.mat` overrides are detected but not converted to Xbox 360 resources yet. A model mod
+// often ships re-unwrapped texture atlases that only line up with its own mesh; applying those
+// `.tex` files to the stock mesh produces patchwork UVs. Such UV-dependent textures (same pack as a
+// mesh/material override) are therefore skipped and reported via ModEntry::skipped_count.
+//
 // Enable/disable state is persisted in `mods/mods_state.txt` and toggles take effect live in-game
 // by bumping Generation() so the native Vulkan renderer evicts and re-uploads affected textures.
 
@@ -56,8 +61,10 @@ struct ModEntry {
   std::string path;         // Full filesystem path
   bool is_archive = false;
   bool enabled = true;
-  uint32_t texture_count = 0;  // Total texture replacements found inside the mod
-  uint32_t matched_count = 0;  // Replacements successfully matched to X360 fingerprints
+  uint32_t texture_count = 0;         // Total .tex replacements found inside the mod
+  uint32_t matched_count = 0;         // Eligible .tex files matched to X360 fingerprints
+  uint32_t skipped_count = 0;         // UV-dependent .tex files skipped due to mesh/material overrides
+  uint32_t model_override_count = 0;  // .mesh/.mat entries present in the mod (not applied yet)
 };
 
 /**
