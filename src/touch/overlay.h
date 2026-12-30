@@ -13,7 +13,6 @@
 #include <rex/ui/ui_system.h>
 
 #include "hooks/game_state_model.h"
-#include "hooks/pause_menu_data.h"
 #include "touch/atlas.h"
 #include "touch/controls.h"
 #include "touch/state.h"
@@ -35,17 +34,6 @@ class TouchOverlay final : public rex::ui::DialogBase {
   bool WantsExclusiveInput() const override { return false; }
 
  private:
-  /** Top-level tabs of the WoS-City-style native Pause Hub. */
-  enum class PauseHubTab : uint8_t {
-    kMap = 0,
-    kSkills,
-    kAllies,
-    kStatus,
-    kSettings,
-    kGame,
-    kCount,
-  };
-
   /** Sidebar sections of the native Web of Shadows options menu, in on-screen order. */
   enum class MenuSection : uint8_t {
     kGame = 0,
@@ -75,8 +63,6 @@ class TouchOverlay final : public rex::ui::DialogBase {
   void DrawControls(ImGuiIO& io, const DrawList& list, bool behind_windows = false);
   void DrawContextUi(ImGuiIO& io, const DrawList& list);
   void DrawOptionsHub(ImGuiIO& io, bool in_options_menu);
-  void DrawPauseHub(ImGuiIO& io, const wos::hooks::GuestSnapshot& snapshot);
-  void ClosePauseHub(bool resume_game);
   void CloseOptionsMenu();
   /** True while B / Escape / the pad's right face button is held. */
   bool BackHeld() const;
@@ -129,34 +115,6 @@ class TouchOverlay final : public rex::ui::DialogBase {
   // Our menu's own open flag: the pause menu, the main menu row and the gear all set it, and Back
   // clears it. Nothing about the guest's pause tab opens the menu on its own.
   bool options_open_ = false;
-  bool pause_hub_open_ = false;
-  bool pause_dismissed_ = false;  // True after "Original pause menu" or Resume until unpause.
-  bool pause_hub_was_open_ = false;
-  int64_t pause_hub_last_seen_ms_ = 0;
-  int64_t pause_data_last_poll_ms_ = 0;
-  wos::hooks::PauseMenuSnapshot pause_data_{};
-  PauseHubTab pause_hub_tab_ = PauseHubTab::kMap;
-  float pause_nav_hi_pos_ = 0.0f;  // Animated top nav highlight tile index.
-  float pause_list_hi_y_ = 0.0f;   // Animated left menu list highlight index.
-  int pause_map_sel_ = 0;          // 0=Resume, 1=Show me, 2=Whole city, 3=Original pause
-  int pause_map_selected_marker_ = -1;
-  float pause_map_cam_x_ = 0.0f;
-  float pause_map_cam_z_ = 0.0f;
-  float pause_map_target_x_ = 0.0f;
-  float pause_map_target_z_ = 0.0f;
-  float pause_map_zoom_ = 1.0f;
-  float pause_map_target_zoom_ = 1.0f;
-  bool pause_map_dragging_ = false;
-  bool pause_map_initialized_ = false;
-  int pause_skill_suit_ = 0;       // 0=Red, 1=Black
-  int pause_skill_cat_ = 0;        // SkillCategory index
-  int pause_skill_sel_idx_ = -1;   // UpgradeMgr item index
-  int pause_ally_sel_ = 0;
-  int pause_game_sel_ = 0;
-  int pause_game_confirm_ = 0;     // 0 none, 1 restart, 2 quit
-  int64_t pause_game_confirm_deadline_ms_ = 0;
-  bool pause_prev_x_down_ = false;
-  bool pause_prev_start_down_ = false;
   bool pause_visible_prev_ = false;
   // Last frame the guest still wanted the menu up, so one-frame flag drops never flash the artwork.
   int64_t options_last_seen_ms_ = 0;

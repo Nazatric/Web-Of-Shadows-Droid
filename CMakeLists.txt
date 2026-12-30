@@ -196,7 +196,6 @@ add_library(
   src/hooks/hash_table.cpp
   src/hooks/menu_options_hooks.cpp
   src/hooks/native_renderer_hooks.cpp
-  src/hooks/pause_menu_data.cpp
   src/hooks/ppc_interpreter.cpp
   src/hooks/unresolved.cpp
   src/touch/json.cpp
