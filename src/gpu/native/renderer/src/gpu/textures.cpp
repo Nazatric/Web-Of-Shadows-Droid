@@ -475,6 +475,13 @@ void EnsureModHashRegistered() {
     wos::mods::SetHashFunction([](const uint8_t *p, size_t n) noexcept -> uint64_t {
       return XXH3_64bits(p, n);
     });
+    const auto mods = wos::mods::ListMods();
+    for (const auto &m : mods) {
+      EOT_INFO("[texmods] mod '{}' enabled={} matched={}/{} textures", m.id, m.enabled ? 1 : 0,
+               m.matched_count, m.texture_count);
+    }
+    // Sync seen_mod_gen AFTER SetHashFunction finishes rebuilding with real XXH3-64 so boot does
+    // not immediately trigger a redundant full-cache eviction loop.
     g_seen_mod_gen.store(wos::mods::Generation(), std::memory_order_release);
   });
 }
@@ -1244,11 +1251,16 @@ void EvictStaleGuestTextures(VideoState &s) {
       if (mod_evicted > 0) {
         s.texture_generation.fetch_add(1, std::memory_order_relaxed);
       }
-      if (retry_needed) {
+      static u32 s_mod_evict_retries = 0;
+      if (retry_needed && ++s_mod_evict_retries <= 16u) {
         g_mod_evict_pending.store(true, std::memory_order_release);
+      } else {
+        s_mod_evict_retries = 0;
       }
-      EOT_INFO("[texmods] mod toggle evict: {} texture(s) cleared (retry={}, gen={})",
-               mod_evicted, retry_needed ? 1 : 0, cur_mod_gen);
+      if (mod_evicted > 0 || s_mod_evict_retries == 1u) {
+        EOT_INFO("[texmods] mod toggle evict: {} texture(s) cleared (retry={}, gen={})",
+                 mod_evicted, retry_needed ? 1 : 0, cur_mod_gen);
+      }
     }
   }
   {

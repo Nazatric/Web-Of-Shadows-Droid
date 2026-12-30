@@ -407,12 +407,20 @@ std::filesystem::path FindPackFile(const std::filesystem::path& game_root,
 const std::unordered_map<std::string, X360TexFingerprint>& LoadPackIndex(
     const std::string& pack_name, const std::filesystem::path& game_root,
     const std::filesystem::path& cache_root,
-    std::unordered_map<std::string, std::unordered_map<std::string, X360TexFingerprint>>& mem) {
+    std::unordered_map<std::string, std::unordered_map<std::string, X360TexFingerprint>>& mem,
+    bool has_real_hash) {
   const std::string key = ToUpper(pack_name);
   if (auto it = mem.find(key); it != mem.end()) {
     return it->second;
   }
   auto& table = mem[key];
+  if (!has_real_hash) {
+    // Wait until SetHashFunction registers the renderer's real XXH3-64 before indexing or
+    // writing cache files, so fallback FNV-1a hashes never pollute disk.
+    mem.erase(key);
+    static const std::unordered_map<std::string, X360TexFingerprint> kEmpty;
+    return kEmpty;
+  }
   const std::filesystem::path pack_path = FindPackFile(game_root, key);
   if (pack_path.empty()) {
     return table;
@@ -424,14 +432,14 @@ const std::unordered_map<std::string, X360TexFingerprint>& LoadPackIndex(
 
   std::filesystem::path cache_file;
   if (!cache_root.empty()) {
-    const std::filesystem::path dir = cache_root / "texmod_index_v1";
+    const std::filesystem::path dir = cache_root / "texmod_index_v2";
     std::filesystem::create_directories(dir, ec);
     cache_file = dir / (key + ".idx");
     std::ifstream in(cache_file);
     if (in) {
       std::string header;
       uint64_t c_sz = 0, c_tm = 0;
-      if (in >> header >> c_sz >> c_tm && header == "WOSMODIDX1" && c_sz == pack_size &&
+      if (in >> header >> c_sz >> c_tm && header == "WOSMODIDX2" && c_sz == pack_size &&
           c_tm == pack_time) {
         std::string nm;
         X360TexFingerprint fp;
@@ -473,7 +481,7 @@ const std::unordered_map<std::string, X360TexFingerprint>& LoadPackIndex(
   if (!cache_file.empty()) {
     std::ofstream out(cache_file, std::ios::trunc);
     if (out) {
-      out << "WOSMODIDX1 " << pack_size << " " << pack_time << "\n";
+      out << "WOSMODIDX2 " << pack_size << " " << pack_time << "\n";
       for (const auto& [nm, fp] : table) {
         out << nm << " " << std::hex << fp.base_hash << " " << fp.full_hash << std::dec << " "
             << fp.base_size << " " << fp.full_size << " " << fp.width << " " << fp.height << " "
@@ -600,12 +608,15 @@ void IndexPcTexture(State& s, const std::string& entry_name, const std::vector<u
   if (pack_name.empty()) {
     pack_name = "MEGACITY";
   }
+  const bool has_real_hash = s.hash_fn.load(std::memory_order_acquire) != nullptr;
   const X360TexFingerprint* fp_ptr = nullptr;
-  const auto& idx = LoadPackIndex(pack_name, s.game_root, s.cache_root, s.pack_cache);
+  const auto& idx =
+      LoadPackIndex(pack_name, s.game_root, s.cache_root, s.pack_cache, has_real_hash);
   if (auto it = idx.find(short_name); it != idx.end()) {
     fp_ptr = &it->second;
   } else if (pack_name != "GAME") {
-    const auto& game_idx = LoadPackIndex("GAME", s.game_root, s.cache_root, s.pack_cache);
+    const auto& game_idx =
+        LoadPackIndex("GAME", s.game_root, s.cache_root, s.pack_cache, has_real_hash);
     if (auto git = game_idx.find(short_name); git != game_idx.end()) {
       fp_ptr = &git->second;
     }
