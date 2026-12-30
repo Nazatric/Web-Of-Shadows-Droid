@@ -460,7 +460,7 @@ TextureMods &texture_mods() {
   });
   return m;
 }
-std::atomic<bool> g_touch_prompts{false};
+std::atomic<int> g_touch_prompt_mode{0};  // 0=Xbox 360, 1=Touch Gameplay, 2=Touch Menus
 std::atomic<bool> g_prompt_evict_pending{false};
 std::mutex g_prompt_tex_lock;
 std::unordered_set<u32> g_prompt_tex_vas;
@@ -493,13 +493,14 @@ std::shared_ptr<const std::vector<u8>> TextureModFor(u32 tex_va, u32 base, u32 m
       g_prompt_tex_vas.insert(tex_va);
       g_prompt_base_addrs.insert(base);
     }
-    const bool want_touch = g_touch_prompts.load(std::memory_order_acquire);
+    const int prompt_mode = g_touch_prompt_mode.load(std::memory_order_acquire);
     static std::atomic<u32> prompt_logs{0};
-    if (want_touch) {
-      if (const TouchPromptSheet *sheet = FindTouchPromptSheet(hash, size)) {
+    if (prompt_mode > 0) {
+      if (const TouchPromptSheet *sheet = FindTouchPromptSheet(hash, size, prompt_mode)) {
         if (prompt_logs.fetch_add(1, std::memory_order_relaxed) < 24) {
-          EOT_INFO("[texmods] prompt sheet {:016x} ({}x{} va={:#x} base={:#x} size={}) -> Touch",
-                   hash, InfoWidth(info), InfoHeight(info), tex_va, base, size);
+          EOT_INFO("[texmods] prompt sheet {:016x} ({}x{} va={:#x} base={:#x} size={}) -> {}",
+                   hash, InfoWidth(info), InfoHeight(info), tex_va, base, size,
+                   prompt_mode == 2 ? "Touch Menu" : "Touch Gameplay");
         }
         auto buf = std::make_shared<std::vector<u8>>(sheet->data, sheet->data + sheet->size);
         *bytes = sheet->size;
@@ -989,9 +990,10 @@ void EvictStaleGuestTextures(VideoState &s) {
       g_prompt_evict_pending.store(true, std::memory_order_release);
     static std::atomic<u32> evict_logs{0};
     if ((prompt_evicted > 0 || retry_needed) && evict_logs.fetch_add(1, std::memory_order_relaxed) < 24) {
+      const int pm = g_touch_prompt_mode.load(std::memory_order_acquire);
       EOT_INFO("[texmods] prompt evict: {} texture(s) cleared (retry={}, target={})",
                prompt_evicted, retry_needed ? 1 : 0,
-               g_touch_prompts.load(std::memory_order_acquire) ? "Touch" : "Xbox 360");
+               pm == 2 ? "Touch Menu" : (pm == 1 ? "Touch Gameplay" : "Xbox 360"));
     }
   }
   {
@@ -1977,10 +1979,16 @@ u32 ResolveSamplerSlotLocked(const plume::RenderSamplerDesc &desc) {
 
 }  // namespace eot::gpu
 
-extern "C" void wos_set_touch_prompts(bool touch) {
-  const bool prev = eot::gpu::g_touch_prompts.exchange(touch, std::memory_order_acq_rel);
-  if (prev != touch) {
+extern "C" void wos_set_touch_prompt_mode(int mode) {
+  const int clamped = (mode >= 0 && mode <= 2) ? mode : 0;
+  const int prev = eot::gpu::g_touch_prompt_mode.exchange(clamped, std::memory_order_acq_rel);
+  if (prev != clamped) {
     eot::gpu::g_prompt_evict_pending.store(true, std::memory_order_release);
-    EOT_INFO("[texmods] switched in-game button prompts -> {}", touch ? "Touch" : "Xbox 360");
+    EOT_INFO("[texmods] switched in-game button prompts -> {}",
+             clamped == 2 ? "Touch Menu" : (clamped == 1 ? "Touch Gameplay" : "Xbox 360"));
   }
+}
+
+extern "C" void wos_set_touch_prompts(bool touch) {
+  wos_set_touch_prompt_mode(touch ? 1 : 0);
 }

@@ -542,11 +542,13 @@ GuestSnapshot SampleGuestSnapshot(const rex::kernel::GuestMemory& mem) noexcept 
   }
 
   // Read verified real cutscene & TOA QTE signals (REA/04 §3-§5):
+  // CutscenePlayer::IsPlaying (0x8275BB68) checks ((flags_38 & 0x180) != 0) || (state_44 != 0).
   if (const auto cp = TryLoadU32(mem, guest_addrs::kCutscenePlayerPtr);
       cp && IsPlausibleGuestPtr(*cp)) {
     const auto flags = TryLoadU32(mem, *cp + guest_addrs::kCutscenePlayerFlagsOffset);
     const auto active = TryLoadU32(mem, *cp + guest_addrs::kCutscenePlayerActiveOffset);
-    s.cutscene_player_playing = flags && (*flags & 0x180u) != 0u && active && *active != 0u;
+    s.cutscene_player_playing =
+        (flags && (*flags & 0x180u) != 0u) || (active && *active != 0u);
   }
   if (const auto toa_b = TryLoadU8(mem, guest_addrs::kToaMgrAddr + guest_addrs::kToaMgrActiveOffset)) {
     s.toa_active = (*toa_b != 0u);
@@ -953,15 +955,18 @@ void RefreshProcessGameState() noexcept {
     }
     REXLOG_INFO(
         "wos: ui mode {} -> {} (fe=0x{:08X} state={} start={} legal={} menu={} pause={} "
-        "tab={} opt={} map={} dialog={} movie={}/0x{:X} cs={}/{} qte={}/{} banner={} mode={})",
+        "tab={} opt={} map={} dialog={} movie={}/0x{:X} cs={}/{} cp={} toa={} quad={} frz={} "
+        "acam={} qte={}/{} banner={} mode={})",
         GameUiModeName(prev_mode), GameUiModeName(next_mode), next.frontend_ptr, next.frontend_state,
         next.start_screen_visible ? 1 : 0, next.legal_screen_visible ? 1 : 0,
         next.main_menu_visible ? 1 : 0, next.pause_widget_visible ? 1 : 0, next.pause_active_tab,
         next.in_options_menu ? 1 : 0, next.map_or_upgrade_visible ? 1 : 0,
         next.dialog_visible ? 1 : 0, next.movie_state, next.bink_stream_handle,
         next.cutscene_active_byte, next.cutscene_mgr_playing,
-        next.qte_active ? 1 : 0, next.qte_button_id, next.qte_banner_active ? 1 : 0,
-        next.spidey_mode);
+        next.cutscene_player_playing ? 1 : 0, next.toa_active ? 1 : 0,
+        next.display_cutscene_quad ? 1 : 0, next.hero_frozen ? 1 : 0,
+        next.animated_cam_active ? 1 : 0, next.qte_active ? 1 : 0, next.qte_button_id,
+        next.qte_banner_active ? 1 : 0, next.spidey_mode);
   }
   if (next.qte_active != prev_snapshot.qte_active ||
       next.qte_button_id != prev_snapshot.qte_button_id ||

@@ -37,6 +37,7 @@
 #include "wos/video_settings.h"
 
 extern "C" void wos_set_touch_prompts(bool touch);
+extern "C" void wos_set_touch_prompt_mode(int mode);
 
 namespace wos::native_renderer {
 
@@ -552,6 +553,10 @@ rex::gpu::FrameStats GetFrameStats() noexcept {
 
 void SetTouchPrompts(bool touch) noexcept {
   wos_set_touch_prompts(touch);
+}
+
+void SetTouchPromptMode(int mode) noexcept {
+  wos_set_touch_prompt_mode(mode);
 }
 
 void SetGameplayActive(bool active) noexcept {

@@ -795,7 +795,8 @@ void TestV4TouchSystem() {
     Check(find_item(dl, "swing")->is_primary, "kAirborne promotes swing to primary");
     Check(find_item(dl, "boost")->icon_name == "icon_boost", "kAirborne swaps jump to boost");
   }
-  // Free-fall airborne (mode 5, NOT swinging, NOT wall-crawling) MUST hide climb AND suit!
+  // Free-fall airborne (mode 5, NOT swinging, NOT wall-crawling) hides climb (no false wall popup)
+  // while keeping Suit Switch (L3) visible so players can switch suits mid-air & swinging!
   g.is_swinging = false;
   g.is_wall_crawling = false;
   g.is_airborne = true;
@@ -804,16 +805,21 @@ void TestV4TouchSystem() {
   {
     const DrawList dl = state.SnapshotAt(2050);
     Check(find_item(dl, "climb") == nullptr, "free-fall mode 5 hides climb (no false wall popup)");
-    Check(find_item(dl, "suit") == nullptr, "free-fall mode 5 hides suit switch");
+    Check(find_item(dl, "suit") != nullptr, "suit switch stays visible mid-air (mode 5)");
   }
-  // Suit switch MUST also stay hidden in wall (2/7), swing (3), and web-strike lunge (26).
+  // Suit switch MUST stay visible in wall (2/7), swing (3), and web-strike lunge (26) unless locked!
   for (uint32_t busy_mode : {2u, 3u, 7u, 26u}) {
     g.spidey_mode = busy_mode;
     g.is_airborne = false;
     state.SetUiContext(GameUiMode::kGameplay, g, 2060 + static_cast<int64_t>(busy_mode));
-    Check(find_item(state.SnapshotAt(2060 + static_cast<int64_t>(busy_mode)), "suit") == nullptr,
-          "suit switch hidden while swinging/wall-climbing/web-striking");
+    Check(find_item(state.SnapshotAt(2060 + static_cast<int64_t>(busy_mode)), "suit") != nullptr,
+          "suit switch stays visible while swinging/wall-climbing/web-striking");
   }
+  g.is_suit_locked = true;
+  state.SetUiContext(GameUiMode::kGameplay, g, 2088);
+  Check(find_item(state.SnapshotAt(2088), "suit") == nullptr,
+        "suit switch hides only when story-locked");
+  g.is_suit_locked = false;
   // Calm free-roam (kDefault, grounded mode 1) hides dodge, shows suit, uses icon_zip on ground,
   // and keeps sense ring OFF when only spider_sense_active is set (no lock-on).
   g.spidey_mode = 1;
@@ -863,7 +869,32 @@ void TestV4TouchSystem() {
         "carrying prop swaps shot/grab to throw");
   g.is_carrying_prop = false;
 
-  // 3. Gameplay QTE spotlights the matching v7 button while dimming non-target buttons (~0.45x);
+  // Black suit near vehicle swaps shot -> icon_car_throw; civilian rescue swaps -> icon_interact.
+  g.near_vehicle = true;
+  g.abilities.valid = false;
+  state.SetUiContext(GameUiMode::kGameplay, g, 2155);
+  Check(find_item(state.SnapshotAt(2155), "shot")->icon_name == "icon_car_throw",
+        "black suit near vehicle swaps B to icon_car_throw");
+  g.near_vehicle = false;
+  g.grab_civ_active = true;
+  state.SetUiContext(GameUiMode::kGameplay, g, 2160);
+  Check(find_item(state.SnapshotAt(2160), "shot")->icon_name == "icon_interact",
+        "civilian rescue swaps B to icon_interact");
+  g.grab_civ_active = false;
+  // Wall-crawl (mode 2) shows icon_wall on LB; wall-sprint (mode 7) shows icon_sprint on LB.
+  g.is_wall_crawling = true;
+  g.spidey_mode = 2;
+  state.SetUiContext(GameUiMode::kGameplay, g, 2165);
+  Check(find_item(state.SnapshotAt(2165), "climb")->icon_name == "icon_wall",
+        "wall-crawl mode 2 swaps LB to icon_wall");
+  g.spidey_mode = 7;
+  state.SetUiContext(GameUiMode::kGameplay, g, 2170);
+  Check(find_item(state.SnapshotAt(2170), "climb")->icon_name == "icon_sprint",
+        "wall-sprint mode 7 swaps LB to icon_sprint");
+  g.is_wall_crawling = false;
+  g.spidey_mode = 9;
+
+  // 3. ALL active QTEs isolate ONLY the exact target button(s) — zero non-target clutter!
   //    Cutscene QTE (cs=1/1, qte_in_cutscene=true) isolates the single large pulsing target button.
   g.qte_active = true;
   g.qte_in_cutscene = false;
@@ -879,8 +910,8 @@ void TestV4TouchSystem() {
     Check(atk != nullptr && atk->is_qte_target && atk->opacity == 1.0f &&
               !atk->qte_label.empty(),
           "gameplay QTE illuminates target v7 button at full opacity with badge");
-    Check(sht != nullptr && !sht->is_qte_target && sht->opacity > 0.30f && sht->opacity < 0.60f,
-          "gameplay QTE keeps non-target v7 buttons visible and subtly dimmed (~0.45x)");
+    Check(sht == nullptr && dl.items.size() == 1,
+          "gameplay QTE hides ALL non-target v7 buttons (only exact target visible)");
   }
   g.qte_in_cutscene = true;
   g.qte_button_id = guest_addrs::kGameBtnB;
@@ -1038,13 +1069,19 @@ void TestV4TouchSystem() {
   state.PointerUp(32, 6060);
   // Drain the 120ms SAVE kB pulse before testing minimap kStart pulse.
   (void)state.ReadAt(6200);
-  // Also interactive cutscene with qte_banner_active stays kGameplay.
+  // Non-QTE cutscene with only banner=1 (IGO3DBlackScreen / letterbox) MUST stay kCutscene!
+  // (LOGS_043 17:17:32 proved banner=1 cancelled real cutscenes back to kGameplay in 16 ms.)
   webzip.qte_active = false;
   webzip.qte_in_cutscene = false;
   webzip.qte_label = nullptr;
   webzip.qte_banner_active = true;
+  Check(ClassifyGuestState(webzip) == GameUiMode::kCutscene,
+        "passive cutscene with banner=1 alone stays kCutscene (never leaks combat controls)");
+  // Real TOA cutscene QTE (toa_active=true) DOES override kCutscene -> kGameplay immediately.
+  webzip.toa_active = true;
   Check(ClassifyGuestState(webzip) == GameUiMode::kGameplay,
-        "interactive cutscene with qte_banner_active stays kGameplay");
+        "real TOA cutscene QTE (toa_active=true) overrides kCutscene to kGameplay");
+  webzip.toa_active = false;
 
   // 9. Minimap tap pauses (kStart), and default pause button starts hidden.
   Check(!def.Find("pause")->visible, "standalone pause button defaults hidden (minimap pauses)");

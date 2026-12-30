@@ -37,11 +37,10 @@ GameUiMode ClassifyGuestState(const GuestSnapshot& s) noexcept {
     return GameUiMode::kLoading;
   }
 
-  // 1. QTE / TOA ALWAYS WINS over cutscene/camera/freeze signals (REA/04 §5 & Doc 03 §3)!
-  const bool qte_override =
-      s.qte_active || s.toa_active ||
-      (s.qte_banner_active && s.world_ready_byte != 0 && s.game_load_state == 0 &&
-       s.world_busy_nodes == 0);
+  // 1. REAL QTE / TOA ALWAYS WINS over cutscene/camera/freeze signals (REA/04 §5 & Doc 03 §3)!
+  // Do NOT treat qte_banner_active (fe_load_mask & 0x08 == IGO3DBlackScreen / letterbox / curtain)
+  // as a QTE — in LOGS_043 at 17:17:32 it forced real cutscenes back to kGameplay in 16 ms!
+  const bool qte_override = s.qte_active || s.toa_active;
   // Real in-engine cutscene player (*(0x82E17640)) OR legacy CutsceneMgr (*(0x82F4E3E8)) OR
   // fullscreen 2D cutscene quad (0x82DBBF6C) OR hero-freeze/animated-cam passive cutscene.
   // Do NOT trust stuck 0x82F4E3F0 byte (proven stuck at 1 after cutscenes end).

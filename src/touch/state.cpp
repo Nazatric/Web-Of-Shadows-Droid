@@ -655,36 +655,26 @@ bool ControlState::IsControlVisibleInContextLocked(const Control& c, GameplayCon
     const std::string_view qte_target = QteControlIdForButtonId(guest_snapshot_.qte_button_id);
     const bool isolated =
         preview_context_.has_value() || guest_snapshot_.qte_in_cutscene || qte_target.empty();
-    if (isolated) {
-      // Keep the Left Stick visible and interactive during cutscene LS / dual-stick QTEs so the
-      // player is never stranded without an LS target next to the RS halo.
-      if (c.id == "lstick") {
-        for (uint8_t i = 0; i < guest_snapshot_.qte_prompt_count && i < 4; ++i) {
-          if (guest_snapshot_.qte_prompts[i].btn_id == wos::hooks::guest_addrs::kGameBtnLS) {
-            return true;
-          }
+    if (c.id == "lstick") {
+      for (uint8_t i = 0; i < guest_snapshot_.qte_prompt_count && i < 4; ++i) {
+        if (guest_snapshot_.qte_prompts[i].btn_id == wos::hooks::guest_addrs::kGameBtnLS) {
+          return true;
         }
       }
+    }
+    if (isolated) {
       // Cutscene QTE (cs=1/1) or unmapped button: hide gameplay controls and Skip/Pause so only
       // the single large pulsing thumb-ready QTE button appears.
       return false;
     }
-    // Live gameplay QTE (!in_cutscene): keep normal v7 controls visible (dimmed) and ALWAYS keep
-    // the target button visible so it can be illuminated cleanly in place!
-    if (c.id == qte_target) {
-      return true;
+    // ALL active QTEs isolate ONLY the exact button(s) to press so non-target controls never
+    // clutter or confuse the player (Visual == Hitbox invariant).
+    for (uint8_t i = 0; i < guest_snapshot_.qte_prompt_count && i < 4; ++i) {
+      if (GameBtnIdToControlId(guest_snapshot_.qte_prompts[i].btn_id) == c.id) {
+        return true;
+      }
     }
-    if (guest_snapshot_.is_wall_crawling) {
-      eff_ctx = (guest_snapshot_.combo_count > 0 || guest_snapshot_.is_locked_on)
-                    ? GameplayContext::kWallCombat
-                    : GameplayContext::kWall;
-    } else if (guest_snapshot_.is_swinging) {
-      eff_ctx = GameplayContext::kAirborne;
-    } else if (guest_snapshot_.combo_count > 0 || guest_snapshot_.is_locked_on) {
-      eff_ctx = GameplayContext::kCombat;
-    } else {
-      eff_ctx = GameplayContext::kDefault;
-    }
+    return c.id == qte_target;
   }
   if (eff_ctx == GameplayContext::kStory) {
     // Only Pause remains reachable during Story Choice prompts (plus the two choice circles).
@@ -713,16 +703,10 @@ bool ControlState::IsControlVisibleInContextLocked(const Control& c, GameplayCon
         return false;
       }
     }
-    if (c.id == "suit") {
-      // Hide Suit Switch when story-locked OR mid-air/swinging/wall-climbing/web-striking!
-      const uint32_t m = guest_snapshot_.spidey_mode;
-      const bool unusable_mid_action =
-          guest_snapshot_.is_suit_locked || guest_snapshot_.is_swinging ||
-          guest_snapshot_.is_wall_crawling || guest_snapshot_.is_airborne ||
-          m == 2u || m == 3u || m == 5u || m == 7u || m == 26u;
-      if (unusable_mid_action) {
-        return false;
-      }
+    if (c.id == "suit" && guest_snapshot_.is_suit_locked) {
+      // Suit Switch (L3) works anytime in Web of Shadows — ground, swinging, airborne, and wall!
+      // Only hide when explicitly story-locked.
+      return false;
     }
   }
   if (c.id == "climb") {
@@ -764,6 +748,14 @@ std::string_view ControlState::DynamicIconForControlLocked(const Control& c,
     if (guest_snapshot_.is_carrying_prop) {
       return "icon_throw";
     }
+    if (black && guest_snapshot_.near_vehicle &&
+        (!guest_snapshot_.abilities.valid ||
+         guest_snapshot_.abilities.Has(wos::hooks::UnlockedAbilities::kCarThrow))) {
+      return "icon_car_throw";
+    }
+    if (guest_snapshot_.grab_civ_active || guest_snapshot_.save_civ_active) {
+      return "icon_interact";
+    }
     return black ? "icon_grab" : "icon_shot";
   }
   if (c.id == "boost") {
@@ -771,8 +763,13 @@ std::string_view ControlState::DynamicIconForControlLocked(const Control& c,
                                                                              : "icon_jump";
   }
   if (c.id == "climb") {
-    return (ctx == GameplayContext::kWall || ctx == GameplayContext::kWallCombat) ? "icon_sprint"
-                                                                                  : "icon_climb";
+    if (guest_snapshot_.spidey_mode == 7u) {
+      return "icon_sprint";
+    }
+    if (ctx == GameplayContext::kWall || ctx == GameplayContext::kWallCombat) {
+      return "icon_wall";
+    }
+    return "icon_climb";
   }
   if (c.id == "swing") {
     return (ctx == GameplayContext::kAirborne || guest_snapshot_.is_swinging) ? "icon_swing"

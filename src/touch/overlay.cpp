@@ -715,7 +715,11 @@ bool TouchOverlay::Draw(ImGuiIO& io) {
     const bool in_menu_ui =
         cur_mode == wos::hooks::GameUiMode::kStartScreen ||
         (cur_mode == wos::hooks::GameUiMode::kMenu && !in_game_dialog);
-    native_renderer::SetTouchPrompts(controls_.WantsTouchPrompts(in_menu_ui));
+    const bool want_touch = controls_.WantsTouchPrompts(in_menu_ui);
+    // 0 = Xbox 360 (controller), 1 = Touch Gameplay (action icons),
+    // 2 = Touch Menus / Main Menu / Pause / Upgrades (clean UI navigation glyphs — NO swing/jump!).
+    const int prompt_mode = want_touch ? (in_menu_ui ? 2 : 1) : 0;
+    native_renderer::SetTouchPromptMode(prompt_mode);
   }
 #endif
   const bool main_menu_options = wos::hooks::IsMainMenuOptionsOpen();

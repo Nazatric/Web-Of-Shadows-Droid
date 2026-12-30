@@ -42,6 +42,8 @@ rex::gpu::FrameStats GetFrameStats() noexcept;
 
 /** Toggles live Xbox 360 <-> Touch in-game button prompt sheets (ui_buttons_flat_1..4). */
 void SetTouchPrompts(bool touch) noexcept;
+// mode: 0 = Xbox 360, 1 = Touch Gameplay (action icons), 2 = Touch Menus (UI nav glyphs).
+void SetTouchPromptMode(int mode) noexcept;
 
 /** Reports whether the guest is currently in active 3D gameplay (not menus/cutscenes). */
 void SetGameplayActive(bool active) noexcept;

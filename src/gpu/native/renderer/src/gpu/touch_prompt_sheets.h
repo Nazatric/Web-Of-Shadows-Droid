@@ -11,6 +11,8 @@ struct TouchPromptSheet {
 };
 
 bool IsPromptSheetHash(uint64_t hash);
-const TouchPromptSheet* FindTouchPromptSheet(uint64_t hash, uint32_t size);
+// mode: 0 = Xbox 360 (unused here), 1 = Touch Gameplay (Spidey action icons),
+//       2 = Touch Menus/Upgrades/Pause/Main Menu (clean UI navigation glyphs).
+const TouchPromptSheet* FindTouchPromptSheet(uint64_t hash, uint32_t size, int mode = 1);
 
 }  // namespace eot::gpu
