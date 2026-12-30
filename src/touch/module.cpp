@@ -30,6 +30,7 @@ std::mutex g_haptic_mutex;
 JavaVM* g_java_vm = nullptr;
 jobject g_activity_ref = nullptr;
 jmethodID g_haptic_method = nullptr;
+jmethodID g_open_url_method = nullptr;
 
 void DispatchAndroidHaptic(int duration_ms) {
   std::lock_guard lock(g_haptic_mutex);
@@ -101,12 +102,52 @@ Java_io_github_nazatric_wos_MainActivity_nativeRegisterHaptics(JNIEnv* env, jobj
     env->ExceptionClear();
     wos::touch::g_haptic_method = nullptr;
   }
+  wos::touch::g_open_url_method =
+      cls ? env->GetMethodID(cls, "openExternalUrl", "(Ljava/lang/String;)Z") : nullptr;
+  if (env->ExceptionCheck()) {
+    env->ExceptionClear();
+    wos::touch::g_open_url_method = nullptr;
+  }
   if (cls) {
     env->DeleteLocalRef(cls);
   }
-  if (wos::touch::g_haptic_method) {
+  if (wos::touch::g_haptic_method || wos::touch::g_open_url_method) {
     wos::touch::g_activity_ref = env->NewGlobalRef(activity);
+  }
+  if (wos::touch::g_haptic_method) {
     wos::touch::Controls().SetHapticCallback(&wos::touch::DispatchAndroidHaptic);
   }
+}
+
+extern "C" bool wos_android_open_url(const char* url) {
+  if (!url || !url[0]) {
+    return false;
+  }
+  std::lock_guard lock(wos::touch::g_haptic_mutex);
+  if (!wos::touch::g_java_vm || !wos::touch::g_activity_ref || !wos::touch::g_open_url_method) {
+    return false;
+  }
+  JNIEnv* env = nullptr;
+  bool attached = false;
+  if (wos::touch::g_java_vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK) {
+    if (wos::touch::g_java_vm->AttachCurrentThread(&env, nullptr) != JNI_OK || !env) {
+      return false;
+    }
+    attached = true;
+  }
+  bool opened = false;
+  if (jstring jurl = env->NewStringUTF(url)) {
+    opened = env->CallBooleanMethod(wos::touch::g_activity_ref, wos::touch::g_open_url_method,
+                                    jurl) == JNI_TRUE;
+    if (env->ExceptionCheck()) {
+      env->ExceptionClear();
+      opened = false;
+    }
+    env->DeleteLocalRef(jurl);
+  }
+  if (attached) {
+    wos::touch::g_java_vm->DetachCurrentThread();
+  }
+  return opened;
 }
 #endif

@@ -1,7 +1,9 @@
 package io.github.nazatric.wos;
 
 import android.content.Context;
+import android.content.Intent;
 import android.content.pm.ActivityInfo;
+import android.net.Uri;
 import android.graphics.Rect;
 import android.hardware.input.InputManager;
 import android.os.Build;
@@ -81,6 +83,21 @@ public class MainActivity extends SDLActivity {
     private static native void nativeSetAndroidGamepad(boolean connected, String name,
                                                        int vendorId, int productId);
     private native void nativeRegisterHaptics();
+
+    /** Opens an HTTP/HTTPS URL in the user's browser or matching app (GitHub, Discord). */
+    public boolean openExternalUrl(final String url) {
+        if (url == null || url.isEmpty()) {
+            return false;
+        }
+        try {
+            final Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(intent);
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {

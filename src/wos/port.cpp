@@ -10,6 +10,7 @@
 #include <imgui.h>
 
 #include <rex/logging/log_category.h>
+#include <rex/path_settings.h>
 #include <rex/setting.h>
 #include <rex/string/text.h>
 

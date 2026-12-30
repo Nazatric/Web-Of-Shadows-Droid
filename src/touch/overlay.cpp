@@ -4037,16 +4037,26 @@ namespace {
 constexpr const char* kGitHubRepoUrl = "https://github.com/Nazatric/Web-Of-Shadows-Droid";
 constexpr const char* kDiscordInviteUrl = "https://discord.gg/FzecdcgCC";
 
+#if defined(__ANDROID__)
+extern "C" bool wos_android_open_url(const char* url);
+#endif
+
 bool OpenExternalUrl(const char* url) {
+  if (url == nullptr || url[0] == '\0') {
+    return false;
+  }
+#if defined(__ANDROID__)
+  if (wos_android_open_url(url)) {
+    return true;
+  }
+#endif
 #if !defined(_WIN32)
   using SdlOpenUrlFn = bool (*)(const char*);
   static SdlOpenUrlFn s_open_url =
       reinterpret_cast<SdlOpenUrlFn>(dlsym(RTLD_DEFAULT, "SDL_OpenURL"));
-  if (s_open_url != nullptr && url != nullptr && url[0] != '\0') {
+  if (s_open_url != nullptr) {
     return s_open_url(url);
   }
-#else
-  (void)url;
 #endif
   return false;
 }
@@ -4111,10 +4121,15 @@ void TouchOverlay::DrawAboutSection(int& row_cursor, int nav_delta_x, bool nav_c
   }
 
   DrawNativeSection("SECURITY NOTICE");
-  MenuParagraphF(
-      "Always download Web-Of-Shadows-Droid exclusively from the official GitHub repository "
-      "(github.com/Nazatric/Web-Of-Shadows-Droid). Copies downloaded from APKVision or any "
-      "other third-party website are unauthorized and may contain malware or viruses.");
+  ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.22f, 0.22f, 1.0f));
+  ImGui::SetWindowFontScale(1.25f);
+  ImGui::TextWrapped(
+      "WARNING: IF YOU DOWNLOADED THIS PORT FROM APKVISION OR ANY OTHER THIRD-PARTY WEBSITE, "
+      "DELETE IT IMMEDIATELY! UNAUTHORIZED COPIES MAY CONTAIN MALWARE OR VIRUSES. ALWAYS "
+      "DOWNLOAD WEB-OF-SHADOWS-DROID EXCLUSIVELY FROM THE OFFICIAL GITHUB REPOSITORY: "
+      "GITHUB.COM/NAZATRIC/WEB-OF-SHADOWS-DROID");
+  ImGui::SetWindowFontScale(1.0f);
+  ImGui::PopStyleColor();
 }
 
 void TouchOverlay::DrawExitSection(int& row_cursor, int nav_delta_x, bool nav_confirm,
