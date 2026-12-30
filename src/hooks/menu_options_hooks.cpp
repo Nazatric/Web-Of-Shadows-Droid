@@ -127,7 +127,7 @@ bool AppendMenuListString(PPCContext& ctx, uint32_t list_ptr, uint32_t cstr_gues
     return false;
   }
 
-  const SavedVolatileRegs saved = SaveVolatile(ctx);
+  const wos::hooks::SavedVolatileRegs saved = wos::hooks::SaveVolatile(ctx);
   // Allocate a 16-byte aligned guest frame; top bytes hold the temporary BasicStringA struct,
   // and +80..+111 can hold a short NUL-terminated C string when stack_cstr is provided.
   const uint32_t child_sp = (ctx.r1.u32 - 144u) & ~15u;
@@ -1095,7 +1095,7 @@ REX_MIDASM_BRANCH(WoSPauseHubGuestTick, (PPCContext& ctx, PPCRegister& r31)) {
     return false;
   }
 
-  const SavedVolatileRegs saved = SaveVolatile(ctx);
+  const wos::hooks::SavedVolatileRegs saved = wos::hooks::SaveVolatile(ctx);
   const double saved_f1 = ctx.f1.f64;
 
   if (buy_idx >= 0) {
@@ -1134,13 +1134,13 @@ REX_MIDASM_BRANCH(WoSPauseHubGuestTick, (PPCContext& ctx, PPCRegister& r31)) {
       ctx.r1.u64 = saved.r1;
       ctx.r3.u64 = pause_root;
       hide_fn(ctx, base);
-      RestoreVolatile(ctx, saved);
+      wos::hooks::RestoreVolatile(ctx, saved);
       ctx.f1.f64 = saved_f1;
       return true;
     }
   }
 
-  RestoreVolatile(ctx, saved);
+  wos::hooks::RestoreVolatile(ctx, saved);
   ctx.f1.f64 = saved_f1;
   return false;
 }

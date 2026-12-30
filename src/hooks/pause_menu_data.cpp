@@ -11,6 +11,7 @@
 #include <string_view>
 
 #include <rex/kernel/guest_memory.h>
+#include <rex/kernel/title_runtime.h>
 #include <rex/types.h>
 
 #include "hooks/game_state_model.h"
