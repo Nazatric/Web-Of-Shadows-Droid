@@ -2200,7 +2200,7 @@ void BindTexturesAndSamplers(VideoState &s, DeviceView dev, u32 texture_mask,
   // CopyDescriptorIndices AND clearing ALL 32 entries on copied_while_binding / !memo_can_store /
   // masked_tex == 0. Small resolve-owned textures track resolve_write_seq so fix101 stale-alias
   // white substitution stays exact without thrashing slot_cache or nuking bind_memo every draw.
-  constexpr size_t kBindMemoSets = 8;
+  constexpr size_t kBindMemoSets = 32;
   constexpr size_t kBindMemoWays = 4;
   static memo::SetAssociativeBindMemo<GuestTexture *, kBindMemoSets, kBindMemoWays> bind_memo;
   if (masked_tex == 0u) {
