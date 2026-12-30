@@ -144,6 +144,25 @@ void SetCustomGpuDriverId(const std::string &id, const std::string &ready_marker
            g_gpu_first_frame_marker);
 }
 
+bool IsAdreno6xxDevice(plume::RenderDevice *device) {
+#if defined(__ANDROID__) && !defined(EOT_D3D12)
+  if (!device)
+    return false;
+  const std::string name = device->getDescription().name;
+  const size_t pos = name.find("Adreno");
+  if (pos == std::string::npos)
+    return false;
+  for (size_t i = pos + 6; i < name.size(); ++i) {
+    if (name[i] >= '0' && name[i] <= '9')
+      return name[i] == '6';
+  }
+  return false;
+#else
+  (void)device;
+  return false;
+#endif
+}
+
 bool IsStockAdrenoDevice(plume::RenderDevice *device) {
 #if defined(__ANDROID__) && !defined(EOT_D3D12)
   if (!device)
@@ -325,16 +344,7 @@ void ApplyAdreno6xxAutoProfile(VideoState &s) {
   if (!s.device)
     return;
   const std::string name = s.device->getDescription().name;
-  bool is_adreno_6xx = false;
-  if (name.find("Adreno") != std::string::npos) {
-    const size_t pos = name.find("Adreno");
-    for (size_t i = pos + 6; i < name.size(); ++i) {
-      if (name[i] >= '0' && name[i] <= '9') {
-        is_adreno_6xx = name[i] == '6';
-        break;
-      }
-    }
-  }
+  const bool is_adreno_6xx = IsAdreno6xxDevice(s.device.get());
   const bool is_budget_mali =
       name.find("Mali-G57") != std::string::npos ||
       name.find("Mali-G52") != std::string::npos ||
@@ -2262,6 +2272,10 @@ bool Video::CreateHostDevice(rex::ui::Window *window) {
       u32 effective_msaa = (asked_msaa == 2 || asked_msaa == 4 || asked_msaa == 8)
                                ? static_cast<u32>(asked_msaa)
                                : 1u;
+      if (effective_msaa > 1 && IsAdreno6xxDevice(s.device.get()) &&
+          InternalRenderWidth() >= 1920u) {
+        effective_msaa = 1u;
+      }
       if (effective_msaa > 1) {
         const plume::RenderFormat formats[] = {
             plume::RenderFormat::R16G16B16A16_FLOAT, plume::RenderFormat::R8G8B8A8_UNORM,
@@ -2395,6 +2409,12 @@ bool Video::CreateHostDevice(rex::ui::Window *window) {
   {
     const i32 asked = Settings::Msaa();
     u32 samples = asked == 2 || asked == 4 || asked == 8 ? static_cast<u32>(asked) : 1u;
+    if (samples > 1 && IsAdreno6xxDevice(s.device.get()) && InternalRenderWidth() >= 1920u) {
+      EOT_WARN("[gpu] Adreno 6xx guardrail: clamping wos_msaa {} -> 1x at {}x{} internal "
+               "resolution to avoid GMEM overload",
+               asked, InternalRenderWidth(), InternalRenderHeight());
+      samples = 1u;
+    }
     if (samples > 1) {
       const plume::RenderFormat formats[] = {
           plume::RenderFormat::R16G16B16A16_FLOAT, plume::RenderFormat::R8G8B8A8_UNORM,

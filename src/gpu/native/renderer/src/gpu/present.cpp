@@ -975,9 +975,12 @@ void PresentLocked(VideoState &s, u32 front_buffer_texture_va) {
   if (live_epoch != s.live_targets_applied_epoch && live_now >= live_deadline) {
     s.live_targets_applied_epoch = live_epoch;
     const i32 req_msaa = Settings::Msaa();
-    const u32 want_msaa = (req_msaa == 2 || req_msaa == 4 || req_msaa == 8)
-                              ? static_cast<u32>(req_msaa)
-                              : 1u;
+    u32 want_msaa = (req_msaa == 2 || req_msaa == 4 || req_msaa == 8)
+                        ? static_cast<u32>(req_msaa)
+                        : 1u;
+    if (want_msaa > 1 && IsAdreno6xxDevice(s.device.get()) && InternalRenderWidth() >= 1920u) {
+      want_msaa = 1u;
+    }
     if (s.host_msaa_samples != want_msaa) {
       s.host_msaa_samples = want_msaa;
     }

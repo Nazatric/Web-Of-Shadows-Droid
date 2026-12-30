@@ -571,6 +571,9 @@ void SetCustomGpuDriverId(const std::string &id,
 // custom driver loaded). Used for stock-Adreno GLNext SPIR-V baking, serialized pipeline
 // creation, pipeline-cache isolation and capability logs; Mali and custom drivers are excluded.
 bool IsStockAdrenoDevice(plume::RenderDevice *device);
+// WoS port: true on Android Adreno 6xx GPUs (e.g. 618/650/660) where high-res MSAA saturates
+// GMEM bandwidth. Used to clamp MSAA to 1x at >= 1920 internal width without affecting other GPUs.
+bool IsAdreno6xxDevice(plume::RenderDevice *device);
 // WoS port: true for devices that use Logical GLSL450 + 3 read-only dynamic SSBOs instead of
 // PhysicalStorageBuffer64 (stock Qualcomm Adreno, Imagination PowerVR 0x1010, or any device
 // lacking bufferDeviceAddress or shaderInt64).
