@@ -1523,7 +1523,11 @@ void TouchOverlay::DrawControls(ImGuiIO& io, const DrawList& list, bool behind_w
             }
             BlitWosSprite(dl, wos_atlas_, item.icon_name, center, r * 0.60f, legacy_tint);
           } else if (item.active && !item.pressed && !item.is_qte_target) {
-            dl.AddCircle(center, r * 1.04f, WithAlpha(accent, alpha * 0.88f), 40, kThinRim);
+            // Subtle sleek soft-cyan halo (never a harsh stuck red error ring around glossy buttons).
+            const ImU32 active_halo = list.use_symbiote_icons
+                                          ? IM_COL32(216, 220, 255, 255)
+                                          : IM_COL32(195, 232, 255, 255);
+            dl.AddCircle(center, r * 1.05f, WithAlpha(active_halo, alpha * 0.65f), 40, 2.0f);
           }
           if (item.hold_progress > 0.01f) {
             DrawArcProgress(dl, center, r * 1.08f, item.hold_progress,

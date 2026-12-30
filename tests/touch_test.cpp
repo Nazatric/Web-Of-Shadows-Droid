@@ -795,7 +795,7 @@ void TestV4TouchSystem() {
     Check(find_item(dl, "swing")->is_primary, "kAirborne promotes swing to primary");
     Check(find_item(dl, "boost")->icon_name == "icon_boost", "kAirborne swaps jump to boost");
   }
-  // Free-fall airborne (mode 5, NOT swinging, NOT wall-crawling) MUST hide climb!
+  // Free-fall airborne (mode 5, NOT swinging, NOT wall-crawling) MUST hide climb AND suit!
   g.is_swinging = false;
   g.is_wall_crawling = false;
   g.is_airborne = true;
@@ -804,7 +804,38 @@ void TestV4TouchSystem() {
   {
     const DrawList dl = state.SnapshotAt(2050);
     Check(find_item(dl, "climb") == nullptr, "free-fall mode 5 hides climb (no false wall popup)");
+    Check(find_item(dl, "suit") == nullptr, "free-fall mode 5 hides suit switch");
   }
+  // Suit switch MUST also stay hidden in wall (2/7), swing (3), and web-strike lunge (26).
+  for (uint32_t busy_mode : {2u, 3u, 7u, 26u}) {
+    g.spidey_mode = busy_mode;
+    g.is_airborne = false;
+    state.SetUiContext(GameUiMode::kGameplay, g, 2060 + static_cast<int64_t>(busy_mode));
+    Check(find_item(state.SnapshotAt(2060 + static_cast<int64_t>(busy_mode)), "suit") == nullptr,
+          "suit switch hidden while swinging/wall-climbing/web-striking");
+  }
+  // Calm free-roam (kDefault, grounded mode 1) hides dodge, shows suit, uses icon_zip on ground,
+  // and keeps sense ring OFF when only spider_sense_active is set (no lock-on).
+  g.spidey_mode = 1;
+  g.is_airborne = false;
+  g.is_swinging = false;
+  g.is_wall_crawling = false;
+  g.combo_count = 0;
+  g.is_locked_on = false;
+  g.spider_sense_active = true;
+  state.SetUiContext(GameUiMode::kGameplay, g, 2090);
+  {
+    const DrawList dl = state.SnapshotAt(2090);
+    Check(dl.gameplay_context == GameplayContext::kDefault, "calm grounded enters kDefault");
+    Check(find_item(dl, "dodge") == nullptr, "calm rooftop kDefault hides dodge (!)");
+    Check(find_item(dl, "suit") != nullptr, "calm grounded mode 1 shows suit switch");
+    Check(find_item(dl, "swing") != nullptr && find_item(dl, "swing")->icon_name == "icon_zip",
+          "ground RT uses icon_zip");
+    Check(find_item(dl, "sense") != nullptr && !find_item(dl, "sense")->active,
+          "spider_sense_active alone does NOT trigger stuck LT active ring");
+  }
+  g.spider_sense_active = false;
+  g.spidey_mode = 9;
   g.is_airborne = false;
   g.is_swinging = false;
   g.combo_count = 5;
@@ -819,9 +850,12 @@ void TestV4TouchSystem() {
     Check(find_item(dl, "shield") != nullptr && find_item(dl, "dodge") != nullptr &&
               find_item(dl, "special") != nullptr,
           "kCombat shows shield, dodge, special");
-    Check(find_item(dl, "suit")->icon_name == "icon_suit_black", "black suit icon swap");
+    Check(find_item(dl, "suit") != nullptr &&
+              find_item(dl, "suit")->icon_name == "icon_suit_black",
+          "black suit icon swap");
     Check(find_item(dl, "shot")->icon_name == "icon_grab", "black suit swaps shot to grab");
-    Check(find_item(dl, "sense")->icon_name == "icon_lock", "lock-on swaps sense to lock");
+    Check(find_item(dl, "sense")->icon_name == "icon_lock" && find_item(dl, "sense")->active,
+          "lock-on swaps sense to lock with active ring");
   }
   g.is_carrying_prop = true;
   state.SetUiContext(GameUiMode::kGameplay, g, 2150);
@@ -911,7 +945,12 @@ void TestV4TouchSystem() {
         "hold-slide-release special petal 2 emits LB+B");
   Check(!state.SnapshotAt(4200).special_open, "petal release closes radial fan");
 
+  // Dodge only appears during active combat (Visual == Hitbox invariant).
   const Control& dodge = *def.Find("dodge");
+  Check(find_item(state.SnapshotAt(4280), "dodge") == nullptr,
+        "dodge stays hidden in calm free-roam kDefault");
+  g.combo_count = 5;
+  state.SetUiContext(GameUiMode::kGameplay, g, 4290);
   state.PointerDown(22, dodge.x * w, dodge.y * h, 4300);
   Check((state.ReadAt(4310).buttons & (kRightShoulder | kA)) == (kRightShoulder | kA),
         "dodge preempts expired special pulse and emits atomic RB+A");
@@ -2137,6 +2176,48 @@ void TestSmartTouchAndQteSystem() {
   Check(st.SnapshotAt(6200).use_symbiote_icons, "symbiote theme forces RED'S/ icons");
   st.SetIconTheme(IconTheme::kClassic);
   Check(!st.SnapshotAt(6200).use_symbiote_icons, "classic theme forces BLUE/ icons");
+
+  // Floating stick origin MUST stay anchored (never slide/flip direction when easing back).
+  {
+    const float sx0 = 0.18f * w;
+    const float sy0 = 0.62f * h;
+    const float sr = l.Find("lstick")->radius * std::min(w, h);
+    st.PointerDown(7, sx0, sy0, 6300);
+    st.PointerMove(7, sx0 + sr * 2.2f, sy0, 6310);  // Far right (> 1.25x radius)
+    Check(st.ReadAt(6315).thumb_lx > 30000, "far right pull drives +LX");
+    st.PointerMove(7, sx0 + sr * 0.6f, sy0, 6320);  // Ease back toward anchored origin
+    Check(st.ReadAt(6325).thumb_lx > 10000, "easing back stays positive (no origin drift flip)");
+    st.PointerUp(7, 6330);
+    Check(st.ReadAt(6335).thumb_lx == 0 && st.ReadAt(6335).thumb_ly == 0,
+          "anchored stick returns cleanly to neutral");
+  }
+
+  // QTE stick assist MUST track actual thumb angle directly (never blindly spin away from thumb).
+  {
+    GuestSnapshot qrot = dstick;
+    qrot.qte_prompts[0].btn_id = guest_addrs::kGameBtnLS;
+    qrot.qte_prompts[0].anim_id = guest_addrs::kQteAnimCircleFullCW;
+    qrot.qte_prompts[1].btn_id = guest_addrs::kGameBtnRS;
+    qrot.qte_prompts[1].anim_id = guest_addrs::kQteAnimCircleFullCCW;
+    st.SetUiContext(GameUiMode::kGameplay, qrot, 6400);
+    const float lx0 = 0.18f * w, ly0 = 0.62f * h;
+    const float lr = l.Find("lstick")->radius * std::min(w, h);
+    st.PointerDown(8, lx0, ly0, 6410);
+    st.PointerMove(8, lx0, ly0 - lr * 0.9f, 6420);  // Straight UP -> +LY
+    const PadState ls_q = st.ReadAt(6425);
+    Check(ls_q.thumb_ly > 28000 && std::abs(ls_q.thumb_lx) < 2000,
+          "LS QTE assist tracks real thumb angle (UP -> +LY)");
+    st.PointerUp(8, 6430);
+
+    const float rx0 = 0.80f * w, ry0 = 0.66f * h;
+    const float rr = 0.135f * std::min(w, h);
+    st.PointerDown(9, rx0, ry0, 6440);
+    st.PointerMove(9, rx0 - rr * 0.9f, ry0, 6450);  // Straight LEFT -> -RX
+    const PadState rs_q = st.ReadAt(6455);
+    Check(rs_q.thumb_rx < -28000 && std::abs(rs_q.thumb_ry) < 2000,
+          "RS QTE assist tracks real thumb angle (LEFT -> -RX)");
+    st.PointerUp(9, 6460);
+  }
 }
 
 }  // namespace

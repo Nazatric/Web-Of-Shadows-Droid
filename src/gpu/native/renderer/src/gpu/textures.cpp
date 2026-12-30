@@ -932,6 +932,24 @@ void EvictStaleGuestTextures(VideoState &s) {
     }
     u32 prompt_evicted = 0;
     bool retry_needed = false;
+    bool prompt_gen_bumped = false;
+    // Flush any deferred SHADER_READ barriers before clearing/parking prompt HostTextures so no
+    // entry in s.pending_transitions can ever reference a freshly emptied HostTexture.
+    auto flush_pending_transitions = [&]() {
+      if (s.pending_transition_count > 0 && s.command_list_open) {
+        const u32 n = s.pending_transition_count;
+        s.pending_transition_count = 0;
+        TransitionManyLocked(s, s.pending_transitions, n);
+      } else {
+        s.pending_transition_count = 0;
+      }
+    };
+    auto clear_bound_ptr = [&](const GuestTexture *dead) {
+      for (GuestTexture *&b : s.draw_bound_textures) {
+        if (b == dead)
+          b = nullptr;
+      }
+    };
     for (auto it = s.textures.begin(); it != s.textures.end();) {
       const bool match = it->second && !it->second->resolveOwned &&
                          (prompt_vas.count(it->first) ||
@@ -941,11 +959,16 @@ void EvictStaleGuestTextures(VideoState &s) {
         ++it;
         continue;
       }
-      if (!ReadyToRetire(s, it->second)) {
+      // Defer prompt-sheet retirement while any in-flight command buffer may still sample or
+      // barrier the texture on async mobile GPUs (observed SIGSEGV on Mali-G720 right after
+      // prompt evict cleared 4 in-use textures with retry=0).
+      if (it->second->lastUseFrame + kNumFrames > s.guest_frames || !ReadyToRetire(s, it->second)) {
         retry_needed = true;
         ++it;
         continue;
       }
+      flush_pending_transitions();
+      clear_bound_ptr(it->second.get());
       if (it->second.use_count() == 1) {
         TextureReleaseBorrower(s, *it->second);
         FlushAliasDependents(s, *it->second);
@@ -957,6 +980,10 @@ void EvictStaleGuestTextures(VideoState &s) {
       s.perf.textures_evicted++;
       prompt_evicted++;
       evicted = true;
+      if (!prompt_gen_bumped) {
+        s.texture_generation.fetch_add(1, std::memory_order_relaxed);
+        prompt_gen_bumped = true;
+      }
     }
     if (retry_needed)
       g_prompt_evict_pending.store(true, std::memory_order_release);

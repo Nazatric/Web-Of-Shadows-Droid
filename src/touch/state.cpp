@@ -656,6 +656,15 @@ bool ControlState::IsControlVisibleInContextLocked(const Control& c, GameplayCon
     const bool isolated =
         preview_context_.has_value() || guest_snapshot_.qte_in_cutscene || qte_target.empty();
     if (isolated) {
+      // Keep the Left Stick visible and interactive during cutscene LS / dual-stick QTEs so the
+      // player is never stranded without an LS target next to the RS halo.
+      if (c.id == "lstick") {
+        for (uint8_t i = 0; i < guest_snapshot_.qte_prompt_count && i < 4; ++i) {
+          if (guest_snapshot_.qte_prompts[i].btn_id == wos::hooks::guest_addrs::kGameBtnLS) {
+            return true;
+          }
+        }
+      }
       // Cutscene QTE (cs=1/1) or unmapped button: hide gameplay controls and Skip/Pause so only
       // the single large pulsing thumb-ready QTE button appears.
       return false;
@@ -704,8 +713,16 @@ bool ControlState::IsControlVisibleInContextLocked(const Control& c, GameplayCon
         return false;
       }
     }
-    if (c.id == "suit" && guest_snapshot_.is_suit_locked) {
-      return false;
+    if (c.id == "suit") {
+      // Hide Suit Switch when story-locked OR mid-air/swinging/wall-climbing/web-striking!
+      const uint32_t m = guest_snapshot_.spidey_mode;
+      const bool unusable_mid_action =
+          guest_snapshot_.is_suit_locked || guest_snapshot_.is_swinging ||
+          guest_snapshot_.is_wall_crawling || guest_snapshot_.is_airborne ||
+          m == 2u || m == 3u || m == 5u || m == 7u || m == 26u;
+      if (unusable_mid_action) {
+        return false;
+      }
     }
   }
   if (c.id == "climb") {
@@ -717,7 +734,11 @@ bool ControlState::IsControlVisibleInContextLocked(const Control& c, GameplayCon
   if (c.id == "shield") {
     return eff_ctx == GameplayContext::kCombat || eff_ctx == GameplayContext::kDefault;
   }
-  if (c.id == "dodge" || c.id == "special") {
+  if (c.id == "dodge") {
+    // Dodge only appears during active combat (never cluttering calm rooftop free-roam).
+    return eff_ctx == GameplayContext::kCombat || eff_ctx == GameplayContext::kWallCombat;
+  }
+  if (c.id == "special") {
     return eff_ctx == GameplayContext::kCombat || eff_ctx == GameplayContext::kWallCombat ||
            eff_ctx == GameplayContext::kDefault;
   }
@@ -755,7 +776,7 @@ std::string_view ControlState::DynamicIconForControlLocked(const Control& c,
   }
   if (c.id == "swing") {
     return (ctx == GameplayContext::kAirborne || guest_snapshot_.is_swinging) ? "icon_swing"
-                                                                             : "icon_swing";
+                                                                             : "icon_zip";
   }
   if (c.id == "sense") {
     return guest_snapshot_.is_locked_on ? "icon_lock" : "icon_sense";
@@ -1816,16 +1837,13 @@ void ControlState::PointerMove(uint32_t pointer_id, float x, float y, int64_t no
     float rdx = (x - a.center_x) / a.radius;
     float rdy = (y - a.center_y) / a.radius;
     const float rlen = Length(rdx, rdy);
-    if (qte_stick_assist_ && rlen >= 0.35f) {
-      // Check if an active RS rotate QTE expects CW or CCW orbit; normalize smoothly onto unit circle.
+    if (qte_stick_assist_ && rlen >= 0.45f) {
       for (uint8_t i = 0; i < guest_snapshot_.qte_prompt_count && i < 4; ++i) {
         if (guest_snapshot_.qte_prompts[i].btn_id == wos::hooks::guest_addrs::kGameBtnRS &&
             IsStickRotateAnim(guest_snapshot_.qte_prompts[i].anim_id)) {
-          const float sign = IsStickRotateCw(guest_snapshot_.qte_prompts[i].anim_id) ? 1.0f : -1.0f;
-          qte_rs_orbit_angle_ += sign * 0.28f;
-          rdx = std::cos(qte_rs_orbit_angle_);
-          rdy = std::sin(qte_rs_orbit_angle_);
-          sticks_[kRightStick] = {rdx, rdy};
+          const float angle = std::atan2(rdy, rdx);
+          qte_rs_orbit_angle_ = angle;
+          sticks_[kRightStick] = {std::cos(angle), std::sin(angle)};
           return;
         }
       }
@@ -1841,29 +1859,17 @@ void ControlState::PointerMove(uint32_t pointer_id, float x, float y, int64_t no
   const int index = StickIndex(*c);
   float dx = (x - a.center_x) / a.radius;
   float dy = (y - a.center_y) / a.radius;
-  const float len = Length(dx, dy);
-  // Outer origin follow (Doc 04 §3): gently drag floating base when thumb pulls > 1.25x radius.
-  if (c->floating && stick_mode_ != StickMode::kFixed && len > 1.25f) {
-    const float excess = (len - 1.25f) * a.radius;
-    const float nx = dx / len;
-    const float ny = dy / len;
-    a.center_x = ClampedToZone(a.center_x + nx * excess,
-                               c->zone.x0 * width_ + a.radius,
-                               c->zone.x1 * width_ - a.radius, c->x * width_);
-    a.center_y = ClampedToZone(a.center_y + ny * excess,
-                               c->zone.y0 * height_ + a.radius,
-                               c->zone.y1 * height_ - a.radius, c->y * height_);
-    dx = (x - a.center_x) / a.radius;
-    dy = (y - a.center_y) / a.radius;
-  }
   const float clamped_len = Length(dx, dy);
-  if (index == kLeftStick && qte_stick_assist_ && clamped_len >= 0.35f) {
+  // Keep floating stick origin anchored rock-solid where the thumb landed (no sliding base that
+  // flips movement direction when easing back toward center!). Clamp cleanly to the unit circle.
+  if (index == kLeftStick && qte_stick_assist_ && clamped_len >= 0.45f) {
     for (uint8_t i = 0; i < guest_snapshot_.qte_prompt_count && i < 4; ++i) {
       if (guest_snapshot_.qte_prompts[i].btn_id == wos::hooks::guest_addrs::kGameBtnLS &&
           IsStickRotateAnim(guest_snapshot_.qte_prompts[i].anim_id)) {
-        const float sign = IsStickRotateCw(guest_snapshot_.qte_prompts[i].anim_id) ? 1.0f : -1.0f;
-        qte_ls_orbit_angle_ += sign * 0.28f;
-        sticks_[kLeftStick] = {std::cos(qte_ls_orbit_angle_), std::sin(qte_ls_orbit_angle_)};
+        // Track actual thumb angle directly so the stick ALWAYS goes where the thumb points.
+        const float angle = std::atan2(dy, dx);
+        qte_ls_orbit_angle_ = angle;
+        sticks_[kLeftStick] = {std::cos(angle), std::sin(angle)};
         return;
       }
     }
@@ -2520,7 +2526,7 @@ DrawList ControlState::SnapshotAt(int64_t now_ms) const {
       if (c.id == "allies" && (allies_open_ || guest_snapshot_.ally_active)) {
         item.active = true;
       }
-      if (c.id == "sense" && (guest_snapshot_.is_locked_on || guest_snapshot_.spider_sense_active)) {
+      if (c.id == "sense" && guest_snapshot_.is_locked_on) {
         item.active = true;
       }
       if (c.id == "swing" && guest_snapshot_.is_swinging) {
