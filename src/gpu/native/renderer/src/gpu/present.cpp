@@ -1013,7 +1013,8 @@ void PresentLocked(VideoState &s, u32 front_buffer_texture_va) {
   }
   PreloadAnnouncedTextures(s, PsoCacheInLoadingScreen() ? 8.0 : 1.0);
 #if !defined(EOT_D3D12)
-  const bool fg_swap_mode = Settings::FrameGenEnabled() && FrameGenIsAvailable();
+  const bool fg_swap_mode = Settings::FrameGenEnabled() && FrameGenIsAvailable() &&
+                            !FrameGenIsLatchedOff();
   auto *vk_sc = static_cast<plume::VulkanSwapChain *>(s.swap_chain.get());
   vk_sc->setForceFifoPresentMode(fg_swap_mode);
   vk_sc->setDesiredImageCount(fg_swap_mode ? 4u : (kNumFrames + 1));
@@ -1218,8 +1219,11 @@ void PresentLocked(VideoState &s, u32 front_buffer_texture_va) {
     pc.resourceDescriptorIndex = src_index;
     pc.resourceDescriptorIndex2 = lut_index != kInvalidDescriptorIndex ? lut_index : 0u;
     pc.param0 = 1.0f;
-    if (fg_res.did_generate) {
-      pc.extra[0] = pc.extra[1] = pc.extra[2] = pc.extra[3] = 0.0f;
+    if (fg_res.did_generate && fg_res.gen_texture) {
+      // Match the upscale filter used for real frames so alternating gen/real frames never shimmer.
+      SelectPresentBlitMode(fg_res.gen_texture->width, fg_res.gen_texture->height, fit_w, fit_h,
+                            pc.extra);
+      pc.extra[3] = 0.0f;  // Avoid double-FXAA (already applied when generating curr_tex)
       pc.colorAdjust[0] = 0.0f;
       pc.colorAdjust[1] = 1.0f;
       pc.colorAdjust[2] = 1.0f;

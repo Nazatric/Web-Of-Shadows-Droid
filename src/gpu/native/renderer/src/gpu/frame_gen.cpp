@@ -22,6 +22,7 @@
 #include "core/logging.h"
 #include "gpu/backend.h"
 #include "gpu/device.h"
+#include "gpu/draw.h"
 #include "gpu/gpu_timing.h"
 #include "gpu/imgui_overlay.h"
 #include "gpu/resources.h"
@@ -47,6 +48,7 @@ constexpr double kBypassBelowFps = 20.0;
 constexpr double kRecoverAboveFps = 26.0;
 constexpr u32 kBypassEnterFrames = 12;
 constexpr u32 kBypassExitFrames = 20;
+constexpr u32 kBypassCooldownLatched = ~0u;  // Latched off for session until user toggles FG off/on.
 constexpr float kZeroFgPhase = 0.5f;
 constexpr float kWinFgAlpha = 0.35f;   // Snappier 2X responsiveness on Win-FG
 
@@ -55,6 +57,7 @@ std::atomic<bool> g_options_open{false};
 std::atomic<bool> g_history_reset_pending{false};
 std::atomic<bool> g_fg_available{true};
 std::atomic<bool> g_fg_wants_fifo{false};
+std::atomic<bool> g_fg_latched_off{false};
 std::atomic<bool> g_fg_pacing_active{false};
 std::atomic<bool> g_fg_generating_now{false};
 std::atomic<u8> g_backend_kind{static_cast<u8>(FgBackend::kNone)};
@@ -127,10 +130,11 @@ struct FgState {
   std::unique_ptr<winfg::FrameGen> winfg;
 
   // Offscreen real-frame history ring (downscaled to fg_width x fg_height, BEFORE overlay/UI)
-  // and generated target. Real frames themselves are presented straight from full-res `front`.
+  // and per-context generated targets. Triple-buffering gen_tex prevents frame N+1's compute
+  // dispatch from racing with frame N's fragment swapchain blit on TBDR GPUs (Mali/Adreno).
   HostTexture real_tex[kRealHistoryCount];
   std::unique_ptr<plume::RenderFramebuffer> real_fb[kRealHistoryCount];
-  HostTexture gen_tex;
+  HostTexture gen_tex[kFgContextCount];
   u32 real_write_idx = 0;
   u32 real_history_count = 0;
   u64 sequence_counter = 1;
@@ -289,7 +293,9 @@ void DestroyWorkingImages(VideoState &s) {
     DestroyHostTexture(s, g_fg.real_tex[i]);
     g_fg.real_sequence[i] = 0;
   }
-  DestroyHostTexture(s, g_fg.gen_tex);
+  for (u32 i = 0; i < kFgContextCount; ++i) {
+    DestroyHostTexture(s, g_fg.gen_tex[i]);
+  }
   g_fg.real_write_idx = 0;
   g_fg.real_history_count = 0;
 }
@@ -344,9 +350,11 @@ bool CreateWorkingImages(VideoState &s, u32 width, u32 height) {
   // blit), and TRANSFER_DST (ZeroFG format-fallback blit when A2B10G10R10 is unavailable).
   const plume::RenderTextureFlags gen_flags =
       plume::RenderTextureFlag::STORAGE | plume::RenderTextureFlag::RENDER_TARGET;
-  if (!make_tex(g_fg.gen_tex, g_fg.plume_out_format, gen_flags, "fg-gen")) {
-    DestroyWorkingImages(s);
-    return false;
+  for (u32 i = 0; i < kFgContextCount; ++i) {
+    if (!make_tex(g_fg.gen_tex[i], g_fg.plume_out_format, gen_flags, "fg-gen")) {
+      DestroyWorkingImages(s);
+      return false;
+    }
   }
   for (u32 i = 0; i < kRealHistoryCount; ++i) {
     if (static_cast<plume::VulkanTexture *>(g_fg.real_tex[i].texture.get())->imageView ==
@@ -355,10 +363,12 @@ bool CreateWorkingImages(VideoState &s, u32 width, u32 height) {
       return false;
     }
   }
-  if (static_cast<plume::VulkanTexture *>(g_fg.gen_tex.texture.get())->imageView ==
-      VK_NULL_HANDLE) {
-    DestroyWorkingImages(s);
-    return false;
+  for (u32 i = 0; i < kFgContextCount; ++i) {
+    if (static_cast<plume::VulkanTexture *>(g_fg.gen_tex[i].texture.get())->imageView ==
+        VK_NULL_HANDLE) {
+      DestroyWorkingImages(s);
+      return false;
+    }
   }
   // Pre-bind SRVs while GPU is idle so non-bindless Vulkan 1.1 drivers never mutate descriptor
   // sets mid-frame.
@@ -368,9 +378,11 @@ bool CreateWorkingImages(VideoState &s, u32 width, u32 height) {
       return false;
     }
   }
-  if (BindTextureSRVLocked(s, g_fg.gen_tex) == kInvalidDescriptorIndex) {
-    DestroyWorkingImages(s);
-    return false;
+  for (u32 i = 0; i < kFgContextCount; ++i) {
+    if (BindTextureSRVLocked(s, g_fg.gen_tex[i]) == kInvalidDescriptorIndex) {
+      DestroyWorkingImages(s);
+      return false;
+    }
   }
   return true;
 }
@@ -720,6 +732,7 @@ bool InitializeOrResizeLocked(VideoState &s, u32 width, u32 height) {
   g_backend_kind.store(static_cast<u8>(FgBackend::kNone), std::memory_order_release);
   g_fg_available.store(false, std::memory_order_release);
   g_fg_wants_fifo.store(false, std::memory_order_release);
+  g_fg_latched_off.store(false, std::memory_order_release);
   g_fg_pacing_active.store(false, std::memory_order_release);
   LogInitOnce(vk_dev);
   BeginCommandList(s);
@@ -737,8 +750,8 @@ void FlushResetIfPending() {
   g_fg.last_real_present = {};
   g_fg.bypass_below_streak = 0;
   g_fg.bypass_above_streak = 0;
-  g_fg.pre_fg_work_ms = 0.0;
-  g_fg.fg_active_frames = 0;
+  // Intentionally preserve pre_fg_work_ms, fg_slow_trips, and bypass_cooldown_frames across
+  // UI/cutscene resets so slow GPUs never re-enter a 2-second ON/OFF oscillation loop.
   if (g_fg.winfg) {
     g_fg.winfg->resetHistory();
   }
@@ -787,6 +800,10 @@ bool FrameGenIsCurrentlyGenerating() noexcept {
 
 bool FrameGenIsAvailable() noexcept {
   return g_fg_available.load(std::memory_order_acquire);
+}
+
+bool FrameGenIsLatchedOff() noexcept {
+  return g_fg_latched_off.load(std::memory_order_acquire);
 }
 
 const char *FrameGenBackendName() noexcept {
@@ -984,6 +1001,7 @@ void FrameGenShutdown(VideoState &s) {
   g_fg.fg_slow_trips = 0;
   g_fg.bypass_cooldown_frames = 0;
   g_fg_wants_fifo.store(false, std::memory_order_release);
+  g_fg_latched_off.store(false, std::memory_order_release);
   g_fg_pacing_active.store(false, std::memory_order_release);
   g_fg_generating_now.store(false, std::memory_order_release);
   g_backend_kind.store(static_cast<u8>(FgBackend::kNone), std::memory_order_release);
@@ -1038,7 +1056,12 @@ FgFrameResult FrameGenProcessFrame(VideoState &s, HostTexture &front, u32 src_sr
     g_perf_bypass.fetch_add(1, std::memory_order_relaxed);
     return res;
   }
-  g_fg_wants_fifo.store(true, std::memory_order_release);
+  // If FG has permanently latched off for this session due to repeated slowdowns on this GPU,
+  // release FIFO pacing so the player returns smoothly to MAILBOX/uncapped presentation.
+  const bool fg_latched_off = (g_fg.low_fps_bypass &&
+                               g_fg.bypass_cooldown_frames == kBypassCooldownLatched);
+  g_fg_latched_off.store(fg_latched_off, std::memory_order_release);
+  g_fg_wants_fifo.store(!fg_latched_off, std::memory_order_release);
   g_perf_backend_kind.store(static_cast<u8>(g_fg.backend), std::memory_order_release);
   FlushResetIfPending();
 
@@ -1056,14 +1079,25 @@ FgFrameResult FrameGenProcessFrame(VideoState &s, HostTexture &front, u32 src_sr
           g_fg.low_fps_bypass = true;
           g_fg.bypass_below_streak = 0;
           g_fg.bypass_above_streak = 0;
-          if (g_fg.pre_fg_work_ms > 0.0 && g_fg.fg_active_frames <= 240u &&
-              g_fg.real_work_ms_ema > g_fg.pre_fg_work_ms + 10.0) {
+          const bool slowed_vs_base =
+              (g_fg.pre_fg_work_ms > 0.0 && g_fg.real_work_ms_ema > g_fg.pre_fg_work_ms + 8.0);
+          const bool slow_on_entry = (g_fg.fg_active_frames <= 300u && g_fg.real_work_ms_ema > 45.0);
+          if (slowed_vs_base || slow_on_entry) {
             g_fg.fg_slow_trips = std::min(g_fg.fg_slow_trips + 1u, 3u);
-            g_fg.bypass_cooldown_frames =
-                g_fg.fg_slow_trips == 1u ? 600u : (g_fg.fg_slow_trips == 2u ? 1800u : 3600u);
-            EOT_WARN("[fg] auto-bypass cooldown {} frames: FG slowed frames ({:.1f} ms -> "
-                     "{:.1f} ms on this GPU/driver)",
-                     g_fg.bypass_cooldown_frames, g_fg.pre_fg_work_ms, g_fg.real_work_ms_ema);
+            if (g_fg.fg_slow_trips >= 3u) {
+              g_fg.bypass_cooldown_frames = kBypassCooldownLatched;
+              g_fg_latched_off.store(true, std::memory_order_release);
+              g_fg_wants_fifo.store(false, std::memory_order_release);
+              EOT_WARN("[fg] latched OFF for session: FG repeatedly slowed frames ({:.1f} ms -> "
+                       "{:.1f} ms on this GPU/driver); toggle Frame Gen off/on to retry",
+                       g_fg.pre_fg_work_ms, g_fg.real_work_ms_ema);
+            } else {
+              g_fg.bypass_cooldown_frames = g_fg.fg_slow_trips == 1u ? 600u : 1800u;
+              EOT_WARN("[fg] auto-bypass cooldown {} frames (trip {}/3): FG slowed frames ({:.1f} ms "
+                       "-> {:.1f} ms on this GPU/driver)",
+                       g_fg.bypass_cooldown_frames, g_fg.fg_slow_trips, g_fg.pre_fg_work_ms,
+                       g_fg.real_work_ms_ema);
+            }
           } else {
             EOT_INFO("[fg] low-FPS bypass ON (real {:.1f} fps, unpaced {:.1f} ms)", fps,
                      g_fg.real_work_ms_ema);
@@ -1073,7 +1107,13 @@ FgFrameResult FrameGenProcessFrame(VideoState &s, HostTexture &front, u32 src_sr
         g_fg.bypass_below_streak = 0;
       }
     } else {
-      if (g_fg.bypass_cooldown_frames > 0u) {
+      // Continuously update the non-FG gameplay baseline while bypassed.
+      g_fg.pre_fg_work_ms = (g_fg.pre_fg_work_ms <= 0.0)
+                                ? real_work_ms
+                                : (g_fg.pre_fg_work_ms * 0.90 + real_work_ms * 0.10);
+      if (g_fg.bypass_cooldown_frames == kBypassCooldownLatched) {
+        g_fg.bypass_above_streak = 0;
+      } else if (g_fg.bypass_cooldown_frames > 0u) {
         --g_fg.bypass_cooldown_frames;
         g_fg.bypass_above_streak = 0;
       } else if (fps >= kRecoverAboveFps) {
@@ -1195,19 +1235,44 @@ FgFrameResult FrameGenProcessFrame(VideoState &s, HostTexture &front, u32 src_sr
   g_fg.fg_ctx_last_slot[ctx_idx] = cur_slot;
 
   auto *vk_cmd = static_cast<plume::VulkanCommandList *>(cmd);
+  FlushPendingTransitions(s);
   vk_cmd->endActiveRenderPass();
 
+  HostTexture &gen_slot = g_fg.gen_tex[ctx_idx];
   auto *vk_prev = static_cast<plume::VulkanTexture *>(prev_tex.texture.get());
   auto *vk_curr = static_cast<plume::VulkanTexture *>(curr_tex.texture.get());
-  auto *vk_gen = static_cast<plume::VulkanTexture *>(g_fg.gen_tex.texture.get());
+  auto *vk_gen = static_cast<plume::VulkanTexture *>(gen_slot.texture.get());
+
+  // Plume's TransitionLocked(SHADER_READ) only targets VERTEX|FRAGMENT stages, not COMPUTE.
+  // Explicitly order graphics color-attachment writes of prev/curr before ZeroFG/Win-FG compute
+  // reads so TBDR GPUs (Mali-G57/G610) never sample half-rendered or stale tiles.
+  {
+    VkImageMemoryBarrier pre_barriers[2] = {};
+    VkImage pre_imgs[2] = {vk_prev->vk, vk_curr->vk};
+    for (int i = 0; i < 2; ++i) {
+      pre_barriers[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+      pre_barriers[i].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+      pre_barriers[i].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+      pre_barriers[i].oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+      pre_barriers[i].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+      pre_barriers[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      pre_barriers[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      pre_barriers[i].image = pre_imgs[i];
+      pre_barriers[i].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    }
+    vkCmdPipelineBarrier(
+        vk_cmd->vk,
+        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 2, pre_barriers);
+  }
 
   bool generated = false;
   if ((g_fg.backend == FgBackend::kZeroFgAuto || g_fg.backend == FgBackend::kZeroFgCompat) &&
       g_fg.zerofg) {
-    // Transition gen_tex to SHADER_READ once if UNKNOWN so ZeroFG returns it directly ready for
+    // Transition gen_slot to SHADER_READ once if UNKNOWN so ZeroFG returns it directly ready for
     // our swapchain blit without an extra barrier afterward.
-    if (g_fg.gen_tex.layout == plume::RenderTextureLayout::UNKNOWN) {
-      TransitionLocked(s, g_fg.gen_tex, plume::RenderTextureLayout::SHADER_READ);
+    if (gen_slot.layout == plume::RenderTextureLayout::UNKNOWN) {
+      TransitionLocked(s, gen_slot, plume::RenderTextureLayout::SHADER_READ);
     }
     zerofg::Image img_prev;
     img_prev.image = vk_prev->vk;
@@ -1230,7 +1295,7 @@ FgFrameResult FrameGenProcessFrame(VideoState &s, HostTexture &front, u32 src_sr
     zerofg::Image img_out;
     img_out.image = vk_gen->vk;
     img_out.view = vk_gen->imageView;
-    img_out.layout = (g_fg.gen_tex.layout == plume::RenderTextureLayout::SHADER_READ)
+    img_out.layout = (gen_slot.layout == plume::RenderTextureLayout::SHADER_READ)
                          ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
                          : VK_IMAGE_LAYOUT_GENERAL;
     img_out.format = g_fg.out_format;
@@ -1245,20 +1310,44 @@ FgFrameResult FrameGenProcessFrame(VideoState &s, HostTexture &front, u32 src_sr
     const zerofg::Status st = g_fg.zerofg->Interpolate(vk_cmd->vk, ctx_idx, img_prev, img_curr,
                                                        kZeroFgPhase, img_out);
     if (st == zerofg::Status::kSuccess) {
-      g_fg.gen_tex.layout = (img_out.layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
-                                ? plume::RenderTextureLayout::SHADER_READ
-                                : plume::RenderTextureLayout::GENERAL;
+      const bool is_srv = (img_out.layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+      gen_slot.layout = is_srv ? plume::RenderTextureLayout::SHADER_READ
+                               : plume::RenderTextureLayout::GENERAL;
+      vk_gen->textureLayout = gen_slot.layout;
       generated = true;
     } else {
       EOT_WARN("[fg] ZeroFG Interpolate failed (status={}); bypassing frame",
                static_cast<int>(st));
     }
   } else if (g_fg.backend == FgBackend::kWinFg && g_fg.winfg) {
-    TransitionLocked(s, g_fg.gen_tex, plume::RenderTextureLayout::GENERAL);
+    TransitionLocked(s, gen_slot, plume::RenderTextureLayout::GENERAL);
     g_fg.winfg->record(vk_cmd->vk, vk_prev->imageView, vk_curr->imageView, vk_gen->imageView,
                        kWinFgAlpha, ctx_idx);
-    TransitionLocked(s, g_fg.gen_tex, plume::RenderTextureLayout::SHADER_READ);
+    TransitionLocked(s, gen_slot, plume::RenderTextureLayout::SHADER_READ);
     generated = true;
+  }
+
+  // Explicitly make ZeroFG/Win-FG compute/transfer writes visible to the present fragment blit.
+  if (generated) {
+    VkImageMemoryBarrier post_barrier{};
+    post_barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    post_barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    post_barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    post_barrier.oldLayout = (gen_slot.layout == plume::RenderTextureLayout::SHADER_READ)
+                                 ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                                 : VK_IMAGE_LAYOUT_GENERAL;
+    post_barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    post_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    post_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    post_barrier.image = vk_gen->vk;
+    post_barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    vkCmdPipelineBarrier(
+        vk_cmd->vk,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &post_barrier);
+    gen_slot.layout = plume::RenderTextureLayout::SHADER_READ;
+    vk_gen->textureLayout = plume::RenderTextureLayout::SHADER_READ;
+    vk_gen->barrierStages = plume::RenderBarrierStage::GRAPHICS;
   }
 
   // Re-bind Plume's graphics pipeline layout and descriptor sets after external compute passes.
@@ -1279,10 +1368,9 @@ FgFrameResult FrameGenProcessFrame(VideoState &s, HostTexture &front, u32 src_sr
     g_perf_bypass.fetch_add(1, std::memory_order_relaxed);
     return res;
   }
-  TransitionLocked(s, g_fg.gen_tex, plume::RenderTextureLayout::SHADER_READ);
   g_fg_generating_now.store(true, std::memory_order_release);
   res.did_generate = true;
-  res.gen_texture = &g_fg.gen_tex;
+  res.gen_texture = &gen_slot;
   g_perf_gen.fetch_add(1, std::memory_order_relaxed);
   return res;
 #endif

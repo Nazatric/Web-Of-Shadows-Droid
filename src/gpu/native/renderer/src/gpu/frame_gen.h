@@ -57,6 +57,9 @@ bool FrameGenIsCurrentlyGenerating() noexcept;
 /** True while either backend has not failed initialization on this device. */
 bool FrameGenIsAvailable() noexcept;
 
+/** True when FG has auto-latched off for the session after repeatedly slowing frames. */
+bool FrameGenIsLatchedOff() noexcept;
+
 /** Human-readable backend name ("zerofg-auto", "zerofg-compat", "winfg", "none", "off"). */
 const char *FrameGenBackendName() noexcept;
 
