@@ -335,7 +335,12 @@ void ApplyAdreno6xxAutoProfile(VideoState &s) {
       }
     }
   }
-  if (!is_adreno_6xx)
+  const bool is_budget_mali =
+      name.find("Mali-G57") != std::string::npos ||
+      name.find("Mali-G52") != std::string::npos ||
+      name.find("Mali-G31") != std::string::npos ||
+      name.find("Mali-G51") != std::string::npos;
+  if (!is_adreno_6xx && !is_budget_mali)
     return;
   const double scale = Settings::RenderScale();
   if (std::abs(scale - 1.0) > 0.005)
@@ -344,16 +349,17 @@ void ApplyAdreno6xxAutoProfile(VideoState &s) {
   if (preset != "fast" && preset != "performance")
     return;  // legacy "performance" maps to canonical "fast"
   const char *desired = "0.75";
+  const char *profile = is_adreno_6xx ? "Adreno 6xx" : "Budget Mali";
   if (auto set = REX_SETTINGS().SetText("wos.render_scale", desired); !set) {
-    EOT_WARN("[gpu] Adreno 6xx auto profile: could not set wos.render_scale={}: {}",
-             desired, set.error().message);
+    EOT_WARN("[gpu] {} auto profile: could not set wos.render_scale={}: {}",
+             profile, desired, set.error().message);
   }
   if (!rex::cvar::SetFlagByName("eot_render_scale", desired)) {
-    EOT_WARN("[gpu] Adreno 6xx auto profile: eot_render_scale rejected {}", desired);
+    EOT_WARN("[gpu] {} auto profile: eot_render_scale rejected {}", profile, desired);
     return;
   }
-  EOT_INFO("[gpu] Adreno 6xx auto profile ('{}'): render scale 1.00 -> 0.75 (540p internal, "
-           "faster fill on 6xx)", name);
+  EOT_INFO("[gpu] {} auto profile ('{}'): render scale 1.00 -> 0.75 (540p internal, "
+           "faster fill on mobile)", profile, name);
 #endif
 }
 

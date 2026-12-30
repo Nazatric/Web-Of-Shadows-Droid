@@ -484,12 +484,23 @@ bool TryInitZeroFgForQuality(plume::VulkanDevice *vk_dev, u32 width, u32 height,
   };
   Attempt attempts[3];
   int n = 0;
+  const std::string gpu_name = vk_dev->getDescription().name;
+  const bool is_budget_mali_or_panfrost =
+      gpu_name.find("Mali-G57") != std::string::npos ||
+      gpu_name.find("Mali-G52") != std::string::npos ||
+      gpu_name.find("Mali-G31") != std::string::npos ||
+      gpu_name.find("Mali-G51") != std::string::npos ||
+      gpu_name.find("Panfrost") != std::string::npos ||
+      gpu_name.find("panfrost") != std::string::npos;
   if (quality == "quality") {
     attempts[n++] = {zerofg::Mode::kZero, 0u, "zero"};
     attempts[n++] = {zerofg::Mode::kZero, zerofg::ZeroOption::kZeroLight, "zero-light"};
     attempts[n++] = {zerofg::Mode::kReallyZero, 0u, "really-zero"};
-  } else if (quality == "fast") {
+  } else if (quality == "fast" || is_budget_mali_or_panfrost) {
     attempts[n++] = {zerofg::Mode::kReallyZero, 0u, "really-zero"};
+    if (is_budget_mali_or_panfrost) {
+      attempts[n++] = {zerofg::Mode::kZero, zerofg::ZeroOption::kZeroLight, "zero-light"};
+    }
   } else {
     attempts[n++] = {zerofg::Mode::kZero, zerofg::ZeroOption::kZeroLight, "zero-light"};
     attempts[n++] = {zerofg::Mode::kReallyZero, 0u, "really-zero"};
@@ -1081,7 +1092,9 @@ FgFrameResult FrameGenProcessFrame(VideoState &s, HostTexture &front, u32 src_sr
           g_fg.bypass_above_streak = 0;
           const bool slowed_vs_base =
               (g_fg.pre_fg_work_ms > 0.0 && g_fg.real_work_ms_ema > g_fg.pre_fg_work_ms + 8.0);
-          const bool slow_on_entry = (g_fg.fg_active_frames <= 300u && g_fg.real_work_ms_ema > 45.0);
+          const bool slow_on_entry =
+              (g_fg.fg_active_frames >= 45u && g_fg.fg_active_frames <= 300u &&
+               g_fg.real_work_ms_ema > 45.0);
           if (slowed_vs_base || slow_on_entry) {
             g_fg.fg_slow_trips = std::min(g_fg.fg_slow_trips + 1u, 3u);
             if (g_fg.fg_slow_trips >= 3u) {
@@ -1251,7 +1264,8 @@ FgFrameResult FrameGenProcessFrame(VideoState &s, HostTexture &front, u32 src_sr
     VkImage pre_imgs[2] = {vk_prev->vk, vk_curr->vk};
     for (int i = 0; i < 2; ++i) {
       pre_barriers[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-      pre_barriers[i].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+      pre_barriers[i].srcAccessMask =
+          VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
       pre_barriers[i].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
       pre_barriers[i].oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
       pre_barriers[i].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -1262,7 +1276,8 @@ FgFrameResult FrameGenProcessFrame(VideoState &s, HostTexture &front, u32 src_sr
     }
     vkCmdPipelineBarrier(
         vk_cmd->vk,
-        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 2, pre_barriers);
   }
 
