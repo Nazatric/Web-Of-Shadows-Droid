@@ -15,6 +15,10 @@
 #include <string_view>
 #include <vector>
 
+#if !defined(_WIN32)
+#include <dlfcn.h>
+#endif
+
 #include <imgui.h>
 
 #include <rex/app/app.h>
@@ -705,20 +709,16 @@ bool TouchOverlay::Draw(ImGuiIO& io) {
   if (native_renderer::Enabled()) {
     const wos::hooks::GameUiMode cur_mode = wos::hooks::CurrentGameUiMode();
     native_renderer::SetGameplayActive(cur_mode == wos::hooks::GameUiMode::kGameplay);
-    // Keep Xbox 360 glyphs on Start Screen & full Menus (Pause / Main Menu, where Touch mode
-    // uses A/B/LB/RB pills). Keep Touch glyphs on Gameplay, Cutscenes, Loading tips, AND in-game
-    // tutorial/hint dialogs (dialog_visible without Pause/Main Menu) to avoid evicting and
-    // re-uploading both 256x256 prompt sheets whenever a hint modal opens or closes.
-    const bool in_game_dialog =
-        cur_mode == wos::hooks::GameUiMode::kMenu && snapshot.dialog_visible &&
-        !snapshot.pause_widget_visible && !snapshot.main_menu_visible;
-    const bool in_menu_ui =
+    // Main Menu & Start Screen use clean glossy UI nav glyphs (mode 2: check/back/disk/arrows).
+    // Pause Menu (Upgrades, Missions, Options Controls Diagram, Allies, Status), Gameplay,
+    // Cutscenes, Loading tips, and in-game dialogs use Gameplay Spidey action icons (mode 1)
+    // so every combo description, upgrade move, and controls diagram matches real buttons 1:1!
+    const bool in_front_menu =
         cur_mode == wos::hooks::GameUiMode::kStartScreen ||
-        (cur_mode == wos::hooks::GameUiMode::kMenu && !in_game_dialog);
-    const bool want_touch = controls_.WantsTouchPrompts(in_menu_ui);
-    // 0 = Xbox 360 (controller), 1 = Touch Gameplay (action icons),
-    // 2 = Touch Menus / Main Menu / Pause / Upgrades (clean UI navigation glyphs — NO swing/jump!).
-    const int prompt_mode = want_touch ? (in_menu_ui ? 2 : 1) : 0;
+        (cur_mode == wos::hooks::GameUiMode::kMenu && snapshot.main_menu_visible &&
+         !snapshot.pause_widget_visible);
+    const bool want_touch = controls_.WantsTouchPrompts(in_front_menu);
+    const int prompt_mode = want_touch ? (in_front_menu ? 2 : 1) : 0;
     native_renderer::SetTouchPromptMode(prompt_mode);
   }
 #endif
@@ -1903,7 +1903,12 @@ void DrawCategoryIcon(ImDrawList& dl, int section, ImVec2 c, float s, ImU32 colo
       dl.AddPolyline(right, 3, color, 0, th);
       break;
     }
-    case 8:  // EXIT: power symbol with open top arc
+    case 8:  // ABOUT: info circle with crisp 'i'
+      dl.AddCircle(P(0.0f, 0.0f), s * 0.36f, color, 20, th);
+      dl.AddCircleFilled(P(0.0f, -0.17f), s * 0.055f, color);
+      dl.AddLine(P(0.0f, -0.02f), P(0.0f, 0.22f), color, th * 1.15f);
+      break;
+    case 9:  // EXIT: power symbol with open top arc
       AddArcPoly(dl, P(0.0f, 0.04f), s * 0.31f, -1.02f, 4.16f, color, th, 18);
       dl.AddLine(P(0.0f, -0.12f), P(0.0f, -0.44f), color, th * 1.15f);
       break;
@@ -1931,6 +1936,8 @@ const char* SectionDescription(int section) {
     case 7:
       return "Installed mods found in the mods folder.";
     case 8:
+      return "Project info, community Discord, updates, and security notice.";
+    case 9:
       return "Session and application controls.";
     default:
       return "";
@@ -2642,12 +2649,12 @@ namespace {
 
 constexpr const char* kMenuSectionNames[] = {
     "GAME",     "SAVES", "DISPLAY", "GRAPHICS", "AUDIO",
-    "CONTROLS", "TWEAKS", "MODS",   "EXIT",
+    "CONTROLS", "TWEAKS", "MODS",   "ABOUT",    "EXIT",
 };
 
 constexpr const char* kMenuSectionIds[] = {
     "##sec_game", "##sec_saves", "##sec_display", "##sec_graphics", "##sec_audio",
-    "##sec_controls", "##sec_tweaks", "##sec_mods", "##sec_exit",
+    "##sec_controls", "##sec_tweaks", "##sec_mods", "##sec_about", "##sec_exit",
 };
 
 bool ReadSettingBool(const char* name, bool fallback) {
@@ -2889,6 +2896,9 @@ void TouchOverlay::DrawSectionBody(MenuSection section, int& row_cursor, int nav
       break;
     case MenuSection::kMods:
       DrawModsSection(row_cursor, nav_delta_x, nav_confirm, is_focused);
+      break;
+    case MenuSection::kAbout:
+      DrawAboutSection(row_cursor, nav_delta_x, nav_confirm, is_focused);
       break;
     case MenuSection::kExit:
       DrawExitSection(row_cursor, nav_delta_x, nav_confirm, is_focused);
@@ -4006,6 +4016,91 @@ void TouchOverlay::DrawModsSection(int& row_cursor, int nav_delta_x, bool nav_co
     }
   }
   MenuNoteF("Mods live in the mods folder next to the configuration file.");
+}
+
+namespace {
+
+constexpr const char* kGitHubRepoUrl = "https://github.com/Nazatric/Web-Of-Shadows-Droid";
+constexpr const char* kDiscordInviteUrl = "https://discord.gg/FzecdcgCC";
+
+bool OpenExternalUrl(const char* url) {
+#if !defined(_WIN32)
+  using SdlOpenUrlFn = bool (*)(const char*);
+  static SdlOpenUrlFn s_open_url =
+      reinterpret_cast<SdlOpenUrlFn>(dlsym(RTLD_DEFAULT, "SDL_OpenURL"));
+  if (s_open_url != nullptr && url != nullptr && url[0] != '\0') {
+    return s_open_url(url);
+  }
+#else
+  (void)url;
+#endif
+  return false;
+}
+
+void DrawSmallDiscordIcon(ImDrawList& dl, ImVec2 c, float s, ImU32 bg_col, ImU32 eye_col) {
+  // Clean geometric Discord-style rounded controller silhouette with two crisp eyes.
+  dl.AddRectFilled(ImVec2(c.x - s * 0.56f, c.y - s * 0.38f),
+                   ImVec2(c.x + s * 0.56f, c.y + s * 0.34f), bg_col, s * 0.24f);
+  dl.AddTriangleFilled(ImVec2(c.x - s * 0.42f, c.y + s * 0.26f),
+                       ImVec2(c.x - s * 0.16f, c.y + s * 0.26f),
+                       ImVec2(c.x - s * 0.48f, c.y + s * 0.48f), bg_col);
+  dl.AddTriangleFilled(ImVec2(c.x + s * 0.42f, c.y + s * 0.26f),
+                       ImVec2(c.x + s * 0.16f, c.y + s * 0.26f),
+                       ImVec2(c.x + s * 0.48f, c.y + s * 0.48f), bg_col);
+  dl.AddCircleFilled(ImVec2(c.x - s * 0.20f, c.y - s * 0.02f), s * 0.115f, eye_col, 14);
+  dl.AddCircleFilled(ImVec2(c.x + s * 0.20f, c.y - s * 0.02f), s * 0.115f, eye_col, 14);
+}
+
+}  // namespace
+
+void TouchOverlay::DrawAboutSection(int& row_cursor, int nav_delta_x, bool nav_confirm,
+                                    bool is_focused) {
+  DrawNativeSection("PROJECT");
+  DrawInfoRow("##ab_name", "PROJECT", "Web-Of-Shadows-Droid", row_cursor, selected_row_, is_focused,
+              "Native Android ARM64 port of Spider-Man: Web of Shadows (Xbox 360).");
+  DrawInfoRow("##ab_author", "AUTHOR / GITHUB", "Nazatric", row_cursor, selected_row_, is_focused,
+              "Official source repository owner on GitHub.");
+  if (DrawActionRow("##ab_repo", "GITHUB REPOSITORY", "OPEN GITHUB", row_cursor, selected_row_,
+                    nav_delta_x, nav_confirm, is_focused, kGitHubRepoUrl)) {
+    about_status_ = OpenExternalUrl(kGitHubRepoUrl)
+                        ? "Opened GitHub repository in browser."
+                        : "Visit: https://github.com/Nazatric/Web-Of-Shadows-Droid";
+  }
+
+  DrawNativeSection("COMMUNITY & UPDATES");
+  // Small crisp Discord badge drawn immediately above the Join Discord row.
+  {
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    const float icon_s = std::max(18.0f, MenuBase() * 0.95f);
+    ImDrawList& dl = *ImGui::GetWindowDrawList();
+    DrawSmallDiscordIcon(dl, ImVec2(p.x + 14.0f + icon_s * 0.5f, p.y + icon_s * 0.55f), icon_s,
+                         IM_COL32(88, 101, 242, 255), IM_COL32(255, 255, 255, 255));
+    MenuText(dl, ImVec2(p.x + 22.0f + icon_s, p.y + icon_s * 0.18f),
+             "DISCORD: discord.gg/FzecdcgCC", MenuBase() * 0.72f,
+             IM_COL32(214, 222, 255, 255));
+    ImGui::Dummy(ImVec2(1.0f, icon_s + 6.0f));
+  }
+  if (DrawActionRow("##ab_discord", "JOIN DISCORD SERVER", "OPEN DISCORD", row_cursor,
+                    selected_row_, nav_delta_x, nav_confirm, is_focused, kDiscordInviteUrl)) {
+    about_status_ = OpenExternalUrl(kDiscordInviteUrl)
+                        ? "Opened Discord invite."
+                        : "Invite link: https://discord.gg/FzecdcgCC";
+  }
+  if (DrawActionRow("##ab_updates", "CHECK FOR UPDATES", "CHECK", row_cursor, selected_row_,
+                    nav_delta_x, nav_confirm, is_focused,
+                    "Checks GitHub Releases once public releases are published.")) {
+    about_status_ =
+        "Update checker is currently disconnected — no GitHub releases have been published yet.";
+  }
+  if (!about_status_.empty()) {
+    MenuNoteF("%s", about_status_.c_str());
+  }
+
+  DrawNativeSection("SECURITY NOTICE");
+  MenuParagraphF(
+      "Always download Web-Of-Shadows-Droid exclusively from the official GitHub repository "
+      "(github.com/Nazatric/Web-Of-Shadows-Droid). Copies downloaded from APKVision or any "
+      "other third-party website are unauthorized and may contain malware or viruses.");
 }
 
 void TouchOverlay::DrawExitSection(int& row_cursor, int nav_delta_x, bool nav_confirm,

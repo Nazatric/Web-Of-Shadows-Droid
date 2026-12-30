@@ -719,8 +719,14 @@ bool ControlState::IsControlVisibleInContextLocked(const Control& c, GameplayCon
     return eff_ctx == GameplayContext::kCombat || eff_ctx == GameplayContext::kDefault;
   }
   if (c.id == "dodge") {
-    // Dodge only appears during active combat (never cluttering calm rooftop free-roam).
-    return eff_ctx == GameplayContext::kCombat || eff_ctx == GameplayContext::kWallCombat;
+    // Dodge (RB+A) on ground/combat/wall AND Air-Dash (RT Web-Zip) during airborne free-fall!
+    // Hidden while actively swinging (where A already morphs into Boost) to avoid duplicates.
+    if (guest_snapshot_.is_swinging || guest_snapshot_.spidey_mode == 3u) {
+      return false;
+    }
+    return eff_ctx == GameplayContext::kCombat || eff_ctx == GameplayContext::kWallCombat ||
+           eff_ctx == GameplayContext::kDefault || guest_snapshot_.is_airborne ||
+           guest_snapshot_.spidey_mode == 5u;
   }
   if (c.id == "special") {
     return eff_ctx == GameplayContext::kCombat || eff_ctx == GameplayContext::kWallCombat ||
@@ -774,6 +780,10 @@ std::string_view ControlState::DynamicIconForControlLocked(const Control& c,
   if (c.id == "swing") {
     return (ctx == GameplayContext::kAirborne || guest_snapshot_.is_swinging) ? "icon_swing"
                                                                              : "icon_zip";
+  }
+  if (c.id == "dodge") {
+    return (guest_snapshot_.is_airborne || guest_snapshot_.spidey_mode == 5u) ? "icon_boost"
+                                                                             : "icon_dodge";
   }
   if (c.id == "sense") {
     return guest_snapshot_.is_locked_on ? "icon_lock" : "icon_sense";
@@ -1581,13 +1591,22 @@ void ControlState::PointerDown(uint32_t pointer_id, float x, float y, int64_t no
     return;
   }
   if (hit->id == "dodge") {
-    // Atomic Evade: expire any stale already-read pulse so dodge fires immediately.
+    // Atomic Evade: expire any stale already-read pulse so dodge/dash fires immediately.
     if (!pulses_.empty() && now_ms >= pulse_end_ms_ && pulse_reads_ >= 1) {
       pulses_.pop_front();
       pulse_reads_ = 0;
       pulse_end_ms_ = pulses_.empty() ? 0 : now_ms + pulses_.front().duration_ms;
     }
-    // Atomic Evade: RB (block) + current left stick direction + A (jump) in SAME PadState.
+    if ((guest_snapshot_.is_airborne || guest_snapshot_.spidey_mode == 5u) &&
+        !guest_snapshot_.is_swinging) {
+      // Airborne free-fall: Dash forward via crisp RT Web-Zip pulse!
+      QueuePulseLocked(0, 140, now_ms, 3, 0, 255);
+      EmitHapticLocked(14);
+      last_press_ms_["dodge"] = now_ms;
+      LogPointer("down", ui_mode_, "air_dash", now_ms);
+      return;
+    }
+    // Ground / combat / wall: Atomic Evade (RB + A + current left stick in SAME PadState).
     QueuePulseLocked(static_cast<uint16_t>(kRightShoulder | kA), 140, now_ms, 3);
     EmitHapticLocked(14);
     last_press_ms_["dodge"] = now_ms;

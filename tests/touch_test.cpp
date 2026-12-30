@@ -796,7 +796,7 @@ void TestV4TouchSystem() {
     Check(find_item(dl, "boost")->icon_name == "icon_boost", "kAirborne swaps jump to boost");
   }
   // Free-fall airborne (mode 5, NOT swinging, NOT wall-crawling) hides climb (no false wall popup)
-  // while keeping Suit Switch (L3) visible so players can switch suits mid-air & swinging!
+  // while showing Air-Dash (dodge -> icon_boost) and keeping Suit Switch (L3) visible!
   g.is_swinging = false;
   g.is_wall_crawling = false;
   g.is_airborne = true;
@@ -806,6 +806,8 @@ void TestV4TouchSystem() {
     const DrawList dl = state.SnapshotAt(2050);
     Check(find_item(dl, "climb") == nullptr, "free-fall mode 5 hides climb (no false wall popup)");
     Check(find_item(dl, "suit") != nullptr, "suit switch stays visible mid-air (mode 5)");
+    Check(find_item(dl, "dodge") != nullptr && find_item(dl, "dodge")->icon_name == "icon_boost",
+          "free-fall mode 5 morphs dodge into air-dash (icon_boost)");
   }
   // Suit switch MUST stay visible in wall (2/7), swing (3), and web-strike lunge (26) unless locked!
   for (uint32_t busy_mode : {2u, 3u, 7u, 26u}) {
@@ -820,8 +822,8 @@ void TestV4TouchSystem() {
   Check(find_item(state.SnapshotAt(2088), "suit") == nullptr,
         "suit switch hides only when story-locked");
   g.is_suit_locked = false;
-  // Calm free-roam (kDefault, grounded mode 1) hides dodge, shows suit, uses icon_zip on ground,
-  // and keeps sense ring OFF when only spider_sense_active is set (no lock-on).
+  // Calm free-roam (kDefault, grounded mode 1) shows dodge (RB+A), shows suit, uses icon_zip on
+  // ground, and keeps sense ring OFF when only spider_sense_active is set (no lock-on).
   g.spidey_mode = 1;
   g.is_airborne = false;
   g.is_swinging = false;
@@ -833,7 +835,8 @@ void TestV4TouchSystem() {
   {
     const DrawList dl = state.SnapshotAt(2090);
     Check(dl.gameplay_context == GameplayContext::kDefault, "calm grounded enters kDefault");
-    Check(find_item(dl, "dodge") == nullptr, "calm rooftop kDefault hides dodge (!)");
+    Check(find_item(dl, "dodge") != nullptr && find_item(dl, "dodge")->icon_name == "icon_dodge",
+          "calm grounded kDefault shows dodge (icon_dodge)");
     Check(find_item(dl, "suit") != nullptr, "calm grounded mode 1 shows suit switch");
     Check(find_item(dl, "swing") != nullptr && find_item(dl, "swing")->icon_name == "icon_zip",
           "ground RT uses icon_zip");
@@ -976,16 +979,47 @@ void TestV4TouchSystem() {
         "hold-slide-release special petal 2 emits LB+B");
   Check(!state.SnapshotAt(4200).special_open, "petal release closes radial fan");
 
-  // Dodge only appears during active combat (Visual == Hitbox invariant).
+  // Dodge is visible in calm free-roam kDefault (icon_dodge), active combat, AND free-fall
+  // (morphs to icon_boost air-dash); hidden while actively swinging.
   const Control& dodge = *def.Find("dodge");
-  Check(find_item(state.SnapshotAt(4280), "dodge") == nullptr,
-        "dodge stays hidden in calm free-roam kDefault");
+  Check(find_item(state.SnapshotAt(4280), "dodge") != nullptr &&
+            find_item(state.SnapshotAt(4280), "dodge")->icon_name == "icon_dodge",
+        "dodge stays visible in calm free-roam kDefault");
   g.combo_count = 5;
   state.SetUiContext(GameUiMode::kGameplay, g, 4290);
   state.PointerDown(22, dodge.x * w, dodge.y * h, 4300);
   Check((state.ReadAt(4310).buttons & (kRightShoulder | kA)) == (kRightShoulder | kA),
         "dodge preempts expired special pulse and emits atomic RB+A");
   state.PointerUp(22, 4320);
+  // Drain the 140ms ground dodge pulse before entering airborne free-fall.
+  (void)state.ReadAt(4325);
+  (void)state.ReadAt(4328);
+  (void)state.ReadAt(4470);
+  // Airborne free-fall: dodge morphs to Air-Dash (icon_boost) and emits RT=255; hidden when swinging!
+  {
+    GuestSnapshot air = g;
+    air.combo_count = 0;
+    air.spidey_mode = 5;
+    air.is_airborne = true;
+    air.is_swinging = false;
+    state.SetUiContext(GameUiMode::kGameplay, air, 4500);
+    const DrawList adl = state.SnapshotAt(4500);
+    Check(find_item(adl, "dodge") != nullptr && find_item(adl, "dodge")->icon_name == "icon_boost",
+          "airborne free-fall shows dodge morphed as air-dash (icon_boost)");
+    state.PointerDown(23, dodge.x * w, dodge.y * h, 4510);
+    Check(state.ReadAt(4515).right_trigger == 255, "tapping air-dash emits RT=255 Web-Zip");
+    state.PointerUp(23, 4520);
+    (void)state.ReadAt(4525);
+    (void)state.ReadAt(4528);
+    (void)state.ReadAt(4670);
+    air.spidey_mode = 3;
+    air.is_airborne = false;
+    air.is_swinging = true;
+    state.SetUiContext(GameUiMode::kGameplay, air, 4700);
+    Check(find_item(state.SnapshotAt(4700), "dodge") == nullptr,
+          "active swing hides air-dash so A (boost) is never duplicated");
+    state.SetUiContext(GameUiMode::kGameplay, g, 4710);
+  }
 
   // 6. Editor Undo / Mirror / Opacity / Visible / Reset / Snap.
   const float orig_x = state.GetLayout().Find("attack")->x;

@@ -44,6 +44,7 @@ class TouchOverlay final : public rex::ui::DialogBase {
     kControls,
     kTweaks,
     kMods,
+    kAbout,
     kExit,
     kCount,
   };
@@ -80,6 +81,7 @@ class TouchOverlay final : public rex::ui::DialogBase {
   void DrawControlsSection(int& row_cursor, int nav_delta_x, bool nav_confirm, bool is_focused);
   void DrawTweaksSection(int& row_cursor, int nav_delta_x, bool nav_confirm, bool is_focused);
   void DrawModsSection(int& row_cursor, int nav_delta_x, bool nav_confirm, bool is_focused);
+  void DrawAboutSection(int& row_cursor, int nav_delta_x, bool nav_confirm, bool is_focused);
   void DrawExitSection(int& row_cursor, int nav_delta_x, bool nav_confirm, bool is_focused);
   void DrawEditor(ImGuiIO& io, const DrawList& list, bool show_demo_backdrop);
   void DrawEditorBar(ImGuiIO& io);
@@ -129,6 +131,7 @@ class TouchOverlay final : public rex::ui::DialogBase {
   bool close_requested_ = false;
   int exit_confirm_ = 0;  // 0 none, 1 restart, 2 quit
   int64_t exit_confirm_deadline_ms_ = 0;
+  std::string about_status_;
   int selected_row_ = 0;
   int row_count_ = 1;
   uint16_t prev_nav_mask_ = 0;

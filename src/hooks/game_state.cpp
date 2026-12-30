@@ -799,28 +799,34 @@ GuestSnapshot SampleGuestSnapshot(const rex::kernel::GuestMemory& mem) noexcept 
                       TryLoadU8(mem, spidey + guest_addrs::kSpideyBlackSuitByteOffset)) {
                 s.is_black_suit = (*black_b != 0u);
               }
-              bool suit_locked = false;
+              // Revert broken +0x531 / ENABLE_PLR_CMD_BLACKSUIT forced lock (LOGS_045/046 proved it
+              // locked suit_lock=1 on 100% of Act 1 frames!). Trust the game's verified
+              // is_suit_mode_locked getter (spidey+0x532, 0x8265D060) and log raw bytes for audit.
+              uint8_t dbg_s530 = 0, dbg_s531 = 0, dbg_s532 = 0;
+              uint16_t dbg_bcmd = 0;
+              if (const auto b530 = TryLoadU8(mem, spidey + 0x530u)) dbg_s530 = *b530;
+              if (const auto b531 = TryLoadU8(mem, spidey + 0x531u)) dbg_s531 = *b531;
               if (const auto lock_b =
                       TryLoadU8(mem, spidey + guest_addrs::kSpideySuitLockedByteOffset)) {
-                suit_locked = suit_locked || (*lock_b != 0u);
+                dbg_s532 = *lock_b;
+                s.is_suit_locked = (*lock_b != 0u);
               }
-              // REA/09 §2: spidey+0x531 = suit_feature_enabled (0 before Black Suit unlocks!).
-              if (const auto suit_en_b = TryLoadU8(mem, spidey + 0x531u)) {
-                if (*suit_en_b == 0u) {
-                  suit_locked = true;
+              if (const auto cmds = TryLoadU32(mem, spidey + 0x520u);
+                  cmds && IsPlausibleGuestPtr(*cmds)) {
+                if (auto f = mem.Load<rex::be_u16>(*cmds + 0x15ACu + 0x4Au)) {
+                  dbg_bcmd = static_cast<uint16_t>(*f);
                 }
               }
-              // REA/13 §3: ENABLE_PLR_CMD_BLACKSUIT at *(spidey+0x520) + 0x15AC, bit 0x10 @ +0x4A.
-              if (!s.is_black_suit) {
-                if (const auto cmds = TryLoadU32(mem, spidey + 0x520u);
-                    cmds && IsPlausibleGuestPtr(*cmds)) {
-                  if (auto f = mem.Load<rex::be_u16>(*cmds + 0x15ACu + 0x4Au);
-                      f && (static_cast<uint16_t>(*f) & 0x10u) == 0u) {
-                    suit_locked = true;
-                  }
-                }
+              static uint8_t s_prev_s531 = 0xFFu, s_prev_s532 = 0xFFu;
+              static uint16_t s_prev_bcmd = 0xFFFFu;
+              if (dbg_s531 != s_prev_s531 || dbg_s532 != s_prev_s532 ||
+                  dbg_bcmd != s_prev_bcmd) {
+                s_prev_s531 = dbg_s531;
+                s_prev_s532 = dbg_s532;
+                s_prev_bcmd = dbg_bcmd;
+                REXLOG_INFO("wos: suit raw mode={} s530={} s531={} s532={} bcmd=0x{:04X}",
+                            s.spidey_mode, dbg_s530, dbg_s531, dbg_s532, dbg_bcmd);
               }
-              s.is_suit_locked = suit_locked;
               if (const auto zlock =
                       TryLoadU32(mem, spidey + guest_addrs::kSpideyZLockEntityOffset)) {
                 s.is_locked_on = (*zlock != 0u);
