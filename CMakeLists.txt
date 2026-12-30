@@ -254,8 +254,10 @@ else ()
     wos_common PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/src
                         ${REXGLUE_ENTRYPOINT_INCLUDE_DIR}
   )
-  target_link_libraries(wos_common PRIVATE rex::sdk z)
+  target_link_libraries(wos_common PRIVATE rex::sdk)
 endif ()
+
+target_link_libraries(wos_common PRIVATE z)
 
 target_sources(wos_common PRIVATE ${WOS_GENERATED_DIR}/kenney_atlas_png.cpp
                                   ${WOS_GENERATED_DIR}/wos_touch_atlas_png.cpp
