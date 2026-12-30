@@ -270,9 +270,9 @@ public class LauncherActivity extends Activity {
         SetupLog.rotate(logs);
         SetupLog.log(logs, "launcher started: app %s, Android %s (API %d), %s %s", appVersion(),
                      Build.VERSION.RELEASE, Build.VERSION.SDK_INT, Build.MANUFACTURER, Build.MODEL);
-        SetupLog.log(logs, "folders: %s (game %s, logs %s); game code in this build: %s",
+        SetupLog.log(logs, "folders: %s (game %s, logs %s, mods %s); game code in this build: %s",
                      Places.root().getAbsolutePath(), Places.game().getAbsolutePath(),
-                     logs.getAbsolutePath(), hasTitleCode());
+                     logs.getAbsolutePath(), Places.mods().getAbsolutePath(), hasTitleCode());
         return true;
     }
 

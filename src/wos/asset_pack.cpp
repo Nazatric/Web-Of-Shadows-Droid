@@ -1013,4 +1013,89 @@ std::shared_ptr<const Atlas> LoadUiAtlas(const std::string& game_root, const std
   return atlas;
 }
 
+bool DecompressXepackFile(const std::string& path, std::vector<uint8_t>& out, std::string* error) {
+  std::vector<uint8_t> pack;
+  if (!ReadWholeFile(path, pack)) {
+    if (error != nullptr) {
+      *error = "could not read " + path;
+    }
+    return false;
+  }
+  std::string err;
+  if (!DecompressPack(pack, out, err)) {
+    if (error != nullptr) {
+      *error = err;
+    }
+    return false;
+  }
+  return true;
+}
+
+bool ScanXepackTextures(const std::vector<uint8_t>& stream, std::vector<RawTextureEntry>& out) {
+  out.clear();
+  if (stream.size() < 0x80) {
+    return false;
+  }
+  const uint8_t* apkf = nullptr;
+  size_t apkf_size = 0;
+  size_t apkf_offset = 0;
+  for (size_t at = 0x40; at + 28 <= stream.size(); at += 4) {
+    const uint32_t type = Be32(stream.data() + at + 4);
+    if (type != 25) {
+      continue;
+    }
+    const uint32_t offset = Be32(stream.data() + at + 8);
+    const uint32_t size = Be32(stream.data() + at + 12);
+    if (offset < 0x800 || size < 1024 || size != Be32(stream.data() + at + 16) ||
+        Be32(stream.data() + at + 20) != 0 || offset + size > stream.size()) {
+      continue;
+    }
+    if (std::memcmp(stream.data() + offset, "APKF", 4) != 0) {
+      continue;
+    }
+    if (size > apkf_size) {
+      apkf = stream.data() + offset;
+      apkf_size = size;
+      apkf_offset = offset;
+    }
+  }
+  if (apkf == nullptr) {
+    return false;
+  }
+  Apkf archive;
+  std::string apkf_error;
+  if (!ParseApkf(apkf, apkf_size, archive, apkf_error)) {
+    return false;
+  }
+  const uint8_t* const apkf_data = stream.data() + apkf_offset;
+  for (const ApkfFile& file : archive.files) {
+    if (file.table != "TEX" || file.spans.size() < 2) {
+      continue;
+    }
+    const auto header_span = file.spans[0];
+    const auto data_span = file.spans[1];
+    if (header_span.second < header_span.first || data_span.second <= data_span.first) {
+      continue;
+    }
+    Fetch fetch;
+    if (!ParseFetch(apkf_data + header_span.first, header_span.second - header_span.first, fetch)) {
+      continue;
+    }
+    RawTextureEntry entry;
+    entry.name = file.name;
+    entry.header = apkf_data + header_span.first;
+    entry.header_size = header_span.second - header_span.first;
+    entry.data = apkf_data + data_span.first;
+    entry.data_size = data_span.second - data_span.first;
+    entry.width = fetch.width;
+    entry.height = fetch.height;
+    entry.format = fetch.format;
+    entry.pitch = fetch.pitch;
+    entry.tiled = fetch.tiled;
+    entry.endian = fetch.endian;
+    out.push_back(std::move(entry));
+  }
+  return !out.empty();
+}
+
 }  // namespace wos::pack

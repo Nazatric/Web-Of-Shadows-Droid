@@ -213,6 +213,7 @@ add_library(
   src/wos/paths.cpp
   src/wos/video_settings.cpp
   src/wos/asset_pack.cpp
+  src/wos/tex_mods.cpp
   src/wos/ui_assets.cpp
   src/wos/menu_font.cpp
   src/startup_selftest.cpp
@@ -253,7 +254,7 @@ else ()
     wos_common PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/src
                         ${REXGLUE_ENTRYPOINT_INCLUDE_DIR}
   )
-  target_link_libraries(wos_common PRIVATE rex::sdk)
+  target_link_libraries(wos_common PRIVATE rex::sdk z)
 endif ()
 
 target_sources(wos_common PRIVATE ${WOS_GENERATED_DIR}/kenney_atlas_png.cpp
@@ -432,6 +433,7 @@ if (WOS_ENABLE_NATIVE_RENDERER)
   rexglue_apply_target_settings(wos_renderer)
   target_link_libraries(wos_renderer PRIVATE rex::sdk)
   target_include_directories(wos_renderer BEFORE PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/native/compat")
+  target_include_directories(wos_renderer PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
   target_include_directories(wos_renderer SYSTEM PRIVATE ${wos_renderer_includes})
   target_compile_definitions(wos_renderer PRIVATE NDEBUG NOMINMAX WIN32_LEAN_AND_MEAN PLUME_NO_VOLK_IMPLEMENTATION)
   target_compile_options(wos_renderer PRIVATE -O3 -w -fvisibility=hidden)

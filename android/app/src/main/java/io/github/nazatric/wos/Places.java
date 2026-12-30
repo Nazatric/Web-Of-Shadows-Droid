@@ -18,6 +18,7 @@ import java.io.IOException;
  *   game/           the extracted ISO (default.xex at its top level)
  *   game-partial/   an extraction in progress; renamed to game/ when complete
  *   LOGS/           the game's log, launcher.log, logcat.txt
+ *   mods/           player-installed texture/suit mods (.wosmod or extracted folders)
  *   wos.toml        the game's settings
  * </pre>
  *
@@ -30,6 +31,7 @@ final class Places {
     static final String GAME_FOLDER = "game";
     static final String STAGING_FOLDER = "game-partial";
     static final String LOGS_FOLDER = "LOGS";
+    static final String MODS_FOLDER = "mods";
 
     private Places() {}
 
@@ -48,6 +50,10 @@ final class Places {
 
     static File logs() {
         return new File(root(), LOGS_FOLDER);
+    }
+
+    static File mods() {
+        return new File(root(), MODS_FOLDER);
     }
 
     static boolean hasExecutable(File folder) {
@@ -84,7 +90,7 @@ final class Places {
     static final String[] LEGACY_PERMISSIONS = {"android.permission.READ_EXTERNAL_STORAGE",
                                                 "android.permission.WRITE_EXTERNAL_STORAGE"};
 
-    /** Creates the root and LOGS folders; the game folder appears with the first extraction. */
+    /** Creates the root, LOGS, and mods folders; the game folder appears with the first extraction. */
     static void ensureFolders() throws IOException {
         File root = root();
         if (!root.isDirectory() && !root.mkdirs() && !root.isDirectory()) {
@@ -93,6 +99,10 @@ final class Places {
         File logs = logs();
         if (!logs.isDirectory() && !logs.mkdirs() && !logs.isDirectory()) {
             throw new IOException("Could not create " + logs.getAbsolutePath());
+        }
+        File mods = mods();
+        if (!mods.isDirectory() && !mods.mkdirs() && !mods.isDirectory()) {
+            throw new IOException("Could not create " + mods.getAbsolutePath());
         }
     }
 }

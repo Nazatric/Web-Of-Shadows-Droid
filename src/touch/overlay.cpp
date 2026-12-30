@@ -30,6 +30,7 @@
 #include "hooks/game_state.h"
 #include "hooks/game_state_model.h"
 #include "hooks/menu_options_hooks.h"
+#include "wos/tex_mods.h"
 #include "touch/atlas.h"
 #include "touch/controller_mode.h"
 #include "touch/controls.h"
@@ -3991,31 +3992,44 @@ void TouchOverlay::DrawTweaksSection(int& row_cursor, int nav_delta_x, bool nav_
 void TouchOverlay::DrawModsSection(int& row_cursor, int nav_delta_x, bool nav_confirm,
                                    bool is_focused) {
   DrawNativeSection("MODS");
-  const std::filesystem::path app_root = REX_PATHS().config_file.Get().parent_path();
-  const std::filesystem::path mods_root = app_root / "mods";
-  std::error_code ec;
-  std::vector<std::string> found;
-  if (std::filesystem::is_directory(mods_root, ec)) {
-    for (const auto& entry : std::filesystem::directory_iterator(mods_root, ec)) {
-      if (entry.is_directory(ec) || entry.is_regular_file(ec)) {
-        found.push_back(entry.path().filename().string());
+  const auto mods = wos::mods::ListMods();
+  if (mods.empty()) {
+    MenuNoteF("NO MODS FOUND.");
+    MenuParagraphF(
+        "Place .wosmod archives or extracted texture mod folders into the WOB/mods folder, "
+        "then tap Rescan Mods below.");
+  } else {
+    for (size_t i = 0; i < mods.size() && i < 32; ++i) {
+      const auto& m = mods[i];
+      const std::string id = "##m_row" + std::to_string(i);
+      std::string hint;
+      if (!m.author.empty()) {
+        hint += "By " + m.author;
+      }
+      if (!m.version.empty()) {
+        if (!hint.empty()) hint += "  |  ";
+        hint += "v" + m.version;
+      }
+      if (m.texture_count > 0) {
+        if (!hint.empty()) hint += "  |  ";
+        hint += std::to_string(m.matched_count) + "/" + std::to_string(m.texture_count) +
+                " textures";
+      }
+      if (hint.empty()) {
+        hint = m.is_archive ? "Texture mod archive (.wosmod)." : "Texture mod folder.";
+      }
+      if (DrawToggleRow(id.c_str(), m.name.c_str(), m.enabled, row_cursor, selected_row_,
+                        nav_delta_x, nav_confirm, is_focused, hint.c_str())) {
+        wos::mods::SetModEnabled(m.id, !m.enabled);
       }
     }
   }
-  std::sort(found.begin(), found.end());
-  if (found.empty()) {
-    MenuNoteF("NO MODS FOUND.");
-    MenuParagraphF(
-        "Drop mod folders into the mods directory next to the configuration file; they are listed "
-        "here after a rescan.");
-  } else {
-    for (size_t i = 0; i < found.size() && i < 16; ++i) {
-      const std::string id = "##m_row" + std::to_string(i);
-      DrawInfoRow(id.c_str(), found[i].c_str(), "PRESENT", row_cursor, selected_row_, is_focused,
-                  "Installed mod file or folder.");
-    }
+  if (DrawActionRow("##m_rescan", "Rescan Mods", "RESCAN", row_cursor, selected_row_, nav_delta_x,
+                    nav_confirm, is_focused,
+                    "Reload mods from the WOB/mods folder without restarting.")) {
+    wos::mods::Rescan();
   }
-  MenuNoteF("Mods live in the mods folder next to the configuration file.");
+  MenuNoteF("Drop .wosmod or texture mod folders into WOB/mods. Toggles apply live in-game.");
 }
 
 namespace {

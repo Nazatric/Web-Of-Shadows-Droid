@@ -89,4 +89,28 @@ extern const size_t kUiTextureNameCount;
 /** The bitmap font resource the menu is drawn with. */
 extern const char kUiFontName[];
 
+/** Raw texture entry located inside a decompressed XEPACK stream (pointers stay valid with stream). */
+struct RawTextureEntry {
+  std::string name;
+  const uint8_t* header = nullptr;
+  size_t header_size = 0;
+  const uint8_t* data = nullptr;
+  size_t data_size = 0;
+  uint32_t width = 0;
+  uint32_t height = 0;
+  uint32_t format = 0;
+  uint32_t pitch = 0;
+  bool tiled = false;
+  uint32_t endian = 0;
+};
+
+/** Decompresses an NCH\0 + LZO1X .XEPACK archive on disk into `out`. */
+bool DecompressXepackFile(const std::string& path, std::vector<uint8_t>& out, std::string* error);
+
+/**
+ * Scans a decompressed XEPACK stream for all embedded APKF `TEX` entries.
+ * Pointers in `out` reference memory inside `stream`.
+ */
+bool ScanXepackTextures(const std::vector<uint8_t>& stream, std::vector<RawTextureEntry>& out);
+
 }  // namespace wos::pack

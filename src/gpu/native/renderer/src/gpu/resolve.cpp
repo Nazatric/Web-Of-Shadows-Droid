@@ -526,6 +526,8 @@ void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
           !depth_source && target.width <= 512 && target.height <= 512 &&
           (surf->colorFormat == 3 || surf->colorFormat == 12 ||
            (surf->colorFormat == 7 && clamp_entry));
+      const bool clampExposure1x1 =
+          !depth_source && target.width == 1 && target.height == 1;
       const bool clamp7e3 =
           small_hdr_bloom || (Settings::ResolveClamp7e3() && !depth_source &&
                               (surf->colorFormat == 3 || surf->colorFormat == 12));
@@ -619,7 +621,7 @@ void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
                  static_cast<u32>(src_host->desc.flags), static_cast<u32>(target.host.desc.dimension),
                  static_cast<u32>(src_host->desc.dimension), target.host.desc.committed,
                  src_host->desc.committed);
-      if (!clamp7e3 && !clampFixed && !regretted && &target == dest && dest_ref &&
+      if (!clampExposure1x1 && !clamp7e3 && !clampFixed && !regretted && &target == dest && dest_ref &&
           !ms_src && !alias_src && own_image && same_format && level == 0 &&
           at_k && whole_host && covers_image && target.host.arraySize == 1 && target.host.depth == 1 &&
           target.host.sampleCount == 1 &&
@@ -638,7 +640,7 @@ void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
         mark(target, level);
         return true;
       }
-      if (!clamp7e3 && !clampFixed && !ms_src && !alias_src && same_format && copy_fits &&
+      if (!clampExposure1x1 && !clamp7e3 && !clampFixed && !ms_src && !alias_src && same_format && copy_fits &&
           (!depth_source || whole_host) && (covers_image || !target.host.needsClear) &&
           (!reorder || covers_image)) {
         if (covers_image)
@@ -830,7 +832,7 @@ void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
       pc.resourceDescriptorIndex2 = store_swizzle;
       pc.param0 = scale;
       pc.param1 = 0.0f;
-      pc.extra[2] = clamp7e3 ? 1.0f : (clampFixed ? 2.0f : 0.0f);
+      pc.extra[2] = clampExposure1x1 ? 3.0f : (clamp7e3 ? 1.0f : (clampFixed ? 2.0f : 0.0f));
       const GuestSurface &src_surf = alias_src ? *alias_src : *surf;
       if (src_is_region) {
         pc.rect[0] = static_cast<float>(sx0h) / static_cast<float>(src_host->width);

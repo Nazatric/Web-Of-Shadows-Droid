@@ -38,6 +38,7 @@
 #include "gpu/format.h"
 #include "gpu/bc_decode.h"
 #include "gpu/touch_prompt_sheets.h"
+#include "wos/tex_mods.h"
 
 extern "C" const char *prospero_state_root();
 
@@ -462,9 +463,178 @@ TextureMods &texture_mods() {
 }
 std::atomic<int> g_touch_prompt_mode{0};  // 0=Xbox 360, 1=Touch Gameplay, 2=Touch Menus
 std::atomic<bool> g_prompt_evict_pending{false};
+std::atomic<uint64_t> g_seen_mod_gen{0};
+std::atomic<bool> g_mod_evict_pending{false};
 std::mutex g_prompt_tex_lock;
 std::unordered_set<u32> g_prompt_tex_vas;
 std::unordered_set<u32> g_prompt_base_addrs;
+
+void EnsureModHashRegistered() {
+  static std::once_flag once;
+  std::call_once(once, [] {
+    wos::mods::SetHashFunction([](const uint8_t *p, size_t n) noexcept -> uint64_t {
+      return XXH3_64bits(p, n);
+    });
+    g_seen_mod_gen.store(wos::mods::Generation(), std::memory_order_release);
+  });
+}
+
+std::shared_ptr<const wos::mods::PcTextureReplacement> PcTextureModFor(
+    u32 base, u32 mip_address, u32 base_size, u32 mips_size) {
+  if (!base || !base_size)
+    return nullptr;
+  EnsureModHashRegistered();
+  const u32 total_size =
+      (mip_address && mip_address == base + base_size) ? (base_size + mips_size) : base_size;
+  if (!wos::mods::MightMatchSize(base_size, total_size))
+    return nullptr;
+  if (!mem::gpu_readable(base, base_size))
+    return nullptr;
+  const u8 *data = mem::gpu<u8>(base);
+  if (!data)
+    return nullptr;
+  const u64 base_hash = XXH3_64bits(data, base_size);
+  u64 full_hash = base_hash;
+  if (total_size > base_size && mem::gpu_readable(base, total_size)) {
+    full_hash = XXH3_64bits(data, total_size);
+  }
+  return wos::mods::FindPcReplacement(base_hash, base_size, full_hash, total_size);
+}
+
+bool UploadPcModTexture(VideoState &s, GuestTexture &t, const TextureInfo &info,
+                        const wos::mods::PcTextureReplacement &pc) {
+  if (!pc.Valid())
+    return false;
+  plume::RenderFormat bc_fmt = plume::RenderFormat::UNKNOWN;
+  switch (pc.format) {
+    case wos::mods::PcTexFormat::kDxt1:
+      bc_fmt = plume::RenderFormat::BC1_UNORM;
+      break;
+    case wos::mods::PcTexFormat::kDxt3:
+      bc_fmt = plume::RenderFormat::BC2_UNORM;
+      break;
+    case wos::mods::PcTexFormat::kDxt5:
+      bc_fmt = plume::RenderFormat::BC3_UNORM;
+      break;
+    default:
+      return false;
+  }
+  const auto &caps = s.device->getCapabilities();
+  const bool use_hw_bc = caps.bcCompression;
+  const plume::RenderFormat target_fmt =
+      use_hw_bc ? bc_fmt : bc::TranscodeTargetFormat(bc_fmt, caps);
+  const bool transcode_to_hw = !use_hw_bc && bc::IsHardwareCompressedTarget(target_fmt);
+  const bool decode_to_uncompressed = !use_hw_bc && !transcode_to_hw;
+
+  HostTexture &host = t.host;
+  if (!host.texture || host.isDepth || host.renderable || host.width != pc.width ||
+      host.height != pc.height || host.mipLevels != pc.mip_count || host.format != target_fmt ||
+      host.arraySize != 1 || host.depth != 1) {
+    if (host.texture) {
+      ParkHostTexture(s, host);
+    }
+    plume::RenderTextureDesc desc{};
+    desc.dimension = plume::RenderTextureDimension::TEXTURE_2D;
+    desc.width = pc.width;
+    desc.height = pc.height;
+    desc.depth = 1;
+    desc.arraySize = 1;
+    desc.mipLevels = pc.mip_count;
+    desc.format = target_fmt;
+    host.format = desc.format;
+    host.width = desc.width;
+    host.height = desc.height;
+    host.depth = desc.depth;
+    host.mipLevels = desc.mipLevels;
+    host.arraySize = desc.arraySize;
+    host.isDepth = false;
+    host.renderable = false;
+    CreateOrRecycleHostTexture(s, host, desc, "pc-texmod");
+    if (!host.texture) {
+      t.uploadFailed = true;
+      return false;
+    }
+  }
+
+  TransitionLocked(s, host, plume::RenderTextureLayout::COPY_DEST);
+  const u32 bpb = pc.BytesPerBlock();
+  const u32 out_bpb = transcode_to_hw ? bc::TranscodedBytesPerBlock(target_fmt) : bpb;
+  const u32 out_bpp = decode_to_uncompressed ? bc::UncompressedBytesPerPixel(bc_fmt) : out_bpb;
+  size_t src_off = 0;
+  std::vector<u8> bc_linear;
+  for (u32 level = 0; level < pc.mip_count; ++level) {
+    const u32 w = std::max(1u, pc.width >> level);
+    const u32 h = std::max(1u, pc.height >> level);
+    const u32 bw = std::max(1u, (w + 3u) / 4u);
+    const u32 bh = std::max(1u, (h + 3u) / 4u);
+    const u64 src_pitch = u64(bw) * bpb;
+    const u64 src_size = src_pitch * bh;
+    if (src_off + src_size > pc.pixels.size())
+      break;
+    const u64 host_pitch = (src_pitch + kTextureRowPitchAlignment - 1) /
+                           kTextureRowPitchAlignment * kTextureRowPitchAlignment;
+    const u64 out_pitch =
+        transcode_to_hw
+            ? (u64(bw) * out_bpb + kTextureRowPitchAlignment - 1) / kTextureRowPitchAlignment *
+                  kTextureRowPitchAlignment
+            : (decode_to_uncompressed
+                   ? (u64(w) * out_bpp + kTextureRowPitchAlignment - 1) /
+                         kTextureRowPitchAlignment * kTextureRowPitchAlignment
+                   : host_pitch);
+    const u64 out_bytes =
+        (out_pitch * (decode_to_uncompressed ? h : bh) + kTexturePlacementAlignment - 1) /
+        kTexturePlacementAlignment * kTexturePlacementAlignment;
+
+    UploadAlloc staging;
+    if (!UploadAllocate(out_bytes, kTexturePlacementAlignment, &staging))
+      return false;
+
+    const u8 *src = pc.pixels.data() + src_off;
+    if (use_hw_bc) {
+      for (u32 y = 0; y < bh; ++y) {
+        std::memcpy(staging.cpu + y * host_pitch, src + y * src_pitch, src_pitch);
+      }
+    } else {
+      bc_linear.resize(host_pitch * bh);
+      for (u32 y = 0; y < bh; ++y) {
+        std::memcpy(bc_linear.data() + y * host_pitch, src + y * src_pitch, src_pitch);
+      }
+      if (transcode_to_hw) {
+        bc::TranscodeLinearSlice(bc_fmt, target_fmt, bc_linear.data(), host_pitch, bw, bh,
+                                 staging.cpu, out_pitch);
+      } else {
+        bc::DecodeLinearSlice(bc_fmt, bc_linear.data(), host_pitch, w, h, bw, bh, staging.cpu,
+                              out_pitch);
+      }
+    }
+
+    const u32 row_width_texels =
+        transcode_to_hw
+            ? static_cast<u32>(out_pitch / out_bpb) * 4u
+            : (decode_to_uncompressed ? static_cast<u32>(out_pitch / out_bpp)
+                                      : static_cast<u32>(host_pitch / bpb) * 4u);
+    const u32 copy_w = use_hw_bc || transcode_to_hw ? std::max(4u, (w + 3u) & ~3u) : w;
+    const u32 copy_h = use_hw_bc || transcode_to_hw ? std::max(4u, (h + 3u) & ~3u) : h;
+    GpuTimingMark(s, s.command_list, kGpuCatUpload);
+    s.command_list->copyTextureRegion(
+        plume::RenderTextureCopyLocation::Subresource(host.texture.get(), level, 0),
+        plume::RenderTextureCopyLocation::PlacedFootprint(staging.buffer, target_fmt, copy_w,
+                                                          copy_h, 1, row_width_texels,
+                                                          staging.offset),
+        0, 0, 0);
+    src_off += static_cast<size_t>(src_size);
+  }
+
+  t.uploaded = true;
+  host.needsClear = false;
+  static std::atomic<u32> pc_mod_logs{0};
+  if (pc_mod_logs.fetch_add(1, std::memory_order_relaxed) < 64) {
+    EOT_INFO("[texmods] PC mod '{}' replaced '{}' ({}x{} -> {}x{} mips={} fmt={})",
+             pc.mod_id, pc.name, InfoWidth(info), InfoHeight(info), pc.width, pc.height,
+             pc.mip_count, static_cast<u32>(target_fmt));
+  }
+  return true;
+}
 
 // The replacement for a texture about to be uploaded, or null. *bytes = its size.
 std::shared_ptr<const std::vector<u8>> TextureModFor(u32 tex_va, u32 base, u32 mip_address,
@@ -478,7 +648,8 @@ std::shared_ptr<const std::vector<u8>> TextureModFor(u32 tex_va, u32 base, u32 m
   const bool check_prompt_size = (size == 98304u || size == 81920u);
   TextureMods &m = texture_mods();
   const bool check_disk_size =
-      !m.sizes.empty() && std::find(m.sizes.begin(), m.sizes.end(), size) != m.sizes.end();
+      (!m.sizes.empty() && std::find(m.sizes.begin(), m.sizes.end(), size) != m.sizes.end()) ||
+      wos::mods::MightMatchSize(size, size);
   if (!check_prompt_size && !check_disk_size)
     return nullptr;
   if (!mem::gpu_readable(base, size))
@@ -513,8 +684,19 @@ std::shared_ptr<const std::vector<u8>> TextureModFor(u32 tex_va, u32 base, u32 m
     }
     // Controller mode: fall through to disk mods (if any) or return null for original Xbox 360.
   }
-  if (!check_disk_size)
+  if (!check_disk_size) {
+    if (auto raw = wos::mods::FindRawReplacement(hash, size)) {
+      if (m.hits < 64) {
+        ++m.hits;
+        EOT_INFO("[texmods] replaced {:016x} from WOB/mods ({}x{} fmt {}, {} bytes at {:#x})",
+                 hash, InfoWidth(info), InfoHeight(info), static_cast<u32>(info.format), size,
+                 base);
+      }
+      *bytes = size;
+      return raw;
+    }
     return nullptr;
+  }
   std::lock_guard lock(m.lock);
   auto it = m.sizes_by_hash.find(hash);
   if (it == m.sizes_by_hash.end() || it->second != size) {
@@ -644,6 +826,15 @@ void UploadFromGuest(VideoState &s, GuestTexture &t, const TextureInfo &info) {
   const tu::TextureGuestLayout layout = tu::GetGuestTextureLayout(
       info.dimension, fetch.pitch, width, height, is_3d ? depth : slices, info.is_tiled,
       info.format, info.has_packed_mips, has_base, info.mip_max_level);
+
+  if (!is_3d && slices == 1 && has_base && !t.resolveOwned) {
+    if (auto pc_mod = PcTextureModFor(info.memory.base_address, info.memory.mip_address,
+                                      layout.base.level_data_extent_bytes,
+                                      layout.mips_total_extent_bytes)) {
+      if (UploadPcModTexture(s, t, info, *pc_mod))
+        return;
+    }
+  }
 
   u32 mod_bytes = 0;
   std::shared_ptr<const std::vector<u8>> mod;
@@ -994,6 +1185,70 @@ void EvictStaleGuestTextures(VideoState &s) {
       EOT_INFO("[texmods] prompt evict: {} texture(s) cleared (retry={}, target={})",
                prompt_evicted, retry_needed ? 1 : 0,
                pm == 2 ? "Touch Menu" : (pm == 1 ? "Touch Gameplay" : "Xbox 360"));
+    }
+  }
+  // Live texture mod toggle: when the user enables/disables a mod in the MODS Options tab,
+  // evict non-renderable textures safely (respecting in-flight frames on async mobile GPUs) so
+  // the next draw immediately uploads either the modded or original Xbox 360 texture.
+  {
+    EnsureModHashRegistered();
+    const uint64_t cur_mod_gen = wos::mods::Generation();
+    if (cur_mod_gen != g_seen_mod_gen.load(std::memory_order_acquire)) {
+      g_seen_mod_gen.store(cur_mod_gen, std::memory_order_release);
+      g_mod_evict_pending.store(true, std::memory_order_release);
+    }
+    if (g_mod_evict_pending.exchange(false, std::memory_order_acq_rel)) {
+      bool retry_needed = false;
+      u32 mod_evicted = 0;
+      auto flush_pending_transitions = [&]() {
+        if (s.pending_transition_count > 0 && s.command_list_open) {
+          const u32 n = s.pending_transition_count;
+          s.pending_transition_count = 0;
+          TransitionManyLocked(s, s.pending_transitions, n);
+        } else {
+          s.pending_transition_count = 0;
+        }
+      };
+      auto clear_bound_ptr = [&](const GuestTexture *dead) {
+        for (GuestTexture *&b : s.draw_bound_textures) {
+          if (b == dead)
+            b = nullptr;
+        }
+      };
+      for (auto it = s.textures.begin(); it != s.textures.end();) {
+        if (!it->second || it->second->resolveOwned || it->second->host.renderable ||
+            it->second->host.isDepth) {
+          ++it;
+          continue;
+        }
+        if (it->second->lastUseFrame + kNumFrames > s.guest_frames ||
+            !ReadyToRetire(s, it->second)) {
+          retry_needed = true;
+          ++it;
+          continue;
+        }
+        flush_pending_transitions();
+        clear_bound_ptr(it->second.get());
+        if (it->second.use_count() == 1) {
+          TextureReleaseBorrower(s, *it->second);
+          FlushAliasDependents(s, *it->second);
+          ParkHostTexture(s, it->second->host);
+        }
+        BuryGuestTexture(it->second);
+        infos().erase(it->first);
+        it = s.textures.erase(it);
+        s.perf.textures_evicted++;
+        mod_evicted++;
+        evicted = true;
+      }
+      if (mod_evicted > 0) {
+        s.texture_generation.fetch_add(1, std::memory_order_relaxed);
+      }
+      if (retry_needed) {
+        g_mod_evict_pending.store(true, std::memory_order_release);
+      }
+      EOT_INFO("[texmods] mod toggle evict: {} texture(s) cleared (retry={}, gen={})",
+               mod_evicted, retry_needed ? 1 : 0, cur_mod_gen);
     }
   }
   {

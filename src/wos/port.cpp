@@ -24,6 +24,7 @@
 #include "touch/overlay.h"
 #include "touch/settings.h"
 #include "wos/loose_gamepad.h"
+#include "wos/tex_mods.h"
 #include "wos/video_settings.h"
 #if defined(WOS_ENABLE_NATIVE_RENDERER)
 #include "gpu/native/native_renderer.h"
@@ -314,6 +315,21 @@ rex::Result<void> Port::Init(rex::ui::IUISystem& ui, rex::gpu::IGraphicsSystem* 
   // integration and dynamic aspect/video sync keep working for physical-controller players too.
   ui.ShowOverlay(touch::kOverlayName, true);
   boot::Mark("touch overlay registered");
+  {
+    const std::filesystem::path app_root =
+        !paths_.app_root.empty() ? paths_.app_root
+                                 : REX_PATHS().config_file.Get().parent_path();
+    const std::filesystem::path game_root =
+        paths_.game_root && !paths_.game_root->empty() ? *paths_.game_root
+                                                       : (app_root / "game");
+    const std::filesystem::path cache_root = REX_PATHS().cache_root.Get();
+    const std::filesystem::path mods_root = app_root / "mods";
+    const std::filesystem::path legacy_tex = app_root / "user" / "mods" / "textures";
+    wos::mods::Initialize(mods_root, game_root, cache_root, legacy_tex);
+    const auto found_mods = wos::mods::ListMods();
+    REXLOG_INFO("wos: [texmods] scanned {} -> {} mod(s) found", mods_root.string(),
+                found_mods.size());
+  }
   touch::StartPhysicalControllerMonitor();
   {
     const auto android_pad = wos::hid_bridge::LooseGamepad().AndroidPhysicalPad();
