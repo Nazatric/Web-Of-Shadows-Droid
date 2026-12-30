@@ -799,10 +799,28 @@ GuestSnapshot SampleGuestSnapshot(const rex::kernel::GuestMemory& mem) noexcept 
                       TryLoadU8(mem, spidey + guest_addrs::kSpideyBlackSuitByteOffset)) {
                 s.is_black_suit = (*black_b != 0u);
               }
+              bool suit_locked = false;
               if (const auto lock_b =
                       TryLoadU8(mem, spidey + guest_addrs::kSpideySuitLockedByteOffset)) {
-                s.is_suit_locked = (*lock_b != 0u);
+                suit_locked = suit_locked || (*lock_b != 0u);
               }
+              // REA/09 §2: spidey+0x531 = suit_feature_enabled (0 before Black Suit unlocks!).
+              if (const auto suit_en_b = TryLoadU8(mem, spidey + 0x531u)) {
+                if (*suit_en_b == 0u) {
+                  suit_locked = true;
+                }
+              }
+              // REA/13 §3: ENABLE_PLR_CMD_BLACKSUIT at *(spidey+0x520) + 0x15AC, bit 0x10 @ +0x4A.
+              if (!s.is_black_suit) {
+                if (const auto cmds = TryLoadU32(mem, spidey + 0x520u);
+                    cmds && IsPlausibleGuestPtr(*cmds)) {
+                  if (auto f = mem.Load<rex::be_u16>(*cmds + 0x15ACu + 0x4Au);
+                      f && (static_cast<uint16_t>(*f) & 0x10u) == 0u) {
+                    suit_locked = true;
+                  }
+                }
+              }
+              s.is_suit_locked = suit_locked;
               if (const auto zlock =
                       TryLoadU32(mem, spidey + guest_addrs::kSpideyZLockEntityOffset)) {
                 s.is_locked_on = (*zlock != 0u);
@@ -972,16 +990,18 @@ void RefreshProcessGameState() noexcept {
       next.qte_button_id != prev_snapshot.qte_button_id ||
       next.spidey_mode != prev_snapshot.spidey_mode ||
       next.is_wall_crawling != prev_snapshot.is_wall_crawling ||
+      next.is_suit_locked != prev_snapshot.is_suit_locked ||
       next.hud_visible != prev_snapshot.hud_visible) {
     REXLOG_INFO(
         "wos: ctx qte={}/{} wflags=0x{:X} banner={} hud_vis={}(seen={} mgr=0x{:08X} sub=0x{:08X} "
-        "r144=0x{:08X} r50=0x{:08X}) spidey_mode={} swing={} wall={} f250..253={}/{}/{}/{}",
+        "r144=0x{:08X} r50=0x{:08X}) spidey_mode={} swing={} wall={} suit_lock={} "
+        "f250..253={}/{}/{}/{}",
         next.qte_active ? 1 : 0, next.qte_button_id, next.qte_widget_flags,
         next.qte_banner_active ? 1 : 0, next.hud_visible ? 1 : 0,
         next.hud_vis_ever_observed_true ? 1 : 0, next.hud_mgr_ptr, next.hud_sub4c_ptr,
         next.hud_raw_144, next.hud_raw_50, next.spidey_mode, next.is_swinging ? 1 : 0,
-        next.is_wall_crawling ? 1 : 0, next.spidey_flag_250, next.is_swinging ? 1 : 0,
-        next.spidey_flag_252, next.spidey_flag_253);
+        next.is_wall_crawling ? 1 : 0, next.is_suit_locked ? 1 : 0, next.spidey_flag_250,
+        next.is_swinging ? 1 : 0, next.spidey_flag_252, next.spidey_flag_253);
   }
   const bool load_gate_changed =
       next.game_ptr != prev_snapshot.game_ptr ||

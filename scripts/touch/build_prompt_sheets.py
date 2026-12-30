@@ -293,19 +293,17 @@ def draw_menu_disc(dst: bytearray, dw: int, dh: int, cx: int, cy: int, rad: int,
                     t2 = max(0.0, min(1.0, ((nx - ax) * vx + (ny - ay) * vy) / (vx * vx + vy * vy)))
                     return math.hypot(nx - (ax + t2 * vx), ny - (ay + t2 * vy))
                 on_glyph = min(seg(-0.28, -0.28, 0.28, 0.28), seg(0.28, -0.28, -0.28, 0.28)) < 0.115
-            elif glyph == "toggle":  # Y = Toggle / Storage / Auto-Upg (bidirectional swap arrows)
-                def seg(ax, ay, bx, by):
-                    vx, vy = bx - ax, by - ay
-                    t2 = max(0.0, min(1.0, ((nx - ax) * vx + (ny - ay) * vy) / (vx * vx + vy * vy)))
-                    return math.hypot(nx - (ax + t2 * vx), ny - (ay + t2 * vy))
-                on_glyph = (
-                    seg(-0.34, -0.16, 0.32, -0.16) < 0.085 or
-                    seg(0.14, -0.32, 0.34, -0.16) < 0.085 or
-                    seg(0.14, 0.00, 0.34, -0.16) < 0.085 or
-                    seg(-0.32, 0.18, 0.34, 0.18) < 0.085 or
-                    seg(-0.14, 0.02, -0.34, 0.18) < 0.085 or
-                    seg(-0.14, 0.34, -0.34, 0.18) < 0.085
-                )
+            elif glyph == "disk":  # Y = Storage Device / Save / Auto-Upg (matches [💾] UI pill!)
+                # Outer floppy body with beveled top-right corner
+                in_body = (-0.34 < nx < 0.34) and (-0.34 < ny < 0.34) and (nx - ny < 0.56)
+                # Top metal shutter cutout (dark hole)
+                in_shutter_hole = (-0.18 < nx < 0.14) and (-0.34 < ny < -0.10)
+                in_shutter_slot = (0.01 < nx < 0.09) and (-0.30 < ny < -0.14)
+                # Bottom white label recess outline
+                in_label_bg = (-0.22 < nx < 0.22) and (0.04 < ny < 0.30)
+                in_label_line = (-0.16 < nx < 0.16) and (0.12 < ny < 0.16 or 0.21 < ny < 0.25)
+                on_glyph = (in_body and not (in_shutter_hole and not in_shutter_slot)
+                            and not (in_label_bg and not in_label_line))
             elif glyph == "prev_tab":  # LT = < Tab
                 def seg(ax, ay, bx, by):
                     vx, vy = bx - ax, by - ay
@@ -408,10 +406,10 @@ def build_sheet4() -> tuple[bytearray, bytes]:
 
 
 def build_menu_sheet1() -> tuple[bytearray, bytes]:
-    # Menu Face buttons: X, Y(Toggle/Storage), A(Select/Confirm), B(Back/Exit) — NO Spidey actions!
+    # Menu Face buttons: X, Y(Storage Disk), A(Select/Confirm), B(Back/Exit) — NO Spidey actions!
     img = bytearray(256 * 256 * 4)
     draw_menu_disc(img, 256, 256, 64, 64, 58, "x")
-    draw_menu_disc(img, 256, 256, 192, 64, 58, "toggle")
+    draw_menu_disc(img, 256, 256, 192, 64, 58, "disk")
     draw_menu_disc(img, 256, 256, 64, 192, 58, "check")
     draw_menu_disc(img, 256, 256, 192, 192, 58, "back")
     return img, pack_with_tail(img)

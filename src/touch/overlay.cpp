@@ -836,7 +836,10 @@ bool TouchOverlay::Draw(ImGuiIO& io) {
                   static_cast<int>(list.width), static_cast<int>(list.height),
                   static_cast<int>(io.DisplaySize.x), static_cast<int>(io.DisplaySize.y), sx);
     }
-    if (touch_enabled && !logical.items.empty()) {
+    const bool has_special_overlay =
+        logical.qte_active || logical.story_choice_active || logical.rs_halo_active ||
+        logical.dpad_qte_active || logical.special_open || logical.allies_open;
+    if (touch_enabled && (!logical.items.empty() || has_special_overlay)) {
       DrawControls(io, logical);
     }
     if (!logical.ui_pills.empty()) {
@@ -1338,7 +1341,8 @@ void TouchOverlay::DrawQtePrompt(ImDrawList& dl, const DrawList& list, float alp
     return;
   }
 
-  const ImVec2 center(list.width * 0.82f, list.height * 0.65f);
+  const float qx = (controls_.GetLayout().left_handed ? 0.18f : 0.82f) * list.width;
+  const ImVec2 center(qx, list.height * 0.65f);
   const float base_r = min_dim * 0.125f;
   const float r = base_r * (1.00f + 0.08f * pulse);
   dl.AddCircleFilled(center, r * 1.18f, WithAlpha(crimson, alpha * (0.14f + 0.10f * pulse)), 48);
@@ -1449,7 +1453,7 @@ void TouchOverlay::DrawControls(ImGuiIO& io, const DrawList& list, bool behind_w
       const float flash = item.pressed ? 1.0f : std::clamp(item.press_flash, 0.0f, 1.0f);
       const float scale_anim =
           c.IsStick() ? 1.0f
-                      : (item.pressed ? 0.94f
+                      : (item.pressed ? 0.96f
                                       : (item.is_qte_target ? (1.00f + 0.08f * qte_pulse) : 1.0f));
       const float r = item.radius * scale_anim;
 
@@ -1511,8 +1515,10 @@ void TouchOverlay::DrawControls(ImGuiIO& io, const DrawList& list, bool behind_w
                   : ((item.pressed || item.active)
                          ? WithAlpha(accent, alpha)
                          : WithAlpha(flash > 0.1f ? pressed_col : white, alpha));
+          // Keep thin-lined swing art bright and unmistakable while held (never dim/disappear!).
+          const bool use_pressed_art = item.pressed && (c.id != "swing");
           const bool drew_baked = BlitDualSuitIcon(dl, wos_atlas_, item.icon_name, symbiote,
-                                                   item.pressed, center, r, alpha, legacy_tint);
+                                                   use_pressed_art, center, r, alpha, legacy_tint);
           if (!drew_baked) {
             const std::string_view plate =
                 item.is_qte_target ? "plate_qte"
@@ -1526,6 +1532,11 @@ void TouchOverlay::DrawControls(ImGuiIO& io, const DrawList& list, bool behind_w
               }
             }
             BlitWosSprite(dl, wos_atlas_, item.icon_name, center, r * 0.60f, legacy_tint);
+          } else if (item.pressed && !item.is_qte_target) {
+            const ImU32 press_halo = list.use_symbiote_icons
+                                         ? IM_COL32(216, 220, 255, 255)
+                                         : IM_COL32(130, 220, 255, 255);
+            dl.AddCircle(center, r * 1.06f, WithAlpha(press_halo, alpha * 0.92f), 40, 2.8f);
           } else if (item.active && !item.pressed && !item.is_qte_target) {
             // Subtle sleek soft-cyan halo (never a harsh stuck red error ring around glossy buttons).
             const ImU32 active_halo = list.use_symbiote_icons
