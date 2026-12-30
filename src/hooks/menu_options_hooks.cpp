@@ -34,6 +34,7 @@
 #include <rex/types.h>
 
 #include "hooks/game_state_model.h"
+#include "hooks/pause_menu_data.h"
 
 namespace wos::hooks {
 
@@ -886,7 +887,110 @@ REX_MIDASM_HOOK(WoSInvAspectLiveSync, (PPCContext& ctx)) {
 }
 REX_MIDASM_AT(WoSInvAspectLiveSync, 0x8290B3FC, after, ctx);
 
+// ---------------------------------------------------------------------------
+// Lock-free 64-entry QTE event ring buffer (IGO3DFaceButtonSystem hooks, Doc 03 §2 & §4).
+// All hooks sit at function ENTRY (before) reading ONLY PPC argument registers r3..r7
+// (safe under non_volatile_as_local=true). Zero mutexes, zero allocations.
+// ---------------------------------------------------------------------------
+namespace {
+constexpr uint32_t kQteRingSize = 64u;
+constexpr uint32_t kQteRingMask = kQteRingSize - 1u;
+wos::hooks::QteEvent g_qte_ring[kQteRingSize]{};
+std::atomic<uint32_t> g_qte_write_idx{0};
+std::atomic<uint32_t> g_qte_read_idx{0};
+
+void PushQteEvent(const wos::hooks::QteEvent& ev) noexcept {
+  const uint32_t w = g_qte_write_idx.load(std::memory_order_relaxed);
+  const uint32_t r = g_qte_read_idx.load(std::memory_order_acquire);
+  if ((w - r) >= kQteRingSize) {
+    // Ring full: drop oldest by advancing read index is unsafe from writer; drop newest instead.
+    return;
+  }
+  g_qte_ring[w & kQteRingMask] = ev;
+  g_qte_write_idx.store(w + 1u, std::memory_order_release);
+}
+}  // namespace
+
+// ShowButton(btn_sys, btn_id 0..11, scale_p1, p2) -> serial_handle (0x82633698)
+REX_MIDASM_HOOK(WoSQteShowButton, (PPCContext& ctx)) {
+  const int32_t btn_id = static_cast<int32_t>(ctx.r4.s32);
+  if (btn_id < 0 || btn_id > 11) {
+    return;
+  }
+  wos::hooks::QteEvent ev{};
+  ev.kind = wos::hooks::QteEventKind::kShow;
+  ev.btn_id = btn_id;
+  ev.timestamp_ms = SteadyNowMs();
+  PushQteEvent(ev);
+}
+REX_MIDASM_AT(WoSQteShowButton, 0x82633698, before, ctx);
+
+// ClearAllButtons(btn_sys) (0x8260A010)
+REX_MIDASM_HOOK(WoSQteClearAllButtons, (PPCContext& ctx)) {
+  (void)ctx;
+  wos::hooks::QteEvent ev{};
+  ev.kind = wos::hooks::QteEventKind::kClearAll;
+  ev.timestamp_ms = SteadyNowMs();
+  PushQteEvent(ev);
+}
+REX_MIDASM_AT(WoSQteClearAllButtons, 0x8260A010, before, ctx);
+
+// RemoveGameButton(btn_sys, serial_handle) (0x82609F38)
+REX_MIDASM_HOOK(WoSQteRemoveButton, (PPCContext& ctx)) {
+  wos::hooks::QteEvent ev{};
+  ev.kind = wos::hooks::QteEventKind::kRemove;
+  ev.serial = static_cast<int32_t>(ctx.r4.s32);
+  ev.timestamp_ms = SteadyNowMs();
+  PushQteEvent(ev);
+}
+REX_MIDASM_AT(WoSQteRemoveButton, 0x82609F38, before, ctx);
+
+// SetButtonAnimStyle(btn_sys, serial_handle, anim_id 0..22, loop, param) (0x825FF710)
+REX_MIDASM_HOOK(WoSQteSetButtonAnimStyle, (PPCContext& ctx)) {
+  const int32_t serial = static_cast<int32_t>(ctx.r4.s32);
+  const int32_t anim_id = static_cast<int32_t>(ctx.r5.s32);
+  if (anim_id < 0 || anim_id > 22) {
+    return;
+  }
+  wos::hooks::QteEvent ev{};
+  ev.kind = wos::hooks::QteEventKind::kStyle;
+  ev.serial = serial;
+  ev.anim_id = anim_id;
+  ev.loop = static_cast<uint8_t>(ctx.r6.u32 != 0u ? 1u : 0u);
+  ev.timestamp_ms = SteadyNowMs();
+  PushQteEvent(ev);
+}
+REX_MIDASM_AT(WoSQteSetButtonAnimStyle, 0x825FF710, before, ctx);
+
+// ShowXOverButton(btn_sys, ...) (0x825FFCD8) — red "X" wrong/cancelled overlay.
+REX_MIDASM_HOOK(WoSQteShowXOverButton, (PPCContext& ctx)) {
+  wos::hooks::QteEvent ev{};
+  ev.kind = wos::hooks::QteEventKind::kShowX;
+  ev.serial = static_cast<int32_t>(ctx.r4.s32);
+  ev.x_rejected = 1u;
+  ev.timestamp_ms = SteadyNowMs();
+  PushQteEvent(ev);
+}
+REX_MIDASM_AT(WoSQteShowXOverButton, 0x825FFCD8, before, ctx);
+
 namespace wos::hooks {
+
+uint32_t DrainQteEvents(QteEvent* out_events, uint32_t max_events) noexcept {
+  if (!out_events || max_events == 0u) {
+    return 0u;
+  }
+  uint32_t count = 0u;
+  uint32_t r = g_qte_read_idx.load(std::memory_order_relaxed);
+  const uint32_t w = g_qte_write_idx.load(std::memory_order_acquire);
+  while (r != w && count < max_events) {
+    out_events[count++] = g_qte_ring[r & kQteRingMask];
+    ++r;
+  }
+  if (count > 0u) {
+    g_qte_read_idx.store(r, std::memory_order_release);
+  }
+  return count;
+}
 
 bool QueryLiveTildeQte(int64_t now_ms, int32_t* out_button_id, const char** out_label) noexcept {
   const int64_t seen = g_tilde_qte_seen_ms.load(std::memory_order_acquire);
@@ -918,3 +1022,148 @@ float GetCameraAspectOverride() noexcept {
 }
 
 }  // namespace wos::hooks
+
+// Executes queued UI actions safely on the guest thread inside PauseRoot::Update (0x826004B0):
+//   - RequestPlayUiSfx: Chuck::FireEvent(&hash, 0x10000000, &empty_hash) (REA/15 §6)
+//   - RequestUpgradePurchase: UpgradeMgr::CanPurchase (0x82851AA8) + Purchase (0x828614A0)
+//   - RequestClosePauseMenu: PauseRoot::Hide (0x82600AE0), unpausing game cleanly for both
+//     touch and physical controllers.
+namespace {
+
+inline constexpr uint32_t kGuestStringHashAddr = 0x829C4E28u;
+inline constexpr uint32_t kGuestChuckFireEventAddr = 0x828280F8u;
+inline constexpr uint32_t kGuestUpgradeCanPurchaseAddr = 0x82851AA8u;
+inline constexpr uint32_t kGuestUpgradePurchaseAddr = 0x828614A0u;
+inline constexpr uint32_t kGuestPauseRootHideAddr = 0x82600AE0u;
+
+void GuestFireUiSfx(PPCContext& ctx, uint8_t* base, const char* event_name) noexcept {
+  if (!event_name || event_name[0] == '\0') return;
+  PPCFunc* const hash_fn = rex::ppc::ResolveFunction(kGuestStringHashAddr);
+  PPCFunc* const fire_fn = rex::ppc::ResolveFunction(kGuestChuckFireEventAddr);
+  if (!hash_fn || !fire_fn) return;
+
+  const uint32_t sp = (ctx.r1.u32 - 192u) & ~15u;
+  const uint32_t ev_hash = sp + 96u;
+  const uint32_t empty_hash = sp + 100u;
+  const uint32_t name_buf = sp + 112u;
+  size_t len = 0;
+  while (event_name[len] != '\0' && len < 63u) {
+    base[name_buf + len] = static_cast<uint8_t>(event_name[len]);
+    ++len;
+  }
+  base[name_buf + len] = 0;
+
+  ctx.r1.u64 = sp;
+  ctx.r3.u64 = empty_hash;
+  ctx.r4.u64 = 0u;
+  ctx.r5.u64 = 0u;
+  ctx.r6.u64 = 0u;
+  hash_fn(ctx, base);
+
+  ctx.r3.u64 = ev_hash;
+  ctx.r4.u64 = 0u;
+  ctx.r5.u64 = name_buf;
+  ctx.r6.u64 = 0u;
+  hash_fn(ctx, base);
+
+  ctx.r3.u64 = ev_hash;
+  ctx.r4.u64 = 0x10000000u;
+  ctx.r5.u64 = empty_hash;
+  fire_fn(ctx, base);
+}
+
+}  // namespace
+
+REX_MIDASM_BRANCH(WoSPauseHubGuestTick, (PPCContext& ctx, PPCRegister& r31)) {
+  const bool want_close = wos::hooks::TakePendingClosePauseMenu();
+  const int32_t buy_idx = wos::hooks::TakePendingUpgradePurchase();
+  const char* sfx_name = wos::hooks::TakePendingUiSfx();
+  if (!want_close && buy_idx < 0 && sfx_name == nullptr) {
+    return false;
+  }
+  rex::kernel::ThreadState* thread = rex::kernel::ThreadState::Get();
+  if (!thread || !thread->GetAddressSpace()) {
+    return false;
+  }
+  uint8_t* const base = thread->GetAddressSpace()->GetVirtualMembase();
+  if (!base) {
+    return false;
+  }
+  const rex::kernel::MemoryView view(*thread->GetAddressSpace());
+  const uint32_t pause_root = r31.u32;
+  if (!wos::hooks::IsPlausibleGuestPtr(pause_root)) {
+    return false;
+  }
+
+  const SavedVolatileRegs saved = SaveVolatile(ctx);
+  const double saved_f1 = ctx.f1.f64;
+
+  if (buy_idx >= 0) {
+    const auto upg_mgr = view.TryLoad<rex::u32>(wos::hooks::guest_addrs::kUpgradeMgrPtr);
+    PPCFunc* const can_fn = rex::ppc::ResolveFunction(kGuestUpgradeCanPurchaseAddr);
+    PPCFunc* const buy_fn = rex::ppc::ResolveFunction(kGuestUpgradePurchaseAddr);
+    bool bought = false;
+    if (upg_mgr && wos::hooks::IsPlausibleGuestPtr(*upg_mgr) && can_fn && buy_fn) {
+      const uint32_t sp = (ctx.r1.u32 - 128u) & ~15u;
+      ctx.r1.u64 = sp;
+      ctx.r3.u64 = *upg_mgr;
+      ctx.r4.u64 = static_cast<uint32_t>(buy_idx);
+      can_fn(ctx, base);
+      if ((ctx.r3.u32 & 0xFFu) != 0u) {
+        ctx.r1.u64 = sp;
+        ctx.r3.u64 = *upg_mgr;
+        ctx.r4.u64 = static_cast<uint32_t>(buy_idx);
+        ctx.r5.u64 = 0u;
+        buy_fn(ctx, base);
+        bought = true;
+      }
+    }
+    wos::hooks::RequestPauseDataRefresh();
+    GuestFireUiSfx(ctx, base, bought ? "ui_upgrade_purchase" : "ui_button_deny");
+    ctx.r1.u64 = saved.r1;
+  }
+
+  if (sfx_name != nullptr) {
+    GuestFireUiSfx(ctx, base, sfx_name);
+    ctx.r1.u64 = saved.r1;
+  }
+
+  if (want_close) {
+    PPCFunc* const hide_fn = rex::ppc::ResolveFunction(kGuestPauseRootHideAddr);
+    if (hide_fn) {
+      ctx.r1.u64 = saved.r1;
+      ctx.r3.u64 = pause_root;
+      hide_fn(ctx, base);
+      RestoreVolatile(ctx, saved);
+      ctx.f1.f64 = saved_f1;
+      return true;
+    }
+  }
+
+  RestoreVolatile(ctx, saved);
+  ctx.f1.f64 = saved_f1;
+  return false;
+}
+REX_MIDASM_AT(WoSPauseHubGuestTick, 0x826004D0, before, 0x826007FC, ctx, r31);
+
+// Zeroes polled XINPUT_GAMEPAD bytes (r31 + 0x0C..0x17, 12 bytes) right after XInputGetState
+// returns inside XenonPad::Update (0x8290B728) while our Pause Hub owns input, so neither physical
+// controllers nor touch inputs can leak into the hidden native Xbox 360 Pause Menu.
+REX_MIDASM_HOOK(WoSPauseHubSwallowPad, (PPCRegister& r31)) {
+  if (!wos::hooks::IsPauseHubInputBlocked()) {
+    return;
+  }
+  rex::kernel::ThreadState* thread = rex::kernel::ThreadState::Get();
+  if (!thread || !thread->GetAddressSpace()) {
+    return;
+  }
+  const uint32_t pad_ptr = r31.u32 + 0x0Cu;
+  if (!wos::hooks::IsPlausibleGuestPtr(pad_ptr)) {
+    return;
+  }
+  uint8_t* const base = thread->GetAddressSpace()->GetVirtualMembase();
+  if (base) {
+    std::memset(base + pad_ptr, 0, 12u);
+  }
+}
+REX_MIDASM_AT(WoSPauseHubSwallowPad, 0x8290B7A0, before, r31);

@@ -169,16 +169,20 @@ void TestState() {
   PadState s = state.Read();
   Check(s.buttons == kA, "A press");
 
+  state.SetDeadzoneCompensate(false);
+  state.SetStickCurve(StickCurve::kLinear);
   state.PointerDown(2, lstick.x * w, lstick.y * h);
   state.PointerMove(2, lstick.x * w + lstick.radius * m, lstick.y * h - lstick.radius * m);
   s = state.Read();
   Check(s.buttons == kA, "stick pointer does not press buttons");
-  // The offset (r, -r) clamps to (1/sqrt2, -1/sqrt2) on the unit circle; the deadzone rescales the
-  // rest onto the full range.
-  const float expected = (std::sqrt(0.5f) - ControlState::kStickDeadzone) / (1.0f - ControlState::kStickDeadzone);
+  // Radial circular deadzone rescales magnitude (1.0 -> 1.0), preserving true diagonal unit vector
+  // (1/sqrt2, 1/sqrt2) instead of clipping diagonals with a square axial deadzone.
+  const float expected = std::sqrt(0.5f);
   CheckNear(s.thumb_lx / 32767.0f, expected, 0.01, "left stick x, clamped to the circle");
   CheckNear(s.thumb_ly / 32767.0f, expected, 0.01, "left stick y points up on screen");
   Check(s.thumb_rx == 0 && s.thumb_ry == 0, "right stick idle");
+  state.SetDeadzoneCompensate(true);
+  state.SetStickCurve(StickCurve::kBalanced);
 
   state.PointerDown(3, b.x * w, b.y * h);
   s = state.Read();
@@ -1599,7 +1603,8 @@ void TestPhysicalControllerMode() {
   constexpr float h = 720.0f;
   state.SetWindowSize(w, h);
   state.SetLayout(DefaultLayout());
-  const Control* atk = state.GetLayout().Find("attack");
+  const Layout pad_test_layout = state.GetLayout();
+  const Control* atk = pad_test_layout.Find("attack");
   Check(atk != nullptr, "physical controller test has attack control");
 
   GuestSnapshot gameplay{};
@@ -1764,7 +1769,7 @@ void TestPhysicalControllerMode() {
   Check(state.Modality() == InputModality::kTouch,
         "physical controller disconnect restores touch modality");
   Check(state.WantsTouchPrompts(false), "physical controller disconnect restores Touch prompts");
-  Check(!state.WantsTouchPrompts(true), "menu keeps controller prompts after disconnect");
+  Check(state.WantsTouchPrompts(true), "menu stays on Touch prompts in touch-only mode");
   Check(!state.SnapshotAt(1510).items.empty(),
         "physical controller disconnect restores gameplay touch controls");
   if (atk != nullptr) {
@@ -1845,8 +1850,8 @@ void TestUpgradesPreviewMovieAndControllerLock() {
   }
   Check(has_back && has_lb && has_rb && has_auto && !has_skip,
         "Upgrades preview movie on touch keeps Back/LB/RB/Auto-Upg and never shows Skip/Pause");
-  Check(!state.WantsTouchPrompts(true),
-        "Upgrades menu keeps Xbox 360 prompts on touch");
+  Check(state.WantsTouchPrompts(true),
+        "Upgrades menu keeps Touch prompts in touch-only mode");
 
   // Physical controller inside Upgrades preview movie hides 100% of pills/buttons and locks prompts.
   state.SetPhysicalControllerConnected(true, "DualSense", "PlayStation 5",
@@ -1891,10 +1896,10 @@ void TestPromptSwitchingAndControllerLock() {
   wos::touch::ControlState state;
   state.SetEnabled(true);
   state.SetWindowSize(2400.0f, 1080.0f);
-  // Touch mode: gameplay, cutscenes & loading tips use Touch prompts (in_menu_ui = false);
-  // Start Screen / Menus keep Xbox 360 glyphs (in_menu_ui = true).
+  // Touch-only mode keeps Touch prompts consistently across gameplay, QTEs, upgrades, menus, and
+  // loading tips (eliminates Xbox glyph leaks and menu<->gameplay prompt eviction thrashing).
   Check(state.WantsTouchPrompts(false), "Touch mode uses Touch prompts in gameplay/QTE/loading");
-  Check(!state.WantsTouchPrompts(true), "Touch mode keeps Xbox 360 prompts on Start/Menus");
+  Check(state.WantsTouchPrompts(true), "Touch mode keeps Touch prompts on Start/Menus/Upgrades");
 
   // Physical controller mode (SDL3 or Android loose bridge): ALWAYS forces Xbox 360 prompts,
   // even across gameplay, QTEs, loading tips, and pointer taps.
@@ -1955,6 +1960,185 @@ void TestPromptSwitchingAndControllerLock() {
         "built-in handheld controller is not rejected");
 }
 
+void TestSmartTouchAndQteSystem() {
+  using namespace wos::touch;
+  using namespace wos::hooks;
+
+  // 1. Audited btn_id 8..11 mapping (Doc 03 §1).
+  Check(guest_addrs::kGameBtnDPad == 8 && guest_addrs::kGameBtnLS == 9 &&
+            guest_addrs::kGameBtnRS == 10 && guest_addrs::kGameBtnDPadAlias == 11,
+        "btn_id 8..11 match verified default.xex table");
+  Check(GameBtnIdToPadMask(guest_addrs::kGameBtnDPad) == kDPadDown &&
+            GameBtnIdToPadMask(guest_addrs::kGameBtnLS) == kLeftThumb &&
+            GameBtnIdToPadMask(guest_addrs::kGameBtnRS) == kRightThumb,
+        "GameBtnIdToPadMask maps DPad/LS/RS accurately");
+  Check(IsStickRotateAnim(guest_addrs::kQteAnimCircleFullCW) &&
+            IsStickRotateCw(guest_addrs::kQteAnimCircleFullCW) &&
+            IsStickRotateAnim(guest_addrs::kQteAnimCircleFullCCW) &&
+            !IsStickRotateCw(guest_addrs::kQteAnimCircleFullCCW),
+        "CW/CCW stick rotate anim classification exact");
+
+  // 2. Exact +-7000 Xbox 360 deadzone pre-comp (Doc 04 §2).
+  Check(ApplyGameDeadzonePrecomp(0.0f, true) == 0, "deadzone precomp keeps zero exact");
+  Check(ApplyGameDeadzonePrecomp(0.05f, true) == 8288, "deadzone precomp 0.05 -> 8288");
+  Check(ApplyGameDeadzonePrecomp(0.50f, true) == 19884, "deadzone precomp 0.50 -> 19884");
+  Check(ApplyGameDeadzonePrecomp(1.00f, true) == 32767, "deadzone precomp 1.00 -> 32767");
+  Check(ApplyGameDeadzonePrecomp(-0.50f, true) == -19884, "deadzone precomp preserves sign");
+  CheckNear(ApplyStickCurve(0.5f, StickCurve::kLinear), 0.5f, 1e-4f, "linear stick curve");
+  CheckNear(ApplyStickCurve(0.5f, StickCurve::kBalanced), 0.425f, 1e-4f, "balanced stick curve");
+  Check(ApplyStickCurve(0.5f, StickCurve::kPrecise) < 0.4f, "precise stick curve softer near 0");
+
+  // 3. UpgradeMgr string decoder + SmartContextResolver 15-level priority & debounce.
+  UnlockedAbilities ab{};
+  ab.valid = true;
+  ApplyUpgradeIdToAbilities("WEB_BLAST_2", 3, ab);
+  ApplyUpgradeIdToAbilities("MULTI_FURY_1", 3, ab);
+  ApplyUpgradeIdToAbilities("UPPERCUT_UPGRADE_1", 3, ab);
+  ApplyUpgradeIdToAbilities("CAR_THROW", 0, ab);  // Locked!
+  Check(ab.Has(UnlockedAbilities::kWebBlast) && ab.web_blast_tier == 2, "WEB_BLAST_2 tier decoded");
+  Check(ab.Has(UnlockedAbilities::kRedSpecialMultiFury) && !ab.Has(UnlockedAbilities::kRedSpecialRisingWeb),
+        "only purchased Red Special decoded");
+  Check(ab.Has(UnlockedAbilities::kUppercut) && !ab.Has(UnlockedAbilities::kCarThrow),
+        "locked CAR_THROW stays false");
+
+  SmartContextResolver resolver;
+  SmartContextInputs in;
+  in.ui_mode = GameUiMode::kCutscene;
+  in.snapshot.memory_ready = true;
+  in.snapshot.abilities = ab;
+  in.now_ms = 1000;
+  Check(resolver.Resolve(in) == SmartContext::kHidden, "passive cutscene resolves to kHidden");
+
+  // ToA cutscene QTE overrides passive cutscene immediately (0 ms).
+  in.snapshot.toa_active = true;
+  Check(resolver.Resolve(in) == SmartContext::kQteCutscene, "ToA cutscene QTE overrides cutscene");
+  in.snapshot.toa_active = false;
+  in.ui_mode = GameUiMode::kGameplay;
+  in.snapshot.combo_count = 4;
+  in.now_ms = 1050;
+  Check(resolver.Resolve(in) == SmartContext::kGroundCombat, "combat enters immediately");
+  in.snapshot.combo_count = 0;
+  in.now_ms = 1100;
+  Check(resolver.Resolve(in) == SmartContext::kGroundCombat, "combat exit debounced (<200ms)");
+  in.now_ms = 1300;
+  Check(resolver.Resolve(in) == SmartContext::kCalmRoam, "combat exits after >=200ms debounce");
+
+  // Web-Strike flight branch badges respect UpgradeMgr.
+  in.snapshot.spidey_mode = 26;
+  in.snapshot.abilities.bits |= UnlockedAbilities::kWebcastBounce | UnlockedAbilities::kWebcastThrow;
+  in.now_ms = 1350;
+  const SmartContext ws_ctx = resolver.Resolve(in);
+  Check(ws_ctx == SmartContext::kWebStrikeFlight, "spidey_mode 26 -> kWebStrikeFlight");
+  Check(resolver.DescribeButton("strike", ws_ctx, in).badge == "BOUNCE", "Web-Strike Y shows BOUNCE");
+  Check(resolver.DescribeButton("shot", ws_ctx, in).badge == "THROW", "Web-Strike B shows THROW");
+  Check(resolver.ShouldSuppressAutoSprint(in, SmartContext::kQteGameplay), "auto-sprint suppressed during QTE");
+
+  // 4. Atomic ST[3] dual-button chord bridge (CheckResult == 3), Mash edges, ST[2] RS halo,
+  //    Uppercut X->A slide, Allies gestures, and double-tap recenter.
+  ControlState st;
+  const float w = 1280.0f, h = 720.0f;
+  st.SetWindowSize(w, h);
+  st.SetLayout(DefaultLayout());
+  st.SetEnabled(true);
+  st.SetQteChordButton(true);
+  st.SetDoubleTapRecenter(true);
+
+  GuestSnapshot dual{};
+  dual.memory_ready = true;
+  dual.frontend_ptr = 0x40100000u;
+  dual.frontend_state = 4;
+  dual.game_ptr = 0x40002000u;
+  dual.game_mission_state = 4;
+  dual.world_ready_byte = 1;
+  dual.qte_active = true;
+  dual.qte_in_cutscene = true;
+  dual.qte_is_dual_chord = true;
+  dual.qte_prompt_count = 2;
+  dual.qte_prompts[0].btn_id = guest_addrs::kGameBtnX;
+  dual.qte_prompts[1].btn_id = guest_addrs::kGameBtnB;
+  st.SetUiContext(GameUiMode::kGameplay, dual, 2000);
+  // Tap center of cutscene chord bridge (0.50, 0.76) -> emits kX | kB in SAME PadState packet!
+  st.PointerDown(1, 0.50f * w, 0.76f * h, 2010);
+  st.PointerUp(1, 2030);
+  const PadState chord_pad = st.ReadAt(2035);
+  Check((chord_pad.buttons & (kX | kB)) == (kX | kB),
+        "ST[3] chord bridge emits BOTH buttons atomically in same PadState packet");
+  // Drain chord pulse.
+  (void)st.ReadAt(2060);
+  (void)st.ReadAt(2090);
+  (void)st.ReadAt(2200);
+
+  // ST[2] Dual Stick QTE: LS + RS independent multi-touch.
+  GuestSnapshot dstick = dual;
+  dstick.qte_is_dual_chord = false;
+  dstick.qte_is_dual_stick = true;
+  dstick.qte_prompts[0].btn_id = guest_addrs::kGameBtnLS;
+  dstick.qte_prompts[0].anim_id = guest_addrs::kQteAnimCircleFullCW;
+  dstick.qte_prompts[1].btn_id = guest_addrs::kGameBtnRS;
+  dstick.qte_prompts[1].anim_id = guest_addrs::kQteAnimCircleFullCCW;
+  st.SetUiContext(GameUiMode::kGameplay, dstick, 3000);
+  const DrawList dstick_dl = st.SnapshotAt(3000);
+  Check(dstick_dl.rs_halo_active && dstick_dl.ls_qte_rotate_active,
+        "ST[2] dual-stick activates both LS rotate hint and RS halo");
+  st.PointerDown(2, 0.80f * w, 0.66f * h, 3010);
+  st.PointerMove(2, 0.86f * w, 0.66f * h, 3020);
+  const PadState rs_pad = st.ReadAt(3025);
+  Check(rs_pad.thumb_rx != 0 || rs_pad.thumb_ry != 0, "RS halo drives right stick directly");
+  st.PointerUp(2, 3030);
+
+  // Uppercut X -> A slide when UPPERCUT unlocked.
+  GuestSnapshot gp{};
+  gp.memory_ready = true;
+  gp.frontend_ptr = 0x40100000u;
+  gp.frontend_state = 4;
+  gp.game_ptr = 0x40002000u;
+  gp.game_mission_state = 5;
+  gp.world_ready_byte = 1;
+  gp.gameplay_state_valid = true;
+  gp.can_summon = true;
+  gp.ally_active = true;
+  gp.abilities = ab;  // Has UPPERCUT!
+  st.SetUiContext(GameUiMode::kGameplay, gp, 4000);
+  const Layout l = st.GetLayout();
+  const Control* atk = l.Find("attack");
+  const Control* bst = l.Find("boost");
+  st.PointerDown(3, atk->x * w, atk->y * h, 4010);
+  st.PointerMove(3, bst->x * w, bst->y * h, 4020);
+  const PadState upc = st.ReadAt(4025);
+  Check((upc.buttons & (kX | kA)) == (kX | kA),
+        "X->A slide emits Uppercut chord (kX|kA) atomically when unlocked");
+  st.PointerUp(3, 4030);
+  (void)st.ReadAt(4060);
+  (void)st.ReadAt(4090);
+  (void)st.ReadAt(4200);
+
+  // Allies pill tap (D-Pad Down) and swipe Up dismiss (D-Pad Up).
+  const Control* ally = l.Find("allies");
+  st.PointerDown(4, ally->x * w, ally->y * h, 5000);
+  st.PointerUp(4, 5040);
+  Check((st.ReadAt(5045).buttons & kDPadDown) != 0, "Allies tap emits D-Pad Down (Summon/Focus)");
+  (void)st.ReadAt(5200);
+  st.PointerDown(5, ally->x * w, ally->y * h, 5300);
+  st.PointerMove(5, ally->x * w, ally->y * h - 60.0f, 5320);
+  Check((st.ReadAt(5325).buttons & kDPadUp) != 0, "Allies swipe Up emits D-Pad Up (Dismiss)");
+  st.PointerUp(5, 5330);
+  (void)st.ReadAt(5500);
+
+  // Double-tap empty sky emits R3 recenter.
+  st.PointerDown(6, 0.50f * w, 0.40f * h, 6000);
+  st.PointerUp(6, 6040);
+  Check((st.ReadAt(6045).buttons & kRightThumb) == 0, "single tap does not recenter");
+  st.PointerDown(6, 0.50f * w, 0.40f * h, 6160);
+  st.PointerUp(6, 6190);
+  Check((st.ReadAt(6195).buttons & kRightThumb) != 0, "double-tap empty sky emits R3 recenter");
+
+  // Icon theme override (auto_suit / classic / symbiote).
+  st.SetIconTheme(IconTheme::kSymbiote);
+  Check(st.SnapshotAt(6200).use_symbiote_icons, "symbiote theme forces RED'S/ icons");
+  st.SetIconTheme(IconTheme::kClassic);
+  Check(!st.SnapshotAt(6200).use_symbiote_icons, "classic theme forces BLUE/ icons");
+}
+
 }  // namespace
 
 int main() {
@@ -1970,6 +2154,7 @@ int main() {
   TestUpgradesPreviewMovieAndControllerLock();
   TestHudHealthMigration();
   TestPromptSwitchingAndControllerLock();
+  TestSmartTouchAndQteSystem();
   if (g_failures != 0) {
     std::fprintf(stderr, "%d failure(s)\n", g_failures);
     return EXIT_FAILURE;

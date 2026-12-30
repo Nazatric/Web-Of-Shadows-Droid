@@ -541,24 +541,203 @@ GuestSnapshot SampleGuestSnapshot(const rex::kernel::GuestMemory& mem) noexcept 
     s.qte_banner_active = true;
   }
 
-  // Active game-button / QTE widget check on UIFrontEnd + 0x124 (IGO3DFaceButtonSystem*).
-  // Checked independently of main_menu so scripted QTEs always resolve their exact button ID.
+  // Read verified real cutscene & TOA QTE signals (REA/04 §3-§5):
+  if (const auto cp = TryLoadU32(mem, guest_addrs::kCutscenePlayerPtr);
+      cp && IsPlausibleGuestPtr(*cp)) {
+    const auto flags = TryLoadU32(mem, *cp + guest_addrs::kCutscenePlayerFlagsOffset);
+    const auto active = TryLoadU32(mem, *cp + guest_addrs::kCutscenePlayerActiveOffset);
+    s.cutscene_player_playing = flags && (*flags & 0x180u) != 0u && active && *active != 0u;
+  }
+  if (const auto toa_b = TryLoadU8(mem, guest_addrs::kToaMgrAddr + guest_addrs::kToaMgrActiveOffset)) {
+    s.toa_active = (*toa_b != 0u);
+  }
+  if (const auto quad_b = TryLoadU8(mem, guest_addrs::kDisplayCutsceneQuadAddr)) {
+    s.display_cutscene_quad = (*quad_b != 0u);
+  }
+  if (const auto fr_g = TryLoadU32(mem, guest_addrs::kHeroFreezeGlobalPtr);
+      fr_g && IsPlausibleGuestPtr(*fr_g)) {
+    if (const auto fr_obj = TryLoadU32(mem, *fr_g + 0x0Cu);
+        fr_obj && IsPlausibleGuestPtr(*fr_obj)) {
+      if (const auto rc = TryLoadI32(mem, *fr_obj + guest_addrs::kHeroFreezeRefcountOffset)) {
+        s.hero_frozen = (*rc > 0);
+      }
+    }
+  }
+  if (const auto wg = TryLoadU32(mem, guest_addrs::kProfileGlobalsAddr);
+      wg && IsPlausibleGuestPtr(*wg)) {
+    if (const auto wsub = TryLoadU32(mem, *wg + guest_addrs::kWorldAnimCamFlagPtrOff);
+        wsub && IsPlausibleGuestPtr(*wsub)) {
+      if (const auto anim_cam = TryLoadU8(mem, *wsub + 0x64u)) {
+        s.animated_cam_active = (*anim_cam != 0u);
+      }
+    }
+  }
+
+  // Drain lock-free QTE hook events (ShowButton, SetButtonAnimStyle, Remove, ClearAll, ShowX).
+  // Cached map of serial_handle -> {anim_id, loop, x_rejected_until_ms} enriches live list nodes.
+  static std::unordered_map<int32_t, std::pair<int32_t, uint8_t>> s_qte_anim_by_serial;
+  static std::unordered_map<int32_t, int64_t> s_qte_x_until_by_serial;
+  static int64_t s_global_x_until_ms = 0;
+  const int64_t qte_now_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count();
+  {
+    QteEvent evs[32];
+    const uint32_t n = DrainQteEvents(evs, 32u);
+    for (uint32_t i = 0; i < n; ++i) {
+      const QteEvent& e = evs[i];
+      if (e.kind == QteEventKind::kClearAll) {
+        s_qte_anim_by_serial.clear();
+        s_qte_x_until_by_serial.clear();
+      } else if (e.kind == QteEventKind::kRemove && e.serial >= 0) {
+        s_qte_anim_by_serial.erase(e.serial);
+        s_qte_x_until_by_serial.erase(e.serial);
+      } else if (e.kind == QteEventKind::kStyle && e.serial >= 0) {
+        s_qte_anim_by_serial[e.serial] = {e.anim_id, e.loop};
+      } else if (e.kind == QteEventKind::kShowX) {
+        if (e.serial >= 0) {
+          s_qte_x_until_by_serial[e.serial] = e.timestamp_ms + 350;
+        }
+        s_global_x_until_ms = e.timestamp_ms + 350;
+      }
+    }
+  }
+
+  // Active game-button / QTE widgets on UIFrontEnd + 0x124 (IGO3DFaceButtonSystem*).
+  // FIXED (Doc 03 §1): Active widgets live in a circular doubly-linked std::list<Widget*>
+  // sentinel at btn_sys + 0x14 (count at +0x18), NOT the template widget at +0x0C!
+  // Each node: +0x00 next, +0x04 prev, +0x08 Widget*.
   if (const auto btn_sys = TryLoadU32(mem, fe_ptr + guest_addrs::kFrontEndGameButtonsOffset)) {
     if (IsPlausibleGuestPtr(*btn_sys)) {
-      if (const auto active_widget = TryLoadU32(mem, *btn_sys + 0x0Cu)) {
-        if (IsPlausibleGuestPtr(*active_widget)) {
-          const auto wflags = TryLoadU32(mem, *active_widget + guest_addrs::kWidgetFlagsOffset);
-          const auto bid =
-              TryLoadI32(mem, *active_widget + guest_addrs::kGameButtonWidgetIdOffset);
-          s.qte_widget_flags = wflags.value_or(0u);
-          if (wflags && (*wflags & 1u) != 0u && bid && *bid >= 0 && *bid <= 11) {
-            s.qte_active = true;
-            s.qte_button_id = *bid;
+      const uint32_t sentinel = *btn_sys + guest_addrs::kFaceBtnListOffset;
+      const uint32_t reported_count =
+          TryLoadU32(mem, *btn_sys + guest_addrs::kFaceBtnCountOffset).value_or(0u);
+      const uint32_t max_walk = std::min<uint32_t>(reported_count > 0u ? reported_count : 8u, 8u);
+      uint32_t cur_node = TryLoadU32(mem, sentinel).value_or(0u);
+      uint32_t seen_nodes[8]{};
+      uint32_t seen_count = 0u;
+      for (uint32_t step = 0u; step < max_walk && IsPlausibleGuestPtr(cur_node) &&
+                               cur_node != sentinel;
+           ++step) {
+        bool cycle = false;
+        for (uint32_t j = 0; j < seen_count; ++j) {
+          if (seen_nodes[j] == cur_node) {
+            cycle = true;
+            break;
           }
+        }
+        if (cycle) {
+          break;
+        }
+        seen_nodes[seen_count++] = cur_node;
+        const auto widget = TryLoadU32(mem, cur_node + 0x08u);
+        if (widget && IsPlausibleGuestPtr(*widget)) {
+          const auto wflags = TryLoadU32(mem, *widget + guest_addrs::kWidgetFlagsOffset);
+          const auto bid =
+              TryLoadI32(mem, *widget + guest_addrs::kGameButtonWidgetIdOffset);
+          const auto serial =
+              TryLoadI32(mem, *widget + guest_addrs::kGameButtonWidgetSerialOffset);
+          const auto x_rej =
+              TryLoadU8(mem, *widget + guest_addrs::kGameButtonWidgetXRejectedOffset);
+          if (s.qte_prompt_count == 0u) {
+            s.qte_widget_flags = wflags.value_or(0u);
+          }
+          if (bid && *bid >= 0 && *bid <= 11 && s.qte_prompt_count < 4u) {
+            QtePromptSlot& slot = s.qte_prompts[s.qte_prompt_count++];
+            slot.btn_id = *bid;
+            slot.serial = serial.value_or(-1);
+            if (slot.serial >= 0) {
+              if (auto ait = s_qte_anim_by_serial.find(slot.serial);
+                  ait != s_qte_anim_by_serial.end()) {
+                slot.anim_id = ait->second.first;
+                slot.is_looping = (ait->second.second != 0u);
+              }
+              if (auto xit = s_qte_x_until_by_serial.find(slot.serial);
+                  xit != s_qte_x_until_by_serial.end() && qte_now_ms < xit->second) {
+                slot.x_rejected = true;
+              }
+            }
+            if (x_rej && *x_rej != 0u) {
+              slot.x_rejected = true;
+            }
+            if (slot.x_rejected) {
+              s.qte_x_rejected = true;
+            }
+            if (s.qte_prompt_count == 1u) {
+              s.qte_active = true;
+              s.qte_button_id = *bid;
+            }
+          }
+        }
+        cur_node = TryLoadU32(mem, cur_node).value_or(0u);
+      }
+      if (s.qte_prompt_count >= 2u) {
+        const bool has_ls =
+            (s.qte_prompts[0].btn_id == guest_addrs::kGameBtnLS ||
+             s.qte_prompts[1].btn_id == guest_addrs::kGameBtnLS);
+        const bool has_rs =
+            (s.qte_prompts[0].btn_id == guest_addrs::kGameBtnRS ||
+             s.qte_prompts[1].btn_id == guest_addrs::kGameBtnRS);
+        if (has_ls && has_rs) {
+          s.qte_is_dual_stick = true;
+        } else {
+          s.qte_is_dual_chord = true;
         }
       }
     }
   }
+  if (qte_now_ms < s_global_x_until_ms) {
+    s.qte_x_rejected = true;
+  }
+  if (s.qte_prompt_count == 0u && s_qte_anim_by_serial.size() > 16u) {
+    s_qte_anim_by_serial.clear();
+  }
+
+  // Refresh UpgradeMgr (*(0x82F4F4CC)) bitset every ~250ms or when has_new (+0x5E) is dirty.
+  static UnlockedAbilities s_cached_abilities{};
+  static int64_t s_last_upgrade_poll_ms = 0;
+  if (const auto upg_mgr = TryLoadU32(mem, guest_addrs::kUpgradeMgrPtr);
+      upg_mgr && IsPlausibleGuestPtr(*upg_mgr)) {
+    const uint8_t dirty =
+        TryLoadU8(mem, *upg_mgr + guest_addrs::kUpgradeMgrHasNewOffset).value_or(0u);
+    if (!s_cached_abilities.valid || dirty != 0u || (qte_now_ms - s_last_upgrade_poll_ms) >= 250) {
+      const int32_t count =
+          TryLoadI32(mem, *upg_mgr + guest_addrs::kUpgradeMgrCountOffset).value_or(0);
+      const auto arr = TryLoadU32(mem, *upg_mgr + guest_addrs::kUpgradeMgrArrayOffset);
+      if (count > 0 && count <= 256 && arr && IsPlausibleGuestPtr(*arr)) {
+        UnlockedAbilities fresh{};
+        fresh.valid = true;
+        for (int32_t i = 0; i < count; ++i) {
+          const auto item = TryLoadU32(mem, *arr + static_cast<uint32_t>(i) * 4u);
+          if (!item || !IsPlausibleGuestPtr(*item)) {
+            continue;
+          }
+          const int32_t state =
+              TryLoadI32(mem, *item + guest_addrs::kUpgradeItemStateOffset).value_or(0);
+          if (state != 3) {
+            continue;
+          }
+          const auto str_ptr = TryLoadU32(mem, *item + guest_addrs::kUpgradeItemIdStrOffset);
+          if (!str_ptr || !IsPlausibleGuestPtr(*str_ptr)) {
+            continue;
+          }
+          char id_buf[48]{};
+          for (size_t k = 0; k + 1 < sizeof(id_buf); ++k) {
+            const auto ch = TryLoadU8(mem, *str_ptr + static_cast<uint32_t>(k));
+            if (!ch || *ch == 0u || *ch < 0x20u || *ch > 0x7Eu) {
+              break;
+            }
+            id_buf[k] = static_cast<char>(*ch);
+          }
+          ApplyUpgradeIdToAbilities(id_buf, state, fresh);
+        }
+        s_cached_abilities = fresh;
+        s_last_upgrade_poll_ms = qte_now_ms;
+      }
+    }
+  }
+  s.abilities = s_cached_abilities;
 
   // Verified sparse-bitset ECS component lookup (mirrors 0x822c65f0):
   //   *(0x82F51288) -> +0x120 player_entity* -> +0x1C container*
@@ -688,9 +867,12 @@ GuestSnapshot SampleGuestSnapshot(const rex::kernel::GuestMemory& mem) noexcept 
   // Live ~button QTE & loading-tip detector hooked at REAL ParseTildeToken entry (0x825B6CC8).
   // Overrides IGO3DFaceButtonSystem AND overrides cs=1/1 during interactive QTEs like
   // "Quickly press [B] to save civilians".
-  // Mirror canonical IsCutscenePlaying() (0x82825B60): never trust stuck 0x82F4E3F0 byte.
-  const bool cutscene_playing =
+  // Mirror real cutscene state (CutscenePlayer + legacy CutsceneMgr + 2D quad + freeze/cam)
+  // AND ALWAYS let TOA / interactive QTE override cutscene!
+  const bool legacy_cutscene =
       (s.cutscene_debug_off == 0 && s.cutscene_mgr_ptr != 0 && s.cutscene_mgr_playing != 0);
+  const bool cutscene_playing = legacy_cutscene || s.cutscene_player_playing ||
+                                s.display_cutscene_quad || (s.hero_frozen && s.animated_cam_active);
   {
     const int64_t now_ms =
         std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -702,12 +884,26 @@ GuestSnapshot SampleGuestSnapshot(const rex::kernel::GuestMemory& mem) noexcept 
       s.qte_active = true;
       s.qte_button_id = live_bid;
       s.qte_label = live_label;
+      if (live_label && std::string_view(live_label) == "MASH") {
+        s.qte_is_mash = true;
+      } else if (live_label && std::string_view(live_label) == "SAVE") {
+        s.save_civ_active = true;
+      } else if (live_label && std::string_view(live_label) == "COUNTER") {
+        s.counter_prompt_active = true;
+      } else if (live_label && std::string_view(live_label) == "FINISH") {
+        s.boss_finisher_active = true;
+      }
+      if (s.qte_prompt_count == 0u) {
+        s.qte_prompts[0].btn_id = live_bid;
+        s.qte_prompts[0].label = live_label;
+        s.qte_prompt_count = 1u;
+      }
     }
     if (!s.main_menu_visible && !s.pause_widget_visible && IsLiveLoadingTipVisible(now_ms)) {
       s.loading_tip_active = true;
     }
   }
-  s.qte_in_cutscene = cutscene_playing && s.qte_active;
+  s.qte_in_cutscene = cutscene_playing && (s.qte_active || s.toa_active);
 
   // City Map is locked during Prelude (verified mission == 4 in run 017). Keep hidden until
   // progression unlocks it (no dead clickable map button in Prelude).

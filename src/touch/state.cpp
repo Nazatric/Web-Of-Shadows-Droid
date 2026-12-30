@@ -101,6 +101,9 @@ void ControlState::ClearActiveTouchesLocked() {
   cam_vel_y_ = 0.0f;
   cam_pending_dx_ = 0.0f;
   cam_pending_dy_ = 0.0f;
+  cam_smooth_rx_ = 0.0f;
+  cam_smooth_ry_ = 0.0f;
+  cam_last_read_ms_ = 0;
   cam_cycle_accum_x_ = 0.0f;
   special_hold_mode_ = false;
   special_hover_sector_ = -1;
@@ -108,6 +111,7 @@ void ControlState::ClearActiveTouchesLocked() {
   minimap_pending_ = false;
   minimap_pointer_id_ = UINT32_MAX;
   minimap_max_travel_px_ = 0.0f;
+  qte_alt_active_idx_ = 0;
 }
 
 void ControlState::PruneUiLatchesLocked(int64_t now_ms) const {
@@ -307,7 +311,7 @@ void ControlState::SetUiBlockerRect(float nx0, float ny0, float nx1, float ny1) 
 
 void ControlState::SetStickDeadzone(float deadzone) {
   std::lock_guard lock(mutex_);
-  stick_deadzone_ = std::clamp(deadzone, 0.05f, 0.40f);
+  stick_deadzone_ = std::clamp(deadzone, 0.02f, 0.40f);
 }
 
 float ControlState::GetStickDeadzone() const {
@@ -383,6 +387,147 @@ void ControlState::SetHapticsEnabled(bool enabled) {
 void ControlState::SetHapticCallback(std::function<void(int)> cb) {
   std::lock_guard lock(mutex_);
   haptic_cb_ = std::move(cb);
+}
+
+void ControlState::SetSmartMorph(bool enabled) {
+  std::lock_guard lock(mutex_);
+  smart_morph_ = enabled;
+}
+
+void ControlState::SetDeadzoneCompensate(bool enabled) {
+  std::lock_guard lock(mutex_);
+  deadzone_compensate_ = enabled;
+}
+
+void ControlState::SetStickCurve(StickCurve curve) {
+  std::lock_guard lock(mutex_);
+  stick_curve_ = curve;
+}
+
+void ControlState::SetSwingCameraSensitivity(float sensitivity) {
+  std::lock_guard lock(mutex_);
+  swing_camera_sensitivity_ = std::clamp(sensitivity, 0.50f, 2.00f);
+}
+
+void ControlState::SetDoubleTapRecenter(bool enabled) {
+  std::lock_guard lock(mutex_);
+  double_tap_recenter_ = enabled;
+}
+
+void ControlState::SetQteAssistHighlight(bool enabled) {
+  std::lock_guard lock(mutex_);
+  qte_assist_highlight_ = enabled;
+}
+
+void ControlState::SetQteChordButton(bool enabled) {
+  std::lock_guard lock(mutex_);
+  qte_chord_button_ = enabled;
+}
+
+void ControlState::SetQteStickAssist(bool enabled) {
+  std::lock_guard lock(mutex_);
+  qte_stick_assist_ = enabled;
+}
+
+void ControlState::SetSpecialWheelEnabled(bool enabled) {
+  std::lock_guard lock(mutex_);
+  special_wheel_enabled_ = enabled;
+  if (!enabled) {
+    special_open_ = false;
+    special_hold_mode_ = false;
+    special_hover_sector_ = -1;
+  }
+}
+
+void ControlState::SetIconTheme(IconTheme theme) {
+  std::lock_guard lock(mutex_);
+  icon_theme_ = theme;
+}
+
+void ControlState::SetPortOptionsOpen(bool open) {
+  std::lock_guard lock(mutex_);
+  port_options_open_ = open;
+}
+
+void ControlState::SetDisplayDpi(float dpi) {
+  std::lock_guard lock(mutex_);
+  display_dpi_ = dpi > 0.0f ? dpi : 0.0f;
+}
+
+SmartContextInputs ControlState::BuildSmartInputsLocked(int64_t now_ms) const {
+  SmartContextInputs in;
+  in.ui_mode = ui_mode_;
+  in.snapshot = guest_snapshot_;
+  in.physical_controller_connected = physical_controller_connected_;
+  in.overlay_hidden = overlay_hidden_;
+  in.port_options_open = port_options_open_;
+  in.smart_morph = smart_morph_;
+  in.special_wheel_enabled = special_wheel_enabled_;
+  in.icon_theme = icon_theme_;
+  in.suit_override_valid = suit_override_.has_value();
+  in.suit_override_black = suit_override_.value_or(false);
+  in.now_ms = now_ms;
+  return in;
+}
+
+SmartContext ControlState::ActiveSmartContext() const {
+  std::lock_guard lock(mutex_);
+  return last_smart_ctx_;
+}
+
+bool ControlState::ComputeDualQteGeometryLocked(float& p0x, float& p0y, float& p1x, float& p1y,
+                                                float& bx, float& by, float& br) const {
+  if (!guest_snapshot_.qte_is_dual_chord || guest_snapshot_.qte_prompt_count < 2) {
+    return false;
+  }
+  const int32_t b0 = guest_snapshot_.qte_prompts[0].btn_id;
+  const int32_t b1 = guest_snapshot_.qte_prompts[1].btn_id;
+  const bool in_cs = guest_snapshot_.qte_in_cutscene ||
+                     (preview_context_.has_value() && *preview_context_ == GameplayContext::kQte);
+  if (in_cs) {
+    // Doc 06 §4: Cutscene dual-button safe lower-third pair + center bridge node.
+    p0x = layout_.left_handed ? 0.70f : 0.30f;
+    p0y = 0.72f;
+    p1x = layout_.left_handed ? 0.30f : 0.70f;
+    p1y = 0.72f;
+    bx = 0.50f;
+    by = 0.76f;
+    br = 0.068f;
+    return true;
+  }
+  auto find_pos = [&](int32_t bid, float fb_x, float fb_y, float& ox, float& oy) {
+    const std::string_view id = GameBtnIdToControlId(bid);
+    if (!id.empty()) {
+      if (const Control* c = layout_.Find(id)) {
+        ox = c->x;
+        oy = c->y;
+        return;
+      }
+    }
+    ox = fb_x;
+    oy = fb_y;
+  };
+  find_pos(b0, 0.635f, 0.570f, p0x, p0y);
+  find_pos(b1, 0.808f, 0.568f, p1x, p1y);
+  bx = 0.5f * (p0x + p1x);
+  by = 0.5f * (p0y + p1y);
+  br = 0.065f;
+  return true;
+}
+
+void ControlState::QueueQteTapOrMashLocked(uint16_t buttons, uint8_t lt, uint8_t rt, bool is_mash,
+                                           bool is_dual_chord, int64_t now_ms) {
+  if (is_mash) {
+    // Clean DOWN -> 45 ms -> UP -> 45 ms edge so rapid taps never fuse into a continuous hold.
+    QueuePulseLocked(buttons, 45, now_ms, 1, lt, rt);
+    QueuePulseLocked(0, 45, now_ms, 1, 0, 0);
+  } else if (is_dual_chord) {
+    // Doc 01 §1 & Doc 03 §3: BOTH bits inside the SAME XINPUT_STATE packet for >= 100 ms (>= 3 reads)
+    // guaranteeing ST[3]::CheckResult (0x82839D48) returns 3 (both simultaneous)!
+    QueuePulseLocked(buttons, 100, now_ms, 3, lt, rt);
+  } else {
+    QueuePulseLocked(buttons, 120, now_ms, 1, lt, rt);
+  }
 }
 
 void ControlState::SetPreviewContext(std::optional<GameplayContext> ctx) {
@@ -546,8 +691,18 @@ bool ControlState::IsControlVisibleInContextLocked(const Control& c, GameplayCon
         !allies_open_) {
       return false;
     }
-    if (c.id == "special" && !guest_snapshot_.special_ready && !special_open_) {
+    if (c.id == "special" &&
+        (!special_wheel_enabled_ || !guest_snapshot_.special_ready) && !special_open_) {
       return false;
+    }
+    if (c.id == "special" && guest_snapshot_.abilities.valid && !special_open_) {
+      const bool sym =
+          suit_override_.has_value() ? *suit_override_ : guest_snapshot_.is_black_suit;
+      const bool any_sp = sym ? guest_snapshot_.abilities.HasAnyBlackSpecial()
+                              : guest_snapshot_.abilities.HasAnyRedSpecial();
+      if (!any_sp) {
+        return false;
+      }
     }
     if (c.id == "suit" && guest_snapshot_.is_suit_locked) {
       return false;
@@ -800,8 +955,12 @@ int32_t ControlState::PhysicalControllerSdlType() const {
 }
 
 bool ControlState::WantsTouchPrompts(bool in_menu_ui) const {
+  (void)in_menu_ui;
   std::lock_guard lock(mutex_);
-  return !physical_controller_connected_ && modality_ == InputModality::kTouch && !in_menu_ui;
+  // When playing touch-only, ALL button icons, QTE prompts, upgrade icons, and in-game
+  // descriptions reflect touch controls consistently (also eliminates menu<->gameplay prompt
+  // eviction thrashing observed right before Mali-G720 crashes in runs 033/034).
+  return !physical_controller_connected_ && modality_ == InputModality::kTouch;
 }
 
 void ControlState::PulseButton(uint16_t button, int64_t duration_ms, int64_t now_ms) {
@@ -1150,50 +1309,157 @@ void ControlState::PointerDown(uint32_t pointer_id, float x, float y, int64_t no
   last_gameplay_action_ms_ = now_ms;
   const GameplayContext ctx = ActiveGameplayContextLocked();
 
-  // If the radial Special Wheel is open in tap-mode, picking a sector fires LB + X/Y/B cleanly.
+  // If the radial Special Wheel is open in tap-mode, picking an unlocked sector fires LB + X/Y/B atomically.
   if (special_open_ && !special_hold_mode_) {
     const int sec = SpecialSectorAtLocked(x, y);
     special_open_ = false;
     special_hover_sector_ = -1;
     if (sec >= 0) {
-      const uint16_t face = (sec == 0) ? kX : (sec == 1 ? kY : kB);
-      QueuePulseLocked(static_cast<uint16_t>(kLeftShoulder | face), 160, now_ms, 2);
-      EmitHapticLocked(18);
-      LogPointer("down", ui_mode_, sec == 0 ? "special_x" : (sec == 1 ? "special_y" : "special_b"),
-                 now_ms);
+      const bool sym =
+          smart_resolver_.ResolveUseSymbioteIcons(BuildSmartInputsLocked(now_ms));
+      if (smart_resolver_.IsSpecialSlotUnlocked(sec, sym, guest_snapshot_.abilities)) {
+        const uint16_t face = (sec == 0) ? kX : (sec == 1 ? kY : kB);
+        QueuePulseLocked(static_cast<uint16_t>(kLeftShoulder | face), 160, now_ms, 3);
+        EmitHapticLocked(18);
+        LogPointer("down", ui_mode_,
+                   sec == 0 ? "special_x" : (sec == 1 ? "special_y" : "special_b"), now_ms);
+        return;
+      }
+    }
+  }
+
+  // Temporary Right Stick QTE Halo (ST[0/1/2/4/7] — btn_id == 10, works completely independently of
+  // drag-anywhere camera and Left Stick!).
+  bool has_rs_qte = false;
+  bool has_dpad_qte = false;
+  int32_t dpad_qte_anim = 0;
+  for (uint8_t i = 0; i < guest_snapshot_.qte_prompt_count && i < 4; ++i) {
+    const int32_t bid = guest_snapshot_.qte_prompts[i].btn_id;
+    if (bid == wos::hooks::guest_addrs::kGameBtnRS) {
+      has_rs_qte = true;
+    } else if (bid == wos::hooks::guest_addrs::kGameBtnDPad ||
+               bid == wos::hooks::guest_addrs::kGameBtnDPadAlias) {
+      has_dpad_qte = true;
+      dpad_qte_anim = guest_snapshot_.qte_prompts[i].anim_id;
+    }
+  }
+  if (guest_snapshot_.qte_active && has_rs_qte) {
+    const float rs_cx = (layout_.left_handed ? 0.20f : 0.80f) * width_;
+    const float rs_cy = 0.66f * height_;
+    const float rs_r = 0.135f * std::min(width_, height_);
+    if (Length(x - rs_cx, y - rs_cy) <= rs_r * 1.25f) {
+      Active a;
+      a.control = "qte_rstick";
+      a.stick = true;
+      a.qte_rs_halo = true;
+      a.center_x = rs_cx;
+      a.center_y = rs_cy;
+      a.radius = rs_r;
+      a.down_x = x;
+      a.down_y = y;
+      a.down_ms = now_ms;
+      active_.emplace(pointer_id, a);
+      stick_by_control_["qte_rstick"] = static_cast<int>(pointer_id);
+      last_press_ms_["qte_rstick"] = now_ms;
+      float rdx = (x - rs_cx) / rs_r;
+      float rdy = (y - rs_cy) / rs_r;
+      const float rlen = Length(rdx, rdy);
+      if (rlen > 1.0f) { rdx /= rlen; rdy /= rlen; }
+      sticks_[kRightStick] = {rdx, rdy};
+      LogPointer("down", ui_mode_, "qte_rstick", now_ms);
+      return;
+    }
+  }
+  // Temporary 4-way D-Pad QTE mini-pad (btn_id == 8 / 11).
+  if (guest_snapshot_.qte_active && has_dpad_qte) {
+    const float dp_cx = 0.50f * width_;
+    const float dp_cy = 0.72f * height_;
+    const float dp_r = 0.115f * std::min(width_, height_);
+    const float dx = x - dp_cx;
+    const float dy = y - dp_cy;
+    if (dx * dx + dy * dy <= dp_r * dp_r) {
+      uint16_t dbtn = kDPadDown;
+      if (std::fabs(dx) >= std::fabs(dy)) {
+        dbtn = dx >= 0.0f ? kDPadRight : kDPadLeft;
+      } else {
+        dbtn = dy >= 0.0f ? kDPadDown : kDPadUp;
+      }
+      if (dpad_qte_anim == wos::hooks::guest_addrs::kQteAnimUp && std::hypot(dx, dy) < dp_r * 0.35f) dbtn = kDPadUp;
+      if (dpad_qte_anim == wos::hooks::guest_addrs::kQteAnimDown && std::hypot(dx, dy) < dp_r * 0.35f) dbtn = kDPadDown;
+      if (dpad_qte_anim == wos::hooks::guest_addrs::kQteAnimLeft && std::hypot(dx, dy) < dp_r * 0.35f) dbtn = kDPadLeft;
+      if (dpad_qte_anim == wos::hooks::guest_addrs::kQteAnimRight && std::hypot(dx, dy) < dp_r * 0.35f) dbtn = kDPadRight;
+      QueueQteTapOrMashLocked(dbtn, 0, 0, guest_snapshot_.qte_is_mash, false, now_ms);
+      EmitHapticLocked(16);
+      last_press_ms_["qte_dpad"] = now_ms;
+      LogPointer("down", ui_mode_, "qte_dpad", now_ms);
       return;
     }
   }
 
-  // Isolated QTE prompt mode (cutscene cs=1/1 or unmapped button): large thumb-ready button at
-  // (0.82, 0.65). Gameplay QTEs hit the illuminated v7 button directly via HitTest below.
+  // ST[3] Simultaneous 2-Button QTE Chord Bridge (1-thumb tap sets BOTH bits in SAME PadState!).
+  if (qte_chord_button_ && guest_snapshot_.qte_active && guest_snapshot_.qte_is_dual_chord &&
+      guest_snapshot_.qte_prompt_count >= 2) {
+    float p0x, p0y, p1x, p1y, bx, by, br;
+    if (ComputeDualQteGeometryLocked(p0x, p0y, p1x, p1y, bx, by, br)) {
+      const float min_dim = std::min(width_, height_);
+      if (Length(x - bx * width_, y - by * height_) <= br * min_dim * 1.15f) {
+        uint16_t mask = 0;
+        uint8_t lt = 0, rt = 0;
+        for (int i = 0; i < 2; ++i) {
+          const int32_t bid = guest_snapshot_.qte_prompts[i].btn_id;
+          if (bid == wos::hooks::guest_addrs::kGameBtnLT) lt = 255;
+          else if (bid == wos::hooks::guest_addrs::kGameBtnRT) rt = 255;
+          else mask |= GameBtnIdToPadMask(bid);
+        }
+        QueueQteTapOrMashLocked(mask, lt, rt, false, true, now_ms);
+        EmitHapticLocked(22);
+        last_press_ms_["qte_chord"] = now_ms;
+        LogPointer("down", ui_mode_, "qte_chord_bridge", now_ms);
+        return;
+      }
+      // In cutscene dual-button mode, also hit-test each symmetrical lower-third button directly.
+      if (guest_snapshot_.qte_in_cutscene) {
+        const float qr = 0.088f * min_dim * 1.25f;
+        for (int i = 0; i < 2; ++i) {
+          const float px = (i == 0 ? p0x : p1x) * width_;
+          const float py = (i == 0 ? p0y : p1y) * height_;
+          if (Length(x - px, y - py) <= qr) {
+            const int32_t bid = guest_snapshot_.qte_prompts[i].btn_id;
+            uint16_t mask = GameBtnIdToPadMask(bid);
+            uint8_t lt = (bid == wos::hooks::guest_addrs::kGameBtnLT) ? 255 : 0;
+            uint8_t rt = (bid == wos::hooks::guest_addrs::kGameBtnRT) ? 255 : 0;
+            QueueQteTapOrMashLocked(mask, lt, rt, guest_snapshot_.qte_is_mash, false, now_ms);
+            if (guest_snapshot_.qte_is_alternating) {
+              qte_alt_active_idx_ = 1 - i;
+            }
+            EmitHapticLocked(18);
+            last_press_ms_[i == 0 ? "qte_p0" : "qte_p1"] = now_ms;
+            return;
+          }
+        }
+      }
+    }
+  }
+
+  // Isolated QTE prompt mode (cutscene single prompt or unmapped button): large thumb-ready button.
   const bool qte_isolated =
       ctx == GameplayContext::kQte && guest_snapshot_.qte_active &&
+      !guest_snapshot_.qte_is_dual_chord && !has_rs_qte && !has_dpad_qte &&
       (guest_snapshot_.qte_in_cutscene ||
        QteControlIdForButtonId(guest_snapshot_.qte_button_id).empty());
   if (qte_isolated) {
-    const float qx = 0.82f * width_;
+    const float qx = (layout_.left_handed ? 0.18f : 0.82f) * width_;
     const float qy = 0.65f * height_;
     const float qr = 0.145f * std::min(width_, height_);
     const float dx = x - qx;
     const float dy = y - qy;
     if (dx * dx + dy * dy <= qr * qr) {
-      uint16_t btn = kX;
-      uint8_t lt = 0, rt = 0;
-      switch (guest_snapshot_.qte_button_id) {
-        case wos::hooks::guest_addrs::kGameBtnA: btn = kA; break;
-        case wos::hooks::guest_addrs::kGameBtnY: btn = kY; break;
-        case wos::hooks::guest_addrs::kGameBtnX: btn = kX; break;
-        case wos::hooks::guest_addrs::kGameBtnB: btn = kB; break;
-        case wos::hooks::guest_addrs::kGameBtnLB: btn = kLeftShoulder; break;
-        case wos::hooks::guest_addrs::kGameBtnRB: btn = kRightShoulder; break;
-        case wos::hooks::guest_addrs::kGameBtnLT: btn = 0; lt = 255; break;
-        case wos::hooks::guest_addrs::kGameBtnRT: btn = 0; rt = 255; break;
-        case wos::hooks::guest_addrs::kGameBtnLS: btn = kLeftThumb; break;
-        case wos::hooks::guest_addrs::kGameBtnRS: btn = kRightThumb; break;
-        default: btn = kX; break;
-      }
-      QueuePulseLocked(btn, 120, now_ms, 1, lt, rt);
+      const int32_t bid = guest_snapshot_.qte_button_id;
+      uint16_t btn = GameBtnIdToPadMask(bid);
+      uint8_t lt = (bid == wos::hooks::guest_addrs::kGameBtnLT) ? 255 : 0;
+      uint8_t rt = (bid == wos::hooks::guest_addrs::kGameBtnRT) ? 255 : 0;
+      if (btn == 0 && lt == 0 && rt == 0) btn = kX;
+      QueueQteTapOrMashLocked(btn, lt, rt, guest_snapshot_.qte_is_mash, false, now_ms);
       EmitHapticLocked(20);
       last_press_ms_["qte_prompt"] = now_ms;
       LogPointer("down", ui_mode_, "qte_prompt", now_ms);
@@ -1251,6 +1517,9 @@ void ControlState::PointerDown(uint32_t pointer_id, float x, float y, int64_t no
       cam_cycle_accum_x_ = 0.0f;
       cam_pending_dx_ = 0.0f;
       cam_pending_dy_ = 0.0f;
+      cam_smooth_rx_ = 0.0f;
+      cam_smooth_ry_ = 0.0f;
+      cam_last_read_ms_ = 0;
       cam_vel_x_ = 0.0f;
       cam_vel_y_ = 0.0f;
       cam_last_move_ms_ = now_ms;
@@ -1277,7 +1546,18 @@ void ControlState::PointerDown(uint32_t pointer_id, float x, float y, int64_t no
     return;
   }
   if (hit->id == "allies") {
-    allies_open_ = !allies_open_;
+    // One-thumb Allies gesture (Doc 02 §3): tap = Summon/Focus (D-Pad Down),
+    // swipe L/R = Cycle (D-Pad L/R), swipe Up (when active) = Dismiss (D-Pad Up).
+    Active a;
+    a.control = hit->id;
+    a.allies_gesture = true;
+    a.center_x = hit->x * width_;
+    a.center_y = hit->y * height_;
+    a.radius = HitRadius(*hit);
+    a.down_x = x;
+    a.down_y = y;
+    a.down_ms = now_ms;
+    active_.emplace(pointer_id, a);
     last_press_ms_["allies"] = now_ms;
     LogPointer("down", ui_mode_, "allies", now_ms);
     return;
@@ -1289,8 +1569,8 @@ void ControlState::PointerDown(uint32_t pointer_id, float x, float y, int64_t no
       pulse_reads_ = 0;
       pulse_end_ms_ = pulses_.empty() ? 0 : now_ms + pulses_.front().duration_ms;
     }
-    // Atomic Evade: RB (block) + current left stick direction + A (jump).
-    QueuePulseLocked(static_cast<uint16_t>(kRightShoulder | kA), 140, now_ms, 2);
+    // Atomic Evade: RB (block) + current left stick direction + A (jump) in SAME PadState.
+    QueuePulseLocked(static_cast<uint16_t>(kRightShoulder | kA), 140, now_ms, 3);
     EmitHapticLocked(14);
     last_press_ms_["dodge"] = now_ms;
     LogPointer("down", ui_mode_, "dodge", now_ms);
@@ -1418,36 +1698,54 @@ void ControlState::PointerMove(uint32_t pointer_id, float x, float y, int64_t no
     cam_max_travel_px_ = std::max(cam_max_travel_px_, Length(x - cam_down_x_, y - cam_down_y_));
     last_gameplay_action_ms_ = now_ms;
 
-    // While Target-Locked, horizontal drag switches targets cleanly (1 step per ~32dp / ~5% min_dim).
+    // DPI-normalized delta scale (fallback min(w, h) when platform DPI unavailable, Doc 04 §4).
     const float min_dim = std::max(1.0f, std::min(width_, height_));
+    const float dpi_norm = display_dpi_ > 0.0f ? (160.0f / display_dpi_) : (720.0f / min_dim);
+
+    // While Target-Locked (LT held), horizontal flick emits a 120 ms RS target-switch pulse.
     if (guest_snapshot_.is_locked_on) {
-      cam_cycle_accum_x_ += dx;
-      const float step_px = std::max(36.0f, 0.065f * min_dim);
-      if (std::fabs(cam_cycle_accum_x_) >= step_px) {
-        cam_vel_x_ = cam_cycle_accum_x_ > 0.0f ? 1.0f : -1.0f;
+      cam_cycle_accum_x_ += dx * dpi_norm;
+      const float step_dp = 32.0f;
+      if (std::fabs(cam_cycle_accum_x_) >= step_dp) {
+        const float dir = cam_cycle_accum_x_ > 0.0f ? 1.0f : -1.0f;
+        cam_vel_x_ = dir;
         cam_vel_y_ = 0.0f;
+        cam_pending_dx_ = dir * 120.0f;
+        cam_pending_dy_ = 0.0f;
         cam_cycle_accum_x_ = 0.0f;
         cam_last_move_ms_ = now_ms;
       }
       return;
     }
 
-    // Accumulate scaled swipe displacement so slow 30-45ms game frames NEVER drop camera movement
-    // (the old 28ms cutoff dropped most swipe polls on Mali). ReadAt() drains the queue cleanly
-    // and stops dead at (0, 0) the instant pending displacement reaches zero.
-    const float sens = std::clamp(camera_sensitivity_, 0.50f, 4.00f);
+    // Context-aware sensitivity multiplier: standard, swinging, car-throw (0.80x damped).
+    const bool is_car_aim =
+        guest_snapshot_.is_carrying_prop || (last_smart_ctx_ == SmartContext::kVehicleCar);
+    const float base_sens = guest_snapshot_.is_swinging ? swing_camera_sensitivity_
+                                                        : camera_sensitivity_;
+    const float ctx_mult = is_car_aim ? 0.80f : 1.0f;
+    const float sens = std::clamp(base_sens * ctx_mult, 0.40f, 4.00f);
     const float y_sign = invert_camera_y_ ? -1.0f : 1.0f;
-    const float mag_px = Length(dx, dy);
-    if (mag_px >= 0.5f) {
-      const float max_backlog = std::max(80.0f, 0.35f * min_dim) * sens;
-      cam_pending_dx_ = std::clamp(cam_pending_dx_ + dx * sens, -max_backlog, max_backlog);
-      cam_pending_dy_ =
-          std::clamp(cam_pending_dy_ + (dy * y_sign) * sens, -max_backlog, max_backlog);
-      cam_vel_x_ = std::clamp(dx * sens / std::max(6.0f, 0.015f * min_dim), -1.0f, 1.0f);
-      cam_vel_y_ =
-          std::clamp((dy * y_sign) * sens / std::max(6.0f, 0.015f * min_dim), -1.0f, 1.0f);
-      cam_last_move_ms_ = now_ms;
-    }
+    const float dt_ms = std::clamp(static_cast<float>(now_ms - cam_last_move_ms_), 4.0f, 50.0f);
+    const float dpx = dx * dpi_norm;
+    const float dpy = (dy * y_sign) * dpi_norm;
+      const float mag_dp = Length(dpx, dpy);
+      if (mag_dp >= 0.35f) {
+        // 1:1 slow aiming; gentle flick boost capped at 1.65x for crisp 180-degree turns.
+        const float speed = mag_dp / dt_ms;  // dp/ms
+        const float flick_boost = std::clamp(1.0f + std::max(0.0f, speed - 0.55f) * 0.45f, 1.0f, 1.65f);
+        const float scaled_dx = dpx * sens * flick_boost;
+        const float scaled_dy = dpy * sens * flick_boost;
+        // Reversing swipe direction immediately cancels opposite residual backlog (crisp response!).
+        if (cam_pending_dx_ * scaled_dx < 0.0f) cam_pending_dx_ = 0.0f;
+        if (cam_pending_dy_ * scaled_dy < 0.0f) cam_pending_dy_ = 0.0f;
+        const float max_backlog = 260.0f * sens;
+        cam_pending_dx_ = std::clamp(cam_pending_dx_ + scaled_dx, -max_backlog, max_backlog);
+        cam_pending_dy_ = std::clamp(cam_pending_dy_ + scaled_dy, -max_backlog, max_backlog);
+        cam_vel_x_ = std::clamp(scaled_dx / 12.0f, -1.0f, 1.0f);
+        cam_vel_y_ = std::clamp(scaled_dy / 12.0f, -1.0f, 1.0f);
+        cam_last_move_ms_ = now_ms;
+      }
     return;
   }
 
@@ -1457,7 +1755,40 @@ void ControlState::PointerMove(uint32_t pointer_id, float x, float y, int64_t no
   }
   Active& a = it->second;
   last_gameplay_action_ms_ = now_ms;
+  if (a.allies_gesture) {
+    if (!a.allies_swiped) {
+      const float dx = x - a.down_x;
+      const float dy = y - a.down_y;
+      const float swipe_px = std::max(28.0f, 0.045f * std::min(width_, height_));
+      if (std::fabs(dx) >= swipe_px || std::fabs(dy) >= swipe_px) {
+        a.allies_swiped = true;
+        if (std::fabs(dx) >= std::fabs(dy)) {
+          QueuePulseLocked(dx < 0.0f ? kDPadLeft : kDPadRight, 90, now_ms, 2);
+          EmitHapticLocked(12);
+        } else if (dy < 0.0f && guest_snapshot_.ally_active) {
+          QueuePulseLocked(kDPadUp, 110, now_ms, 2);
+          EmitHapticLocked(16);
+        }
+      }
+    }
+    return;
+  }
   if (!a.stick) {
+    // One-thumb Uppercut slide (X -> A): emits atomic kX|kA together for 100 ms when unlocked!
+    if (a.control == "attack" && !a.uppercut_fired &&
+        smart_resolver_.IsUppercutSlideEnabled(guest_snapshot_.abilities)) {
+      if (const Control* boost = layout_.Find("boost")) {
+        const float bx = boost->x * width_;
+        const float by = boost->y * height_;
+        const float br = HitRadius(*boost);
+        if (Length(x - bx, y - by) <= br * 1.25f) {
+          a.uppercut_fired = true;
+          QueuePulseLocked(static_cast<uint16_t>(kX | kA), 100, now_ms, 3);
+          EmitHapticLocked(18);
+          LogPointer("move", ui_mode_, "uppercut_chord", now_ms);
+        }
+      }
+    }
     // Optional Swing Boost Assist: while holding Swing (RT), sliding thumb toward Boost seamlessly
     // latches LS boost without releasing RT swing.
     if (swing_boost_assist_ && a.control == "swing") {
@@ -1480,18 +1811,66 @@ void ControlState::PointerMove(uint32_t pointer_id, float x, float y, int64_t no
     }
     return;
   }
+  a.max_travel_px = std::max(a.max_travel_px, std::hypot(x - a.down_x, y - a.down_y));
+  if (a.qte_rs_halo) {
+    float rdx = (x - a.center_x) / a.radius;
+    float rdy = (y - a.center_y) / a.radius;
+    const float rlen = Length(rdx, rdy);
+    if (qte_stick_assist_ && rlen >= 0.35f) {
+      // Check if an active RS rotate QTE expects CW or CCW orbit; normalize smoothly onto unit circle.
+      for (uint8_t i = 0; i < guest_snapshot_.qte_prompt_count && i < 4; ++i) {
+        if (guest_snapshot_.qte_prompts[i].btn_id == wos::hooks::guest_addrs::kGameBtnRS &&
+            IsStickRotateAnim(guest_snapshot_.qte_prompts[i].anim_id)) {
+          const float sign = IsStickRotateCw(guest_snapshot_.qte_prompts[i].anim_id) ? 1.0f : -1.0f;
+          qte_rs_orbit_angle_ += sign * 0.28f;
+          rdx = std::cos(qte_rs_orbit_angle_);
+          rdy = std::sin(qte_rs_orbit_angle_);
+          sticks_[kRightStick] = {rdx, rdy};
+          return;
+        }
+      }
+    }
+    if (rlen > 1.0f) { rdx /= rlen; rdy /= rlen; }
+    sticks_[kRightStick] = {rdx, rdy};
+    return;
+  }
   const Control* c = layout_.Find(a.control);
   if (!c) {
     return;
   }
-  a.max_travel_px = std::max(a.max_travel_px, std::hypot(x - a.down_x, y - a.down_y));
   const int index = StickIndex(*c);
   float dx = (x - a.center_x) / a.radius;
   float dy = (y - a.center_y) / a.radius;
   const float len = Length(dx, dy);
-  if (len > 1.0f) {
-    dx /= len;
-    dy /= len;
+  // Outer origin follow (Doc 04 §3): gently drag floating base when thumb pulls > 1.25x radius.
+  if (c->floating && stick_mode_ != StickMode::kFixed && len > 1.25f) {
+    const float excess = (len - 1.25f) * a.radius;
+    const float nx = dx / len;
+    const float ny = dy / len;
+    a.center_x = ClampedToZone(a.center_x + nx * excess,
+                               c->zone.x0 * width_ + a.radius,
+                               c->zone.x1 * width_ - a.radius, c->x * width_);
+    a.center_y = ClampedToZone(a.center_y + ny * excess,
+                               c->zone.y0 * height_ + a.radius,
+                               c->zone.y1 * height_ - a.radius, c->y * height_);
+    dx = (x - a.center_x) / a.radius;
+    dy = (y - a.center_y) / a.radius;
+  }
+  const float clamped_len = Length(dx, dy);
+  if (index == kLeftStick && qte_stick_assist_ && clamped_len >= 0.35f) {
+    for (uint8_t i = 0; i < guest_snapshot_.qte_prompt_count && i < 4; ++i) {
+      if (guest_snapshot_.qte_prompts[i].btn_id == wos::hooks::guest_addrs::kGameBtnLS &&
+          IsStickRotateAnim(guest_snapshot_.qte_prompts[i].anim_id)) {
+        const float sign = IsStickRotateCw(guest_snapshot_.qte_prompts[i].anim_id) ? 1.0f : -1.0f;
+        qte_ls_orbit_angle_ += sign * 0.28f;
+        sticks_[kLeftStick] = {std::cos(qte_ls_orbit_angle_), std::sin(qte_ls_orbit_angle_)};
+        return;
+      }
+    }
+  }
+  if (clamped_len > 1.0f) {
+    dx /= clamped_len;
+    dy /= clamped_len;
   }
   sticks_[static_cast<size_t>(index)] = {dx, dy};
 }
@@ -1576,10 +1955,13 @@ void ControlState::PointerUp(uint32_t pointer_id, int64_t now_ms) {
     special_open_ = false;
     special_hover_sector_ = -1;
     if (chosen >= 0) {
-      // Smooth hold-and-slide radial: releasing on a sector fires LB + X/Y/B and auto-closes.
-      const uint16_t face = (chosen == 0) ? kX : (chosen == 1 ? kY : kB);
-      QueuePulseLocked(static_cast<uint16_t>(kLeftShoulder | face), 160, now_ms, 2);
-      EmitHapticLocked(18);
+      const bool sym = smart_resolver_.ResolveUseSymbioteIcons(BuildSmartInputsLocked(now_ms));
+      if (smart_resolver_.IsSpecialSlotUnlocked(chosen, sym, guest_snapshot_.abilities)) {
+        // Smooth hold-and-slide radial: releasing on an unlocked sector fires LB + X/Y/B atomically.
+        const uint16_t face = (chosen == 0) ? kX : (chosen == 1 ? kY : kB);
+        QueuePulseLocked(static_cast<uint16_t>(kLeftShoulder | face), 160, now_ms, 3);
+        EmitHapticLocked(18);
+      }
     }
     return;
   }
@@ -1587,18 +1969,29 @@ void ControlState::PointerUp(uint32_t pointer_id, int64_t now_ms) {
   if (cam_active_ && pointer_id == cam_pointer_id_) {
     const int64_t held_ms = now_ms - cam_down_ms_;
     const float tap_tol = std::max(10.0f, 0.018f * std::min(width_, height_));
-    const bool is_recenter_tap = (held_ms < kCamTapRecenterMs && cam_max_travel_px_ < tap_tol);
+    const bool is_quick_tap = (held_ms < kCamTapRecenterMs && cam_max_travel_px_ < tap_tol);
     cam_active_ = false;
     cam_pointer_id_ = UINT32_MAX;
     cam_vel_x_ = 0.0f;
     cam_vel_y_ = 0.0f;
     cam_pending_dx_ = 0.0f;
     cam_pending_dy_ = 0.0f;
+    cam_smooth_rx_ = 0.0f;
+    cam_smooth_ry_ = 0.0f;
+    cam_last_read_ms_ = 0;
+    cam_last_release_ms_ = now_ms;
     cam_cycle_accum_x_ = 0.0f;
-    if (is_recenter_tap && ui_mode_ == wos::hooks::GameUiMode::kGameplay) {
-      // Quick tap on open right screen area cleanly recenters camera (R3).
-      QueuePulseLocked(kRightThumb, 100, now_ms, 1);
-      LogPointer("up", ui_mode_, "camera_recenter", now_ms);
+    if (is_quick_tap && double_tap_recenter_ && ui_mode_ == wos::hooks::GameUiMode::kGameplay) {
+      if (last_cam_tap_ms_ != 0 && (now_ms - last_cam_tap_ms_) <= 340) {
+        // Double-tap empty sky recenters camera (R3, Doc 04 §4).
+        last_cam_tap_ms_ = 0;
+        QueuePulseLocked(kRightThumb, 110, now_ms, 2);
+        EmitHapticLocked(12);
+        LogPointer("up", ui_mode_, "camera_double_tap_recenter", now_ms);
+      } else {
+        last_cam_tap_ms_ = now_ms;
+        LogPointer("up", ui_mode_, "camera", now_ms);
+      }
     } else {
       LogPointer("up", ui_mode_, "camera", now_ms);
     }
@@ -1613,6 +2006,19 @@ void ControlState::PointerUp(uint32_t pointer_id, int64_t now_ms) {
   active_.erase(it);
   last_press_ms_[a.control] = now_ms;
   LogPointer("up", ui_mode_, a.control, now_ms);
+  if (a.allies_gesture) {
+    if (!a.allies_swiped) {
+      // Tap Allies pill = Summon / Focus (D-Pad Down).
+      QueuePulseLocked(kDPadDown, 110, now_ms, 2);
+      EmitHapticLocked(14);
+    }
+    return;
+  }
+  if (a.qte_rs_halo) {
+    sticks_[kRightStick] = {};
+    stick_by_control_.erase("qte_rstick");
+    return;
+  }
   if (a.stick) {
     const Control* c = layout_.Find(a.control);
     if (c) {
@@ -1775,52 +2181,81 @@ PadState ControlState::ReadAt(int64_t now_ms) const {
     }
   }
   const float dz = std::clamp(stick_deadzone_, 0.01f, 0.90f);
-  auto axis = [dz](float v) {
-    // Deadzone, then rescale the remaining travel onto the full range.
-    const float magnitude = std::abs(v);
-    if (magnitude < dz) {
-      return static_cast<int16_t>(0);
+  const bool comp = deadzone_compensate_;
+  const StickCurve curve = stick_curve_;
+  auto left_axis_pair = [&](float dx_in, float dy_in, int16_t& ox, int16_t& oy) {
+    const float mag = Length(dx_in, dy_in);
+    if (mag < dz) {
+      ox = 0;
+      oy = 0;
+      return;
     }
-    const float rescaled = (magnitude - dz) / (1.0f - dz);
-    return static_cast<int16_t>(std::clamp(std::copysign(rescaled, v) * 32767.0f, -32768.0f, 32767.0f));
+    const float rescaled = std::clamp((mag - dz) / (1.0f - dz), 0.0f, 1.0f);
+    const float curved = ApplyStickCurve(rescaled, curve);
+    const float nx = (dx_in / mag) * curved;
+    const float ny = (dy_in / mag) * curved;
+    ox = ApplyGameDeadzonePrecomp(nx, comp);
+    oy = ApplyGameDeadzonePrecomp(ny, comp);
   };
-  out.thumb_lx = axis(sticks_[kLeftStick].dx);
-  out.thumb_ly = axis(-sticks_[kLeftStick].dy);  // Screen y grows downward; the pad's grows upward.
-  if (cam_active_ || std::fabs(cam_pending_dx_) > 0.5f || std::fabs(cam_pending_dy_) > 0.5f) {
-    const float min_dim = std::max(1.0f, std::min(width_, height_));
+  left_axis_pair(sticks_[kLeftStick].dx, -sticks_[kLeftStick].dy, out.thumb_lx, out.thumb_ly);
+
+  // Right Stick priority #1: active Right Stick QTE halo (ST[0/1/2/4/7]) — independent of camera!
+  if (stick_by_control_.count("qte_rstick") != 0) {
+    out.thumb_rx = ApplyGameDeadzonePrecomp(sticks_[kRightStick].dx, comp);
+    out.thumb_ry = ApplyGameDeadzonePrecomp(-sticks_[kRightStick].dy, comp);
+  } else if (cam_active_ || std::fabs(cam_pending_dx_) > 0.25f ||
+             std::fabs(cam_pending_dy_) > 0.25f || std::fabs(cam_smooth_rx_) > 0.01f ||
+             std::fabs(cam_smooth_ry_) > 0.01f) {
+    // True native Android camera drag: DPI-normalized drain with instant direction reversal,
+    // crisp ~6ms active smoothing, instant zero on release (zero drift), and +-7000 pre-comp!
+    const float dt_ms =
+        (cam_last_read_ms_ == 0 || now_ms <= cam_last_read_ms_)
+            ? 16.0f
+            : std::clamp(static_cast<float>(now_ms - cam_last_read_ms_), 4.0f, 50.0f);
+    cam_last_read_ms_ = now_ms;
+    float target_rx = 0.0f;
+    float target_ry = 0.0f;
     if (guest_snapshot_.is_locked_on) {
-      const int64_t age_ms = std::max<int64_t>(0, now_ms - cam_last_move_ms_);
-      if (cam_active_ && age_ms < 80) {
-        out.thumb_rx = static_cast<int16_t>(std::clamp(cam_vel_x_ * 32767.0f, -32767.0f, 32767.0f));
-        out.thumb_ry = 0;
+      if (std::fabs(cam_pending_dx_) > 1.0f) {
+        target_rx = std::copysign(1.0f, cam_pending_dx_);
+        cam_pending_dx_ = std::copysign(std::max(0.0f, std::fabs(cam_pending_dx_) - dt_ms),
+                                        cam_pending_dx_);
+      } else {
+        cam_pending_dx_ = 0.0f;
       }
+      target_ry = 0.0f;
     } else {
       const float pdx = cam_pending_dx_;
       const float pdy = cam_pending_dy_;
       const float mag = Length(pdx, pdy);
-      if (mag > 0.5f) {
-        // Drain up to ~1 full-rate step per game poll so every pixel swiped is delivered reliably
-        // across 30-45ms frames, lifted aggressively above deadzone to hit max console turn rate fast.
-        const float full_step = std::max(6.0f, 0.015f * min_dim);
-        const float take = std::min(mag, full_step);
-        const float frac = std::clamp(take / full_step, 0.0f, 1.0f);
-        const float lifted = std::clamp(0.36f + frac * 0.64f, 0.36f, 1.0f);
-        const float rx = (pdx / mag) * lifted;
-        const float ry = -(pdy / mag) * lifted;
-        out.thumb_rx = static_cast<int16_t>(std::clamp(rx * 32767.0f, -32767.0f, 32767.0f));
-        out.thumb_ry = static_cast<int16_t>(std::clamp(ry * 32767.0f, -32767.0f, 32767.0f));
+      if (mag > 0.25f) {
+        const float full_step_dp = 14.0f;
+        const float take = std::min(mag, full_step_dp * (dt_ms / 16.0f));
+        const float frac = std::clamp(take / std::max(1.0f, full_step_dp * (dt_ms / 16.0f)), 0.0f, 1.0f);
+        target_rx = (pdx / mag) * frac;
+        target_ry = -(pdy / mag) * frac;
         cam_pending_dx_ -= (pdx / mag) * take;
         cam_pending_dy_ -= (pdy / mag) * take;
-        if (std::fabs(cam_pending_dx_) < 0.5f) {
-          cam_pending_dx_ = 0.0f;
-        }
-        if (std::fabs(cam_pending_dy_) < 0.5f) {
-          cam_pending_dy_ = 0.0f;
-        }
+        if (std::fabs(cam_pending_dx_) < 0.25f) cam_pending_dx_ = 0.0f;
+        if (std::fabs(cam_pending_dy_) < 0.25f) cam_pending_dy_ = 0.0f;
       }
     }
+    if (cam_smooth_rx_ * target_rx < 0.0f) cam_smooth_rx_ = 0.0f;
+    if (cam_smooth_ry_ * target_ry < 0.0f) cam_smooth_ry_ = 0.0f;
+    const float blend = cam_active_ ? (1.0f - std::exp(-dt_ms / 3.5f)) : 1.0f;
+    cam_smooth_rx_ += (target_rx - cam_smooth_rx_) * blend;
+    cam_smooth_ry_ += (target_ry - cam_smooth_ry_) * blend;
+    if (!cam_active_ && std::fabs(cam_pending_dx_) < 0.25f && std::fabs(cam_smooth_rx_) < 0.015f) {
+      cam_smooth_rx_ = 0.0f;
+    }
+    if (!cam_active_ && std::fabs(cam_pending_dy_) < 0.25f && std::fabs(cam_smooth_ry_) < 0.015f) {
+      cam_smooth_ry_ = 0.0f;
+    }
+    out.thumb_rx = ApplyGameDeadzonePrecomp(cam_smooth_rx_, comp);
+    out.thumb_ry = ApplyGameDeadzonePrecomp(cam_smooth_ry_, comp);
   }
-  if (auto_sprint_ && ui_mode_ == wos::hooks::GameUiMode::kGameplay) {
+  if (auto_sprint_ && ui_mode_ == wos::hooks::GameUiMode::kGameplay &&
+      !smart_resolver_.ShouldSuppressAutoSprint(BuildSmartInputsLocked(now_ms), last_smart_ctx_)) {
     const float lx = sticks_[kLeftStick].dx;
     const float ly = sticks_[kLeftStick].dy;
     if (lx * lx + ly * ly >= 0.86f * 0.86f) {
@@ -1838,18 +2273,39 @@ DrawList ControlState::SnapshotAt(int64_t now_ms) const {
   list.gameplay_context = ctx;
   list.modality = modality_;
   list.stick_mode = stick_mode_;
+  const SmartContextInputs smart_in = BuildSmartInputsLocked(now_ms);
+  const SmartContext smart_ctx = smart_resolver_.Resolve(smart_in);
+  last_smart_ctx_ = smart_ctx;
+  list.smart_context = smart_ctx;
+  list.icon_theme = icon_theme_;
+  list.use_symbiote_icons = smart_resolver_.ResolveUseSymbioteIcons(smart_in);
   list.is_black_suit =
       suit_override_.has_value() ? *suit_override_ : guest_snapshot_.is_black_suit;
   list.is_carrying_prop = guest_snapshot_.is_carrying_prop;
   list.is_locked_on = guest_snapshot_.is_locked_on;
   list.is_swinging = guest_snapshot_.is_swinging || (ctx == GameplayContext::kAirborne);
   list.spider_sense_active = guest_snapshot_.spider_sense_active;
-  list.special_open = special_open_;
+  list.special_open = special_open_ && special_wheel_enabled_;
   list.special_hover_sector = special_hover_sector_;
+  for (int i = 0; i < 3; ++i) {
+    list.special_slots_unlocked[i] = smart_resolver_.IsSpecialSlotUnlocked(
+        i, list.use_symbiote_icons, guest_snapshot_.abilities);
+  }
   list.allies_open = allies_open_;
   list.can_summon = guest_snapshot_.can_summon;
   list.ally_active = guest_snapshot_.ally_active;
   list.qte_active = guest_snapshot_.qte_active || (ctx == GameplayContext::kQte);
+  list.qte_is_dual_chord = guest_snapshot_.qte_is_dual_chord;
+  list.qte_is_dual_stick = guest_snapshot_.qte_is_dual_stick;
+  list.qte_is_alternating = guest_snapshot_.qte_is_alternating;
+  list.qte_is_mash = guest_snapshot_.qte_is_mash;
+  list.qte_x_rejected = guest_snapshot_.qte_x_rejected;
+  list.qte_chord_button_enabled = qte_chord_button_;
+  list.qte_assist_highlight = qte_assist_highlight_;
+  list.qte_prompt_count = guest_snapshot_.qte_prompt_count;
+  for (int i = 0; i < 4; ++i) {
+    list.qte_prompts[i] = guest_snapshot_.qte_prompts[i];
+  }
   list.qte_button_id =
       guest_snapshot_.qte_button_id >= 0 ? guest_snapshot_.qte_button_id : wos::hooks::guest_addrs::kGameBtnX;
   const std::string_view qte_target_id = QteControlIdForButtonId(list.qte_button_id);
@@ -1862,6 +2318,38 @@ DrawList ControlState::SnapshotAt(int64_t now_ms) const {
                        : QteDefaultLabelForButtonId(list.qte_button_id);
   list.story_choice_active =
       guest_snapshot_.story_choice_active || (ctx == GameplayContext::kStory);
+  // Populate Dual QTE chord bridge & temporary RS/D-Pad/LS-rotate halos when active.
+  if (list.qte_active && list.qte_is_dual_chord && list.qte_prompt_count >= 2) {
+    (void)ComputeDualQteGeometryLocked(list.qte_p0_nx, list.qte_p0_ny, list.qte_p1_nx,
+                                       list.qte_p1_ny, list.qte_bridge_nx, list.qte_bridge_ny,
+                                       list.qte_bridge_nr);
+  }
+  if (list.qte_active) {
+    for (uint8_t i = 0; i < list.qte_prompt_count && i < 4; ++i) {
+      const auto& qp = list.qte_prompts[i];
+      if (qp.btn_id == wos::hooks::guest_addrs::kGameBtnRS) {
+        list.rs_halo_active = true;
+        list.rs_halo_nx = layout_.left_handed ? 0.20f : 0.80f;
+        list.rs_halo_ny = 0.66f;
+        list.rs_halo_nr = 0.135f;
+        list.rs_qte_anim = qp.anim_id;
+        list.rs_pressed = (stick_by_control_.count("qte_rstick") != 0);
+        const float r_px = list.rs_halo_nr * std::min(width_, height_);
+        list.rs_knob_dx = sticks_[kRightStick].dx * r_px;
+        list.rs_knob_dy = sticks_[kRightStick].dy * r_px;
+      } else if (qp.btn_id == wos::hooks::guest_addrs::kGameBtnLS &&
+                 IsStickRotateAnim(qp.anim_id)) {
+        list.ls_qte_rotate_active = true;
+        list.ls_qte_anim = qp.anim_id;
+      } else if (qp.btn_id == wos::hooks::guest_addrs::kGameBtnDPad ||
+                 qp.btn_id == wos::hooks::guest_addrs::kGameBtnDPadAlias) {
+        list.dpad_qte_active = true;
+        list.dpad_qte_anim = qp.anim_id;
+        list.dpad_qte_nx = 0.50f;
+        list.dpad_qte_ny = 0.72f;
+      }
+    }
+  }
   if (physical_controller_connected_) {
     // Controller mode: no touch QTE prompt, wheel, drawer, choice ring, tutorial/prompt icon or
     // cutscene reveal HUD may even be present in the snapshot, not merely skipped by draw loops.
@@ -1964,13 +2452,43 @@ DrawList ControlState::SnapshotAt(int64_t now_ms) const {
       item.pressed = presses_.count(c.id) != 0;
       item.opacity = c.opacity * (c.visible ? 1.0f : 0.28f);
       if (list.qte_active && !list.qte_in_cutscene) {
-        if (!qte_target_id.empty() && c.id == qte_target_id) {
+        bool matched_qte = false;
+        for (uint8_t qi = 0; qi < list.qte_prompt_count && qi < 4; ++qi) {
+          const auto& qp = list.qte_prompts[qi];
+          if (GameBtnIdToControlId(qp.btn_id) == c.id) {
+            matched_qte = true;
+            item.is_qte_target = true;
+            item.qte_anim_id = qp.anim_id;
+            item.qte_x_rejected = qp.x_rejected;
+            item.qte_is_mash = list.qte_is_mash;
+            item.qte_is_chord_member = list.qte_is_dual_chord;
+            item.qte_is_alternating = list.qte_is_alternating && (qi == qte_alt_active_idx_);
+            item.qte_is_finisher = qp.is_finisher;
+            item.qte_label = (qp.label && qp.label[0] != '\0') ? std::string_view(qp.label)
+                                                               : list.qte_label;
+            item.opacity = 1.0f;
+            break;
+          }
+        }
+        if (!matched_qte && !qte_target_id.empty() && c.id == qte_target_id) {
+          matched_qte = true;
           item.is_qte_target = true;
+          item.qte_is_mash = list.qte_is_mash;
+          item.qte_x_rejected = list.qte_x_rejected;
           item.qte_label = list.qte_label;
           item.opacity = 1.0f;
-        } else {
-          item.opacity *= 0.45f;
         }
+        if (!matched_qte) {
+          item.opacity *= 0.35f;
+        }
+      }
+      {
+        const SmartButtonMeta sm = smart_resolver_.DescribeButton(c.id, smart_ctx, smart_in);
+        item.show_hold_ring = sm.show_hold_ring;
+        item.hold_tiers = sm.hold_tiers;
+        item.pulse_ready = sm.pulse_ready;
+        item.dual_suit_ring = sm.dual_suit_ring;
+        item.morph_badge = sm.badge;
       }
       item.is_primary =
           (ctx == GameplayContext::kAirborne ? c.id == "swing" : c.id == "attack");

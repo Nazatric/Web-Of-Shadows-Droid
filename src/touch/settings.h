@@ -20,9 +20,29 @@ class TouchSettings final : public rex::SettingOwner {
               "Adapt touch controls to game state (Start Screen, Menu, Cutscene, Gameplay)");
   REX_SETTING(rex::f64, opacity, 0.78, "Touch control opacity", rex::Range{0.05, 1.0});
   REX_SETTING(rex::f64, scale, 1.0, "Touch control size multiplier", rex::Range{0.5, 2.5});
-  REX_SETTING(rex::f64, deadzone, 0.18, "Thumbstick center deadzone", rex::Range{0.05, 0.40});
-  REX_SETTING(rex::f64, camera_sensitivity, 1.0, "Touch camera swipe sensitivity",
+  REX_SETTING(rex::f64, deadzone, 0.06, "Thumbstick center deadzone", rex::Range{0.02, 0.40});
+  REX_SETTING(rex::f64, camera_sensitivity, 1.25, "Touch camera swipe sensitivity",
               rex::Range{0.50, 4.00});
+  REX_SETTING(rex::f64, swing_camera_sensitivity, 1.10,
+              "Camera swipe sensitivity while web-swinging", rex::Range{0.50, 2.00});
+  REX_SETTING(bool, smart_morph, true,
+              "Dynamically adapt touch icons, rings, and slots to upgrades and context");
+  REX_SETTING(bool, deadzone_compensate, true,
+              "Pre-compensate Xbox 360 7000/32767 stick deadzone for smooth touch input");
+  REX_SETTING(std::string, stick_curve, "balanced",
+              "Left stick response curve: linear, balanced, or precise");
+  REX_SETTING(bool, double_tap_recenter, true,
+              "Double-tap empty camera area to recenter camera (R3)");
+  REX_SETTING(bool, qte_assist_highlight, true,
+              "Enlarge and pulse active QTE button prompts");
+  REX_SETTING(bool, qte_chord_button, true,
+              "Show tappable chord bridge for simultaneous 2-button QTEs");
+  REX_SETTING(bool, qte_stick_assist, true,
+              "Allow forgiving circular drags for CW/CCW stick-rotate QTEs");
+  REX_SETTING(bool, special_wheel, true,
+              "Enable one-thumb radial wheel for unlocked Special Attacks (LB+X/Y/B)");
+  REX_SETTING(std::string, icon_theme, "auto_suit",
+              "Custom touch icon theme: auto_suit, classic, or symbiote");
   REX_SETTING(bool, auto_sprint, true,
               "Auto-sprint (hold LB) when pushing left stick to outer rim");
   REX_SETTING(std::string, stick_mode, "auto",

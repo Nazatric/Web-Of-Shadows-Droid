@@ -92,7 +92,8 @@ endmacro ()
 if (WOS_TOUCH_TESTS_ONLY)
   enable_testing()
   add_executable(wos_touch_test tests/touch_test.cpp src/touch/json.cpp src/touch/layout.cpp
-                                     src/touch/state.cpp src/touch/controller_mode.cpp
+                                     src/touch/state.cpp src/touch/smart_context.cpp
+                                     src/touch/controller_mode.cpp
                                      src/touch/sprites.cpp
                                      src/touch/kenney_sprites.cpp src/touch/wos_touch_sprites.cpp
                                      src/hooks/game_state_model.cpp)
@@ -195,11 +196,13 @@ add_library(
   src/hooks/hash_table.cpp
   src/hooks/menu_options_hooks.cpp
   src/hooks/native_renderer_hooks.cpp
+  src/hooks/pause_menu_data.cpp
   src/hooks/ppc_interpreter.cpp
   src/hooks/unresolved.cpp
   src/touch/json.cpp
   src/touch/layout.cpp
   src/touch/state.cpp
+  src/touch/smart_context.cpp
   src/touch/controller_mode.cpp
   src/touch/driver.cpp
   src/touch/module.cpp
@@ -564,7 +567,8 @@ endif ()
 if (WOS_BUILD_TESTS)
   enable_testing()
   add_executable(wos_touch_test tests/touch_test.cpp src/touch/json.cpp src/touch/layout.cpp
-                                     src/touch/state.cpp src/touch/controller_mode.cpp
+                                     src/touch/state.cpp src/touch/smart_context.cpp
+                                     src/touch/controller_mode.cpp
                                      src/touch/sprites.cpp
                                      src/touch/kenney_sprites.cpp src/touch/wos_touch_sprites.cpp
                                      src/hooks/game_state_model.cpp)

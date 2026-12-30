@@ -37,19 +37,21 @@ GameUiMode ClassifyGuestState(const GuestSnapshot& s) noexcept {
     return GameUiMode::kLoading;
   }
 
-  // Mirror the game's canonical IsCutscenePlaying() (0x82825B60): ONLY checks
-  // cutscene_debug_off == 0 && *(0x82F4E3E8) + 0x0C != 0. Do NOT check cutscene_active_byte
-  // (0x82F4E3F0) — main.66 log (20:32:13.041 / 20:33:05.468 / 20:33:09.001) proved 0x82F4E3F0
-  // stays stuck at 1 after cutscenes end, permanently locking live street gameplay behind
-  // Skip/Pause once the objective banner fades out.
-  const bool cutscene_playing =
+  // 1. QTE / TOA ALWAYS WINS over cutscene/camera/freeze signals (REA/04 §5 & Doc 03 §3)!
+  const bool qte_override =
+      s.qte_active || s.toa_active ||
+      (s.qte_banner_active && s.world_ready_byte != 0 && s.game_load_state == 0 &&
+       s.world_busy_nodes == 0);
+  // Real in-engine cutscene player (*(0x82E17640)) OR legacy CutsceneMgr (*(0x82F4E3E8)) OR
+  // fullscreen 2D cutscene quad (0x82DBBF6C) OR hero-freeze/animated-cam passive cutscene.
+  // Do NOT trust stuck 0x82F4E3F0 byte (proven stuck at 1 after cutscenes end).
+  const bool legacy_cutscene =
       (s.cutscene_debug_off == 0 && s.cutscene_mgr_ptr != 0 && s.cutscene_mgr_playing != 0);
+  const bool real_cutscene = s.cutscene_player_playing || s.display_cutscene_quad ||
+                             (s.hero_frozen && s.animated_cam_active);
+  const bool cutscene_playing = legacy_cutscene || real_cutscene;
   if (cutscene_playing) {
-    // Interactive QTE / slow-mo prompt (e.g. QTE #3 "Quickly press [B] to save civilians" where
-    // cs=1/1 fired on device at 11:48:29.444!) MUST override cutscene so the player is NEVER
-    // softlocked behind Skip/Pause.
-    if (s.qte_active || (s.qte_banner_active && s.world_ready_byte != 0 &&
-                         s.game_load_state == 0 && s.world_busy_nodes == 0)) {
+    if (qte_override) {
       return GameUiMode::kGameplay;
     }
     return GameUiMode::kCutscene;
@@ -373,6 +375,106 @@ TildePromptKind ClassifyTildePrompt(std::string_view sentence, std::string_view 
   if (out_button_id) *out_button_id = bid;
   if (out_label) *out_label = label;
   return TildePromptKind::kQte;
+}
+
+void ApplyUpgradeIdToAbilities(std::string_view id, int32_t state,
+                               UnlockedAbilities& out) noexcept {
+  if (id.empty() || state != 3) {
+    return;
+  }
+  using UA = UnlockedAbilities;
+  auto eq = [&](std::string_view k) { return id == k; };
+  auto pfx = [&](std::string_view k) { return StartsWithCI(id, k); };
+
+  if (pfx("WEB_FLURRY_")) {
+    out.bits |= UA::kWebFlurry;
+  } else if (eq("WEB_BLAST_1")) {
+    out.bits |= UA::kWebBlast;
+    out.web_blast_tier = std::max<uint8_t>(out.web_blast_tier, 1);
+  } else if (eq("WEB_BLAST_2")) {
+    out.bits |= UA::kWebBlast;
+    out.web_blast_tier = std::max<uint8_t>(out.web_blast_tier, 2);
+  } else if (eq("WEB_BLAST_3")) {
+    out.bits |= UA::kWebBlast;
+    out.web_blast_tier = std::max<uint8_t>(out.web_blast_tier, 3);
+  } else if (eq("SPIDEY_TORNADO_UPGRADE_1")) {
+    out.bits |= UA::kSpideyTornado;
+  } else if (eq("PUNCH_FLURRY_1")) {
+    out.bits |= UA::kPunchFlurry;
+    out.punch_flurry_tier = std::max<uint8_t>(out.punch_flurry_tier, 1);
+  } else if (eq("PUNCH_FLURRY_2")) {
+    out.bits |= UA::kPunchFlurry;
+    out.punch_flurry_tier = std::max<uint8_t>(out.punch_flurry_tier, 2);
+  } else if (eq("PUNCH_FLURRY_3")) {
+    out.bits |= UA::kPunchFlurry;
+    out.punch_flurry_tier = std::max<uint8_t>(out.punch_flurry_tier, 3);
+  } else if (eq("FLURRY_WEB_SLAM_1")) {
+    out.bits |= UA::kFlurryWebSlam;
+  } else if (eq("AERIAL_FURY_1")) {
+    out.bits |= UA::kAerialFury;
+    out.aerial_fury_tier = std::max<uint8_t>(out.aerial_fury_tier, 1);
+  } else if (eq("AERIAL_FURY_2")) {
+    out.bits |= UA::kAerialFury;
+    out.aerial_fury_tier = std::max<uint8_t>(out.aerial_fury_tier, 2);
+  } else if (eq("AERIAL_FURY_3")) {
+    out.bits |= UA::kAerialFury;
+    out.aerial_fury_tier = std::max<uint8_t>(out.aerial_fury_tier, 3);
+  } else if (pfx("EAGLE_KICK_")) {
+    out.bits |= UA::kEagleKick;
+  } else if (pfx("RED_COUNTER_") || pfx("BLACK_COUNTER_") || eq("COUNTER_ATTACK")) {
+    out.bits |= UA::kCounterAttack;
+  } else if (pfx("WEBCAST_BOUNCE_")) {
+    out.bits |= UA::kWebcastBounce;
+  } else if (eq("WEBCAST_CRUSH") || eq("CRITICAL_SPIDEY_TWISTS") || pfx("VARIABLE_TWIST_")) {
+    out.bits |= UA::kWebcastCrushTwist;
+  } else if (eq("CRITICAL_SPIDEY_GRIND") || pfx("SPIDEY_GRIND_")) {
+    out.bits |= UA::kWebcastGrind;
+  } else if (eq("WEBCAST_THROW")) {
+    out.bits |= UA::kWebcastThrow;
+  } else if (pfx("UPPERCUT_UPGRADE_")) {
+    out.bits |= UA::kUppercut;
+  } else if (eq("TOTAL_SUIT_CONTROL")) {
+    out.bits |= UA::kTotalSuitControl;
+  } else if (pfx("RISING_WEB_")) {
+    out.bits |= UA::kRedSpecialRisingWeb;
+  } else if (pfx("MULTI_FURY_")) {
+    out.bits |= UA::kRedSpecialMultiFury;
+  } else if (pfx("WEB_BLIZZARD_")) {
+    out.bits |= UA::kRedSpecialWebBlizzard;
+  } else if (pfx("GROUND_POUND_")) {
+    out.bits |= UA::kBlackSpecialGroundPound;
+  } else if (pfx("BEATDOWN_")) {
+    out.bits |= UA::kBlackSpecialBeatdown;
+  } else if (pfx("ICHOR_GRASP_")) {
+    out.bits |= UA::kBlackSpecialIchorGrasp;
+  } else if (eq("WEB_PULL") || pfx("ICHOR_PULL_")) {
+    out.bits |= UA::kWebPull;
+  } else if (pfx("ICHOR_SLAM_")) {
+    out.bits |= UA::kIchorSlam;
+  } else if (pfx("CHOKE_EXPLOSION_")) {
+    out.bits |= UA::kChokeExplosion;
+  } else if (eq("CAR_THROW")) {
+    out.bits |= UA::kCarThrow;
+  } else if (eq("SYMBIOTE_CHARGE")) {
+    out.bits |= UA::kSymbioteCharge;
+  } else if (eq("TENTACLE_RAGE_1")) {
+    out.bits |= UA::kTentacleRage;
+    out.tentacle_rage_tier = std::max<uint8_t>(out.tentacle_rage_tier, 1);
+  } else if (eq("TENTACLE_RAGE_2")) {
+    out.bits |= UA::kTentacleRage;
+    out.tentacle_rage_tier = std::max<uint8_t>(out.tentacle_rage_tier, 2);
+  } else if (eq("TENTACLE_RAGE_3")) {
+    out.bits |= UA::kTentacleRage;
+    out.tentacle_rage_tier = std::max<uint8_t>(out.tentacle_rage_tier, 3);
+  } else if (pfx("TENTACLE_WHIP_") || eq("TENTACLE_EXPLOSION")) {
+    out.bits |= UA::kTentacleWhip;
+  } else if (pfx("WALL_CRUSH_") || pfx("WEB_CRUSH_")) {
+    out.bits |= UA::kWallCrush;
+  } else if (pfx("WALL_SMASH_")) {
+    out.bits |= UA::kWallSmash;
+  } else if (pfx("WEB_SWEEP")) {
+    out.bits |= UA::kWebSweep;
+  }
 }
 
 }  // namespace wos::hooks

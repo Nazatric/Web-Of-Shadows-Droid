@@ -17,6 +17,7 @@
 
 #include "hooks/game_state_model.h"
 #include "touch/layout.h"
+#include "touch/smart_context.h"
 
 namespace wos::touch {
 
@@ -79,7 +80,18 @@ struct DrawItem {
   bool is_primary = false;    /**< Draws crimson/symbiote accent arc plate. */
   bool is_prompt = false;     /**< Draws warm amber contextual prompt plate. */
   bool is_qte_target = false; /**< Live gameplay QTE spotlight: full opacity, pulsing halo & badge. */
+  bool show_hold_ring = false;
+  uint8_t hold_tiers = 0;     /**< 0 = generic hold ring, 1..3 = tier notches. */
+  bool pulse_ready = false;   /**< Flurry/Counter/Branch/Bounce cue. */
+  bool dual_suit_ring = false; /**< TOTAL_SUIT_CONTROL mid-combo L3 glow. */
+  bool qte_x_rejected = false; /**< ShowXOverButton (0x825FFCD8) red-X overlay. */
+  bool qte_is_mash = false;
+  bool qte_is_chord_member = false;
+  bool qte_is_alternating = false;
+  bool qte_is_finisher = false;
+  int32_t qte_anim_id = 0;
   std::string_view qte_label; /**< Action badge shown on is_qte_target (e.g. "WEB-ZIP", "WEB SHOT"). */
+  std::string_view morph_badge; /**< Optional ability branch badge ("BOUNCE", "CRUSH", "SAVE"). */
   std::string_view icon_name; /**< Dynamic context/suit icon name in wos_touch_atlas. */
 };
 
@@ -88,8 +100,11 @@ struct DrawList {
   std::vector<UiPill> ui_pills;
   wos::hooks::GameUiMode ui_mode = wos::hooks::GameUiMode::kGameplay;
   GameplayContext gameplay_context = GameplayContext::kDefault;
+  SmartContext smart_context = SmartContext::kCalmRoam;
   InputModality modality = InputModality::kTouch;
   StickMode stick_mode = StickMode::kAuto;
+  IconTheme icon_theme = IconTheme::kAutoSuit;
+  bool use_symbiote_icons = false;
   bool is_black_suit = false;
   bool is_carrying_prop = false;
   bool is_locked_on = false;
@@ -97,11 +112,43 @@ struct DrawList {
   bool spider_sense_active = false;
   bool special_open = false;
   int special_hover_sector = -1;  // 0 = Attack (LB+X), 1 = Strike (LB+Y), 2 = Shot/Grab (LB+B)
+  bool special_slots_unlocked[3] = {true, true, true};
   bool allies_open = false;
   bool can_summon = false;
   bool ally_active = false;
   bool qte_active = false;
-  bool qte_in_cutscene = false;  // True when an interactive QTE overrides cs=1/1 (e.g. save civilians).
+  bool qte_in_cutscene = false;  // True when an interactive QTE overrides cutscene (ToA_* / save civs).
+  bool qte_is_dual_chord = false;
+  bool qte_is_dual_stick = false;
+  bool qte_is_alternating = false;
+  bool qte_is_mash = false;
+  bool qte_x_rejected = false;
+  bool qte_chord_button_enabled = true;
+  bool qte_assist_highlight = true;
+  uint8_t qte_prompt_count = 0;
+  wos::hooks::QtePromptSlot qte_prompts[4]{};
+  float qte_bridge_nx = 0.0f;
+  float qte_bridge_ny = 0.0f;
+  float qte_bridge_nr = 0.0f;
+  float qte_p0_nx = 0.0f;
+  float qte_p0_ny = 0.0f;
+  float qte_p1_nx = 0.0f;
+  float qte_p1_ny = 0.0f;
+  // Temporary QTE halos (only rendered when active; visual == hitbox!)
+  bool rs_halo_active = false;
+  float rs_halo_nx = 0.80f;
+  float rs_halo_ny = 0.66f;
+  float rs_halo_nr = 0.135f;
+  float rs_knob_dx = 0.0f;
+  float rs_knob_dy = 0.0f;
+  bool rs_pressed = false;
+  int32_t rs_qte_anim = 0;
+  bool ls_qte_rotate_active = false;
+  int32_t ls_qte_anim = 0;
+  bool dpad_qte_active = false;
+  int32_t dpad_qte_anim = 0;
+  float dpad_qte_nx = 0.50f;
+  float dpad_qte_ny = 0.72f;
   int32_t qte_button_id = -1;
   std::string_view qte_label;
   bool story_choice_active = false;
@@ -188,6 +235,19 @@ class ControlState {
   void SetSwingBoostAssist(bool enabled);
   void SetHapticsEnabled(bool enabled);
   void SetHapticCallback(std::function<void(int)> cb);
+  void SetSmartMorph(bool enabled);
+  void SetDeadzoneCompensate(bool enabled);
+  void SetStickCurve(StickCurve curve);
+  void SetSwingCameraSensitivity(float sensitivity);
+  void SetDoubleTapRecenter(bool enabled);
+  void SetQteAssistHighlight(bool enabled);
+  void SetQteChordButton(bool enabled);
+  void SetQteStickAssist(bool enabled);
+  void SetSpecialWheelEnabled(bool enabled);
+  void SetIconTheme(IconTheme theme);
+  void SetPortOptionsOpen(bool open);
+  void SetDisplayDpi(float dpi);
+  SmartContext ActiveSmartContext() const;
 
   void SetPreviewContext(std::optional<GameplayContext> ctx);
   std::optional<GameplayContext> GetPreviewContext() const;
@@ -289,6 +349,10 @@ class ControlState {
     int64_t down_ms = 0;
     float max_travel_px = 0.0f;
     bool swing_boost_active = false;  // Sliding from Swing toward Boost latches LS alongside RT.
+    bool uppercut_fired = false;      // Sliding X -> A fired atomic kX|kA once this press.
+    bool qte_rs_halo = false;         // Finger owns temporary Right Stick QTE halo.
+    bool allies_gesture = false;      // Finger owns Allies pill tap/swipe gesture.
+    bool allies_swiped = false;
   };
 
   struct UiPointer {
@@ -353,6 +417,11 @@ class ControlState {
   GameplayContext ActiveGameplayContextLocked() const;
   bool IsControlVisibleInContextLocked(const Control& c, GameplayContext ctx) const;
   std::string_view DynamicIconForControlLocked(const Control& c, GameplayContext ctx) const;
+  SmartContextInputs BuildSmartInputsLocked(int64_t now_ms) const;
+  bool ComputeDualQteGeometryLocked(float& p0x, float& p0y, float& p1x, float& p1y,
+                                    float& bx, float& by, float& br) const;
+  void QueueQteTapOrMashLocked(uint16_t buttons, uint8_t lt, uint8_t rt, bool is_mash,
+                               bool is_dual_chord, int64_t now_ms);
   void EmitHapticLocked(int ms) const;
   float HitRadius(const Control& c) const;
   const Control* HitTest(float x, float y) const;
@@ -385,6 +454,20 @@ class ControlState {
   bool swing_boost_assist_ = true;
   bool haptics_enabled_ = true;
   bool snap_grid_ = true;
+  bool smart_morph_ = true;
+  bool deadzone_compensate_ = true;
+  StickCurve stick_curve_ = StickCurve::kBalanced;
+  float swing_camera_sensitivity_ = 1.10f;
+  bool double_tap_recenter_ = true;
+  bool qte_assist_highlight_ = true;
+  bool qte_chord_button_ = true;
+  bool qte_stick_assist_ = true;
+  bool special_wheel_enabled_ = true;
+  IconTheme icon_theme_ = IconTheme::kAutoSuit;
+  bool port_options_open_ = false;
+  float display_dpi_ = 0.0f;
+  mutable SmartContextResolver smart_resolver_{};
+  mutable SmartContext last_smart_ctx_ = SmartContext::kCalmRoam;
   std::function<void(int)> haptic_cb_;
   std::optional<GameplayContext> preview_context_;
   std::optional<bool> suit_override_;
@@ -409,7 +492,7 @@ class ControlState {
   mutable bool cutscene_force_gameplay_override_ = false;
   int64_t last_cam_tap_ms_ = 0;
 
-  // Direct native screen-drag camera look (replaces virtual right joystick).
+  // Direct native screen-drag camera look (DPI-normalized, flick boost, smooth decay; zero drift).
   bool cam_active_ = false;
   uint32_t cam_pointer_id_ = UINT32_MAX;
   float cam_down_x_ = 0.0f;
@@ -421,9 +504,16 @@ class ControlState {
   float cam_cycle_accum_x_ = 0.0f;
   mutable float cam_pending_dx_ = 0.0f;
   mutable float cam_pending_dy_ = 0.0f;
+  mutable float cam_smooth_rx_ = 0.0f;
+  mutable float cam_smooth_ry_ = 0.0f;
+  mutable int64_t cam_last_read_ms_ = 0;
   float cam_vel_x_ = 0.0f;
   float cam_vel_y_ = 0.0f;
   int64_t cam_last_move_ms_ = 0;
+  int64_t cam_last_release_ms_ = 0;
+  int qte_alt_active_idx_ = 0;
+  float qte_ls_orbit_angle_ = 0.0f;
+  float qte_rs_orbit_angle_ = 0.0f;
 
   // Minimap tap-to-pause tracker (bottom-left circular minimap -> kStart).
   bool minimap_pending_ = false;

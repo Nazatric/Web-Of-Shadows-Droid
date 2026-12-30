@@ -26,6 +26,7 @@
 #include "hooks/game_state.h"
 #include "hooks/game_state_model.h"
 #include "hooks/menu_options_hooks.h"
+#include "hooks/pause_menu_data.h"
 #include "touch/atlas.h"
 #include "touch/controller_mode.h"
 #include "touch/controls.h"
@@ -578,6 +579,16 @@ void TouchOverlay::ApplyTouchSettings() {
   controls_.SetSwingBoostAssist(settings.swing_boost_assist.Get());
   controls_.SetHapticsEnabled(settings.haptics.Get());
   controls_.SetSnapGrid(settings.snap_grid.Get());
+  controls_.SetSmartMorph(settings.smart_morph.Get());
+  controls_.SetDeadzoneCompensate(settings.deadzone_compensate.Get());
+  controls_.SetStickCurve(ParseStickCurve(settings.stick_curve.Get()));
+  controls_.SetSwingCameraSensitivity(static_cast<float>(settings.swing_camera_sensitivity.Get()));
+  controls_.SetDoubleTapRecenter(settings.double_tap_recenter.Get());
+  controls_.SetQteAssistHighlight(settings.qte_assist_highlight.Get());
+  controls_.SetQteChordButton(settings.qte_chord_button.Get());
+  controls_.SetQteStickAssist(settings.qte_stick_assist.Get());
+  controls_.SetSpecialWheelEnabled(settings.special_wheel.Get());
+  controls_.SetIconTheme(ParseIconTheme(settings.icon_theme.Get()));
 
   const Layout current_layout = controls_.GetLayout();
   const bool physical_controller_connected = controls_.PhysicalControllerConnected();
@@ -729,9 +740,51 @@ bool TouchOverlay::Draw(ImGuiIO& io) {
     options_open_ = false;
     wos::hooks::ClosePauseOptions();
   }
+  // WoS-City-style native Pause Hub: opens automatically when the player pauses or taps Map,
+  // unless they explicitly dismissed it ("Original pause menu" / "Resume game") for this session.
+  if (pause_visible && !main_menu_options && !options_open_) {
+    pause_hub_last_seen_ms_ = now_ms_entry;
+    if (!pause_dismissed_ && !pause_hub_open_) {
+      pause_hub_open_ = true;
+    }
+  } else if (!pause_visible && now_ms_entry - pause_hub_last_seen_ms_ > 400) {
+    pause_hub_open_ = false;
+    pause_dismissed_ = false;
+  }
+  if (options_open_ || main_menu_options) {
+    pause_hub_open_ = false;
+  }
+  if (pause_hub_open_ && !pause_hub_was_open_) {
+    pause_data_ = wos::hooks::SamplePauseMenuSnapshot();
+    pause_data_last_poll_ms_ = now_ms_entry;
+    pause_hub_tab_ = PauseHubTab::kMap;
+    pause_nav_hi_pos_ = 0.0f;
+    pause_list_hi_y_ = 0.0f;
+    pause_map_sel_ = 0;
+    pause_map_selected_marker_ = -1;
+    pause_map_initialized_ = false;
+    pause_skill_suit_ = pause_data_.is_black_suit ? 1 : 0;
+    pause_skill_cat_ = 0;
+    pause_skill_sel_idx_ = -1;
+    pause_ally_sel_ = 0;
+    pause_game_sel_ = 0;
+    pause_game_confirm_ = 0;
+    pause_game_confirm_deadline_ms_ = 0;
+    active_section_ = MenuSection::kGraphics;
+    section_changed_ = true;
+    selected_row_ = 0;
+    focus_ = MenuFocus::kPane;
+    g_rows_swipe = {};
+    g_sidebar_swipe = {};
+    g_pending_save_deadline_ms = 0;
+    wos::hooks::RequestPlayUiSfx("ui_SCREEN_SWITCH");
+  }
+  pause_hub_was_open_ = pause_hub_open_;
   last_pause_tab_ = pause_visible ? snapshot.pause_active_tab : -1;
   pause_visible_prev_ = pause_visible;
   const bool in_options = options_open_;
+  const bool in_pause_hub = pause_hub_open_ && !in_options;
+  wos::hooks::SetPauseHubInputBlocked(in_pause_hub || in_options);
   if (in_options && !was_in_options_) {
     focus_ = MenuFocus::kPane;
     selected_row_ = 0;
@@ -772,11 +825,13 @@ bool TouchOverlay::Draw(ImGuiIO& io) {
   // Anti-lockout invariant: NEVER kill touch navigation on Start Screen, Menus, Cutscenes, or
   // Port Options even if gameplay touch controls were toggled OFF!
   const bool ui_touch_allowed =
-      !physical_controller_connected && !boot_curtain && (in_menu_or_cs || in_options);
+      !physical_controller_connected && !boot_curtain &&
+      (in_menu_or_cs || in_options || in_pause_hub);
   controls_.SetUiTouchAllowed(ui_touch_allowed);
   const bool hide_pad = physical_controller_connected ||
-                        (!touch_enabled && !ui_touch_allowed) || in_options || edit_mode ||
-                        boot_curtain;
+                        (!touch_enabled && !ui_touch_allowed) || in_options || in_pause_hub ||
+                        edit_mode || boot_curtain;
+  controls_.SetPortOptionsOpen(options_open_ || in_pause_hub);
   controls_.SetOverlayHidden(hide_pad);
   controls_.SetAutoHideInMenus(auto_hide);
   // kStartScreen, kMenu, and kCutscene always allow contextual touch pills when on touch (with
@@ -814,7 +869,7 @@ bool TouchOverlay::Draw(ImGuiIO& io) {
     item.knob_dy *= sy;
   }
 
-  if ((touch_enabled || ui_touch_allowed) && !in_options && !edit_mode) {
+  if ((touch_enabled || ui_touch_allowed) && !in_options && !in_pause_hub && !edit_mode) {
     if (!size_logged_) {
       size_logged_ = true;
       REXLOG_INFO("touch: controls laid out for a {}x{} window, drawn at {}x{} ({:.2f}x scale)",
@@ -833,7 +888,7 @@ bool TouchOverlay::Draw(ImGuiIO& io) {
   // physical controller is driving input, tapping anywhere reveals a sleek top-right recovery pill
   // for 4.5s so they can ALWAYS turn touch controls back ON in one tap.
   if (!touch_enabled && observed_mode == wos::hooks::GameUiMode::kGameplay && !in_options &&
-      !edit_mode && !boot_curtain && !physical_controller_connected &&
+      !in_pause_hub && !edit_mode && !boot_curtain && !physical_controller_connected &&
       controls_.Modality() != InputModality::kController) {
     const int64_t now_ms = ControlState::NowMs();
     if (io.MouseClicked[0]) {
@@ -887,6 +942,13 @@ bool TouchOverlay::Draw(ImGuiIO& io) {
     // Our menu owns the pad and the whole screen while it is up: no guest nav, no touch drops.
     controls_.SetOptionsNavActive(true, true);
     DrawOptionsHub(io, true);
+    DrawShaderPrewarmHud(io);
+    return true;
+  } else if (in_pause_hub) {
+    editor_was_open_ = false;
+    controls_.SetPreviewContext(std::nullopt);
+    controls_.SetOptionsNavActive(true, true);
+    DrawPauseHub(io, snapshot);
     DrawShaderPrewarmHud(io);
     return true;
   } else if (logical.ui_mode == wos::hooks::GameUiMode::kGameplay && Settings().enabled.Get()) {
@@ -1090,6 +1152,95 @@ void BlitWosSprite(ImDrawList& dl, const Atlas& atlas, std::string_view name,
               ImVec2(center.x + half_size, center.y + half_size), uv0, uv1, tint);
 }
 
+std::string_view MapManifestSlotName(std::string_view logical) noexcept {
+  if (logical == "icon_suit_red" || logical == "icon_suit_black") return "icon_suit_switch";
+  if (logical == "icon_throw") return "icon_car_throw";
+  if (logical == "icon_map") return "icon_map_upgrades";
+  return logical;
+}
+
+// Draws a full-color custom dual-suit artist button (BLUE/ = Classic, RED'S/ = Symbiote) with
+// instant _pressed swap and ZERO tint wash. Returns true if a baked full-color plate PNG was
+// rendered (caller must NOT draw plate_default behind it!). Returns false if a legacy white
+// silhouette sprite was drawn instead.
+bool BlitDualSuitIcon(ImDrawList& dl, const Atlas& atlas, std::string_view logical_name,
+                      bool symbiote, bool pressed, ImVec2 center, float half_size, float alpha,
+                      ImU32 legacy_tint) {
+  const std::string_view slot = MapManifestSlotName(logical_name);
+  char key[96]{};
+  auto try_blit = [&](std::string_view base, bool sym, bool pr) -> bool {
+    const int n = std::snprintf(key, sizeof(key), "%.*s__%s%s",
+                                static_cast<int>(base.size()), base.data(),
+                                sym ? "symbiote" : "classic", pr ? "_pressed" : "");
+    if (n <= 0 || static_cast<size_t>(n) >= sizeof(key)) {
+      return false;
+    }
+    const std::string_view sv(key, static_cast<size_t>(n));
+    if (atlas.FindWos(sv) != nullptr) {
+      // Full-color: white tint only (NO tint wash, alpha controls opacity/dimming).
+      BlitWosSprite(dl, atlas, sv, center, half_size,
+                    WithAlpha(IM_COL32(255, 255, 255, 255), alpha));
+      return true;
+    }
+    return false;
+  };
+  if (pressed && try_blit(slot, symbiote, true)) return true;
+  if (try_blit(slot, symbiote, false)) return true;
+  // Cross-suit fallback for suit-exclusive icons (e.g. icon_car_throw -> Symbiote/fallback icon_grab)
+  if (slot == "icon_car_throw") {
+    if (pressed && try_blit("icon_grab", symbiote, true)) return true;
+    if (try_blit("icon_grab", symbiote, false)) return true;
+  }
+  if (pressed && try_blit(slot, !symbiote, true)) return true;
+  if (try_blit(slot, !symbiote, false)) return true;
+  // Legacy white silhouette fallback (for missing artist icons like pause/camera/call/dismiss).
+  BlitWosSprite(dl, atlas, logical_name, center, half_size * 0.62f, legacy_tint);
+  return false;
+}
+
+void DrawQteRotateArcHint(ImDrawList& dl, ImVec2 center, float radius, int32_t anim_id,
+                          float alpha, float time_s) {
+  if (!IsStickRotateAnim(anim_id)) {
+    return;
+  }
+  constexpr float kPi = 3.14159265f;
+  const bool cw = IsStickRotateCw(anim_id);
+  const float dir = cw ? 1.0f : -1.0f;
+  const float sweep = 1.45f * kPi;
+  const float start = std::fmod(time_s * 3.2f * dir, 2.0f * kPi);
+  const ImU32 gold = WithAlpha(IM_COL32(255, 200, 61, 255), alpha * 0.95f);
+  dl.PathClear();
+  dl.PathArcTo(center, radius, start, start + sweep * dir, 36);
+  dl.PathStroke(gold, 0, 4.0f);
+  // Crisp arrowhead at leading edge
+  const float tip_a = start + sweep * dir;
+  const ImVec2 tip(center.x + std::cos(tip_a) * radius, center.y + std::sin(tip_a) * radius);
+  const float tx = -std::sin(tip_a) * dir;
+  const float ty = std::cos(tip_a) * dir;
+  const float nx = std::cos(tip_a);
+  const float ny = std::sin(tip_a);
+  const float ah = std::max(10.0f, radius * 0.16f);
+  dl.AddTriangleFilled(tip,
+                       ImVec2(tip.x - tx * ah + nx * ah * 0.65f, tip.y - ty * ah + ny * ah * 0.65f),
+                       ImVec2(tip.x - tx * ah - nx * ah * 0.65f, tip.y - ty * ah - ny * ah * 0.65f),
+                       gold);
+}
+
+void DrawTierNotches(ImDrawList& dl, ImVec2 center, float radius, uint8_t tiers, ImU32 col) {
+  if (tiers == 0) {
+    return;
+  }
+  constexpr float kPi = 3.14159265f;
+  for (uint8_t i = 0; i < tiers; ++i) {
+    const float a = -kPi * 0.5f + (static_cast<float>(i) + 1.0f) * (2.0f * kPi / static_cast<float>(tiers));
+    const ImVec2 p0(center.x + std::cos(a) * (radius - 3.5f),
+                    center.y + std::sin(a) * (radius - 3.5f));
+    const ImVec2 p1(center.x + std::cos(a) * (radius + 3.5f),
+                    center.y + std::sin(a) * (radius + 3.5f));
+    dl.AddLine(p0, p1, col, 2.2f);
+  }
+}
+
 std::string_view QteLabelForButtonId(int32_t bid) {
   switch (bid) {
     case wos::hooks::guest_addrs::kGameBtnRT: return "WEB-ZIP";
@@ -1100,6 +1251,11 @@ std::string_view QteLabelForButtonId(int32_t bid) {
     case wos::hooks::guest_addrs::kGameBtnX: return "MASH";
     case wos::hooks::guest_addrs::kGameBtnLB: return "SPRINT";
     case wos::hooks::guest_addrs::kGameBtnRB: return "CLIMB";
+    case wos::hooks::guest_addrs::kGameBtnDPad:
+    case wos::hooks::guest_addrs::kGameBtnDPadAlias:
+      return "D-PAD";
+    case wos::hooks::guest_addrs::kGameBtnLS: return "MOVE";
+    case wos::hooks::guest_addrs::kGameBtnRS: return "LOOK";
     default: return "TAP";
   }
 }
@@ -1114,9 +1270,11 @@ std::string_view QteIconForButtonId(int32_t bid) {
     case wos::hooks::guest_addrs::kGameBtnRB: return "icon_shield";
     case wos::hooks::guest_addrs::kGameBtnLT: return "icon_sense";
     case wos::hooks::guest_addrs::kGameBtnRT: return "icon_zip";
+    case wos::hooks::guest_addrs::kGameBtnDPad:
+    case wos::hooks::guest_addrs::kGameBtnDPadAlias:
+      return "icon_dpad_arrow";
     case wos::hooks::guest_addrs::kGameBtnLS: return "stick_thumb";
     case wos::hooks::guest_addrs::kGameBtnRS: return "icon_camera";
-    case wos::hooks::guest_addrs::kGameBtnArrow: return "icon_swipe";
     default: return "icon_repeat";
   }
 }
@@ -1143,49 +1301,111 @@ void TouchOverlay::DrawSpecialWheel(ImDrawList& dl, const DrawList& list, float 
       break;
     }
   }
-  const float cx = (sp ? sp->x : 0.642f) * list.width;
-  const float cy = (sp ? sp->y : 0.388f) * list.height;
+  const float cx = (sp ? sp->x : 0.625f) * list.width;
+  const float cy = (sp ? sp->y : 0.410f) * list.height;
   const float min_dim = std::min(list.width, list.height);
   const float r = min_dim * 0.155f;
-  const ImU32 accent = list.is_black_suit ? IM_COL32(216, 220, 255, 255)
-                                          : IM_COL32(255, 57, 74, 255);
+  const ImU32 accent = list.use_symbiote_icons ? IM_COL32(216, 220, 255, 255)
+                                               : IM_COL32(255, 57, 74, 255);
   const char* icons[3] = {"icon_attack", "icon_strike",
-                          list.is_black_suit ? "icon_grab" : "icon_shot"};
-  // Left/down-left arc fan away from shield/attack (matches ControlState::SpecialSectorAtLocked).
+                          list.use_symbiote_icons ? "icon_grab" : "icon_shot"};
+  const char* names[3] = {
+      list.use_symbiote_icons ? "POUND" : "RISING",
+      list.use_symbiote_icons ? "BEATDOWN" : "FURY",
+      list.use_symbiote_icons ? "GRASP" : "BLIZZARD",
+  };
   const ImVec2 offsets[3] = {ImVec2(-1.02f * r, -0.10f * r), ImVec2(-0.76f * r, 0.72f * r),
                              ImVec2(0.02f * r, 0.98f * r)};
   for (int i = 0; i < 3; ++i) {
+    if (!list.special_slots_unlocked[i]) {
+      continue;  // Never display locked Special Attack slots (Doc 02 §2).
+    }
     const ImVec2 pos(cx + offsets[i].x, cy + offsets[i].y);
     const float br = min_dim * 0.052f;
     const bool hover = (list.special_hover_sector == i);
-    const ImU32 plate_tint = WithAlpha(IM_COL32(255, 255, 255, 255), alpha);
-    const ImU32 icon_tint = hover ? WithAlpha(accent, alpha)
-                                  : WithAlpha(IM_COL32(255, 255, 255, 255), alpha);
-    BlitWosSprite(dl, wos_atlas_, hover ? "plate_primary" : "plate_default", pos, br, plate_tint);
-    if (hover) {
-      dl.AddCircle(pos, br * 0.97f, WithAlpha(accent, alpha), 36, 2.2f);
+    const bool baked = BlitDualSuitIcon(dl, wos_atlas_, icons[i], list.use_symbiote_icons, hover,
+                                        pos, br, hover ? 1.0f : alpha,
+                                        WithAlpha(IM_COL32(255, 255, 255, 255), alpha));
+    if (!baked) {
+      BlitWosSprite(dl, wos_atlas_, hover ? "plate_primary" : "plate_default", pos, br,
+                    WithAlpha(IM_COL32(255, 255, 255, 255), alpha));
+      BlitWosSprite(dl, wos_atlas_, icons[i], pos, br * 0.60f,
+                    hover ? WithAlpha(accent, alpha) : WithAlpha(IM_COL32(255, 255, 255, 255), alpha));
     }
-    BlitWosSprite(dl, wos_atlas_, icons[i], pos, br * 0.60f, icon_tint);
+    if (hover) {
+      dl.AddCircle(pos, br * 1.06f, WithAlpha(accent, 1.0f), 36, 2.8f);
+      const float fsz = std::max(10.5f, min_dim * 0.019f);
+      MenuText(dl, ImVec2(pos.x, pos.y + br * 1.12f), names[i], fsz,
+               IM_COL32(255, 244, 210, 255), wos::ui::TextAlign::kCenter);
+    }
   }
 }
 
 void TouchOverlay::DrawQtePrompt(ImDrawList& dl, const DrawList& list, float alpha) {
   const float min_dim = std::min(list.width, list.height);
+  const float time_s = static_cast<float>(ControlState::NowMs()) * 0.001f;
+  const float pulse = 0.5f + 0.5f * std::sin(time_s * 11.0f);
+  const ImU32 crimson = IM_COL32(255, 46, 46, 255);
+  const ImU32 warm_gold = IM_COL32(255, 200, 61, 255);
+
+  // Cutscene Dual-Button QTE pair + glowing tappable Chord Bridge (Doc 06 §4)!
+  if (list.qte_is_dual_chord && list.qte_prompt_count >= 2 && list.qte_bridge_nr > 0.0f) {
+    const ImVec2 p0(list.qte_p0_nx * list.width, list.qte_p0_ny * list.height);
+    const ImVec2 p1(list.qte_p1_nx * list.width, list.qte_p1_ny * list.height);
+    const ImVec2 bc(list.qte_bridge_nx * list.width, list.qte_bridge_ny * list.height);
+    const float br = list.qte_bridge_nr * min_dim;
+    const float btn_r = min_dim * 0.088f * (1.0f + 0.07f * pulse);
+    if (list.qte_chord_button_enabled) {
+      dl.AddLine(p0, p1, WithAlpha(warm_gold, alpha * (0.45f + 0.35f * pulse)), 9.0f);
+      dl.AddLine(p0, p1, WithAlpha(IM_COL32(255, 255, 240, 255), alpha * 0.85f), 2.8f);
+      dl.AddCircleFilled(bc, br * 0.92f, WithAlpha(IM_COL32(22, 16, 20, 225), alpha), 32);
+      dl.AddCircle(bc, br * (0.96f + 0.05f * pulse), WithAlpha(warm_gold, alpha), 32, 3.2f);
+      MenuText(dl, ImVec2(bc.x, bc.y - MenuLineHeight(min_dim * 0.022f) * 0.5f), "BOTH",
+               std::max(12.0f, min_dim * 0.022f), IM_COL32(255, 246, 210, 255),
+               wos::ui::TextAlign::kCenter);
+    }
+    for (int i = 0; i < 2; ++i) {
+      const ImVec2 cp = (i == 0) ? p0 : p1;
+      const auto& qp = list.qte_prompts[i];
+      dl.AddCircleFilled(cp, btn_r * 1.18f, WithAlpha(crimson, alpha * (0.14f + 0.10f * pulse)), 40);
+      dl.AddCircle(cp, btn_r * (1.08f + 0.07f * pulse), WithAlpha(warm_gold, alpha), 40, 3.4f);
+      const bool baked = BlitDualSuitIcon(dl, wos_atlas_, QteIconForButtonId(qp.btn_id),
+                                          list.use_symbiote_icons, false, cp, btn_r, alpha,
+                                          WithAlpha(IM_COL32(255, 255, 255, 255), alpha));
+      if (!baked) {
+        BlitWosSprite(dl, wos_atlas_, "plate_qte", cp, btn_r, WithAlpha(IM_COL32(255, 255, 255, 255), alpha));
+        BlitWosSprite(dl, wos_atlas_, QteIconForButtonId(qp.btn_id), cp, btn_r * 0.62f,
+                      WithAlpha(IM_COL32(255, 255, 255, 255), alpha));
+      }
+      if (qp.x_rejected) {
+        BlitDualSuitIcon(dl, wos_atlas_, "icon_reject_x", list.use_symbiote_icons, false, cp,
+                         btn_r * 0.90f, 0.95f, WithAlpha(crimson, 0.95f));
+      }
+    }
+    return;
+  }
+
   const ImVec2 center(list.width * 0.82f, list.height * 0.65f);
   const float base_r = min_dim * 0.125f;
-  const float pulse = 0.5f + 0.5f * std::sin(static_cast<float>(ControlState::NowMs()) * 0.011f);
   const float r = base_r * (1.00f + 0.08f * pulse);
-  const ImU32 crimson = IM_COL32(255, 57, 74, 255);
-  const ImU32 warm_gold = IM_COL32(255, 224, 150, 255);
   dl.AddCircleFilled(center, r * 1.18f, WithAlpha(crimson, alpha * (0.14f + 0.10f * pulse)), 48);
   dl.AddCircle(center, r * (1.14f + 0.10f * pulse),
                WithAlpha(crimson, alpha * (0.35f + 0.30f * pulse)), 48, 4.2f);
   dl.AddCircle(center, r * (1.04f + 0.05f * pulse),
                WithAlpha(warm_gold, alpha * (0.72f + 0.28f * pulse)), 48, 2.8f);
-  BlitWosSprite(dl, wos_atlas_, "plate_qte", center, r, WithAlpha(IM_COL32(255, 255, 255, 255), alpha));
-  dl.AddCircleFilled(center, r * 0.92f, WithAlpha(crimson, alpha * (0.16f + 0.10f * pulse)), 40);
-  BlitWosSprite(dl, wos_atlas_, QteIconForButtonId(list.qte_button_id), center, r * 0.62f,
-                WithAlpha(IM_COL32(255, 255, 255, 255), alpha));
+  const bool baked = BlitDualSuitIcon(dl, wos_atlas_, QteIconForButtonId(list.qte_button_id),
+                                      list.use_symbiote_icons, false, center, r, alpha,
+                                      WithAlpha(IM_COL32(255, 255, 255, 255), alpha));
+  if (!baked) {
+    BlitWosSprite(dl, wos_atlas_, "plate_qte", center, r, WithAlpha(IM_COL32(255, 255, 255, 255), alpha));
+    dl.AddCircleFilled(center, r * 0.92f, WithAlpha(crimson, alpha * (0.16f + 0.10f * pulse)), 40);
+    BlitWosSprite(dl, wos_atlas_, QteIconForButtonId(list.qte_button_id), center, r * 0.62f,
+                  WithAlpha(IM_COL32(255, 255, 255, 255), alpha));
+  }
+  if (list.qte_x_rejected) {
+    BlitDualSuitIcon(dl, wos_atlas_, "icon_reject_x", list.use_symbiote_icons, false, center,
+                     r * 0.92f, 0.95f, WithAlpha(crimson, 0.95f));
+  }
   const std::string_view label =
       !list.qte_label.empty() ? list.qte_label : QteLabelForButtonId(list.qte_button_id);
   const float fsz = std::max(13.0f, min_dim * 0.026f);
@@ -1210,17 +1430,15 @@ void TouchOverlay::DrawStoryChoice(ImDrawList& dl, const DrawList& list, float a
   const float r = min_dim * 0.105f;
   const ImVec2 left(list.width * 0.325f, list.height * 0.68f);
   const ImVec2 right(list.width * 0.675f, list.height * 0.68f);
-  const ImU32 white = IM_COL32(255, 255, 255, 255);
   const ImU32 red_accent = IM_COL32(255, 57, 74, 255);
   const ImU32 black_accent = IM_COL32(216, 220, 255, 255);
   const float ring_w = std::clamp(r * 0.045f, 2.2f, 3.5f);
-  BlitWosSprite(dl, wos_atlas_, "plate_primary", left, r, WithAlpha(white, alpha));
-  dl.AddCircle(left, r * 0.96f, WithAlpha(red_accent, alpha), 40, ring_w);
-  BlitWosSprite(dl, wos_atlas_, "icon_suit_red", left, r * 0.62f, WithAlpha(red_accent, alpha));
-  BlitWosSprite(dl, wos_atlas_, "plate_primary", right, r, WithAlpha(white, alpha));
-  dl.AddCircle(right, r * 0.96f, WithAlpha(black_accent, alpha), 40, ring_w);
-  BlitWosSprite(dl, wos_atlas_, "icon_suit_black", right, r * 0.62f,
-                WithAlpha(black_accent, alpha));
+  dl.AddCircle(left, r * 1.06f, WithAlpha(red_accent, alpha), 40, ring_w);
+  BlitDualSuitIcon(dl, wos_atlas_, "icon_choice_red", false, false, left, r, alpha,
+                   WithAlpha(red_accent, alpha));
+  dl.AddCircle(right, r * 1.06f, WithAlpha(black_accent, alpha), 40, ring_w);
+  BlitDualSuitIcon(dl, wos_atlas_, "icon_choice_black", true, false, right, r, alpha,
+                   WithAlpha(black_accent, alpha));
 }
 
 void TouchOverlay::DrawAlliesDrawer(ImDrawList& dl, const DrawList& list, float alpha) {
@@ -1283,53 +1501,95 @@ void TouchOverlay::DrawControls(ImGuiIO& io, const DrawList& list, bool behind_w
       const float r = item.radius * scale_anim;
 
       if (have_wos) {
+        const bool symbiote = list.use_symbiote_icons;
         if (c.IsStick()) {
-          BlitWosSprite(dl, wos_atlas_, "stick_base", center, r, WithAlpha(white, alpha));
-          if (auto_sprint && item.pressed) {
+          if (!BlitDualSuitIcon(dl, wos_atlas_, "stick_base", symbiote, item.pressed, center, r,
+                                alpha, WithAlpha(white, alpha))) {
+            BlitWosSprite(dl, wos_atlas_, "stick_base", center, r, WithAlpha(white, alpha));
+          }
+          if (list.ls_qte_rotate_active) {
+            DrawQteRotateArcHint(dl, center, r * 1.10f, list.ls_qte_anim, 1.0f,
+                                 static_cast<float>(ControlState::NowMs()) * 0.001f);
+          } else if (auto_sprint && item.pressed) {
             const float travel = std::hypot(item.knob_dx, item.knob_dy);
             if (item.radius > 1.0f && travel >= item.radius * 0.86f) {
-              dl.AddCircle(center, r * 1.03f, WithAlpha(accent, alpha * 0.88f), 40, kThinRim);
+              dl.AddCircle(center, r * 1.04f, WithAlpha(accent, alpha * 0.90f), 40, kThinRim);
             }
           }
           const ImVec2 knob(item.x + item.knob_dx * 0.72f, item.y + item.knob_dy * 0.72f);
-          BlitWosSprite(dl, wos_atlas_, "stick_thumb", knob, r * 0.42f, WithAlpha(white, alpha));
+          if (!BlitDualSuitIcon(dl, wos_atlas_, "stick_thumb", symbiote, item.pressed, knob,
+                                r * 0.42f, alpha, WithAlpha(white, alpha))) {
+            BlitWosSprite(dl, wos_atlas_, "stick_thumb", knob, r * 0.42f, WithAlpha(white, alpha));
+          }
         } else {
-          if (item.is_qte_target) {
+          // Outer rings ONLY — never cover the glossy custom artist icon inside!
+          if (item.is_qte_target && list.qte_assist_highlight) {
             dl.AddCircleFilled(center, r * 1.24f,
                                WithAlpha(accent, 0.14f + 0.10f * qte_pulse), 44);
             dl.AddCircle(center, r * (1.14f + 0.10f * qte_pulse),
-                         WithAlpha(accent, 0.36f + 0.28f * qte_pulse), 44, 4.0f);
-            dl.AddCircle(center, r * (1.04f + 0.05f * qte_pulse),
-                         WithAlpha(warm_gold, 0.75f + 0.25f * qte_pulse), 44, 2.8f);
-          }
-          // Uniform clean obsidian glass plate at rest — NO permanent thick red ring on attack/swing!
-          const std::string_view plate =
-              item.is_qte_target ? "plate_qte"
-                                 : (item.is_prompt ? "plate_prompt" : "plate_default");
-          BlitWosSprite(dl, wos_atlas_, plate, center, r, WithAlpha(white, alpha));
-          if (item.pressed || item.active || item.is_qte_target) {
-            const float fill_a =
-                item.is_qte_target ? (0.16f + 0.12f * qte_pulse) : (alpha * 0.16f);
-            dl.AddCircleFilled(center, r * 0.92f, WithAlpha(accent, fill_a), 36);
-            if (!item.is_qte_target) {
-              dl.AddCircle(center, r * 0.97f, WithAlpha(accent, alpha * 0.95f), 40, kThinRim);
+                         WithAlpha(accent, 0.40f + 0.28f * qte_pulse), 44, 4.0f);
+            dl.AddCircle(center, r * (1.05f + 0.04f * qte_pulse),
+                         WithAlpha(warm_gold, 0.80f + 0.20f * qte_pulse), 44, 2.8f);
+            if (item.qte_is_mash) {
+              dl.AddCircle(center, r * (1.22f + 0.08f * qte_pulse),
+                           WithAlpha(warm_gold, 0.65f), 44, 2.0f);
+            }
+          } else if (item.dual_suit_ring) {
+            // TOTAL_SUIT_CONTROL mid-combo switch glow (crimson <-> indigo).
+            dl.AddCircle(center, r * 1.09f, WithAlpha(IM_COL32(255, 57, 74, 255), alpha * 0.90f),
+                         36, 2.4f);
+            dl.AddCircle(center, r * 1.16f, WithAlpha(IM_COL32(165, 145, 255, 255), alpha * 0.72f),
+                         36, 1.8f);
+          } else if (item.pulse_ready) {
+            const float p = 0.5f + 0.5f * std::sin(static_cast<float>(ControlState::NowMs()) * 0.008f);
+            dl.AddCircle(center, r * (1.05f + 0.05f * p),
+                         WithAlpha(warm_gold, alpha * (0.55f + 0.40f * p)), 36, 2.6f);
+          } else if (item.show_hold_ring) {
+            dl.AddCircle(center, r * 1.06f, WithAlpha(accent, alpha * 0.42f), 36, 2.0f);
+            if (item.hold_tiers > 0) {
+              DrawTierNotches(dl, center, r * 1.06f, item.hold_tiers,
+                              WithAlpha(warm_gold, alpha * 0.85f));
             }
           }
-          if (item.hold_progress > 0.01f) {
-            DrawArcProgress(dl, center, r * 1.03f, item.hold_progress,
-                            WithAlpha(accent, alpha * 0.95f), kThinRim + 0.3f);
-          }
-          const ImU32 icon_tint =
+          // Full-color custom dual-suit artist icon with _pressed swap & NO baked double plate!
+          const ImU32 legacy_tint =
               item.is_qte_target
                   ? white
                   : ((item.pressed || item.active)
                          ? WithAlpha(accent, alpha)
                          : WithAlpha(flash > 0.1f ? pressed_col : white, alpha));
-          BlitWosSprite(dl, wos_atlas_, item.icon_name, center, r * 0.60f, icon_tint);
-          if (item.is_qte_target && !item.qte_label.empty()) {
+          const bool drew_baked = BlitDualSuitIcon(dl, wos_atlas_, item.icon_name, symbiote,
+                                                   item.pressed, center, r, alpha, legacy_tint);
+          if (!drew_baked) {
+            const std::string_view plate =
+                item.is_qte_target ? "plate_qte"
+                                   : (item.is_prompt ? "plate_prompt" : "plate_default");
+            BlitWosSprite(dl, wos_atlas_, plate, center, r, WithAlpha(white, alpha));
+            if (item.pressed || item.active || item.is_qte_target) {
+              dl.AddCircleFilled(center, r * 0.92f,
+                                 WithAlpha(accent, item.is_qte_target ? 0.22f : alpha * 0.16f), 36);
+              if (!item.is_qte_target) {
+                dl.AddCircle(center, r * 0.97f, WithAlpha(accent, alpha * 0.95f), 40, kThinRim);
+              }
+            }
+            BlitWosSprite(dl, wos_atlas_, item.icon_name, center, r * 0.60f, legacy_tint);
+          } else if (item.active && !item.pressed && !item.is_qte_target) {
+            dl.AddCircle(center, r * 1.04f, WithAlpha(accent, alpha * 0.88f), 40, kThinRim);
+          }
+          if (item.hold_progress > 0.01f) {
+            DrawArcProgress(dl, center, r * 1.08f, item.hold_progress,
+                            WithAlpha(accent, alpha * 0.98f), kThinRim + 0.6f);
+          }
+          if (item.qte_x_rejected) {
+            BlitDualSuitIcon(dl, wos_atlas_, "icon_reject_x", symbiote, false, center, r * 0.88f,
+                             0.95f, WithAlpha(IM_COL32(255, 46, 46, 255), 0.95f));
+          }
+          const std::string_view badge =
+              (item.is_qte_target && !item.qte_label.empty()) ? item.qte_label : item.morph_badge;
+          if (!badge.empty()) {
             const float min_dim = std::min(list.width, list.height);
-            const float fsz = std::max(11.5f, min_dim * 0.021f);
-            const std::string badge_str(item.qte_label);
+            const float fsz = std::max(11.0f, min_dim * 0.020f);
+            const std::string badge_str(badge);
             const float tw = MenuTextWidth(badge_str.c_str(), fsz);
             const float th = MenuLineHeight(fsz);
             const float badge_y = (center.y - r * 1.48f > 18.0f) ? (center.y - r * 1.38f)
@@ -1371,6 +1631,55 @@ void TouchOverlay::DrawControls(ImGuiIO& io, const DrawList& list, bool behind_w
     }
   }
 
+  // Gameplay dual-button ST[3] chord bridge (tappable center emits BOTH bits atomically!)
+  if (have_wos && list.qte_active && !list.qte_in_cutscene && list.qte_is_dual_chord &&
+      list.qte_chord_button_enabled && list.qte_bridge_nr > 0.0f) {
+    const float min_dim = std::min(list.width, list.height);
+    const ImVec2 p0(list.qte_p0_nx * list.width, list.qte_p0_ny * list.height);
+    const ImVec2 p1(list.qte_p1_nx * list.width, list.qte_p1_ny * list.height);
+    const ImVec2 bc(list.qte_bridge_nx * list.width, list.qte_bridge_ny * list.height);
+    const float br = list.qte_bridge_nr * min_dim;
+    dl.AddLine(p0, p1, WithAlpha(warm_gold, 0.55f + 0.30f * qte_pulse), 7.5f);
+    dl.AddCircleFilled(bc, br * 0.78f, IM_COL32(20, 14, 18, 225), 28);
+    dl.AddCircle(bc, br * (0.82f + 0.05f * qte_pulse), warm_gold, 28, 2.8f);
+    MenuText(dl, ImVec2(bc.x, bc.y - MenuLineHeight(min_dim * 0.020f) * 0.5f), "BOTH",
+             std::max(11.0f, min_dim * 0.020f), IM_COL32(255, 246, 210, 255),
+             wos::ui::TextAlign::kCenter);
+  }
+  // Temporary Right Stick QTE Halo (ST[0/1/2/4/7], independent of drag-anywhere camera!).
+  if (have_wos && list.rs_halo_active) {
+    const float min_dim = std::min(list.width, list.height);
+    const ImVec2 rc(list.rs_halo_nx * list.width, list.rs_halo_ny * list.height);
+    const float rr = list.rs_halo_nr * min_dim;
+    BlitDualSuitIcon(dl, wos_atlas_, "stick_base", list.use_symbiote_icons, list.rs_pressed, rc, rr,
+                     0.92f, WithAlpha(white, 0.92f));
+    DrawQteRotateArcHint(dl, rc, rr * 1.12f, list.rs_qte_anim, 1.0f,
+                         static_cast<float>(ControlState::NowMs()) * 0.001f);
+    const ImVec2 rk(rc.x + list.rs_knob_dx * 0.72f, rc.y + list.rs_knob_dy * 0.72f);
+    BlitDualSuitIcon(dl, wos_atlas_, "stick_thumb", list.use_symbiote_icons, list.rs_pressed, rk,
+                     rr * 0.42f, 0.95f, WithAlpha(white, 0.95f));
+  }
+  // Temporary 4-way D-Pad QTE mini-pad (btn_id == 8 / 11).
+  if (have_wos && list.dpad_qte_active) {
+    const float min_dim = std::min(list.width, list.height);
+    const ImVec2 dc(list.dpad_qte_nx * list.width, list.dpad_qte_ny * list.height);
+    const float dr = 0.095f * min_dim;
+    dl.AddCircleFilled(dc, dr * 1.05f, IM_COL32(18, 14, 20, 195), 32);
+    dl.AddCircle(dc, dr * 1.05f, WithAlpha(warm_gold, 0.85f), 32, 2.4f);
+    const ImVec2 dirs[4] = {ImVec2(0, -dr * 0.56f), ImVec2(0, dr * 0.56f),
+                            ImVec2(-dr * 0.56f, 0), ImVec2(dr * 0.56f, 0)};
+    const int32_t anims[4] = {3, 4, 1, 2};
+    const char* labels[4] = {"U", "D", "L", "R"};
+    for (int i = 0; i < 4; ++i) {
+      const bool hi = (list.dpad_qte_anim == anims[i]);
+      const ImVec2 p(dc.x + dirs[i].x, dc.y + dirs[i].y);
+      dl.AddCircleFilled(p, dr * 0.30f, hi ? WithAlpha(warm_gold, 0.85f) : IM_COL32(42, 46, 56, 200),
+                         20);
+      MenuText(dl, ImVec2(p.x, p.y - MenuLineHeight(min_dim * 0.020f) * 0.5f), labels[i],
+               std::max(11.0f, min_dim * 0.020f), hi ? IM_COL32(20, 16, 12, 255) : white,
+               wos::ui::TextAlign::kCenter);
+    }
+  }
   if (have_wos && list.special_open) {
     DrawSpecialWheel(dl, list, base_alpha);
   }
@@ -3552,10 +3861,93 @@ void TouchOverlay::DrawControlsSection(int& row_cursor, int nav_delta_x, bool na
   {
     const double dz = settings.deadzone.Get();
     double next = dz;
-    if (DrawSliderRow("##t_dz", "LEFT STICK DEADZONE", dz, 0.05, 0.40, 0.02, "%.2f", 1.0,
+    if (DrawSliderRow("##t_dz", "LEFT STICK DEADZONE", dz, 0.02, 0.40, 0.02, "%.2f", 1.0,
                       row_cursor, selected_row_, nav_delta_x, nav_confirm, is_focused,
                       "Ignore small movements near stick center.", &next)) {
       (void)settings.deadzone.Set(static_cast<float>(next));
+      g_setting_changed_this_frame = true;
+    }
+  }
+  {
+    const bool smart = settings.smart_morph.Get();
+    if (DrawToggleRow("##t_smart", "SMART CONTEXT ICONS", smart, row_cursor, selected_row_,
+                      nav_delta_x, nav_confirm, is_focused,
+                      "Morph icons, hold rings, and cues from unlocked upgrades.")) {
+      (void)settings.smart_morph.Set(!smart);
+      g_setting_changed_this_frame = true;
+    }
+    const bool dz_comp = settings.deadzone_compensate.Get();
+    if (DrawToggleRow("##t_dzcomp", "STICK DEADZONE PRE-COMP", dz_comp, row_cursor, selected_row_,
+                      nav_delta_x, nav_confirm, is_focused,
+                      "Remove the game's hidden 21% Xbox 360 stick deadzone for touch.")) {
+      (void)settings.deadzone_compensate.Set(!dz_comp);
+      g_setting_changed_this_frame = true;
+    }
+    const StickCurve curve = ParseStickCurve(settings.stick_curve.Get());
+    static const char* kCurveLabels[3] = {"LINEAR", "BALANCED", "PRECISE"};
+    static const char* kCurveValues[3] = {"linear", "balanced", "precise"};
+    int cidx = static_cast<int>(curve);
+    if (const int step = DrawChoiceRow("##t_curve", "LEFT STICK CURVE", kCurveLabels[cidx],
+                                       row_cursor, selected_row_, nav_delta_x, nav_confirm,
+                                       is_focused, "Response curve for touch movement.");
+        step != 0) {
+      cidx = WrapIndex(cidx, step, 3);
+      (void)settings.stick_curve.Set(std::string(kCurveValues[cidx]));
+      g_setting_changed_this_frame = true;
+    }
+    const double sw_sens = settings.swing_camera_sensitivity.Get();
+    double sw_next = sw_sens;
+    if (DrawSliderRow("##t_swcam", "SWING CAMERA SENSITIVITY", sw_sens, 0.50, 2.00, 0.10, "%.2fX",
+                      1.0, row_cursor, selected_row_, nav_delta_x, nav_confirm, is_focused,
+                      "Camera speed while web-swinging.", &sw_next)) {
+      (void)settings.swing_camera_sensitivity.Set(static_cast<float>(sw_next));
+      g_setting_changed_this_frame = true;
+    }
+    const bool dt_rec = settings.double_tap_recenter.Get();
+    if (DrawToggleRow("##t_dtrec", "DOUBLE-TAP RECENTER CAM", dt_rec, row_cursor, selected_row_,
+                      nav_delta_x, nav_confirm, is_focused,
+                      "Double-tap open camera area to center the camera (R3).")) {
+      (void)settings.double_tap_recenter.Set(!dt_rec);
+      g_setting_changed_this_frame = true;
+    }
+    const bool qte_hi = settings.qte_assist_highlight.Get();
+    if (DrawToggleRow("##t_qtehi", "QTE HIGHLIGHT PULSE", qte_hi, row_cursor, selected_row_,
+                      nav_delta_x, nav_confirm, is_focused,
+                      "Enlarge and pulse active QTE prompts.")) {
+      (void)settings.qte_assist_highlight.Set(!qte_hi);
+      g_setting_changed_this_frame = true;
+    }
+    const bool qte_ch = settings.qte_chord_button.Get();
+    if (DrawToggleRow("##t_qtech", "QTE CHORD BRIDGE", qte_ch, row_cursor, selected_row_,
+                      nav_delta_x, nav_confirm, is_focused,
+                      "Show one-thumb bridge for simultaneous 2-button QTEs.")) {
+      (void)settings.qte_chord_button.Set(!qte_ch);
+      g_setting_changed_this_frame = true;
+    }
+    const bool qte_st = settings.qte_stick_assist.Get();
+    if (DrawToggleRow("##t_qtest", "QTE STICK ROTATE ASSIST", qte_st, row_cursor, selected_row_,
+                      nav_delta_x, nav_confirm, is_focused,
+                      "Forgiving circular drag for CW/CCW stick-rotate QTEs.")) {
+      (void)settings.qte_stick_assist.Set(!qte_st);
+      g_setting_changed_this_frame = true;
+    }
+    const bool sp_wh = settings.special_wheel.Get();
+    if (DrawToggleRow("##t_spwh", "SPECIAL ATTACK WHEEL", sp_wh, row_cursor, selected_row_,
+                      nav_delta_x, nav_confirm, is_focused,
+                      "One-thumb radial wheel for unlocked Special Attacks.")) {
+      (void)settings.special_wheel.Set(!sp_wh);
+      g_setting_changed_this_frame = true;
+    }
+    const IconTheme theme = ParseIconTheme(settings.icon_theme.Get());
+    static const char* kThemeLabels[3] = {"AUTO (SUIT)", "CLASSIC (BLUE)", "SYMBIOTE (RED)"};
+    static const char* kThemeValues[3] = {"auto_suit", "classic", "symbiote"};
+    int tidx = static_cast<int>(theme);
+    if (const int step = DrawChoiceRow("##t_theme", "ICON PACK THEME", kThemeLabels[tidx],
+                                       row_cursor, selected_row_, nav_delta_x, nav_confirm,
+                                       is_focused, "Match icons to active suit or lock one style.");
+        step != 0) {
+      tidx = WrapIndex(tidx, step, 3);
+      (void)settings.icon_theme.Set(std::string(kThemeValues[tidx]));
       g_setting_changed_this_frame = true;
     }
   }
@@ -4260,6 +4652,1314 @@ void TouchOverlay::DrawOptionsHub(ImGuiIO& io, bool in_options_menu) {
   }
   ImGui::End();
   ImGui::PopStyleVar(4);
+}
+
+namespace {
+
+constexpr const char* kPauseTabNames[] = {"Map", "Skills", "Allies", "Status", "Settings", "Game"};
+constexpr const char* kPauseSkillCatNames[] = {
+    "Ground attack", "Air attack", "Wall attack", "Web-Strike",
+    "Special attack", "Web-Shot", "Tendril attack",
+};
+
+ImU32 LerpColor(ImU32 a, ImU32 b, float t) {
+  t = std::clamp(t, 0.0f, 1.0f);
+  const auto ch = [t](int shift, ImU32 x, ImU32 y) -> ImU32 {
+    const float fx = static_cast<float>((x >> shift) & 0xFFu);
+    const float fy = static_cast<float>((y >> shift) & 0xFFu);
+    return static_cast<ImU32>(std::clamp(fx + (fy - fx) * t + 0.5f, 0.0f, 255.0f)) << shift;
+  };
+  return ch(0, a, b) | ch(8, a, b) | ch(16, a, b) | ch(24, a, b);
+}
+
+void DrawPauseTabIcon(ImDrawList& dl, int idx, ImVec2 c, float s, ImU32 col) {
+  const float r = s * 0.42f;
+  const float t = std::max(1.4f, s * 0.075f);
+  switch (idx) {
+    case 0: {  // Folded map
+      const ImVec2 p[4] = {ImVec2(c.x - r, c.y - r * 0.55f), ImVec2(c.x - r * 0.34f, c.y - r * 0.85f),
+                           ImVec2(c.x + r * 0.34f, c.y - r * 0.55f), ImVec2(c.x + r, c.y - r * 0.85f)};
+      const ImVec2 q[4] = {ImVec2(c.x - r, c.y + r * 0.85f), ImVec2(c.x - r * 0.34f, c.y + r * 0.55f),
+                           ImVec2(c.x + r * 0.34f, c.y + r * 0.85f), ImVec2(c.x + r, c.y + r * 0.55f)};
+      for (int i = 0; i < 3; ++i) {
+        dl.AddLine(p[i], p[i + 1], col, t);
+        dl.AddLine(q[i], q[i + 1], col, t);
+      }
+      for (int i = 0; i < 4; ++i) {
+        dl.AddLine(p[i], q[i], col, t);
+      }
+      break;
+    }
+    case 1: {  // Skills starburst
+      dl.AddCircle(c, r * 0.30f, col, 16, t);
+      for (int i = 0; i < 8; ++i) {
+        const float ang = static_cast<float>(i) * 0.78539816f;
+        dl.AddLine(ImVec2(c.x + std::cos(ang) * r * 0.46f, c.y + std::sin(ang) * r * 0.46f),
+                   ImVec2(c.x + std::cos(ang) * r * 0.96f, c.y + std::sin(ang) * r * 0.96f), col, t);
+      }
+      break;
+    }
+    case 2: {  // Allies silhouettes
+      dl.AddCircle(ImVec2(c.x - r * 0.24f, c.y - r * 0.36f), r * 0.32f, col, 16, t);
+      dl.AddBezierQuadratic(ImVec2(c.x - r * 0.86f, c.y + r * 0.80f),
+                            ImVec2(c.x - r * 0.24f, c.y - r * 0.05f),
+                            ImVec2(c.x + r * 0.38f, c.y + r * 0.80f), col, t);
+      dl.AddBezierQuadratic(ImVec2(c.x + r * 0.26f, c.y - r * 0.62f),
+                            ImVec2(c.x + r * 0.72f, c.y - r * 0.36f),
+                            ImVec2(c.x + r * 0.26f, c.y - r * 0.08f), col, t);
+      dl.AddBezierQuadratic(ImVec2(c.x + r * 0.34f, c.y + r * 0.14f),
+                            ImVec2(c.x + r * 0.82f, c.y + r * 0.32f),
+                            ImVec2(c.x + r * 0.88f, c.y + r * 0.80f), col, t);
+      break;
+    }
+    case 3: {  // Status bars
+      dl.AddRect(ImVec2(c.x - r * 0.82f, c.y + r * 0.05f),
+                 ImVec2(c.x - r * 0.36f, c.y + r * 0.82f), col, 0.0f, 0, t);
+      dl.AddRect(ImVec2(c.x - r * 0.22f, c.y - r * 0.80f),
+                 ImVec2(c.x + r * 0.22f, c.y + r * 0.82f), col, 0.0f, 0, t);
+      dl.AddRect(ImVec2(c.x + r * 0.36f, c.y - r * 0.26f),
+                 ImVec2(c.x + r * 0.82f, c.y + r * 0.82f), col, 0.0f, 0, t);
+      break;
+    }
+    case 4: {  // Settings sliders
+      const float y0 = c.y - r * 0.42f;
+      const float y1 = c.y + r * 0.42f;
+      dl.AddLine(ImVec2(c.x - r * 0.85f, y0), ImVec2(c.x + r * 0.12f, y0), col, t);
+      dl.AddLine(ImVec2(c.x + r * 0.56f, y0), ImVec2(c.x + r * 0.85f, y0), col, t);
+      dl.AddCircle(ImVec2(c.x + r * 0.34f, y0), r * 0.22f, col, 14, t);
+      dl.AddLine(ImVec2(c.x - r * 0.85f, y1), ImVec2(c.x - r * 0.56f, y1), col, t);
+      dl.AddLine(ImVec2(c.x - r * 0.12f, y1), ImVec2(c.x + r * 0.85f, y1), col, t);
+      dl.AddCircle(ImVec2(c.x - r * 0.34f, y1), r * 0.22f, col, 14, t);
+      break;
+    }
+    default: {  // Game floppy save icon
+      dl.AddRect(ImVec2(c.x - r * 0.72f, c.y - r * 0.76f),
+                 ImVec2(c.x + r * 0.72f, c.y + r * 0.76f), col, 0.0f, 0, t);
+      dl.AddRect(ImVec2(c.x - r * 0.34f, c.y - r * 0.76f),
+                 ImVec2(c.x + r * 0.34f, c.y - r * 0.24f), col, 0.0f, 0, t);
+      dl.AddRect(ImVec2(c.x - r * 0.42f, c.y + r * 0.14f),
+                 ImVec2(c.x + r * 0.42f, c.y + r * 0.76f), col, 0.0f, 0, t);
+      break;
+    }
+  }
+}
+
+void FormatDistance(float meters, char* buf, size_t buf_size) {
+  if (meters >= 1000.0f) {
+    std::snprintf(buf, buf_size, "%.1f km", meters / 1000.0f);
+  } else {
+    std::snprintf(buf, buf_size, "%d m", std::max(0, static_cast<int>(meters + 0.5f)));
+  }
+}
+
+const char* MapMarkerKindLabel(int32_t kind, const std::string& raw) {
+  if (!raw.empty()) return raw.c_str();
+  if (kind == 0x1E) return "Mission";
+  if (kind >= 0x21 && kind <= 0x33) return "Crime / Activity";
+  return "Point of Interest";
+}
+
+ImU32 MapMarkerKindColor(int32_t kind, ImU32 accent) {
+  if (kind == 0x1E) return IM_COL32(232, 34, 43, 255);
+  if (kind >= 0x21 && kind <= 0x33) return IM_COL32(255, 138, 42, 255);
+  return accent;
+}
+
+const char* AlignmentLabel(float norm, bool valid) {
+  if (!valid) return "Balanced";
+  if (norm >= 0.80f) return "Hero";
+  if (norm >= 0.60f) return "Leaning Hero";
+  if (norm > 0.40f) return "Balanced";
+  if (norm > 0.20f) return "Ruled by the symbiote";
+  return "Symbiote";
+}
+
+}  // namespace
+
+void TouchOverlay::ClosePauseHub(bool resume_game) {
+  SaveAllSettingsToConfig();
+  pause_hub_open_ = false;
+  pause_dismissed_ = true;
+  pause_game_confirm_ = 0;
+  swallow_until_release_ = true;
+  wos::hooks::SetPauseHubInputBlocked(false);
+  controls_.SetUiBlockerRect(0.0f, 0.0f, 0.0f, 0.0f);
+  if (resume_game) {
+    wos::hooks::RequestPlayUiSfx("ui_button_cancel");
+    wos::hooks::RequestClosePauseMenu();
+  } else {
+    wos::hooks::RequestPlayUiSfx("ui_button_ok");
+  }
+}
+
+void TouchOverlay::DrawPauseHub(ImGuiIO& io, const wos::hooks::GuestSnapshot& snapshot) {
+  (void)snapshot;
+  const int64_t now_ms = ControlState::NowMs();
+  const float dt = std::clamp(io.DeltaTime > 0.0f ? io.DeltaTime : 0.016f, 0.001f, 0.08f);
+
+  // Ensure vector/pack font metrics match physical panel resolution.
+  {
+    const rex::ui::WindowSize win = ui_->GetWindowSize();
+    if (win.width_px > 0 && io.DisplaySize.x > 1.0f) {
+      g_menu_pixel_ratio =
+          std::clamp(static_cast<float>(win.width_px) / io.DisplaySize.x, 1.0f, 8.0f);
+      ui::Global().SetPixelRatio(g_menu_pixel_ratio);
+    }
+  }
+
+  // Refresh guest data on dirty flag (e.g. post-purchase) or every 350ms.
+  if (wos::hooks::TakePendingPauseDataRefresh() || (now_ms - pause_data_last_poll_ms_) >= 350) {
+    pause_data_ = wos::hooks::SamplePauseMenuSnapshot();
+    pause_data_last_poll_ms_ = now_ms;
+  }
+
+  const float w = io.DisplaySize.x;
+  const float h = io.DisplaySize.y;
+  const float k = std::min(w / 1600.0f, h / 900.0f);
+  const float pad_x = std::max(14.0f, 44.0f * k);
+  const float top_y = std::max(10.0f, 24.0f * k);
+  const float nav_h = std::clamp(h * 0.105f, 48.0f, 84.0f);
+  const float nav_w = std::clamp(nav_h * 1.12f, 52.0f, 94.0f);
+  const float nav_gap = std::max(4.0f, 7.0f * k);
+  const float hint_h = std::clamp(h * 0.056f, 26.0f, 42.0f);
+  const float content_top = top_y + nav_h + std::max(14.0f, 26.0f * k);
+  const float content_bottom = h - hint_h - std::max(8.0f, 14.0f * k);
+  const int tab_count = static_cast<int>(PauseHubTab::kCount);
+
+  // Dynamic Hero <-> Symbiote accent color matching WoS City screenshots.
+  const ImU32 col_red = IM_COL32(232, 34, 43, 255);
+  const ImU32 col_sym = IM_COL32(139, 116, 255, 255);
+  const ImU32 col_neutral = IM_COL32(220, 224, 236, 255);
+  const float align_norm = std::clamp(pause_data_.alignment_norm, 0.0f, 1.0f);
+  const float bad_pct = (1.0f - align_norm) * 100.0f;
+  ImU32 accent = col_red;
+  if (pause_hub_tab_ == PauseHubTab::kSkills) {
+    accent = pause_skill_suit_ ? col_sym : col_red;
+  } else {
+    const float bias = (bad_pct - 50.0f) / 50.0f;
+    const float v = std::clamp(std::fabs(bias) * 2.0f, 0.0f, 1.0f);
+    accent = LerpColor(col_neutral, bias < 0.0f ? col_red : col_sym, v);
+  }
+  const ImU32 accent_glow = (accent & 0x00FFFFFFu) | (52u << 24);
+  const ImU32 accent_wash = (accent & 0x00FFFFFFu) | (28u << 24);
+
+  // Poll controller + touch-nav inputs.
+  const NavInput nav = PollOptionsNav(io);
+  const auto lg = wos::hid_bridge::LooseGamepad().Read();
+  const PadState tp = controls_.ReadUiNavPad();
+  const uint16_t btns = static_cast<uint16_t>(lg.buttons | tp.buttons);
+  const uint8_t lt = std::max(lg.left_trigger, tp.left_trigger);
+  const uint8_t rt = std::max(lg.right_trigger, tp.right_trigger);
+  const bool x_down = (btns & kX) != 0 || ImGui::IsKeyDown(ImGuiKey_Q) ||
+                      ImGui::IsKeyDown(ImGuiKey_GamepadFaceLeft);
+  const bool x_edge = x_down && !pause_prev_x_down_;
+  pause_prev_x_down_ = x_down;
+  const bool start_down = (btns & kStart) != 0 || ImGui::IsKeyDown(ImGuiKey_GamepadStart);
+  const bool start_edge = start_down && !pause_prev_start_down_;
+  pause_prev_start_down_ = start_down;
+
+  const bool controller_activity =
+      nav.delta_y != 0 || nav.delta_x != 0 || nav.confirm || nav.back || nav.tab_delta != 0 ||
+      x_edge || start_edge || std::abs(lg.thumb_rx) > 8000 || std::abs(lg.thumb_ry) > 8000;
+  if (io.MouseDelta.x != 0.0f || io.MouseDelta.y != 0.0f || io.MouseDown[0]) {
+    last_pointer_ms_ = now_ms;
+  } else if (controller_activity) {
+    last_pointer_ms_ = now_ms - 100000;
+  }
+
+  if (nav.back || start_edge) {
+    ClosePauseHub(true);
+    return;
+  }
+  if (nav.tab_delta != 0) {
+    pause_hub_tab_ = static_cast<PauseHubTab>(
+        WrapIndex(static_cast<int>(pause_hub_tab_), nav.tab_delta, tab_count));
+    pause_game_confirm_ = 0;
+    wos::hooks::RequestPlayUiSfx("ui_SCREEN_SWITCH");
+  }
+
+  // Smooth spring animation for top nav highlight tile.
+  pause_nav_hi_pos_ +=
+      (static_cast<float>(pause_hub_tab_) - pause_nav_hi_pos_) * std::min(1.0f, dt * 16.0f);
+
+  // --- Fullscreen dark backdrop + ambient radial wash matching WoS City ---
+  ImDrawList& bg = *ImGui::GetBackgroundDrawList();
+  bg.AddRectFilled(ImVec2(0.0f, 0.0f), ImVec2(w, h), IM_COL32(8, 10, 15, 246));
+  const ImVec2 glow_c(w * 0.86f, h * 0.94f);
+  const float glow_r = std::max(w, h) * 0.58f;
+  bg.AddCircleFilled(glow_c, glow_r, accent_wash, 64);
+  bg.AddCircleFilled(glow_c, glow_r * 0.52f, accent_glow, 48);
+  bg.AddRectFilledMultiColor(ImVec2(0.0f, 0.0f), ImVec2(w, h), IM_COL32(6, 7, 12, 165),
+                             IM_COL32(6, 7, 12, 85), IM_COL32(6, 7, 12, 40),
+                             IM_COL32(6, 7, 12, 165));
+
+  ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f), ImGuiCond_Always);
+  ImGui::SetNextWindowSize(ImVec2(w, h), ImGuiCond_Always);
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+  ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 0.0f);
+  ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0.0f, 0.0f));
+
+  bool request_resume = false;
+  bool request_native_pause = false;
+
+  if (ImGui::Begin("##wos-pause-hub", nullptr,
+                   kPanelWindow | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar |
+                       ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoNav)) {
+    ImDrawList& dl = *ImGui::GetWindowDrawList();
+    const ui::Skin& skin = MenuSkin();
+
+    // --- Top Tile Navigation Bar: LB [Map][Skills][Allies][Status][Settings][Game] RB ---
+    const float cue_h = std::clamp(nav_h * 0.36f, 20.0f, 30.0f);
+    const float cue_w = std::max(cue_h * 1.42f, 30.0f);
+    float nx = pad_x;
+    const float nav_cy = top_y + nav_h * 0.5f;
+    // LB badge (tappable too!)
+    {
+      const ImVec2 b0(nx, nav_cy - cue_h * 0.5f);
+      const ImVec2 b1(nx + cue_w, nav_cy + cue_h * 0.5f);
+      ImGui::SetCursorScreenPos(b0);
+      if (ImGui::InvisibleButton("##ph-lb", ImVec2(cue_w, cue_h))) {
+        pause_hub_tab_ = static_cast<PauseHubTab>(
+            WrapIndex(static_cast<int>(pause_hub_tab_), -1, tab_count));
+        wos::hooks::RequestPlayUiSfx("ui_SCREEN_SWITCH");
+      }
+      dl.AddRect(b0, b1, IM_COL32(255, 255, 255, 130), 2.0f, 0, MenuPx(1.5f));
+      const float fs = cue_h * 0.50f;
+      MenuText(dl, ImVec2((b0.x + b1.x) * 0.5f, nav_cy - MenuLineHeight(fs) * 0.5f), "LB", fs,
+               IM_COL32(226, 230, 240, 240), ui::TextAlign::kCenter);
+      nx += cue_w + nav_gap + 2.0f;
+    }
+
+    const float tiles_x0 = nx;
+    // Animated sliding white highlight tile behind active tab.
+    {
+      const float hx = tiles_x0 + pause_nav_hi_pos_ * (nav_w + nav_gap);
+      const ImVec2 h0(hx, top_y);
+      const ImVec2 h1(hx + nav_w, top_y + nav_h);
+      dl.AddRectFilled(h0, h1, IM_COL32(255, 255, 255, 255));
+      dl.AddRectFilled(ImVec2(h0.x, h1.y + 3.0f), ImVec2(h1.x, h1.y + 7.0f), accent);
+    }
+
+    const float tile_lbl_sz = std::clamp(nav_h * 0.21f, 10.5f, 15.0f);
+    for (int i = 0; i < tab_count; ++i) {
+      const bool active = static_cast<int>(pause_hub_tab_) == i;
+      const ImVec2 t0(tiles_x0 + i * (nav_w + nav_gap), top_y);
+      const ImVec2 t1(t0.x + nav_w, top_y + nav_h);
+      ImGui::SetCursorScreenPos(t0);
+      char bid[24];
+      std::snprintf(bid, sizeof(bid), "##ph-tab-%d", i);
+      if (ImGui::InvisibleButton(bid, ImVec2(nav_w, nav_h))) {
+        if (!active) {
+          pause_hub_tab_ = static_cast<PauseHubTab>(i);
+          pause_game_confirm_ = 0;
+          wos::hooks::RequestPlayUiSfx("ui_SCREEN_SWITCH");
+        }
+      }
+      const bool hot = ImGui::IsItemHovered();
+      if (!active) {
+        dl.AddRectFilled(t0, t1, hot ? IM_COL32(255, 255, 255, 42) : IM_COL32(255, 255, 255, 18));
+      }
+      const ImU32 fg = active ? IM_COL32(16, 18, 24, 255) : IM_COL32(244, 246, 252, 238);
+      DrawPauseTabIcon(dl, i, ImVec2((t0.x + t1.x) * 0.5f, t0.y + nav_h * 0.40f), nav_h * 0.38f,
+                       fg);
+      const float fit = FitTextSize(kPauseTabNames[i], tile_lbl_sz, nav_w - 6.0f);
+      MenuText(dl, ImVec2((t0.x + t1.x) * 0.5f, t1.y - MenuLineHeight(fit) - nav_h * 0.11f),
+               kPauseTabNames[i], fit, fg, ui::TextAlign::kCenter);
+    }
+    nx = tiles_x0 + tab_count * (nav_w + nav_gap) + 2.0f;
+    // RB badge (tappable too!)
+    {
+      const ImVec2 b0(nx, nav_cy - cue_h * 0.5f);
+      const ImVec2 b1(nx + cue_w, nav_cy + cue_h * 0.5f);
+      ImGui::SetCursorScreenPos(b0);
+      if (ImGui::InvisibleButton("##ph-rb", ImVec2(cue_w, cue_h))) {
+        pause_hub_tab_ = static_cast<PauseHubTab>(
+            WrapIndex(static_cast<int>(pause_hub_tab_), 1, tab_count));
+        wos::hooks::RequestPlayUiSfx("ui_SCREEN_SWITCH");
+      }
+      dl.AddRect(b0, b1, IM_COL32(255, 255, 255, 130), 2.0f, 0, MenuPx(1.5f));
+      const float fs = cue_h * 0.50f;
+      MenuText(dl, ImVec2((b0.x + b1.x) * 0.5f, nav_cy - MenuLineHeight(fs) * 0.5f), "RB", fs,
+               IM_COL32(226, 230, 240, 240), ui::TextAlign::kCenter);
+    }
+
+    // --- Top-Right XP & Hero <-> Symbiote Alignment Bar ---
+    const float bar_w = std::clamp(w * 0.21f, 150.0f, 300.0f);
+    const float bar_x1 = w - pad_x;
+    const float bar_x0 = bar_x1 - bar_w;
+    if (bar_x0 > nx + cue_w + 18.0f) {
+      char xp_buf[32];
+      std::snprintf(xp_buf, sizeof(xp_buf), "%d", pause_data_.xp);
+      const float xp_num_sz = std::clamp(nav_h * 0.36f, 16.0f, 28.0f);
+      const float xp_lbl_sz = xp_num_sz * 0.60f;
+      const float xp_y = top_y + nav_h * 0.06f;
+      MenuText(dl, ImVec2(bar_x1, xp_y), xp_buf, xp_num_sz, IM_COL32(255, 255, 255, 255),
+               ui::TextAlign::kRight);
+      const float num_w = MenuTextWidth(xp_buf, xp_num_sz);
+      MenuText(dl,
+               ImVec2(bar_x1 - num_w - 8.0f,
+                      xp_y + (MenuLineHeight(xp_num_sz) - MenuLineHeight(xp_lbl_sz)) * 0.55f),
+               "XP", xp_lbl_sz, IM_COL32(196, 202, 218, 230), ui::TextAlign::kRight);
+
+      const float bar_y = top_y + nav_h * 0.52f;
+      const float bar_h = std::max(6.0f, 10.0f * k);
+      const float mid_x = (bar_x0 + bar_x1) * 0.5f;
+      dl.AddRectFilledMultiColor(ImVec2(bar_x0, bar_y), ImVec2(mid_x - 1.0f, bar_y + bar_h),
+                                 IM_COL32(232, 34, 43, 255), IM_COL32(122, 26, 36, 255),
+                                 IM_COL32(122, 26, 36, 255), IM_COL32(232, 34, 43, 255));
+      dl.AddRectFilled(ImVec2(mid_x - 1.0f, bar_y), ImVec2(mid_x + 1.0f, bar_y + bar_h),
+                       IM_COL32(255, 255, 255, 255));
+      dl.AddRectFilledMultiColor(ImVec2(mid_x + 1.0f, bar_y), ImVec2(bar_x1, bar_y + bar_h),
+                                 IM_COL32(51, 43, 99, 255), IM_COL32(139, 116, 255, 255),
+                                 IM_COL32(139, 116, 255, 255), IM_COL32(51, 43, 99, 255));
+      const float needle_x = bar_x0 + bar_w * std::clamp(bad_pct / 100.0f, 0.0f, 1.0f);
+      dl.AddRectFilled(ImVec2(needle_x - 4.0f, bar_y - 4.0f),
+                       ImVec2(needle_x + 4.0f, bar_y + bar_h + 4.0f), IM_COL32(10, 12, 18, 255));
+      dl.AddRectFilled(ImVec2(needle_x - 2.0f, bar_y - 3.0f),
+                       ImVec2(needle_x + 2.0f, bar_y + bar_h + 3.0f), IM_COL32(255, 255, 255, 255));
+
+      const float cap_sz = std::clamp(nav_h * 0.175f, 9.5f, 13.0f);
+      const float cap_y = bar_y + bar_h + 4.0f;
+      MenuText(dl, ImVec2(bar_x0, cap_y), "Hero", cap_sz, IM_COL32(198, 204, 218, 225));
+      MenuText(dl, ImVec2(mid_x, cap_y),
+               AlignmentLabel(align_norm, pause_data_.has_alignment), cap_sz,
+               IM_COL32(226, 230, 240, 235), ui::TextAlign::kCenter);
+      MenuText(dl, ImVec2(bar_x1, cap_y), "Symbiote", cap_sz, IM_COL32(198, 204, 218, 225),
+               ui::TextAlign::kRight);
+    }
+
+    // Reusable helper: sliding white vertical menu list matching WoS City.
+    auto draw_sliding_list = [&](const char* id_prefix, const char* const* items, int count,
+                                 int& sel, float x, float y, float lw, float ih,
+                                 int& out_clicked) {
+      out_clicked = -1;
+      pause_list_hi_y_ += (static_cast<float>(sel) - pause_list_hi_y_) * std::min(1.0f, dt * 16.0f);
+      if (pause_list_hi_y_ > static_cast<float>(count - 1)) {
+        pause_list_hi_y_ = static_cast<float>(count - 1);
+      }
+      const float hy = y + pause_list_hi_y_ * ih;
+      dl.AddRectFilled(ImVec2(x, hy), ImVec2(x + lw, hy + ih - 2.0f), IM_COL32(255, 255, 255, 255));
+      dl.AddRectFilled(ImVec2(x - 6.0f, hy), ImVec2(x - 2.0f, hy + ih - 2.0f), accent);
+      const float fs = std::clamp(ih * 0.42f, 13.0f, 19.0f);
+      for (int i = 0; i < count; ++i) {
+        const ImVec2 r0(x, y + i * ih);
+        const ImVec2 r1(x + lw, r0.y + ih - 2.0f);
+        ImGui::SetCursorScreenPos(r0);
+        char btn_id[48];
+        std::snprintf(btn_id, sizeof(btn_id), "##%s-%d", id_prefix, i);
+        if (ImGui::InvisibleButton(btn_id, ImVec2(lw, ih))) {
+          sel = i;
+          out_clicked = i;
+        }
+        if (ImGui::IsItemHovered() && sel != i) {
+          sel = i;
+          wos::hooks::RequestPlayUiSfx("ui_scroll_up");
+        }
+        const bool is_sel = (sel == i);
+        MenuText(dl, ImVec2(r0.x + 16.0f, r0.y + (ih - 2.0f - MenuLineHeight(fs)) * 0.5f),
+                 items[i], fs,
+                 is_sel ? IM_COL32(16, 18, 24, 255) : IM_COL32(236, 240, 248, 238));
+      }
+    };
+
+    // ==================== TAB 0: MAP ====================
+    if (pause_hub_tab_ == PauseHubTab::kMap) {
+      const float left_w = std::clamp(w * 0.25f, 190.0f, 320.0f);
+      const float heading_sz = std::clamp(h * 0.056f, 24.0f, 42.0f);
+      const float sub_sz = std::clamp(h * 0.025f, 12.0f, 18.0f);
+      const char* m_title =
+          pause_data_.mission_title.empty() ? "New York" : pause_data_.mission_title.c_str();
+      const float title_fit = FitTextSize(m_title, heading_sz, left_w + 60.0f);
+      MenuText(dl, ImVec2(pad_x, content_top + 4.0f), m_title, title_fit,
+               IM_COL32(255, 255, 255, 255));
+      float ly = content_top + 4.0f + MenuLineHeight(title_fit) + 8.0f;
+      if (pause_data_.mission_objectives.empty()) {
+        MenuText(dl, ImVec2(pad_x, ly), "Game paused.", sub_sz, IM_COL32(174, 180, 194, 235));
+        ly += MenuLineHeight(sub_sz) + 6.0f;
+      } else {
+        for (const std::string& obj : pause_data_.mission_objectives) {
+          const float ofit = FitTextSize(obj.c_str(), sub_sz, left_w + 40.0f);
+          MenuText(dl, ImVec2(pad_x, ly), obj.c_str(), ofit, IM_COL32(198, 204, 218, 240));
+          ly += MenuLineHeight(ofit) + 4.0f;
+        }
+      }
+
+      static constexpr const char* kMapItems[] = {
+          "Resume game", "Show me on the map", "Whole city", "Original pause menu",
+      };
+      if (nav.delta_y != 0) {
+        pause_map_sel_ = WrapIndex(pause_map_sel_, nav.delta_y, 4);
+        wos::hooks::RequestPlayUiSfx(nav.delta_y < 0 ? "ui_scroll_up" : "ui_scroll_down");
+      }
+      int map_clicked = -1;
+      const float list_y = std::max(ly + 24.0f * k, content_top + (content_bottom - content_top) * 0.34f);
+      const float list_ih = std::clamp(h * 0.068f, 34.0f, 48.0f);
+      draw_sliding_list("ph-map", kMapItems, 4, pause_map_sel_, pad_x, list_y, left_w, list_ih,
+                        map_clicked);
+      const int map_act = map_clicked >= 0 ? map_clicked : (nav.confirm ? pause_map_sel_ : -1);
+
+      // Compute city bounds from live markers + player position (fallback to Manhattan scale).
+      float min_x = -1200.0f, max_x = 1200.0f, min_z = -2400.0f, max_z = 2400.0f;
+      if (!pause_data_.markers.empty() || pause_data_.has_player_pos) {
+        bool seeded = false;
+        auto grow = [&](float px, float pz) {
+          if (!seeded) {
+            min_x = max_x = px;
+            min_z = max_z = pz;
+            seeded = true;
+          } else {
+            min_x = std::min(min_x, px);
+            max_x = std::max(max_x, px);
+            min_z = std::min(min_z, pz);
+            max_z = std::max(max_z, pz);
+          }
+        };
+        if (pause_data_.has_player_pos) grow(pause_data_.player_x, pause_data_.player_z);
+        for (const auto& mk : pause_data_.markers) grow(mk.x, mk.z);
+        const float pad_world = 420.0f;
+        min_x -= pad_world;
+        max_x += pad_world;
+        min_z -= pad_world;
+        max_z += pad_world;
+      }
+      const float city_cx = (min_x + max_x) * 0.5f;
+      const float city_cz = (min_z + max_z) * 0.5f;
+      const float city_span = std::max({800.0f, max_x - min_x, max_z - min_z});
+
+      if (!pause_map_initialized_) {
+        pause_map_initialized_ = true;
+        if (pause_data_.has_player_pos) {
+          pause_map_cam_x_ = pause_map_target_x_ = pause_data_.player_x;
+          pause_map_cam_z_ = pause_map_target_z_ = pause_data_.player_z;
+          pause_map_zoom_ = pause_map_target_zoom_ = 1.9f;
+        } else {
+          pause_map_cam_x_ = pause_map_target_x_ = city_cx;
+          pause_map_cam_z_ = pause_map_target_z_ = city_cz;
+          pause_map_zoom_ = pause_map_target_zoom_ = 1.0f;
+        }
+      }
+
+      if (map_act == 0) {
+        request_resume = true;
+      } else if (map_act == 1 && pause_data_.has_player_pos) {
+        pause_map_target_x_ = pause_data_.player_x;
+        pause_map_target_z_ = pause_data_.player_z;
+        pause_map_target_zoom_ = 2.4f;
+        wos::hooks::RequestPlayUiSfx("ui_button_ok");
+      } else if (map_act == 2) {
+        pause_map_target_x_ = city_cx;
+        pause_map_target_z_ = city_cz;
+        pause_map_target_zoom_ = 1.0f;
+        wos::hooks::RequestPlayUiSfx("ui_button_ok");
+      } else if (map_act == 3) {
+        request_native_pause = true;
+      }
+
+      // Interactive Tactical Map Canvas
+      const float map_x0 = pad_x + left_w + std::max(18.0f, 34.0f * k);
+      const float map_y0 = content_top;
+      const float map_x1 = w - pad_x;
+      const float map_y1 = content_bottom;
+      const float map_w = std::max(120.0f, map_x1 - map_x0);
+      const float map_h = std::max(120.0f, map_y1 - map_y0);
+      const ImVec2 mc((map_x0 + map_x1) * 0.5f, (map_y0 + map_y1) * 0.5f);
+
+      // Right-stick pan & LT/RT zoom
+      if (std::abs(lg.thumb_rx) > 7000 || std::abs(lg.thumb_ry) > 7000) {
+        const float px_per_unit = (std::min(map_w, map_h) * 0.85f * pause_map_zoom_) / city_span;
+        const float pan_spd = 420.0f / std::max(0.05f, px_per_unit);
+        pause_map_target_x_ += (static_cast<float>(lg.thumb_rx) / 32767.0f) * pan_spd * dt;
+        pause_map_target_z_ -= (static_cast<float>(lg.thumb_ry) / 32767.0f) * pan_spd * dt;
+      }
+      if (lt > 40 || rt > 40) {
+        const float dz = (static_cast<float>(rt) - static_cast<float>(lt)) / 255.0f;
+        pause_map_target_zoom_ =
+            std::clamp(pause_map_target_zoom_ * std::exp(dz * dt * 1.8f), 0.65f, 6.0f);
+      }
+
+      // Map card surface + touch pan/wheel zoom hit area
+      dl.AddRectFilled(ImVec2(map_x0, map_y0), ImVec2(map_x1, map_y1), IM_COL32(12, 16, 26, 224),
+                       6.0f);
+      dl.AddRect(ImVec2(map_x0, map_y0), ImVec2(map_x1, map_y1), IM_COL32(255, 255, 255, 26),
+                 6.0f, 0, MenuPx(1.0f));
+      ImGui::SetCursorScreenPos(ImVec2(map_x0, map_y0));
+      ImGui::InvisibleButton("##ph-map-canvas", ImVec2(map_w, map_h));
+      const bool map_hovered = ImGui::IsItemHovered();
+      if (ImGui::IsItemActive() && io.MouseDown[0]) {
+        const float px_per_unit = (std::min(map_w, map_h) * 0.85f * pause_map_zoom_) / city_span;
+        if (px_per_unit > 0.0001f &&
+            (std::fabs(io.MouseDelta.x) > 0.1f || std::fabs(io.MouseDelta.y) > 0.1f)) {
+          pause_map_target_x_ -= io.MouseDelta.x / px_per_unit;
+          pause_map_target_z_ -= io.MouseDelta.y / px_per_unit;
+          pause_map_dragging_ = true;
+        }
+      } else {
+        pause_map_dragging_ = false;
+      }
+      if (map_hovered && std::fabs(io.MouseWheel) > 0.01f) {
+        pause_map_target_zoom_ =
+            std::clamp(pause_map_target_zoom_ * std::exp(io.MouseWheel * 0.18f), 0.65f, 6.0f);
+      }
+
+      // Smooth camera interpolation
+      pause_map_cam_x_ += (pause_map_target_x_ - pause_map_cam_x_) * std::min(1.0f, dt * 10.0f);
+      pause_map_cam_z_ += (pause_map_target_z_ - pause_map_cam_z_) * std::min(1.0f, dt * 10.0f);
+      pause_map_zoom_ += (pause_map_target_zoom_ - pause_map_zoom_) * std::min(1.0f, dt * 10.0f);
+
+      const float ppu = (std::min(map_w, map_h) * 0.85f * pause_map_zoom_) / city_span;
+      auto to_screen = [&](float wx, float wz) -> ImVec2 {
+        return ImVec2(mc.x + (wx - pause_map_cam_x_) * ppu, mc.y + (wz - pause_map_cam_z_) * ppu);
+      };
+
+      dl.PushClipRect(ImVec2(map_x0 + 2.0f, map_y0 + 2.0f), ImVec2(map_x1 - 2.0f, map_y1 - 2.0f),
+                      true);
+      // Blueprint district grid
+      const float grid_step_world = 250.0f;
+      const float gx_start = std::floor((pause_map_cam_x_ - map_w / std::max(0.01f, ppu)) / grid_step_world) * grid_step_world;
+      const float gx_end = pause_map_cam_x_ + map_w / std::max(0.01f, ppu);
+      const float gz_start = std::floor((pause_map_cam_z_ - map_h / std::max(0.01f, ppu)) / grid_step_world) * grid_step_world;
+      const float gz_end = pause_map_cam_z_ + map_h / std::max(0.01f, ppu);
+      for (float gx = gx_start; gx <= gx_end; gx += grid_step_world) {
+        const ImVec2 a = to_screen(gx, gz_start);
+        const ImVec2 b = to_screen(gx, gz_end);
+        dl.AddLine(a, b, IM_COL32(72, 98, 138, 34), 1.0f);
+      }
+      for (float gz = gz_start; gz <= gz_end; gz += grid_step_world) {
+        const ImVec2 a = to_screen(gx_start, gz);
+        const ImVec2 b = to_screen(gx_end, gz);
+        dl.AddLine(a, b, IM_COL32(72, 98, 138, 34), 1.0f);
+      }
+      // City bounds silhouette frame
+      const ImVec2 cb0 = to_screen(min_x, min_z);
+      const ImVec2 cb1 = to_screen(max_x, max_z);
+      dl.AddRectFilled(cb0, cb1, IM_COL32(28, 42, 68, 92), 18.0f);
+      dl.AddRect(cb0, cb1, IM_COL32(102, 138, 194, 90), 18.0f, 0, MenuPx(1.5f));
+
+      // Pulsing radar ring around player
+      if (pause_data_.has_player_pos) {
+        const ImVec2 sp = to_screen(pause_data_.player_x, pause_data_.player_z);
+        const float pulse = std::fmod(static_cast<float>(now_ms) * 0.00055f, 1.0f);
+        const float pr = (18.0f + pulse * 62.0f) * std::clamp(pause_map_zoom_, 0.8f, 1.6f);
+        const ImU32 pc = (accent & 0x00FFFFFFu) | (static_cast<ImU32>((1.0f - pulse) * 140.0f) << 24);
+        dl.AddCircle(sp, pr, pc, 40, MenuPx(2.0f));
+      }
+
+      // Live MapMgr markers
+      const bool can_tap_markers = !pause_map_dragging_ && io.MouseClicked[0] && map_hovered;
+      for (size_t i = 0; i < pause_data_.markers.size(); ++i) {
+        const auto& mk = pause_data_.markers[i];
+        const ImVec2 p = to_screen(mk.x, mk.z);
+        if (p.x < map_x0 - 20.0f || p.x > map_x1 + 20.0f || p.y < map_y0 - 20.0f || p.y > map_y1 + 20.0f) {
+          continue;
+        }
+        const ImU32 mcol = MapMarkerKindColor(mk.kind, accent);
+        const bool is_mission = (mk.kind == 0x1E);
+        const bool is_sel = (pause_map_selected_marker_ == static_cast<int>(i));
+        const float mr = is_mission ? 11.0f : 7.5f;
+        if (is_mission) {
+          const ImVec2 dm[4] = {ImVec2(p.x, p.y - mr - 2.0f), ImVec2(p.x + mr + 2.0f, p.y),
+                                ImVec2(p.x, p.y + mr + 2.0f), ImVec2(p.x - mr - 2.0f, p.y)};
+          dl.AddConvexPolyFilled(dm, 4, mcol);
+          dl.AddPolyline(dm, 4, IM_COL32(255, 255, 255, 240), ImDrawFlags_Closed, MenuPx(1.8f));
+        } else {
+          dl.AddCircleFilled(p, mr, mcol, 16);
+          dl.AddCircle(p, mr, IM_COL32(255, 255, 255, is_sel ? 255 : 185), 16,
+                       MenuPx(is_sel ? 2.4f : 1.2f));
+        }
+        if (is_mission && pause_data_.has_player_pos) {
+          const float dx = mk.x - pause_data_.player_x;
+          const float dz = mk.z - pause_data_.player_z;
+          char db[24];
+          FormatDistance(std::sqrt(dx * dx + dz * dz), db, sizeof(db));
+          const float dsz = std::max(10.5f, 12.5f * k);
+          MenuText(dl, ImVec2(p.x, p.y + mr + 5.0f), db, dsz, IM_COL32(255, 255, 255, 245),
+                   ui::TextAlign::kCenter);
+        }
+        if (can_tap_markers) {
+          const float ddx = io.MousePos.x - p.x;
+          const float ddy = io.MousePos.y - p.y;
+          if (ddx * ddx + ddy * ddy <= (mr + 14.0f) * (mr + 14.0f)) {
+            pause_map_selected_marker_ = static_cast<int>(i);
+            wos::hooks::RequestPlayUiSfx("ui_scroll_up");
+          }
+        }
+      }
+
+      // Player pin
+      if (pause_data_.has_player_pos) {
+        const ImVec2 sp = to_screen(pause_data_.player_x, pause_data_.player_z);
+        dl.AddTriangleFilled(ImVec2(sp.x - 6.0f, sp.y - 10.0f), ImVec2(sp.x + 6.0f, sp.y - 10.0f),
+                             sp, IM_COL32(255, 255, 255, 255));
+        dl.AddCircleFilled(ImVec2(sp.x, sp.y - 18.0f), 11.5f, accent, 20);
+        dl.AddCircle(ImVec2(sp.x, sp.y - 18.0f), 11.5f, IM_COL32(255, 255, 255, 255), 20,
+                     MenuPx(2.0f));
+      } else {
+        const float nsz = std::max(13.0f, 15.0f * k);
+        MenuText(dl, ImVec2(mc.x, mc.y - MenuLineHeight(nsz) * 0.5f),
+                 "Player position unavailable while loading", nsz, IM_COL32(180, 188, 204, 210),
+                 ui::TextAlign::kCenter);
+      }
+
+      // Compact touch zoom toolbar (+ / - / ME / ALL) pinned top-right of map canvas
+      {
+        const float bs = std::clamp(map_h * 0.088f, 28.0f, 40.0f);
+        const float bgap = 6.0f;
+        const float bx0 = map_x1 - bs - 10.0f;
+        float by0 = map_y0 + 10.0f;
+        auto map_btn = [&](const char* id, const char* lbl, auto on_tap) {
+          const ImVec2 p0(bx0, by0);
+          const ImVec2 p1(bx0 + bs, by0 + bs);
+          ImGui::SetCursorScreenPos(p0);
+          if (ImGui::InvisibleButton(id, ImVec2(bs, bs))) {
+            on_tap();
+            wos::hooks::RequestPlayUiSfx("ui_button_ok");
+          }
+          const bool hov = ImGui::IsItemHovered();
+          dl.AddRectFilled(p0, p1, hov ? IM_COL32(48, 54, 70, 240) : IM_COL32(16, 20, 30, 224),
+                           4.0f);
+          dl.AddRect(p0, p1, hov ? accent : IM_COL32(255, 255, 255, 90), 4.0f, 0, MenuPx(1.2f));
+          const float f = bs * 0.40f;
+          MenuText(dl, ImVec2((p0.x + p1.x) * 0.5f, (p0.y + p1.y - MenuLineHeight(f)) * 0.5f),
+                   lbl, f, IM_COL32(255, 255, 255, 245), ui::TextAlign::kCenter);
+          by0 += bs + bgap;
+        };
+        map_btn("##ph-zm-in", "+", [&] {
+          pause_map_target_zoom_ = std::clamp(pause_map_target_zoom_ * 1.35f, 0.65f, 6.0f);
+        });
+        map_btn("##ph-zm-out", "-", [&] {
+          pause_map_target_zoom_ = std::clamp(pause_map_target_zoom_ / 1.35f, 0.65f, 6.0f);
+        });
+        if (pause_data_.has_player_pos) {
+          map_btn("##ph-zm-me", "ME", [&] {
+            pause_map_target_x_ = pause_data_.player_x;
+            pause_map_target_z_ = pause_data_.player_z;
+            pause_map_target_zoom_ = 2.4f;
+          });
+        }
+        map_btn("##ph-zm-all", "ALL", [&] {
+          pause_map_target_x_ = city_cx;
+          pause_map_target_z_ = city_cz;
+          pause_map_target_zoom_ = 1.0f;
+        });
+      }
+
+      // Selected marker info strip (bottom-left of map canvas)
+      if (pause_map_selected_marker_ >= 0 &&
+          pause_map_selected_marker_ < static_cast<int>(pause_data_.markers.size())) {
+        const auto& mk = pause_data_.markers[pause_map_selected_marker_];
+        char dist_s[32] = "";
+        if (pause_data_.has_player_pos) {
+          const float dx = mk.x - pause_data_.player_x;
+          const float dz = mk.z - pause_data_.player_z;
+          FormatDistance(std::sqrt(dx * dx + dz * dz), dist_s, sizeof(dist_s));
+        }
+        const ImVec2 c0(map_x0 + 12.0f, map_y1 - 54.0f);
+        const ImVec2 c1(map_x0 + std::min(320.0f, map_w * 0.62f), map_y1 - 12.0f);
+        dl.AddRectFilled(c0, c1, IM_COL32(8, 10, 16, 232), 4.0f);
+        dl.AddRectFilled(c0, ImVec2(c0.x + 4.0f, c1.y), MapMarkerKindColor(mk.kind, accent));
+        const float lsz = 13.5f;
+        MenuText(dl, ImVec2(c0.x + 12.0f, c0.y + 5.0f), MapMarkerKindLabel(mk.kind, mk.label), lsz,
+                 IM_COL32(255, 255, 255, 250));
+        if (dist_s[0] != '\0') {
+          MenuText(dl, ImVec2(c0.x + 12.0f, c0.y + 23.0f), dist_s, 11.5f,
+                   IM_COL32(182, 190, 206, 235));
+        }
+      }
+      dl.PopClipRect();
+    }
+    // ==================== TAB 1: SKILLS ====================
+    else if (pause_hub_tab_ == PauseHubTab::kSkills) {
+      if (x_edge) {
+        pause_skill_suit_ = 1 - pause_skill_suit_;
+        pause_skill_cat_ = 0;
+        pause_skill_sel_idx_ = -1;
+        wos::hooks::RequestPlayUiSfx("ui_SCREEN_SWITCH");
+      }
+      const float suit_w = std::clamp(w * 0.14f, 120.0f, 180.0f);
+      const float suit_h = std::clamp(h * 0.056f, 28.0f, 40.0f);
+      const float sw_half = suit_w * 0.5f;
+      for (int s = 0; s < 2; ++s) {
+        const ImVec2 b0(pad_x + s * sw_half, content_top);
+        const ImVec2 b1(b0.x + sw_half, b0.y + suit_h);
+        ImGui::SetCursorScreenPos(b0);
+        if (ImGui::InvisibleButton(s == 0 ? "##ph-suit-red" : "##ph-suit-blk",
+                                   ImVec2(sw_half, suit_h))) {
+          if (pause_skill_suit_ != s) {
+            pause_skill_suit_ = s;
+            pause_skill_cat_ = 0;
+            pause_skill_sel_idx_ = -1;
+            wos::hooks::RequestPlayUiSfx("ui_SCREEN_SWITCH");
+          }
+        }
+        const bool on = (pause_skill_suit_ == s);
+        dl.AddRectFilled(b0, b1, on ? accent : IM_COL32(255, 255, 255, 20));
+        const float fs = suit_h * 0.44f;
+        MenuText(dl, ImVec2((b0.x + b1.x) * 0.5f, (b0.y + b1.y - MenuLineHeight(fs)) * 0.5f),
+                 s == 0 ? "Red" : "Black", fs, IM_COL32(255, 255, 255, on ? 255 : 210),
+                 ui::TextAlign::kCenter);
+      }
+
+      // Build category list for active suit
+      const int max_cats = pause_skill_suit_ == 0 ? 6 : 7;
+      int cat_owned[7]{};
+      int cat_total[7]{};
+      for (const auto& u : pause_data_.upgrades) {
+        if ((u.black_suit ? 1 : 0) != pause_skill_suit_) continue;
+        const int ci = std::clamp(static_cast<int>(u.category), 0, 6);
+        ++cat_total[ci];
+        if (u.state == 3) ++cat_owned[ci];
+      }
+      if (pause_skill_cat_ >= max_cats) pause_skill_cat_ = 0;
+      static bool s_sk_lt_prev = false, s_sk_rt_prev = false;
+      const bool sk_lt_e = (lt > 128) && !s_sk_lt_prev;
+      const bool sk_rt_e = (rt > 128) && !s_sk_rt_prev;
+      s_sk_lt_prev = (lt > 128);
+      s_sk_rt_prev = (rt > 128);
+      if (sk_lt_e || sk_rt_e) {
+        pause_skill_cat_ = WrapIndex(pause_skill_cat_, sk_rt_e ? 1 : -1, max_cats);
+        pause_skill_sel_idx_ = -1;
+        wos::hooks::RequestPlayUiSfx("ui_scroll_up");
+      }
+
+      const float cat_y0 = content_top + suit_h + 14.0f;
+      const float cat_w = std::clamp(w * 0.19f, 150.0f, 240.0f);
+      const float cat_ih = std::clamp(h * 0.062f, 30.0f, 44.0f);
+      for (int c = 0; c < max_cats; ++c) {
+        const ImVec2 r0(pad_x, cat_y0 + c * cat_ih);
+        const ImVec2 r1(r0.x + cat_w, r0.y + cat_ih - 2.0f);
+        ImGui::SetCursorScreenPos(r0);
+        char cid[24];
+        std::snprintf(cid, sizeof(cid), "##ph-scat-%d", c);
+        if (ImGui::InvisibleButton(cid, ImVec2(cat_w, cat_ih))) {
+          pause_skill_cat_ = c;
+          pause_skill_sel_idx_ = -1;
+          wos::hooks::RequestPlayUiSfx("ui_scroll_up");
+        }
+        const bool sel = (c == pause_skill_cat_);
+        if (sel) {
+          dl.AddRectFilled(r0, r1, IM_COL32(255, 255, 255, 255));
+          dl.AddRectFilled(ImVec2(r0.x - 5.0f, r0.y), ImVec2(r0.x - 1.0f, r1.y), accent);
+        } else if (ImGui::IsItemHovered()) {
+          dl.AddRectFilled(r0, r1, IM_COL32(255, 255, 255, 18));
+        }
+        const float fs = std::clamp(cat_ih * 0.41f, 12.0f, 17.0f);
+        const ImU32 tc = sel ? IM_COL32(16, 18, 24, 255) : IM_COL32(232, 236, 246, 238);
+        MenuText(dl, ImVec2(r0.x + 12.0f, r0.y + (cat_ih - 2.0f - MenuLineHeight(fs)) * 0.5f),
+                 kPauseSkillCatNames[c], fs, tc);
+        char cnt[24];
+        std::snprintf(cnt, sizeof(cnt), "%d/%d", cat_owned[c], cat_total[c]);
+        MenuText(dl, ImVec2(r1.x - 10.0f, r0.y + (cat_ih - 2.0f - MenuLineHeight(fs * 0.85f)) * 0.5f),
+                 cnt, fs * 0.85f,
+                 sel ? IM_COL32(60, 66, 80, 220) : IM_COL32(160, 168, 186, 210),
+                 ui::TextAlign::kRight);
+      }
+
+      // Collect filtered upgrades
+      std::vector<const wos::hooks::PauseUpgradeEntry*> items;
+      for (const auto& u : pause_data_.upgrades) {
+        if ((u.black_suit ? 1 : 0) == pause_skill_suit_ &&
+            static_cast<int>(u.category) == pause_skill_cat_) {
+          items.push_back(&u);
+        }
+      }
+      int sel_pos = 0;
+      if (!items.empty()) {
+        bool found = false;
+        for (size_t i = 0; i < items.size(); ++i) {
+          if (items[i]->index == pause_skill_sel_idx_) {
+            sel_pos = static_cast<int>(i);
+            found = true;
+            break;
+          }
+        }
+        if (!found) {
+          pause_skill_sel_idx_ = items[0]->index;
+          sel_pos = 0;
+        }
+        if (nav.delta_x != 0 || nav.delta_y != 0) {
+          const int cols = 4;
+          const int d = nav.delta_x + nav.delta_y * cols;
+          sel_pos = WrapIndex(sel_pos, d, static_cast<int>(items.size()));
+          pause_skill_sel_idx_ = items[static_cast<size_t>(sel_pos)]->index;
+          wos::hooks::RequestPlayUiSfx("ui_scroll_up");
+        }
+      }
+
+      const float detail_h = std::clamp(h * 0.20f, 88.0f, 138.0f);
+      const float grid_x = pad_x + cat_w + std::max(18.0f, 28.0f * k);
+      const float grid_w = std::max(200.0f, w - pad_x - grid_x);
+      const float grid_h = std::max(80.0f, content_bottom - content_top - detail_h - 10.0f);
+      ImGui::SetCursorScreenPos(ImVec2(grid_x, content_top));
+      PushMenuScrollbarStyle();
+      ImGui::BeginChild("##ph-skill-grid", ImVec2(grid_w, grid_h), false,
+                        ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoNav);
+      {
+        BeginChildSwipe(g_rows_swipe, io, now_ms, 12.0f);
+        ImDrawList& sdl = *ImGui::GetWindowDrawList();
+        const int cols = grid_w > 540.0f ? 4 : 3;
+        const float gap = 10.0f;
+        const float card_w = (grid_w - gap * (cols - 1) - 8.0f) / static_cast<float>(cols);
+        const float card_h = std::clamp(card_w * 0.56f, 52.0f, 76.0f);
+        const ImVec2 base = ImGui::GetCursorScreenPos();
+        const int rows = (static_cast<int>(items.size()) + cols - 1) / cols;
+        for (size_t i = 0; i < items.size(); ++i) {
+          const auto* u = items[i];
+          const int r = static_cast<int>(i) / cols;
+          const int c = static_cast<int>(i) % cols;
+          const ImVec2 p0(base.x + 4.0f + c * (card_w + gap), base.y + 4.0f + r * (card_h + gap));
+          const ImVec2 p1(p0.x + card_w, p0.y + card_h);
+          ImGui::SetCursorScreenPos(p0);
+          char uid[32];
+          std::snprintf(uid, sizeof(uid), "##ph-u-%d", u->index);
+          if (ImGui::InvisibleButton(uid, ImVec2(card_w, card_h)) &&
+              !g_rows_swipe.dragging_v && !g_rows_swipe.just_released_drag) {
+            pause_skill_sel_idx_ = u->index;
+            wos::hooks::RequestPlayUiSfx("ui_scroll_up");
+          }
+          const bool sel = (u->index == pause_skill_sel_idx_);
+          const bool owned = (u->state == 3);
+          const bool avail = (u->state == 1);
+          sdl.AddRectFilled(p0, p1,
+                            owned ? IM_COL32(28, 32, 46, 245)
+                                  : (avail ? IM_COL32(24, 28, 40, 238) : IM_COL32(18, 20, 28, 224)),
+                            2.0f);
+          if (owned) {
+            sdl.AddRectFilled(ImVec2(p0.x, p1.y - 5.0f), p1, accent);
+          } else if (avail) {
+            sdl.AddRect(p0, p1, IM_COL32(255, 255, 255, 220), 2.0f, 0, MenuPx(1.8f));
+          } else {
+            sdl.AddRect(p0, p1, IM_COL32(255, 255, 255, 28), 2.0f, 0, MenuPx(1.0f));
+          }
+          if (sel) {
+            sdl.AddRect(ImVec2(p0.x - 3.0f, p0.y - 3.0f), ImVec2(p1.x + 3.0f, p1.y + 3.0f),
+                        IM_COL32(255, 255, 255, 255), 3.0f, 0, MenuPx(3.0f));
+          }
+          const float nsz = FitTextSize(u->name.c_str(), 13.5f, card_w - 14.0f);
+          MenuText(sdl, ImVec2(p0.x + 8.0f, p0.y + 8.0f), u->name.c_str(), nsz,
+                   owned ? IM_COL32(255, 255, 255, 255)
+                         : (avail ? IM_COL32(236, 240, 248, 245) : IM_COL32(142, 150, 168, 215)));
+          const char* badge = owned ? "LEARNED" : (avail ? "AVAILABLE" : "LOCKED");
+          char cost_lbl[32];
+          if (avail && u->cost > 0.0f) {
+            std::snprintf(cost_lbl, sizeof(cost_lbl), "%d XP", static_cast<int>(u->cost));
+            badge = cost_lbl;
+          }
+          MenuText(sdl, ImVec2(p0.x + 8.0f, p1.y - MenuLineHeight(10.5f) - 8.0f), badge, 10.5f,
+                   owned ? accent : (avail ? IM_COL32(255, 255, 255, 220) : IM_COL32(118, 126, 144, 200)));
+        }
+        ImGui::SetCursorScreenPos(ImVec2(base.x, base.y + rows * (card_h + gap) + 8.0f));
+        ImGui::Dummy(ImVec2(grid_w - 8.0f, 4.0f));
+        EndChildSwipe(g_rows_swipe, io);
+      }
+      ImGui::EndChild();
+      PopMenuScrollbarStyle();
+
+      // Bottom Selected Upgrade Detail Bar
+      const ImVec2 d0(grid_x, content_bottom - detail_h);
+      const ImVec2 d1(w - pad_x, content_bottom);
+      dl.AddRectFilled(d0, d1, IM_COL32(14, 17, 26, 238), 4.0f);
+      dl.AddRect(d0, d1, IM_COL32(255, 255, 255, 24), 4.0f, 0, MenuPx(1.0f));
+      if (!items.empty()) {
+        const auto* u = items[static_cast<size_t>(sel_pos)];
+        const bool owned = (u->state == 3);
+        const bool avail = (u->state == 1);
+        const bool can_afford = avail && pause_data_.xp >= static_cast<int32_t>(u->cost);
+        const float tsz = std::clamp(detail_h * 0.24f, 16.0f, 24.0f);
+        MenuText(dl, ImVec2(d0.x + 16.0f, d0.y + 10.0f), u->name.c_str(), tsz,
+                 IM_COL32(255, 255, 255, 255));
+        const char* body = !u->desc.empty() ? u->desc.c_str()
+                                            : (!u->instr.empty() ? u->instr.c_str()
+                                                                 : "Combat upgrade from UpgradeMgr.");
+        MenuText(dl, ImVec2(d0.x + 16.0f, d0.y + 12.0f + MenuLineHeight(tsz) + 2.0f), body,
+                 FitTextSize(body, 13.0f, (d1.x - d0.x) - 220.0f), IM_COL32(198, 204, 218, 235));
+        if (!u->instr.empty() && !u->desc.empty()) {
+          MenuText(dl, ImVec2(d0.x + 16.0f, d1.y - MenuLineHeight(12.0f) - 10.0f),
+                   u->instr.c_str(), FitTextSize(u->instr.c_str(), 12.0f, (d1.x - d0.x) - 220.0f),
+                   IM_COL32(166, 174, 192, 220));
+        }
+
+        const float bw = std::clamp((d1.x - d0.x) * 0.24f, 120.0f, 180.0f);
+        const float bh = std::clamp(detail_h * 0.40f, 34.0f, 46.0f);
+        const ImVec2 b0(d1.x - bw - 16.0f, d1.y - bh - 12.0f);
+        const ImVec2 b1(d1.x - 16.0f, d1.y - 12.0f);
+        const char* btn_lbl = owned ? "Learned" : (avail ? (can_afford ? "Learn" : "Need XP") : "Locked");
+        if (u->cost > 0.0f && !owned) {
+          char cost_b[32];
+          std::snprintf(cost_b, sizeof(cost_b), "%d XP", static_cast<int>(u->cost));
+          MenuText(dl, ImVec2(b0.x, d0.y + 12.0f), cost_b, 20.0f, IM_COL32(255, 255, 255, 255));
+        }
+        ImGui::SetCursorScreenPos(b0);
+        const bool btn_hit = ImGui::InvisibleButton("##ph-skill-buy", ImVec2(bw, bh));
+        const bool trigger_buy = (btn_hit || nav.confirm) && can_afford;
+        if (trigger_buy) {
+          wos::hooks::RequestUpgradePurchase(u->index);
+        } else if ((btn_hit || nav.confirm) && !owned) {
+          wos::hooks::RequestPlayUiSfx("ui_button_deny");
+        }
+        dl.AddRectFilled(b0, b1,
+                         can_afford ? IM_COL32(255, 255, 255, 255) : IM_COL32(255, 255, 255, 28),
+                         2.0f);
+        MenuText(dl, ImVec2((b0.x + b1.x) * 0.5f, (b0.y + b1.y - MenuLineHeight(15.0f)) * 0.5f),
+                 btn_lbl, 15.0f,
+                 can_afford ? IM_COL32(16, 18, 24, 255) : IM_COL32(195, 200, 212, 235),
+                 ui::TextAlign::kCenter);
+      }
+    }
+    // ==================== TAB 2: ALLIES ====================
+    else if (pause_hub_tab_ == PauseHubTab::kAllies) {
+      if (nav.delta_y != 0) {
+        pause_ally_sel_ = WrapIndex(pause_ally_sel_, nav.delta_y, 7);
+        wos::hooks::RequestPlayUiSfx(nav.delta_y < 0 ? "ui_scroll_up" : "ui_scroll_down");
+      }
+      const float lw = std::clamp(w * 0.28f, 200.0f, 320.0f);
+      const float ih = std::clamp(h * 0.068f, 32.0f, 48.0f);
+      float ay = content_top;
+      for (int i = 0; i < 7; ++i) {
+        if (i == 0 || i == 3) {
+          MenuText(dl, ImVec2(pad_x, ay + (i == 3 ? 10.0f : 0.0f)),
+                   i == 0 ? "Hero allies" : "Symbiote allies", 13.0f,
+                   IM_COL32(174, 180, 194, 230));
+          ay += (i == 3 ? 30.0f : 20.0f);
+        }
+        const auto& al = pause_data_.allies[i];
+        const ImVec2 r0(pad_x, ay);
+        const ImVec2 r1(pad_x + lw, ay + ih - 4.0f);
+        ImGui::SetCursorScreenPos(r0);
+        char aid[24];
+        std::snprintf(aid, sizeof(aid), "##ph-ally-%d", i);
+        if (ImGui::InvisibleButton(aid, ImVec2(lw, ih - 2.0f))) {
+          pause_ally_sel_ = i;
+          wos::hooks::RequestPlayUiSfx("ui_scroll_up");
+        }
+        const bool sel = (pause_ally_sel_ == i);
+        const ImU32 acol = al.symbiote_side ? col_sym : col_red;
+        dl.AddRectFilled(r0, r1, sel ? IM_COL32(255, 255, 255, 255) : IM_COL32(255, 255, 255, 16));
+        dl.AddRectFilled(r0, ImVec2(r0.x + 5.0f, r1.y), acol);
+        const float fs = std::clamp(ih * 0.40f, 13.0f, 18.0f);
+        MenuText(dl, ImVec2(r0.x + 16.0f, r0.y + (ih - 4.0f - MenuLineHeight(fs)) * 0.5f),
+                 al.name, fs, sel ? IM_COL32(16, 18, 24, 255) : IM_COL32(240, 244, 252, 240));
+        MenuText(dl, ImVec2(r1.x - 10.0f, r0.y + (ih - 4.0f - MenuLineHeight(11.0f)) * 0.5f),
+                 al.unlocked ? "UNLOCKED" : "LOCKED", 11.0f,
+                 al.unlocked ? (sel ? acol : IM_COL32(110, 224, 152, 240))
+                             : (sel ? IM_COL32(80, 86, 102, 220) : IM_COL32(138, 146, 164, 200)),
+                 ui::TextAlign::kRight);
+        ay += ih;
+      }
+
+      // Detail card
+      const auto& al = pause_data_.allies[pause_ally_sel_];
+      const float dx = pad_x + lw + 36.0f;
+      const ImU32 acol = al.symbiote_side ? col_sym : col_red;
+      MenuText(dl, ImVec2(dx, content_top + 18.0f), al.name, 36.0f, IM_COL32(255, 255, 255, 255));
+      dl.AddRectFilled(ImVec2(dx, content_top + 64.0f), ImVec2(dx + 120.0f, content_top + 68.0f), acol);
+      MenuText(dl, ImVec2(dx, content_top + 82.0f), al.role, 16.0f, IM_COL32(204, 210, 224, 238));
+      MenuText(dl, ImVec2(dx, content_top + 116.0f),
+               al.unlocked ? "Ready to summon in combat with D-Pad Down."
+                           : "Progress further in the story to unlock this ally.",
+               14.0f, al.unlocked ? IM_COL32(118, 228, 158, 238) : IM_COL32(168, 176, 194, 220));
+    }
+    // ==================== TAB 3: STATUS ====================
+    else if (pause_hub_tab_ == PauseHubTab::kStatus) {
+      MenuText(dl, ImVec2(pad_x, content_top + 4.0f), "Spider-Man status",
+               std::clamp(h * 0.056f, 24.0f, 40.0f), IM_COL32(255, 255, 255, 255));
+      const float gx0 = pad_x;
+      const float gy0 = content_top + std::clamp(h * 0.11f, 52.0f, 82.0f);
+      const float cw = std::clamp(w * 0.24f, 180.0f, 280.0f);
+      const float ch = std::clamp(h * 0.18f, 76.0f, 118.0f);
+      auto stat_card = [&](int col, int row, const char* lbl, const char* val, const char* sub,
+                           ImU32 bar_col) {
+        const ImVec2 p0(gx0 + col * (cw + 18.0f), gy0 + row * (ch + 16.0f));
+        const ImVec2 p1(p0.x + cw, p0.y + ch);
+        dl.AddRectFilled(p0, p1, IM_COL32(18, 22, 34, 220), 4.0f);
+        dl.AddRectFilled(p0, ImVec2(p0.x + 4.0f, p1.y), bar_col);
+        MenuText(dl, ImVec2(p0.x + 14.0f, p0.y + 10.0f), lbl, 13.0f, IM_COL32(184, 190, 206, 235));
+        MenuText(dl, ImVec2(p0.x + 14.0f, p0.y + 30.0f), val, std::clamp(ch * 0.36f, 24.0f, 36.0f),
+                 IM_COL32(255, 255, 255, 255));
+        MenuText(dl, ImVec2(p0.x + 14.0f, p1.y - MenuLineHeight(12.0f) - 10.0f), sub, 12.0f,
+                 IM_COL32(166, 174, 192, 225));
+      };
+      char b1[32], b2[32], b3[64], b4[32], b5[32], b6[32];
+      std::snprintf(b1, sizeof(b1), "%d", pause_data_.best_combo);
+      std::snprintf(b2, sizeof(b2), "%d", pause_data_.spiders_collected);
+      if (pause_data_.spiders_next_level > 0) {
+        std::snprintf(b3, sizeof(b3), "%d more to next level", pause_data_.spiders_next_level);
+      } else {
+        std::snprintf(b3, sizeof(b3), "of %d total collectibles", pause_data_.spiders_total);
+      }
+      const int red_pct = pause_data_.red_total > 0
+                              ? (pause_data_.red_owned * 100 / pause_data_.red_total)
+                              : 0;
+      const int blk_pct = pause_data_.black_total > 0
+                              ? (pause_data_.black_owned * 100 / pause_data_.black_total)
+                              : 0;
+      std::snprintf(b4, sizeof(b4), "%d %%", red_pct);
+      std::snprintf(b5, sizeof(b5), "%d %%", blk_pct);
+      std::snprintf(b6, sizeof(b6), "Lv %d", pause_data_.hero_level);
+      stat_card(0, 0, "Best combo", b1, "hits in a row", accent);
+      stat_card(1, 0, "Spiders collected", b2, b3, accent);
+      stat_card(2, 0, "Hero level", b6, "from collected spiders", accent);
+      stat_card(0, 1, "Red suit", b4, "upgrades bought", col_red);
+      stat_card(1, 1, "Black suit", b5, "upgrades bought", col_sym);
+      stat_card(2, 1, "Alignment", AlignmentLabel(align_norm, pause_data_.has_alignment),
+                "shapes which allies answer", accent);
+    }
+    // ==================== TAB 4: SETTINGS (Reuses ALL Port Settings!) ====================
+    else if (pause_hub_tab_ == PauseHubTab::kSettings) {
+      const float cat_w = std::clamp(w * 0.19f, 148.0f, 224.0f);
+      const float cat_ih = std::clamp(h * 0.056f, 26.0f, 36.0f);
+      const int sec_cnt = static_cast<int>(MenuSection::kCount);
+      ImGui::SetCursorScreenPos(ImVec2(pad_x, content_top));
+      PushMenuScrollbarStyle();
+      ImGui::BeginChild("##ph-set-cats", ImVec2(cat_w, content_bottom - content_top), false,
+                        ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoNav);
+      {
+        BeginChildSwipe(g_sidebar_swipe, io, now_ms, 0.0f);
+        ImDrawList& sdl = *ImGui::GetWindowDrawList();
+        const bool sb_block = g_sidebar_swipe.dragging_v || g_sidebar_swipe.just_released_drag;
+        for (int i = 0; i < sec_cnt; ++i) {
+          const bool active = static_cast<int>(active_section_) == i;
+          const ImVec2 r0 = ImGui::GetCursorScreenPos();
+          const ImVec2 r1(r0.x + cat_w - 6.0f, r0.y + cat_ih - 2.0f);
+          if (ImGui::InvisibleButton(kMenuSectionIds[i], ImVec2(cat_w - 6.0f, cat_ih)) && !sb_block) {
+            active_section_ = static_cast<MenuSection>(i);
+            selected_row_ = 0;
+            section_changed_ = true;
+            focus_ = MenuFocus::kPane;
+            wos::hooks::RequestPlayUiSfx("ui_scroll_up");
+          }
+          if (active) {
+            sdl.AddRectFilled(r0, r1, IM_COL32(255, 255, 255, 255));
+            sdl.AddRectFilled(ImVec2(r0.x, r0.y), ImVec2(r0.x + 4.0f, r1.y), accent);
+          } else if (ImGui::IsItemHovered() && !sb_block) {
+            sdl.AddRectFilled(r0, r1, IM_COL32(255, 255, 255, 18));
+          }
+          const float fs = std::clamp(cat_ih * 0.42f, 11.5f, 15.5f);
+          MenuText(sdl, ImVec2(r0.x + 14.0f, r0.y + (cat_ih - 2.0f - MenuLineHeight(fs)) * 0.5f),
+                   kMenuSectionNames[i], fs,
+                   active ? IM_COL32(16, 18, 24, 255) : IM_COL32(230, 236, 246, 235));
+        }
+        EndChildSwipe(g_sidebar_swipe, io);
+      }
+      ImGui::EndChild();
+      PopMenuScrollbarStyle();
+
+      // Switch settings category via LT / RT
+      static bool s_st_lt_prev = false, s_st_rt_prev = false;
+      const bool st_lt_e = (lt > 128) && !s_st_lt_prev;
+      const bool st_rt_e = (rt > 128) && !s_st_rt_prev;
+      s_st_lt_prev = (lt > 128);
+      s_st_rt_prev = (rt > 128);
+      if (st_lt_e || st_rt_e) {
+        active_section_ = static_cast<MenuSection>(
+            WrapIndex(static_cast<int>(active_section_), st_rt_e ? 1 : -1, sec_cnt));
+        selected_row_ = 0;
+        section_changed_ = true;
+        wos::hooks::RequestPlayUiSfx("ui_scroll_up");
+      }
+
+      if (nav.delta_y != 0 && row_count_ > 0) {
+        selected_row_ = WrapIndex(selected_row_, nav.delta_y, row_count_);
+        g_pending_row_scroll = true;
+        wos::hooks::RequestPlayUiSfx(nav.delta_y < 0 ? "ui_scroll_up" : "ui_scroll_down");
+      }
+
+      const float pane_x = pad_x + cat_w + 20.0f;
+      const float desc_h = std::clamp(h * 0.08f, 34.0f, 52.0f);
+      const float pane_w = std::max(200.0f, w - pad_x - pane_x);
+      const float pane_h = std::max(60.0f, content_bottom - content_top - desc_h - 8.0f);
+      g_row_description = SectionDescription(static_cast<int>(active_section_));
+      g_rows_view_top = content_top;
+      g_rows_view_bottom = content_top + pane_h;
+      g_selected_row_visible = false;
+      g_visible_row_min = 0x7fffffff;
+      g_visible_row_max = -1;
+
+      ImGui::SetCursorScreenPos(ImVec2(pane_x, content_top));
+      ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0.0f, 0.0f));
+      PushMenuScrollbarStyle();
+      ImGui::BeginChild("##ph-set-rows", ImVec2(pane_w, pane_h), false,
+                        ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoScrollbar);
+      if (section_changed_) {
+        ImGui::SetScrollY(0.0f);
+        g_rows_swipe = {};
+        section_changed_ = false;
+      }
+      g_setting_changed_this_frame = false;
+      BeginChildSwipe(g_rows_swipe, io, now_ms, 14.0f);
+      int row_cursor = 0;
+      DrawSectionBody(active_section_, row_cursor, nav.delta_x, nav.confirm, true);
+      row_count_ = std::max(1, row_cursor);
+      selected_row_ = std::clamp(selected_row_, 0, row_count_ - 1);
+      g_pending_row_scroll = false;
+      if (std::abs(lg.thumb_ry) > 10000 && ImGui::GetScrollMaxY() > 1.0f) {
+        const float rs = -static_cast<float>(lg.thumb_ry) / 32767.0f;
+        ImGui::SetScrollY(std::clamp(ImGui::GetScrollY() + rs * 420.0f * dt, 0.0f,
+                                     ImGui::GetScrollMaxY()));
+      }
+      EndChildSwipe(g_rows_swipe, io);
+      if (g_setting_changed_this_frame) {
+        g_pending_save_deadline_ms = now_ms + 350;
+      } else if (g_pending_save_deadline_ms != 0 && now_ms >= g_pending_save_deadline_ms) {
+        g_pending_save_deadline_ms = 0;
+        SaveAllSettingsToConfig();
+      }
+      ImGui::EndChild();
+      PopMenuScrollbarStyle();
+      ImGui::PopStyleVar();
+
+      // Description strip
+      const ImVec2 d0(pane_x, content_bottom - desc_h);
+      const ImVec2 d1(w - pad_x, content_bottom);
+      dl.AddRectFilled(d0, d1, IM_COL32(14, 17, 26, 232), 3.0f);
+      dl.AddRectFilled(d0, ImVec2(d0.x + 3.0f, d1.y), accent);
+      DrawDescriptionText(dl,
+                          g_row_description.empty()
+                              ? std::string(SectionDescription(static_cast<int>(active_section_)))
+                              : g_row_description,
+                          d0, d1);
+    }
+    // ==================== TAB 5: GAME ====================
+    else {
+      static constexpr const char* kGameItems[] = {
+          "Continue", "Original pause menu", "Restart app", "Quit",
+      };
+      if (pause_game_confirm_ != 0 && now_ms >= pause_game_confirm_deadline_ms_) {
+        pause_game_confirm_ = 0;
+      }
+      if (nav.delta_y != 0) {
+        pause_game_sel_ = WrapIndex(pause_game_sel_, nav.delta_y, 4);
+        wos::hooks::RequestPlayUiSfx(nav.delta_y < 0 ? "ui_scroll_up" : "ui_scroll_down");
+      }
+      int g_clicked = -1;
+      const float lw = std::clamp(w * 0.27f, 200.0f, 320.0f);
+      const float ih = std::clamp(h * 0.068f, 34.0f, 48.0f);
+      draw_sliding_list("ph-game", kGameItems, 4, pause_game_sel_, pad_x, content_top + 10.0f, lw,
+                        ih, g_clicked);
+      const int g_act = g_clicked >= 0 ? g_clicked : (nav.confirm ? pause_game_sel_ : -1);
+      if (g_act == 0) {
+        request_resume = true;
+      } else if (g_act == 1) {
+        request_native_pause = true;
+      } else if (g_act == 2) {
+        if (pause_game_confirm_ == 1) {
+          SaveAllSettingsToConfig();
+          rex::app::RequestRestart();
+        } else {
+          pause_game_confirm_ = 1;
+          pause_game_confirm_deadline_ms_ = now_ms + 4000;
+          wos::hooks::RequestPlayUiSfx("ui_button_ok");
+        }
+      } else if (g_act == 3) {
+        if (pause_game_confirm_ == 2) {
+          SaveAllSettingsToConfig();
+          rex::app::RequestShutdown(0);
+        } else {
+          pause_game_confirm_ = 2;
+          pause_game_confirm_deadline_ms_ = now_ms + 4000;
+          wos::hooks::RequestPlayUiSfx("ui_button_ok");
+        }
+      }
+
+      // Live Save Slots info panel (read from SaveMgr)
+      const float rx = pad_x + lw + 36.0f;
+      MenuText(dl, ImVec2(rx, content_top + 8.0f),
+               pause_data_.can_save ? "Manual saving is available"
+                                    : "Cannot save during an active mission",
+               22.0f, IM_COL32(255, 255, 255, 255));
+      MenuText(dl, ImVec2(rx, content_top + 38.0f),
+               "Open \"Original pause menu\" to save or load with the game's native dialogs.",
+               13.5f, IM_COL32(180, 188, 204, 230));
+      float sy = content_top + 74.0f;
+      for (int i = 0; i < 4; ++i) {
+        const auto& sl = pause_data_.save_slots[i];
+        const ImVec2 p0(rx, sy);
+        const ImVec2 p1(rx + std::min(380.0f, w - pad_x - rx), sy + 44.0f);
+        dl.AddRectFilled(p0, p1, IM_COL32(18, 22, 34, 220), 3.0f);
+        dl.AddRectFilled(p0, ImVec2(p0.x + 3.0f, p1.y),
+                         sl.valid ? accent : IM_COL32(90, 96, 114, 180));
+        char sname[32], stime[48];
+        if (i == 0) {
+          std::snprintf(sname, sizeof(sname), "Autosave");
+        } else {
+          std::snprintf(sname, sizeof(sname), "Slot %d", i + 1);
+        }
+        if (sl.valid) {
+          std::snprintf(stime, sizeof(stime), "%04d-%02d-%02d  %02d:%02d", sl.year, sl.month,
+                        sl.day, sl.hour, sl.minute);
+        } else {
+          std::snprintf(stime, sizeof(stime), "Empty");
+        }
+        MenuText(dl, ImVec2(p0.x + 14.0f, p0.y + 12.0f), sname, 15.0f,
+                 IM_COL32(246, 248, 252, 245));
+        MenuText(dl, ImVec2(p1.x - 14.0f, p0.y + 13.0f), stime, 13.0f,
+                 sl.valid ? IM_COL32(204, 210, 224, 235) : IM_COL32(128, 136, 154, 200),
+                 ui::TextAlign::kRight);
+        sy += 52.0f;
+      }
+      if (pause_game_confirm_ != 0) {
+        MenuText(dl, ImVec2(pad_x, content_top + 10.0f + 4 * ih + 16.0f),
+                 pause_game_confirm_ == 1 ? "Press again to restart."
+                                          : "Press again to quit.",
+                 15.0f, accent);
+      }
+    }
+
+    // --- Bottom Contextual Legend Bar ---
+    const float hint_y = h - hint_h;
+    dl.AddRectFilled(ImVec2(0.0f, hint_y), ImVec2(w, h), IM_COL32(8, 10, 15, 248));
+    dl.AddRectFilled(ImVec2(0.0f, hint_y), ImVec2(w, hint_y + 2.0f), accent);
+    const float lsz = hint_h * 0.36f;
+    const float lline = MenuLineHeight(lsz);
+    const bool pointer_legend = (now_ms - last_pointer_ms_) < 2500;
+    const char* tips =
+        pointer_legend
+            ? (pause_hub_tab_ == PauseHubTab::kMap
+                   ? "TAP TABS     DRAG MAP TO PAN     +/- OR WHEEL TO ZOOM     TAP MARKER"
+                   : (pause_hub_tab_ == PauseHubTab::kSkills
+                          ? "TAP SUIT / CATEGORY / CARD     TAP LEARN TO PURCHASE"
+                          : "TAP TABS     SWIPE TO SCROLL     TAP OPTIONS TO CHANGE"))
+            : (pause_hub_tab_ == PauseHubTab::kMap
+                   ? "LB/RB: TAB     R-STICK: PAN     LT/RT: ZOOM     A: SELECT     B: RESUME"
+                   : (pause_hub_tab_ == PauseHubTab::kSkills
+                          ? "LB/RB: TAB     LT/RT: CATEGORY     X: SUIT     A: LEARN     B: RESUME"
+                          : "LB/RB: TAB     D-PAD: NAVIGATE     A: SELECT     B: RESUME"));
+    MenuText(dl, ImVec2(pad_x, hint_y + (hint_h - lline) * 0.5f), tips, lsz,
+             IM_COL32(214, 220, 232, 235));
+
+    // Always-tappable RESUME pill
+    {
+      const float ch = std::max(24.0f, hint_h * 0.72f);
+      const float cw = std::max(ch * 3.4f, MenuTextWidth("RESUME", lsz) + ch * 1.3f);
+      const ImVec2 b0(w - pad_x - cw, hint_y + (hint_h - ch) * 0.5f);
+      const ImVec2 b1(w - pad_x, b0.y + ch);
+      ImGui::SetCursorScreenPos(b0);
+      const bool hit = ImGui::InvisibleButton("##ph-resume", ImVec2(cw, ch));
+      const bool hov = ImGui::IsItemHovered();
+      dl.AddRectFilled(b0, b1, hov ? IM_COL32(255, 255, 255, 255) : IM_COL32(24, 28, 38, 240),
+                       2.0f);
+      dl.AddRect(b0, b1, hov ? accent : IM_COL32(255, 255, 255, 110), 2.0f, 0, MenuPx(1.2f));
+      MenuText(dl, ImVec2((b0.x + b1.x) * 0.5f, b0.y + (ch - lline) * 0.5f), "RESUME", lsz,
+               hov ? IM_COL32(16, 18, 24, 255) : IM_COL32(248, 250, 255, 250),
+               ui::TextAlign::kCenter);
+      if (hit) request_resume = true;
+    }
+
+    (void)skin;
+    if (close_requested_) {
+      close_requested_ = false;
+      request_resume = true;
+    }
+    controls_.SetUiBlockerRect(0.0f, 0.0f, 1.0f, 1.0f);
+  }
+  ImGui::End();
+  ImGui::PopStyleVar(4);
+
+  if (request_resume) {
+    ClosePauseHub(true);
+  } else if (request_native_pause) {
+    ClosePauseHub(false);
+  }
 }
 
 namespace {

@@ -47,9 +47,29 @@ inline constexpr uint32_t kInvAspectRatio16x9Addr = 0x8203B0BCu;  // be_f32 (9/1
 inline constexpr uint32_t kInvAspectRatioLiveAddr = 0x82CDB470u;  // be_f32 (9/16 .data live copy for UI/HUD)
 inline constexpr uint32_t kProfileGlobalsAddr = 0x82D587B4u;   // +0x1B8 -> OptionWrapper* (+0x04 Options)
 inline constexpr uint32_t kBinkStream = 0x82DBBDB4u;           // Active Bink audio/stream handle
+inline constexpr uint32_t kIGOSystemPtr = 0x82DBBF08u;         // g_IGOSystem (+0x2C = FrontEnd, +0x64 = 2D cutscene quad)
 inline constexpr uint32_t kIGOSystemFrontEnd = 0x82DBBF34u;    // *(g_IGOSystem + 0x2C) -> UIFrontEnd*
+inline constexpr uint32_t kDisplayCutsceneQuadAddr = 0x82DBBF6Cu; // u8 g_IGOSystem+0x64 fullscreen 2D cutscene quad
+inline constexpr uint32_t kBtnSuppressByte = 0x82DBBD65u;      // u8 non-zero suppresses prompt creation
+inline constexpr uint32_t kBtnNameHashes = 0x82DBBEC4u;        // u32[12] ui_button_xe_* hashes (0x82B9A770)
+inline constexpr uint32_t kBtnAnimMatrix = 0x82DBBF78u;        // [12][23][32] QTE anim matrix (0x82B9A968)
 inline constexpr uint32_t kMoviePlayerPtr = 0x82DBE214u;       // MoviePlayer*, +0x04 == 1 while playing
 inline constexpr uint32_t kCutsceneDebugOff = 0x82006B5Fu;     // u8 .rdata (0x00), non-zero disables cutscene check (0x8282af60)
+inline constexpr uint32_t kCutscenePlayerPtr = 0x82E17640u;    // g_CutscenePlayer* (REAL in-engine cutscene player, REA/04)
+inline constexpr uint32_t kCutscenePlayerFlagsOffset = 0x38u;  // u32 (& 0x180)
+inline constexpr uint32_t kCutscenePlayerActiveOffset = 0x44u; // u32 != 0
+inline constexpr uint32_t kToaMgrAddr = 0x82E179C8u;           // Static ToaManager (47 ToA_* cutscene QTEs, REA/04)
+inline constexpr uint32_t kToaMgrActiveOffset = 0x7CDu;        // u8 toa_is_active (1 = interactive cutscene QTE!)
+inline constexpr uint32_t kToaMgrSlowMoOffset = 0x7D2u;        // u8 toa_slowmo_active
+inline constexpr uint32_t kUpgradeMgrPtr = 0x82F4F4CCu;        // UpgradeMgr* (117 upgrades, REA/14)
+inline constexpr uint32_t kUpgradeMgrCountOffset = 0x04u;      // i32 item count
+inline constexpr uint32_t kUpgradeMgrArrayOffset = 0x08u;      // UpgradeItem**
+inline constexpr uint32_t kUpgradeMgrHasNewOffset = 0x5Eu;     // u8 dirty / newly-unlocked flag
+inline constexpr uint32_t kUpgradeItemIdStrOffset = 0x04u;     // char* upgrade ID
+inline constexpr uint32_t kUpgradeItemStateOffset = 0xA0u;     // i32 (0=locked, 1=available, 3=purchased)
+inline constexpr uint32_t kHeroFreezeGlobalPtr = 0x82D58808u;  // *(*ptr + 0x0C) + 0x60 = hero_freeze_refcount
+inline constexpr uint32_t kHeroFreezeRefcountOffset = 0x60u;   // i32 > 0
+inline constexpr uint32_t kWorldAnimCamFlagPtrOff = 0x64u;     // *(*(0x82D587B4)+0x64)+0x64 = is_animated_cam_enabled
 inline constexpr uint32_t kCutsceneMgrPtr = 0x82F4E3E8u;       // CutsceneMgr*, +0x0C is playing flag
 inline constexpr uint32_t kCutsceneActiveByte = 0x82F4E3F0u;   // u8 set on cutscene_start / cleared on stop
 inline constexpr uint32_t kVideoGlobalsAddr = 0x82F6CB10u;     // +0x0A u8 IsWidescreen
@@ -148,7 +168,12 @@ inline constexpr uint32_t kSummonMgrPtr = 0x82F4F970u;          // *(0x82F4F970)
 inline constexpr uint32_t kSummonActiveOffset = 0x14u;          // u32 active summon actor
 inline constexpr uint32_t kSummonCanOffset = 0x48u;             // u8 can_summon flag
 inline constexpr uint32_t kFrontEndGameButtonsOffset = 0x124u;  // IGO3DFaceButtonSystem* (0x827bf8bc)
-inline constexpr uint32_t kGameButtonWidgetIdOffset = 0x154u;   // i32 ui_button_xe_* ID (0..11)
+inline constexpr uint32_t kFaceBtnListOffset = 0x14u;          // Circular doubly-linked std::list<Widget*> sentinel (+0x00 next, +0x04 prev, +0x08 Widget*)
+inline constexpr uint32_t kFaceBtnCountOffset = 0x18u;         // u32 active prompt count
+inline constexpr uint32_t kFaceBtnLockOffset = 0x20u;          // critical section
+inline constexpr uint32_t kGameButtonWidgetIdOffset = 0x154u;  // i32 ui_button_xe_* ID (0..11)
+inline constexpr uint32_t kGameButtonWidgetSerialOffset = 0x158u;     // i32 serial_handle
+inline constexpr uint32_t kGameButtonWidgetXRejectedOffset = 0x164u;  // u8 red-X wrong/cancel overlay (ShowXOverButton 0x825FFCD8)
 
 // Verified HUD/Portrait visibility gate from IGO3DHeroPortraitWidget[2] (0x825d7cc8..0x825d7d04):
 //   portrait_visible = (mgr != 0) && (*(mgr+0x4C + 0x144) != 0) && (*(mgr+0x50) == 0).
@@ -157,7 +182,8 @@ inline constexpr uint32_t kHudMgrSub4COffset = 0x4Cu;
 inline constexpr uint32_t kHudMgrHideByteOffset = 0x50u;
 inline constexpr uint32_t kHudSub4CPortraitVisOffset = 0x144u;
 
-// Exact 0..11 ui_button_xe_* IDs from boot initializer 0x82b9a784:
+// Exact verified 0..11 ui_button_xe_* IDs from boot initializer 0x82B9A770 -> 0x82DBBEC4:
+// (Fixes audited v1 bug where 8..11 were mislabelled LS/RS/DPad/Arrow!)
 inline constexpr int32_t kGameBtnA = 0;
 inline constexpr int32_t kGameBtnY = 1;
 inline constexpr int32_t kGameBtnX = 2;
@@ -166,12 +192,103 @@ inline constexpr int32_t kGameBtnLB = 4;
 inline constexpr int32_t kGameBtnRB = 5;
 inline constexpr int32_t kGameBtnLT = 6;
 inline constexpr int32_t kGameBtnRT = 7;
-inline constexpr int32_t kGameBtnLS = 8;
-inline constexpr int32_t kGameBtnRS = 9;
-inline constexpr int32_t kGameBtnDPad = 10;
-inline constexpr int32_t kGameBtnArrow = 11;
+inline constexpr int32_t kGameBtnDPad = 8;
+inline constexpr int32_t kGameBtnLS = 9;
+inline constexpr int32_t kGameBtnRS = 10;
+inline constexpr int32_t kGameBtnDPadAlias = 11;
+
+// Verified QTE animation IDs for stick/dpad in g_BtnAnimMatrix (0x82DBBF78, Doc 03 §2):
+inline constexpr int32_t kQteAnimNone = 0;
+inline constexpr int32_t kQteAnimLeft = 1;
+inline constexpr int32_t kQteAnimRight = 2;
+inline constexpr int32_t kQteAnimUp = 3;
+inline constexpr int32_t kQteAnimDown = 4;
+inline constexpr int32_t kQteAnimCircleFullCW = 5;
+inline constexpr int32_t kQteAnimCircleFullCCW = 6;
+inline constexpr int32_t kQteAnimCircleHalfTopCW = 7;
+inline constexpr int32_t kQteAnimCircleHalfTopCCW = 8;
+inline constexpr int32_t kQteAnimCircleHalfBotCW = 9;
+inline constexpr int32_t kQteAnimCircleHalfBotCCW = 10;
+inline constexpr int32_t kQteAnimCircleHalfLeftCW = 11;
+inline constexpr int32_t kQteAnimCircleHalfLeftCCW = 12;
+inline constexpr int32_t kQteAnimCircleHalfRightCW = 13;
+inline constexpr int32_t kQteAnimCircleHalfRightCCW = 14;
+inline constexpr int32_t kQteAnimCircleQtrLrCCW = 15;
+inline constexpr int32_t kQteAnimCircleQtrLrCW = 16;
+inline constexpr int32_t kQteAnimCircleQtrUrCCW = 17;
+inline constexpr int32_t kQteAnimCircleQtrUrCW = 18;
+inline constexpr int32_t kQteAnimCircleQtrUlCCW = 19;
+inline constexpr int32_t kQteAnimCircleQtrUlCW = 20;
+inline constexpr int32_t kQteAnimCircleQtrLlCCW = 21;
+inline constexpr int32_t kQteAnimCircleQtrLlCW = 22;
 
 }  // namespace guest_addrs
+
+/** Single live QTE prompt decoded from IGO3DFaceButtonSystem std::list + hook ring. */
+struct QtePromptSlot {
+  int32_t btn_id = -1;       // 0..11 (kGameBtn*)
+  int32_t anim_id = 0;       // 0..22 (kQteAnim*)
+  int32_t serial = -1;       // widget+0x158 handle
+  bool x_rejected = false;   // widget+0x164 (ShowXOverButton red X)
+  bool is_looping = false;
+  bool is_finisher = false;  // Timed finisher ring cue
+  const char* label = nullptr;
+};
+
+/** Compact bitmask of purchased gameplay abilities from UpgradeMgr (*(0x82F4F4CC), state == 3). */
+struct UnlockedAbilities {
+  uint64_t bits = 0;
+  uint8_t web_blast_tier = 0;      // 0..3 (WEB_BLAST_1..3)
+  uint8_t aerial_fury_tier = 0;    // 0..3 (AERIAL_FURY_1..3)
+  uint8_t tentacle_rage_tier = 0;  // 0..3 (TENTACLE_RAGE_1..3)
+  uint8_t punch_flurry_tier = 0;   // 0..3 (PUNCH_FLURRY_1..3)
+  bool valid = false;              // True once UpgradeMgr was sampled cleanly
+
+  static constexpr uint64_t kWebFlurry = 1ULL << 0;
+  static constexpr uint64_t kWebBlast = 1ULL << 1;
+  static constexpr uint64_t kSpideyTornado = 1ULL << 2;
+  static constexpr uint64_t kPunchFlurry = 1ULL << 3;
+  static constexpr uint64_t kFlurryWebSlam = 1ULL << 4;
+  static constexpr uint64_t kAerialFury = 1ULL << 5;
+  static constexpr uint64_t kEagleKick = 1ULL << 6;
+  static constexpr uint64_t kCounterAttack = 1ULL << 7;
+  static constexpr uint64_t kWebcastBounce = 1ULL << 8;
+  static constexpr uint64_t kWebcastCrushTwist = 1ULL << 9;
+  static constexpr uint64_t kWebcastGrind = 1ULL << 10;
+  static constexpr uint64_t kWebcastThrow = 1ULL << 11;
+  static constexpr uint64_t kUppercut = 1ULL << 12;
+  static constexpr uint64_t kTotalSuitControl = 1ULL << 13;
+  // Special Attacks (Red & Black):
+  static constexpr uint64_t kRedSpecialRisingWeb = 1ULL << 14;    // LB+X
+  static constexpr uint64_t kRedSpecialMultiFury = 1ULL << 15;    // LB+Y
+  static constexpr uint64_t kRedSpecialWebBlizzard = 1ULL << 16;  // LB+B
+  static constexpr uint64_t kBlackSpecialGroundPound = 1ULL << 17; // LB+X
+  static constexpr uint64_t kBlackSpecialBeatdown = 1ULL << 18;    // LB+Y
+  static constexpr uint64_t kBlackSpecialIchorGrasp = 1ULL << 19;  // LB+B
+  // Black suit / wall / prop:
+  static constexpr uint64_t kWebPull = 1ULL << 20;
+  static constexpr uint64_t kIchorSlam = 1ULL << 21;
+  static constexpr uint64_t kChokeExplosion = 1ULL << 22;
+  static constexpr uint64_t kCarThrow = 1ULL << 23;
+  static constexpr uint64_t kSymbioteCharge = 1ULL << 24;
+  static constexpr uint64_t kTentacleRage = 1ULL << 25;
+  static constexpr uint64_t kTentacleWhip = 1ULL << 26;
+  static constexpr uint64_t kWallCrush = 1ULL << 27;
+  static constexpr uint64_t kWallSmash = 1ULL << 28;
+  static constexpr uint64_t kWebSweep = 1ULL << 29;
+
+  constexpr bool Has(uint64_t flag) const noexcept { return (bits & flag) != 0ULL; }
+  constexpr bool HasAnyRedSpecial() const noexcept {
+    return (bits & (kRedSpecialRisingWeb | kRedSpecialMultiFury | kRedSpecialWebBlizzard)) != 0ULL;
+  }
+  constexpr bool HasAnyBlackSpecial() const noexcept {
+    return (bits & (kBlackSpecialGroundPound | kBlackSpecialBeatdown | kBlackSpecialIchorGrasp)) != 0ULL;
+  }
+};
+
+/** Parses one UpgradeMgr item ID string (REA/data_upgrades_117.txt) into UnlockedAbilities. */
+void ApplyUpgradeIdToAbilities(std::string_view upgrade_id, int32_t state,
+                               UnlockedAbilities& out) noexcept;
 
 struct GuestSnapshot {
   bool memory_ready = false;
@@ -233,8 +350,30 @@ struct GuestSnapshot {
   bool can_summon = false;
   bool ally_active = false;
   bool qte_active = false;
-  bool qte_in_cutscene = false;    // True when an interactive QTE overrides cs=1/1 (e.g. save civilians).
+  bool qte_in_cutscene = false;    // True when an interactive QTE overrides cutscene (e.g. ToA_* / save civilians).
   bool qte_banner_active = false;  // Active fe+0x130 overlay/tutorial/QTE banner (fe_load_mask bit 0x08).
+  bool qte_is_dual_chord = false;  // ST[3] simultaneous 2-button QTE (CheckResult == 3).
+  bool qte_is_dual_stick = false;  // ST[2] dual stick rotate (LS + RS).
+  bool qte_is_alternating = false; // Alternating 2-button QTE (button_alternator).
+  bool qte_is_mash = false;        // Mash QTE (button_masher).
+  bool qte_x_rejected = false;     // ShowXOverButton (0x825FFCD8) red-X active.
+  uint8_t qte_prompt_count = 0;
+  QtePromptSlot qte_prompts[4]{};
+  // Verified real cutscene & input-lock signals (REA/04):
+  bool cutscene_player_playing = false;  // *(0x82E17640): +0x38 & 0x180 && +0x44 != 0
+  bool toa_active = false;               // *(u8*)(0x82E179C8 + 0x7CD) == 1 (47 ToA_* cutscene QTEs!)
+  bool display_cutscene_quad = false;    // *(u8*)(0x82DBBF6C) != 0 (fullscreen 2D cutscene card)
+  bool hero_frozen = false;              // hero_freeze_refcount > 0
+  bool animated_cam_active = false;      // is_animated_cam_enabled != 0
+  // Contextual combat/rescue flags:
+  bool stealth_kill_active = false;
+  bool grab_civ_active = false;
+  bool save_civ_active = false;
+  bool counter_prompt_active = false;
+  bool boss_finisher_active = false;
+  bool car_finisher_active = false;
+  bool near_vehicle = false;
+  UnlockedAbilities abilities{};
   bool loading_tip_active = false; // Live loading-screen tip detected via WoSOnParseTildeToken.
   bool hud_mgr_valid = false;      // True when *(0x82F4FFD8) & +0x4C resolved cleanly.
   bool hud_visible = true;         // Diagnostic from 0x825D7CC8 (b144!=0 && b50==0).

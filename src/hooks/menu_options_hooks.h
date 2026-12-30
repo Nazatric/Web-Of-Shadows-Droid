@@ -28,6 +28,30 @@ bool IsPauseOptionsOpen() noexcept;
 /** Clears the Pause Menu PORT OPTIONS open flag when returning to the In-Game Pause Menu. */
 void ClosePauseOptions() noexcept;
 
+/** Live QTE event emitted by IGO3DFaceButtonSystem hooks (Doc 03 §2, §4). */
+enum class QteEventKind : uint8_t {
+  kNone = 0,
+  kShow = 1,          // ShowButton (0x82633698)
+  kStyle = 2,         // SetButtonAnimStyle (0x825FF710)
+  kRemove = 3,        // RemoveGameButton (0x82609F38)
+  kClearAll = 4,      // ClearAllButtons (0x8260A010)
+  kShowX = 5,         // ShowXOverButton (0x825FFCD8)
+};
+
+struct QteEvent {
+  QteEventKind kind = QteEventKind::kNone;
+  uint8_t loop = 0;
+  uint8_t x_rejected = 0;
+  uint8_t reserved = 0;
+  int32_t btn_id = -1;
+  int32_t serial = -1;
+  int32_t anim_id = 0;
+  int64_t timestamp_ms = 0;
+};
+
+/** Drains up to max_events pending QTE events from the lock-free SPSC ring. Returns count read. */
+uint32_t DrainQteEvents(QteEvent* out_events, uint32_t max_events) noexcept;
+
 /** Queries live ~button QTE prompt detected by WoSOnParseTildeToken (0x825B6CC8). */
 bool QueryLiveTildeQte(int64_t now_ms, int32_t* out_button_id,
                        const char** out_label = nullptr) noexcept;
