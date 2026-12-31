@@ -3564,18 +3564,28 @@ bool CaptureDraw(VideoState &s, u32 device_va, u32 prim, GeometryPlan &geom,
   }
   pk.layout = layout;
   // PC model-mod support: substitute converted PC suit geometry for the stock suit draws that
-  // use the canonical 8-element stride-36 layout. Stock submesh order is [body(tex1), small
-  // (tex1), body(tex2), eyes]; converted material groups are [tex1, tex2], so submesh 0 draws
-  // the tex1 group and submesh 2 draws the tex2 group, the helper submeshes are dropped.
-  // Match the verified Xbox 360 suit skinning layout (059.log vs c03b94b072238697):
-  //   stride 36, 8 elements, streamMask==1, DEC3N normal/tangent/binormal (32-bit, NOT swapped!),
-  //   16-bit TEXCOORD0 (+0, fmt 27) & POSITION0 (+8, fmt 13) (swappedTexcoords/swappedPositions=1).
-  // Prior check required swappedNormals/Tangents/Binormals/BlendWeights which are ALWAYS 0 because
-  // SetSwapBit only runs for 16-bit formats — so substitution never fired in 059.log!
+  // use the canonical 8-element stride-36 layout (059/062.log vs c03b94b072238697).
+  // Stock submesh order is [body(tex1), small(tex1), body(tex2), eyes]; converted material groups
+  // are [tex1, tex2], so submesh 0 draws the tex1 group, submesh 2 draws the tex2 group, and the
+  // helper submeshes (1, 3) are dropped.
+  if (vs && vs->hash == 0xc03b94b072238697ull) {
+    static bool logged_suit_probe = false;
+    if (!logged_suit_probe) {
+      logged_suit_probe = true;
+      const auto probe_model = wos::mods::FindActiveModel();
+      EOT_INFO("[modelmod-probe] vs={:016x} indexed={} rect={} mask={:#x} ext0={} elems={} "
+               "dec3={:#x} swapTex={:#x} swapPos={:#x} spec={:#x} model={} name='{}' parts={}",
+               vs->hash, geom.indexed ? 1 : 0, geom.rectList ? 1 : 0, layout->streamMask,
+               layout->streamExtent[0], layout->elements.size(), layout->packedDec3,
+               layout->swappedTexcoords, layout->swappedPositions, layout->spec,
+               (probe_model && probe_model->Valid()) ? 1 : 0,
+               probe_model ? probe_model->name : std::string{},
+               probe_model ? probe_model->parts.size() : 0);
+    }
+  }
   if (geom.indexed && !geom.rectList && layout && layout->streamMask == 1 &&
-      layout->streamExtent[0] == 36 && layout->elements.size() == 8 && layout->packedDec3 != 0 &&
-      (layout->swappedTexcoords & 1u) != 0 && (layout->swappedPositions & 1u) != 0 &&
-      layout->spec == 0) {
+      layout->streamExtent[0] == 36 && layout->elements.size() == 8 &&
+      vs && vs->hash == 0xc03b94b072238697ull) {
     static u64 suit_frame = ~0ull;
     static u32 suit_ord = 0;
     if (s.guest_frames != suit_frame) {
