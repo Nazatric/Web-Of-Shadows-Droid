@@ -3939,8 +3939,8 @@ bool CaptureDraw(VideoState &s, u32 device_va, u32 prim, GeometryPlan &geom,
   // auto-detecting the bone palette base register and matrix row stride (3 or 4 float4s).
   if (geom.modelPart && !pk.velocity && vs && vs->hash == 0xc03b94b072238697ull &&
       geom.modelHold && geom.modelHold->mesh_hash == 0x8c78caa6u) {
-    static alignas(16) u8 s_cb0[256 * 16];
-    static alignas(16) u8 s_cb2[256 * 16];
+    alignas(16) static u8 s_cb0[256 * 16];
+    alignas(16) static u8 s_cb2[256 * 16];
     static bool s_has_cb0 = false, s_has_cb2 = false;
     static int s_bone_base = -1, s_bone_stride = 0;
     static bool s_logged_bones = false;
