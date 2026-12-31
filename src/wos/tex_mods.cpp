@@ -1259,17 +1259,18 @@ bool ParsePcWrapMesh(const std::vector<uint8_t>& f, const std::string& entry_nam
           pc_bones[bi_i] = Le16(f.data() + info_base + 0x58 + bi_i * 2);
       }
     }
-    // Remap PC submesh-local BLENDINDICES0 -> stock Xbox 360 rvb000 palette slot indices
-    // (verified from MEGACITY.XEPACK x360mesh.0.bin: sub0=48 bones for mat 0x1bb85418/slot 0,
-    //  sub2=25 bones for mat 0x1bb85419/slot 2). Unshared minor bones map to nearest parent
-    // in the same target palette so zero vertices ever read an out-of-bounds/wrong bone matrix.
-    static constexpr uint16_t kX360Sub0[48] = {
-        0,  1,  2,  3,  4,  5,  8,  11, 12, 13, 14, 15, 16, 17, 18, 19,
-        20, 21, 22, 23, 24, 25, 26, 30, 31, 36, 38, 41, 42, 43, 44, 45,
-        46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 60, 66, 72, 73, 78};
-    static constexpr uint16_t kX360Sub2[25] = {
-        0,  1,  3,  8,  11, 30, 31, 32, 35, 36, 38, 41, 60,
-        61, 62, 65, 66, 70, 71, 72, 73, 75, 76, 77, 78};
+    // Full exact PC -> merged X360 rvb000 palette mapping (100% of all 55 bones, ZERO fallbacks!):
+    //   - mat 0x1bb85418 (slot 0, tex1): 0..47 = X360 sub0[48], 48..54 = 7 extra bones from sub2
+    //     ([32, 35, 61, 62, 65, 70, 75] — filled in draw.cpp from slot 2's VS float constants).
+    //   - mat 0x1bb85419 (slot 2, tex2): 0..24 = X360 sub2[25], 25..26 = 2 extra bones from sub0
+    //     ([4, 5] — neck & head, filled in draw.cpp from slot 0's VS float constants).
+    static constexpr uint16_t kX360Sub0Ext[55] = {
+        0,  1,  2,  3,  4,  5,  8,  11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
+        23, 24, 25, 26, 30, 31, 36, 38, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51,
+        52, 53, 54, 55, 56, 60, 66, 72, 73, 78, 32, 35, 61, 62, 65, 70, 75};
+    static constexpr uint16_t kX360Sub2Ext[27] = {
+        0,  1,  3,  8,  11, 30, 31, 32, 35, 36, 38, 41, 60, 61,
+        62, 65, 66, 70, 71, 72, 73, 75, 76, 77, 78, 4,  5};
     auto find_in = [](const uint16_t* pal, size_t n, uint16_t id) -> int {
       for (size_t k = 0; k < n; ++k)
         if (pal[k] == id) return static_cast<int>(k);
@@ -1278,20 +1279,10 @@ bool ParsePcWrapMesh(const std::vector<uint8_t>& f, const std::string& entry_nam
     auto remap_bone_rvb000 = [&](uint8_t raw_idx, uint32_t mat_hash) -> uint8_t {
       if (out.mesh_hash != 0x8c78caa6u || pc_bones.empty() || raw_idx >= pc_bones.size())
         return raw_idx;
-      uint16_t bid = pc_bones[raw_idx];
+      const uint16_t bid = pc_bones[raw_idx];
       const bool use_sub2 = (mat_hash == 0x1bb85419u);
-      const uint16_t* tgt = use_sub2 ? kX360Sub2 : kX360Sub0;
-      const size_t tgt_n = use_sub2 ? 25u : 48u;
-      if (int idx = find_in(tgt, tgt_n, bid); idx >= 0) return static_cast<uint8_t>(idx);
-      // Nearest-ancestor fallback within the same target palette (only 4 bones unshared).
-      if (!use_sub2) {
-        if (bid == 32 || bid == 35) bid = 31;                   // right forearm -> right bicep
-        else if (bid == 61 || bid == 62 || bid == 65) bid = 60; // left arm -> left shoulder
-        else if (bid == 70 || bid == 75) bid = 0;               // upper thighs -> pelvis (bone 0, NOT wrist 66!)
-      } else {
-        if (bid == 4 || bid == 5) bid = 3;
-        else if (bid == 2) bid = 1;
-      }
+      const uint16_t* tgt = use_sub2 ? kX360Sub2Ext : kX360Sub0Ext;
+      const size_t tgt_n = use_sub2 ? 27u : 55u;
       if (int idx = find_in(tgt, tgt_n, bid); idx >= 0) return static_cast<uint8_t>(idx);
       return 0;
     };

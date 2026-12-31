@@ -3933,9 +3933,98 @@ bool CaptureDraw(VideoState &s, u32 device_va, u32 prim, GeometryPlan &geom,
   static const bool defer_consts = wos_defer_constants();
   const bool raw_ok = defer_consts && RenderThreadActive();
   pk.deferConstSwap[0] = pk.deferConstSwap[1] = false;
-  if ((!pk.velocity && !UploadFloatFile(s, dev, dev::kVsFloatConstants, 0, vs->floatConstantRegs,
-                                        s.vs_float_constants_stale, &pk.vs_consts,
-                                        raw_ok ? &pk.deferConstSwap[0] : nullptr)) ||
+  bool vs_consts_merged = false;
+  // PC model-mod bone palette merge: combine the 7 extra sub2 bones [32,35,61,62,65,70,75] into
+  // slot 0's free slots 48..54, and the 2 extra sub0 bones [4,5] into slot 2's free slots 25..26,
+  // auto-detecting the bone palette base register and matrix row stride (3 or 4 float4s).
+  if (geom.modelPart && !pk.velocity && vs && vs->hash == 0xc03b94b072238697ull &&
+      geom.modelHold && geom.modelHold->mesh_hash == 0x8c78caa6u) {
+    static alignas(16) u8 s_cb0[256 * 16];
+    static alignas(16) u8 s_cb2[256 * 16];
+    static bool s_has_cb0 = false, s_has_cb2 = false;
+    static int s_bone_base = -1, s_bone_stride = 0;
+    static bool s_logged_bones = false;
+    const u32 regs = std::clamp(vs->floatConstantRegs, 16u, 256u);
+    const bool is_sub2 = (geom.modelPart->material_hash == 0x1bb85419u);
+    if (const u8 *cur = dev.Bytes(dev::kVsFloatConstants, regs * 16)) {
+      if (is_sub2) {
+        std::memcpy(s_cb2, cur, regs * 16);
+        s_has_cb2 = true;
+      } else {
+        std::memcpy(s_cb0, cur, regs * 16);
+        s_has_cb0 = true;
+      }
+      if (s_bone_base < 0 && s_has_cb0 && s_has_cb2) {
+        auto bone_eq = [&](int base, int st, int i0, int i2) {
+          const int o0 = (base + i0 * st) * 16;
+          const int o2 = (base + i2 * st) * 16;
+          return std::memcmp(s_cb0 + o0, s_cb2 + o2, size_t(st) * 16) == 0;
+        };
+        auto bone_nonzero = [&](int base, int st, int i0) {
+          const u8 *p = s_cb0 + (base + i0 * st) * 16;
+          for (int k = 0; k < st * 16; ++k)
+            if (p[k] != 0) return true;
+          return false;
+        };
+        // Shared bones between X360 sub0 & sub2: 0(0==0), 1(1==1), 3(3==2), 8(6==3), 11(7==4).
+        for (int st : {3, 4}) {
+          for (int base = 0; base + 48 * st <= int(regs); ++base) {
+            if (bone_nonzero(base, st, 0) && bone_nonzero(base, st, 1) &&
+                bone_eq(base, st, 0, 0) && bone_eq(base, st, 1, 1) &&
+                bone_eq(base, st, 3, 2) && bone_eq(base, st, 6, 3) &&
+                bone_eq(base, st, 7, 4)) {
+              s_bone_base = base;
+              s_bone_stride = st;
+              break;
+            }
+          }
+          if (s_bone_base >= 0) break;
+        }
+        if (!s_logged_bones) {
+          s_logged_bones = true;
+          EOT_INFO("[modelmod-bones] base=c{} stride={} regs={}",
+                   s_bone_base, s_bone_stride, regs);
+        }
+      }
+      if (s_bone_base >= 0 && s_has_cb0 && s_has_cb2) {
+        const u32 st = static_cast<u32>(s_bone_stride);
+        const u32 need_regs = is_sub2 ? static_cast<u32>(s_bone_base + 27 * st)
+                                      : static_cast<u32>(s_bone_base + 55 * st);
+        if (need_regs <= 256u) {
+          alignas(16) static u8 merged[256 * 16];
+          alignas(16) static u8 swapped[256 * 16];
+          const u32 out_regs = std::max(regs, need_regs);
+          std::memset(merged, 0, out_regs * 16);
+          std::memcpy(merged, cur, regs * 16);
+          auto copy_bone = [&](const u8 *src_cb, u32 dst_slot, u32 src_slot) {
+            std::memcpy(merged + (s_bone_base + dst_slot * st) * 16,
+                        src_cb + (s_bone_base + src_slot * st) * 16, st * 16);
+          };
+          if (!is_sub2) {
+            // sub0 ext 48..54 <- sub2 bones [32,35,61,62,65,70,75]
+            static constexpr u32 kSrc2[7] = {7, 8, 13, 14, 15, 17, 21};
+            for (u32 k = 0; k < 7; ++k) copy_bone(s_cb2, 48 + k, kSrc2[k]);
+          } else {
+            // sub2 ext 25..26 <- sub0 bones [4,5] (neck, head)
+            copy_bone(s_cb0, 25, 4);
+            copy_bone(s_cb0, 26, 5);
+          }
+          rex::memory::copy_and_swap_32_unaligned(
+              swapped, reinterpret_cast<const u32 *>(merged), out_regs * 4);
+          if (UploadAllocate(out_regs * 16,
+                             std::max<u64>(kConstantBufferAlignment, s.ssbo_offset_alignment),
+                             &pk.vs_consts)) {
+            std::memcpy(pk.vs_consts.cpu, swapped, out_regs * 16);
+            vs_consts_merged = true;
+          }
+        }
+      }
+    }
+  }
+  if ((!pk.velocity && !vs_consts_merged &&
+       !UploadFloatFile(s, dev, dev::kVsFloatConstants, 0, vs->floatConstantRegs,
+                        s.vs_float_constants_stale, &pk.vs_consts,
+                        raw_ok ? &pk.deferConstSwap[0] : nullptr)) ||
       !UploadFloatFile(s, dev, dev::kPsFloatConstants, 1, ps ? ps->floatConstantRegs : 16u,
                        s.ps_float_constants_stale, &pk.ps_consts,
                        raw_ok ? &pk.deferConstSwap[1] : nullptr)) {
