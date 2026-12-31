@@ -26,7 +26,7 @@ See `references/TOOLS_AND_DEPENDENCIES.md`. In short:
   platform 34, build-tools 34.0.0, Gradle 8.14 (or Android Studio), and a Linux/Windows/macOS host
   build of the `rexglue` tool for the codegen step (cross builds cannot run the target's tool).
 
-## Step 0 — check out and patch the SDK
+## Step 0: check out and patch the SDK
 
 ```sh
 git clone https://github.com/Nazatric/Web-of-shadows-android.git
@@ -38,14 +38,14 @@ scripts/apply-sdk-patches.sh                                      # idempotent
 `apply-sdk-patches.sh` refuses to run on any SDK commit other than
 `patches/rexglue-sdk/PINNED_COMMIT`.
 
-## Step 1 — codegen (needs `game/default.xex`)
+## Step 1: codegen (needs `game/default.xex`)
 
 `rexglue` is built as part of the SDK. On Windows and Linux (native builds) the project's CMake
 runs it for you during the first build, so this step is only needed to see codegen's output on
 its own or for the Android cross build:
 
 ```sh
-# Windows (after "Step 2 — Windows" configured once, the tool is at out/build/windows-x64/bin/rexglue.exe)
+# Windows (after "Step 2: Windows" is configured once, the tool is at out/build/windows-x64/bin/rexglue.exe)
 # Linux:
 cmake -S third_party/rexglue-sdk -B out/host-tool -G Ninja -DCMAKE_BUILD_TYPE=Release \
       -DREXGLUE_BUILD_TESTS=OFF -DREXGLUE_ENABLE_TRACY=OFF \
@@ -62,7 +62,7 @@ git-ignored. If codegen reports functions it cannot resolve, declare them in
 `wos_manifest.toml` under `[entrypoint.functions]` (`0xADDRESS = { size = 0x… }`) and rerun; the
 runtime handler in `src/hooks/unresolved.cpp` names any that slip through at run time.
 
-## Step 2 — Windows x64
+## Step 2: Windows x64
 
 ```sh
 cmake --preset windows-x64            # clang + Ninja, RelWithDebInfo, SDK in tree
@@ -73,14 +73,14 @@ Result: `out/build/windows-x64/bin/Spiderman-Web-Of-Shadows.exe` with the SDK ru
 DLLs, SDL3 and the GPU driver next to it (`rexglue_setup_target` stages them). Copy the game's
 files into `out/build/windows-x64/bin/game/` (or set `title.game_root` in `wos.toml`) and run.
 
-## Step 3 — Linux x64 (development host; not a shipped target)
+## Step 3: Linux x64 (development host; not a shipped target)
 
 ```sh
 cmake --preset linux-x64
 cmake --build --preset linux-x64 --target wos
 ```
 
-## Step 4 — Android arm64 APK
+## Step 4: Android arm64 APK
 
 ```sh
 export WOS_HOST_TOOL=/abs/path/to/rexglue          # from Step 1
@@ -106,7 +106,7 @@ signs with a fresh debug key unless the `ANDROID_KEYSTORE_*` secrets are set, so
 another run does not install over the previous APK: uninstall first, and pick the ISO again.
 `gradle :app:assembleDebug` builds the debuggable variant the CI offers beside it. The game's log,
 `launcher.log` and `logcat.txt` are in `WOB/LOGS/`; with a PC, `adb pull /sdcard/WOB/LOGS` gets
-them. The config file is `WOB/wos.toml`.
+them. The config file is `WOB/Spiderman Web Of Shadows.toml`.
 
 ### The disc image reader's tests
 
@@ -154,7 +154,7 @@ standard input when a folder has nothing to list; the tests job runs it.
 |---|---|---|
 | Touch model tests | ubuntu-24.04 | builds and runs `tests/touch_test.cpp` |
 | Fiber switch tests (arm64 Linux) | ubuntu-24.04-arm | the touch model tests, plus `tests/fiber_ucontext_test.cpp` on the arm64 fiber switch of SDK patch 0007 (the patched SDK sources) |
-| Host codegen tool (Linux x64) | ubuntu-24.04 | `scripts/ci/build-host-tool.sh`: clang 20 from apt.llvm.org, the SDK's host dependencies, the `rexglue` target, then the tool's `--help` — the recipe the Android job uses for codegen, run on every push so it is known to work before a title build needs it |
+| Host codegen tool (Linux x64) | ubuntu-24.04 | `scripts/ci/build-host-tool.sh`: clang 20 from apt.llvm.org, the SDK's host dependencies, the `rexglue` target, then the tool's `--help`. This is the recipe the Android job uses for codegen, and it runs on every push so it is known to work before a title build needs it |
 | Android arm64 APK | ubuntu-24.04 | NDK r30 via sdkmanager; with the game: the host `rexglue` (`scripts/ci/build-host-tool.sh`), codegen, `gradle :app:assembleRelease`; without: compiles the whole SDK and the port sources for arm64 with the NDK toolchain, then the Gradle shell (`WOS_BUILD_TITLE=OFF`: AGP, SDL's Java classes, manifest, resources, the NDK-driven CMake build; its APK has no `libmain.so` and is not packaged) |
 | Windows x64 EXE | windows-latest | LLVM 22.1.8, Ninja; with the game: the `windows-x64` preset builds the EXE; without: the `port-code-only` preset compiles the whole SDK and the port sources |
 | Checksums | ubuntu-24.04 | `SHA256SUMS.txt` over every packaged file, also in the job summary |
@@ -168,7 +168,7 @@ Artifacts: `Spiderman-Web-Of-Shadows-Android-ARM64`, `Spiderman-Web-Of-Shadows-W
 | Secret | Purpose |
 |---|---|
 | `ANDROID_KEYSTORE_BASE64` | PKCS12/JKS keystore, base64 (`base64 -w0 wos.keystore`) |
-| `KEYSTORE_PASSWORD` (or `ANDROID_KEYSTORE_PASSWORD`) | keystore password — a release build needs this one |
+| `KEYSTORE_PASSWORD` (or `ANDROID_KEYSTORE_PASSWORD`) | keystore password; a release build needs this one |
 | `KEY_ALIAS` (or `ANDROID_KEY_ALIAS`) | key alias; defaults to `release` |
 | `KEY_PASSWORD` (or `ANDROID_KEY_PASSWORD`) | key password; defaults to the keystore password |
 | `WOS_GAME_RELEASE` | tag of the release that holds the encrypted game archive (e.g. `game-v1`) |
