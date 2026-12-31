@@ -1094,13 +1094,14 @@ struct PcMeshInfo {
 };
 
 bool ValidPcSchemaAt(const uint8_t* r, PcMeshInfo& out, size_t* out_stride) {
-  // PC schema record: {u16 pad, u16 offset, u16 type, u16 usage}, 8 records.
+  // Real PC schema record (verified in 0x8C78CAA6.ch_spiderman_rvb000.wrap.mesh):
+  //   {u16 offset, u16 type, u16 usage, u8 usage_index, u8 terminator(0xFF on last)}, 8 records.
   bool seen[8] = {};
   size_t stride = 0;
   static const uint16_t kUsages[8] = {0, 1, 2, 3, 5, 6, 7, 10};
   for (int i = 0; i < 8; ++i) {
     const uint8_t* q = r + i * 8;
-    PcSchemaField fld{Le16(q + 2), Le16(q + 4), Le16(q + 6)};
+    PcSchemaField fld{Le16(q + 0), Le16(q + 2), Le16(q + 4)};
     bool ok_usage = false;
     for (int k = 0; k < 8; ++k)
       if (fld.usage == kUsages[k]) { seen[k] = true; ok_usage = true; break; }
@@ -1111,6 +1112,7 @@ bool ValidPcSchemaAt(const uint8_t* r, PcMeshInfo& out, size_t* out_stride) {
       case 10: case 16: sz = 8; break;
       default: return false;
     }
+    if (fld.offset >= 48) return false;
     stride = std::max(stride, static_cast<size_t>(fld.offset) + sz);
     out.fields[i] = fld;
   }

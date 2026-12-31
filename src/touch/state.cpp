@@ -686,8 +686,8 @@ bool ControlState::IsControlVisibleInContextLocked(const Control& c, GameplayCon
     if (c.id == "map" && !guest_snapshot_.map_unlocked) {
       return false;
     }
-    if (c.id == "allies" && !guest_snapshot_.can_summon && !guest_snapshot_.ally_active &&
-        !allies_open_) {
+    if (c.id == "allies" && (!guest_snapshot_.can_summon || !guest_snapshot_.special_ready) &&
+        !guest_snapshot_.ally_active && !allies_open_) {
       return false;
     }
     if (c.id == "special" &&
@@ -1591,26 +1591,19 @@ void ControlState::PointerDown(uint32_t pointer_id, float x, float y, int64_t no
     return;
   }
   if (hit->id == "dodge") {
-    // Atomic Evade: expire any stale already-read pulse so dodge/dash fires immediately.
+    // Atomic Evade / Air-Evade (REA/13: RB + A + current left stick in SAME PadState).
+    // Expire any stale already-read pulse so dodge/dash fires immediately.
     if (!pulses_.empty() && now_ms >= pulse_end_ms_ && pulse_reads_ >= 1) {
       pulses_.pop_front();
       pulse_reads_ = 0;
       pulse_end_ms_ = pulses_.empty() ? 0 : now_ms + pulses_.front().duration_ms;
     }
-    if ((guest_snapshot_.is_airborne || guest_snapshot_.spidey_mode == 5u) &&
-        !guest_snapshot_.is_swinging) {
-      // Airborne free-fall: Dash forward via crisp RT Web-Zip pulse!
-      QueuePulseLocked(0, 140, now_ms, 3, 0, 255);
-      EmitHapticLocked(14);
-      last_press_ms_["dodge"] = now_ms;
-      LogPointer("down", ui_mode_, "air_dash", now_ms);
-      return;
-    }
-    // Ground / combat / wall: Atomic Evade (RB + A + current left stick in SAME PadState).
+    const bool air = (guest_snapshot_.is_airborne || guest_snapshot_.spidey_mode == 5u) &&
+                     !guest_snapshot_.is_swinging;
     QueuePulseLocked(static_cast<uint16_t>(kRightShoulder | kA), 140, now_ms, 3);
     EmitHapticLocked(14);
     last_press_ms_["dodge"] = now_ms;
-    LogPointer("down", ui_mode_, "dodge", now_ms);
+    LogPointer("down", ui_mode_, air ? "air_dash" : "dodge", now_ms);
     return;
   }
   if (hit->id == "suit" || hit->id == "strike") {

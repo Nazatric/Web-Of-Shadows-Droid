@@ -1007,7 +1007,10 @@ void TestV4TouchSystem() {
     Check(find_item(adl, "dodge") != nullptr && find_item(adl, "dodge")->icon_name == "icon_boost",
           "airborne free-fall shows dodge morphed as air-dash (icon_boost)");
     state.PointerDown(23, dodge.x * w, dodge.y * h, 4510);
-    Check(state.ReadAt(4515).right_trigger == 255, "tapping air-dash emits RT=255 Web-Zip");
+    const PadState air_pad = state.ReadAt(4515);
+    Check((air_pad.buttons & (kRightShoulder | kA)) == (kRightShoulder | kA) &&
+              air_pad.right_trigger == 0,
+          "tapping air-dash emits atomic RB+A Air-Evade (not RT Web-Zip)");
     state.PointerUp(23, 4520);
     (void)state.ReadAt(4525);
     (void)state.ReadAt(4528);

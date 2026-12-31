@@ -144,15 +144,16 @@ std::vector<uint8_t> BuildMinimalPcMesh() {
   SetU32(b, kC0 + 0x70 + 0x20, 0x11223344u);
   SetU32(b, kC0 + 0x70 + 0x34, 3);
   SetU32(b, kC0 + 0x70 + 0x44, 3);
-  // Schema: {u16 pad, u16 offset, u16 type, u16 usage}.
+  // Schema: {u16 offset, u16 type, u16 usage, u8 idx, u8 terminator(0xFF on last)}.
   const uint16_t schema[8][3] = {
       {0, 15, 5}, {4, 16, 6}, {12, 10, 0}, {20, 16, 3},
       {28, 4, 10}, {32, 8, 1}, {36, 5, 2}, {40, 16, 7}};
   for (int i = 0; i < 8; ++i) {
-    const size_t r = kC0 + 0xf2 + static_cast<size_t>(i) * 8;
-    SetU16(b, r + 2, schema[i][0]);
-    SetU16(b, r + 4, schema[i][1]);
-    SetU16(b, r + 6, schema[i][2]);
+    const size_t r = kC0 + 0xf4 + static_cast<size_t>(i) * 8;
+    SetU16(b, r + 0, schema[i][0]);
+    SetU16(b, r + 2, schema[i][1]);
+    SetU16(b, r + 4, schema[i][2]);
+    if (i == 7) b[r + 7] = 0xFF;
   }
   // Three vertices: UV/tangent/position/normal/color/weights/indices/binormal.
   for (int v = 0; v < 3; ++v) {
