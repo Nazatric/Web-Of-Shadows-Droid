@@ -8,10 +8,11 @@
 //   3. Standalone raw Xbox 360 `<16-hex-xxh3>.bin` replacements in `mods/textures/`
 //      (and legacy `<state_root>/mods/textures/`).
 //
-// PC `.mesh`/`.mat` overrides are detected but not converted to Xbox 360 resources yet. A model mod
-// often ships re-unwrapped texture atlases that only line up with its own mesh; applying those
-// `.tex` files to the stock mesh produces patchwork UVs. Such UV-dependent textures (same pack as a
-// mesh/material override) are therefore skipped and reported via ModEntry::skipped_count.
+// PC `.mesh` overrides are converted from the PC stride-48 D3D declaration into the Xbox 360
+// stride-36 suit vertex format and drawn in place of the stock suit submeshes by the native
+// renderer. `.wrap.mat` files are detected alongside `.mesh`. Re-unwrapped `.tex` files in a pack
+// whose mesh parsed successfully are enabled for the substituted geometry; if a pack's model
+// cannot be parsed, its UV-dependent textures are skipped and reported via ModEntry::skipped_count.
 //
 // Enable/disable state is persisted in `mods/mods_state.txt` and toggles take effect live in-game
 // by bumping Generation() so the native Vulkan renderer evicts and re-uploads affected textures.
@@ -51,6 +52,27 @@ struct PcTextureReplacement {
   }
 };
 
+// One material group of a converted PC model. Vertices are stored in guest (big-endian Xbox 360)
+// stride-36 layout matching the stock suit shader/input layout; indices are triangle-list u32.
+struct PcModelPart {
+  uint32_t material_hash = 0;
+  uint32_t vertex_count = 0;
+  uint32_t index_count = 0;
+  std::vector<uint8_t> vertices;
+  std::vector<uint32_t> indices;
+};
+
+struct PcModelReplacement {
+  std::string name;
+  uint32_t mesh_hash = 0;
+  std::string mod_id;
+  std::vector<PcModelPart> parts;  // grouped by material in first-seen submesh order
+
+  bool Valid() const noexcept {
+    return !parts.empty() && parts[0].vertex_count > 0 && !parts[0].indices.empty();
+  }
+};
+
 struct ModEntry {
   std::string id;           // Filename or folder name inside mods/
   std::string name;         // Display name (from mod.wosmeta or derived from id)
@@ -64,7 +86,8 @@ struct ModEntry {
   uint32_t texture_count = 0;         // Total .tex replacements found inside the mod
   uint32_t matched_count = 0;         // Eligible .tex files matched to X360 fingerprints
   uint32_t skipped_count = 0;         // UV-dependent .tex files skipped due to mesh/material overrides
-  uint32_t model_override_count = 0;  // .mesh/.mat entries present in the mod (not applied yet)
+  uint32_t model_override_count = 0;  // .mesh/.mat entries present in the mod
+  uint32_t model_applied_count = 0;   // .mesh files converted to runtime model overrides
 };
 
 /**
@@ -130,6 +153,23 @@ std::shared_ptr<const std::vector<uint8_t>> FindRawReplacement(uint64_t hash,
  */
 bool ParsePcWrapTex(const std::vector<uint8_t>& file_bytes, const std::string& entry_name,
                     const std::string& mod_id, PcTextureReplacement& out);
+
+/**
+ * Parses a PC `.mesh` (WRAP archive) and converts its submeshes into the Xbox 360 suit vertex
+ * layout (stride 36, guest big-endian storage) grouped by material hash.
+ */
+bool ParsePcWrapMesh(const std::vector<uint8_t>& file_bytes, const std::string& entry_name,
+                     const std::string& mod_id, PcModelReplacement& out);
+
+/**
+ * Parses a PC `.mat` (WRAP archive) and extracts its TEX hash list (diagnostics/tests).
+ */
+bool ParsePcWrapMat(const std::vector<uint8_t>& file_bytes, std::vector<uint32_t>& tex_hashes);
+
+/**
+ * Returns the active converted suit model (nullptr when no valid model override is enabled).
+ */
+std::shared_ptr<const PcModelReplacement> FindActiveModel();
 
 /**
  * Computes the exact XXH3-64 fingerprint used to match Xbox 360 guest textures.

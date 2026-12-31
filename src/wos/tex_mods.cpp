@@ -4,6 +4,7 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -529,6 +530,9 @@ struct State {
   std::unordered_map<std::string, bool> enabled_overrides;
   std::vector<ModEntry> mods;
 
+  // Active converted PC model overrides.
+  std::vector<std::shared_ptr<const PcModelReplacement>> active_models;
+
   // Active PC replacement tables (keyed by X360 XXH3-64 hash).
   std::unordered_map<uint64_t, std::shared_ptr<const PcTextureReplacement>> pc_by_base_hash;
   std::unordered_map<uint64_t, std::shared_ptr<const PcTextureReplacement>> pc_by_full_hash;
@@ -676,6 +680,7 @@ void IndexPcTexture(State& s, const std::string& entry_name, const std::vector<u
 
 void RebuildLocked(State& s) {
   s.mods.clear();
+  s.active_models.clear();
   s.pc_by_base_hash.clear();
   s.pc_by_full_hash.clear();
   s.pc_base_sizes.clear();
@@ -732,12 +737,25 @@ void RebuildLocked(State& s) {
 
       std::unordered_set<std::string> seen_tex;
       std::unordered_set<std::string> model_override_packs;
+      std::unordered_set<std::string> parsed_model_packs;
       auto record_model_override = [&](std::string_view path) {
         ++mod.model_override_count;
         std::string pack = PackNameFromEntry(path);
         if (!pack.empty()) {
           model_override_packs.insert(std::move(pack));
         }
+      };
+      auto apply_mesh = [&](std::string_view entry_path, const std::vector<uint8_t>& bytes) -> bool {
+        auto model = std::make_shared<PcModelReplacement>();
+        if (!ParsePcWrapMesh(bytes, std::string(entry_path), mod.id, *model))
+          return false;
+        std::string pack = PackNameFromEntry(entry_path);
+        if (!pack.empty()) parsed_model_packs.insert(std::move(pack));
+        if (mod.enabled) {
+          ++mod.model_applied_count;
+          s.active_models.push_back(std::move(model));
+        }
+        return true;
       };
       if (is_wosmod) {
         ZipArchive zip;
@@ -758,16 +776,22 @@ void RebuildLocked(State& s) {
               }
             } else if (IsModelOverrideFile(ze.name)) {
               record_model_override(ze.name);
+              if (EndsWithInsensitive(ze.name, ".mesh")) {
+                std::vector<uint8_t> mesh_bytes;
+                if (zip.Extract(ze, mesh_bytes)) apply_mesh(ze.name, mesh_bytes);
+              }
             }
           }
-          // 2. Index .tex replacements. Textures in a pack with model mesh/material overrides use
-          //    that model's UV layout and cannot be applied to the stock mesh.
+          // 2. Index .tex replacements. Textures in a pack whose model parsed are applied to the
+          //    substituted mesh; if no valid model exists for that pack they stay skipped.
           for (const auto& ze : zip.Entries()) {
             if (!EndsWithInsensitive(ze.name, ".tex")) {
               continue;
             }
-            const bool skip_model = ShouldSkipModelTexture(
-                PackNameOrFallback(ze.name), model_override_packs, mod.model_override_count > 0);
+            const std::string pack = PackNameOrFallback(ze.name);
+            const bool skip_model =
+                ShouldSkipModelTexture(pack, model_override_packs, mod.model_override_count > 0) &&
+                parsed_model_packs.count(pack) == 0;
             std::vector<uint8_t> bytes;
             if (mod.enabled && !skip_model) {
               if (!zip.Extract(ze, bytes)) {
@@ -799,6 +823,10 @@ void RebuildLocked(State& s) {
             }
           } else if (IsModelOverrideFile(rel)) {
             record_model_override(rel);
+            if (EndsWithInsensitive(rel, ".mesh")) {
+              std::vector<uint8_t> mesh_bytes;
+              if (ReadWholeFile(fe.path(), mesh_bytes)) apply_mesh(rel, mesh_bytes);
+            }
           }
         }
         for (const auto& fe : std::filesystem::recursive_directory_iterator(entry.path(), ec)) {
@@ -807,8 +835,10 @@ void RebuildLocked(State& s) {
           }
           const std::string rel = fe.path().string();
           if (EndsWithInsensitive(rel, ".tex")) {
-            const bool skip_model = ShouldSkipModelTexture(
-                PackNameOrFallback(rel), model_override_packs, mod.model_override_count > 0);
+            const std::string pack = PackNameOrFallback(rel);
+            const bool skip_model =
+                ShouldSkipModelTexture(pack, model_override_packs, mod.model_override_count > 0) &&
+                parsed_model_packs.count(pack) == 0;
             std::vector<uint8_t> bytes;
             if (mod.enabled && !skip_model && !ReadWholeFile(fe.path(), bytes)) {
               continue;
@@ -838,8 +868,8 @@ void RebuildLocked(State& s) {
     }
   }
 
-  const bool any =
-      !s.pc_by_base_hash.empty() || !s.pc_by_full_hash.empty() || !s.raw_paths.empty();
+  const bool any = !s.pc_by_base_hash.empty() || !s.pc_by_full_hash.empty() ||
+                   !s.raw_paths.empty() || !s.active_models.empty();
   s.has_any_mods.store(any, std::memory_order_release);
   s.generation.fetch_add(1, std::memory_order_acq_rel);
 }
@@ -973,6 +1003,315 @@ bool ParsePcWrapTex(const std::vector<uint8_t>& file_bytes, const std::string& e
   return true;
 }
 
+
+namespace {
+
+inline uint16_t Be16(const uint8_t* p) noexcept {
+  return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8) | p[1]);
+}
+inline void PutBe16(uint8_t* p, uint16_t v) noexcept {
+  p[0] = static_cast<uint8_t>(v >> 8);
+  p[1] = static_cast<uint8_t>(v);
+}
+inline void PutBe32(uint8_t* p, uint32_t v) noexcept {
+  p[0] = static_cast<uint8_t>(v >> 24);
+  p[1] = static_cast<uint8_t>(v >> 16);
+  p[2] = static_cast<uint8_t>(v >> 8);
+  p[3] = static_cast<uint8_t>(v);
+}
+inline uint16_t HalfBits(float f) noexcept {
+  // IEEE binary32 -> binary16 (round-to-nearest, sufficient for authored PC mesh attributes).
+  uint32_t x = 0;
+  std::memcpy(&x, &f, 4);
+  const uint32_t sign = (x >> 16) & 0x8000u;
+  int32_t exp = static_cast<int32_t>((x >> 23) & 0xFFu) - 127 + 15;
+  uint32_t mant = x & 0x7FFFFFu;
+  if (exp <= 0) {
+    if (exp < -10) return static_cast<uint16_t>(sign);
+    mant = (mant | 0x800000u) >> (1 - exp);
+    return static_cast<uint16_t>(sign | ((mant + 0x1000u) >> 13));
+  }
+  if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+  mant += 0x1000u;
+  if (mant & 0x800000u) {
+    mant = 0;
+    ++exp;
+  }
+  return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | ((mant >> 13) & 0x3FFu));
+}
+inline float HalfToFloat(uint16_t h) noexcept {
+  const uint32_t sign = (h & 0x8000u) << 16;
+  uint32_t exp = (h >> 10) & 0x1Fu;
+  uint32_t mant = h & 0x3FFu;
+  uint32_t out = 0;
+  if (exp == 0) {
+    if (mant == 0) {
+      out = sign;
+    } else {
+      exp = 127 - 14;
+      while (!(mant & 0x400u)) {
+        mant <<= 1;
+        --exp;
+      }
+      mant &= 0x3FFu;
+      out = sign | (exp << 23) | (mant << 13);
+    }
+  } else if (exp == 31) {
+    out = sign | 0x7F800000u | (mant << 13);
+  } else {
+    out = sign | ((exp + 127 - 15) << 23) | (mant << 13);
+  }
+  float f = 0;
+  std::memcpy(&f, &out, 4);
+  return f;
+}
+inline uint32_t PackDec3(float x, float y, float z) noexcept {
+  auto enc = [](float v) -> uint32_t {
+    int32_t q = static_cast<int32_t>(std::lround(std::clamp(v, -1.0f, 1.0f) * 511.0f));
+    if (q < -512) q = -512;
+    if (q > 511) q = 511;
+    return static_cast<uint32_t>(q) & 0x3FFu;
+  };
+  return enc(x) | (enc(y) << 10) | (enc(z) << 20);
+}
+std::string MeshShortName(std::string_view entry_path) {
+  std::string base = BasenameOf(entry_path);
+  std::string out;
+  out.reserve(base.size());
+  for (char c : base) out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+  if (out.size() > 5 && out.compare(out.size() - 5, 5, ".mesh") == 0)
+    out.resize(out.size() - 5);
+  return out;
+}
+
+struct PcSchemaField {
+  uint16_t offset = 0, type = 0, usage = 0;
+};
+struct PcMeshInfo {
+  uint32_t mat_hash = 0;
+  uint32_t v_off = 0, v_count = 0, i_off = 0, i_count = 0;
+  std::array<PcSchemaField, 8> fields{};
+};
+
+bool ValidPcSchemaAt(const uint8_t* r, PcMeshInfo& out, size_t* out_stride) {
+  // PC schema record: {u16 pad, u16 offset, u16 type, u16 usage}, 8 records.
+  bool seen[8] = {};
+  size_t stride = 0;
+  static const uint16_t kUsages[8] = {0, 1, 2, 3, 5, 6, 7, 10};
+  for (int i = 0; i < 8; ++i) {
+    const uint8_t* q = r + i * 8;
+    PcSchemaField fld{Le16(q + 2), Le16(q + 4), Le16(q + 6)};
+    bool ok_usage = false;
+    for (int k = 0; k < 8; ++k)
+      if (fld.usage == kUsages[k]) { seen[k] = true; ok_usage = true; break; }
+    if (!ok_usage) return false;
+    uint32_t sz = 0;
+    switch (fld.type) {
+      case 4: case 5: case 8: case 15: sz = 4; break;
+      case 10: case 16: sz = 8; break;
+      default: return false;
+    }
+    stride = std::max(stride, static_cast<size_t>(fld.offset) + sz);
+    out.fields[i] = fld;
+  }
+  for (bool b : seen) if (!b) return false;
+  if (stride != 48) return false;
+  if (out_stride) *out_stride = stride;
+  return true;
+}
+
+bool ParsePcMeshInfo(const std::vector<uint8_t>& f, size_t comp0_off, size_t comp0_size,
+                     uint32_t mat_hash, uint32_t info_rel, PcMeshInfo& out) {
+  if (info_rel + 0x48 > comp0_size) return false;
+  const uint8_t* b = f.data() + comp0_off + info_rel;
+  out.mat_hash = mat_hash;
+  out.v_off = Le32(b + 0x2c);
+  out.v_count = Le32(b + 0x34);
+  out.i_off = Le32(b + 0x3c);
+  out.i_count = Le32(b + 0x44);
+  if (out.v_count == 0 || out.i_count == 0 || (out.i_count % 3) != 0) return false;
+  if (out.v_count > 200000u || out.i_count > 1000000u) return false;
+  return true;
+}
+
+const PcSchemaField* FindField(const PcMeshInfo& m, uint16_t usage, uint16_t type,
+                               uint16_t* out_off = nullptr) {
+  for (const auto& f : m.fields) {
+    if (f.type == type && (usage == 0xFFFF || f.usage == usage)) {
+      if (out_off) *out_off = f.offset;
+      return &f;
+    }
+  }
+  return nullptr;
+}
+
+}  // namespace
+
+bool ParsePcWrapMesh(const std::vector<uint8_t>& f, const std::string& entry_name,
+                     const std::string& mod_id, PcModelReplacement& out) {
+  out = PcModelReplacement{};
+  if (f.size() < 0x60 || std::memcmp(f.data(), "WRAP", 4) != 0) return false;
+  if (Le32(f.data() + 0x0c) < 2) return false;
+  // Component table: entry 0 at 0x14, each {u32 size, u32 rel}; payload = entry+4 + rel.
+  auto comp_off = [&](size_t idx, uint32_t& sz) -> uint64_t {
+    const size_t e = 0x14 + idx * 8;
+    if (e + 8 > f.size()) return 0;
+    sz = Le32(f.data() + e);
+    const uint32_t rel = Le32(f.data() + e + 4);
+    const uint64_t payload = static_cast<uint64_t>(e + 4) + rel;
+    if (payload + sz > f.size()) return 0;
+    return payload;
+  };
+  uint32_t c0_sz = 0, c1_sz = 0;
+  const uint64_t c0 = comp_off(0, c0_sz);
+  const uint64_t c1 = comp_off(1, c1_sz);
+  if (!c0 || !c1 || c0_sz < 0x100 || c1_sz < 16) return false;
+  if (c0 + 4 > f.size()) return false;
+  out.mesh_hash = Le32(f.data() + c0 + 4);
+  out.name = MeshShortName(entry_name);
+  out.mod_id = mod_id;
+
+  // External material patches: external table count at 0x30, rel at 0x34 -> table at 0x34+rel.
+  const uint32_t ext_count = Le32(f.data() + 0x30);
+  const uint32_t ext_rel = Le32(f.data() + 0x34);
+  const uint64_t ext_off = 0x34ull + ext_rel;
+  struct MatPatch { uint32_t target; uint32_t hash; };
+  std::vector<MatPatch> mats;
+  if (ext_count > 0 && ext_count < 4096 && ext_off + size_t(ext_count) * 16 <= f.size()) {
+    for (uint32_t i = 0; i < ext_count; ++i) {
+      const uint64_t o = ext_off + i * 16ull;
+      const uint8_t* r = f.data() + o;
+      if (std::memcmp(r, "MAT\0", 4) != 0) continue;
+      const uint32_t hash = Le32(r + 4);
+      const uint32_t rel = Le32(r + 12);
+      const uint64_t tgt = o + 12 + rel;
+      if (tgt < c0 || tgt + 4 > c0 + c0_sz) continue;
+      const uint64_t info_rel = tgt - c0 - 0x20;
+      if (info_rel >= c0_sz) continue;
+      mats.push_back({static_cast<uint32_t>(info_rel), hash});
+    }
+  }
+  if (mats.empty()) return false;
+
+  // Vertex declarations live inline in comp0 (variable placement per submesh). Scan for valid
+  // 8-record declarations and pair them with the MAT-patch submeshes in order.
+  std::vector<PcMeshInfo> schemas;
+  {
+    const uint8_t* c0p = f.data() + c0;
+    for (size_t off = 0; off + 64 <= c0_sz; ++off) {
+      PcMeshInfo tmp;
+      size_t stride = 0;
+      if (ValidPcSchemaAt(c0p + off, tmp, &stride)) {
+        schemas.push_back(tmp);
+        off += 63;
+      }
+    }
+  }
+  if (schemas.empty()) return false;
+
+  struct Group { uint32_t mat_hash; uint32_t base_vertex; std::vector<uint8_t> verts; std::vector<uint32_t> indices; };
+  std::vector<Group> groups;
+  uint64_t cursor = 0;
+  for (size_t mi = 0; mi < mats.size(); ++mi) {
+    const auto& mp = mats[mi];
+    PcMeshInfo info = schemas[std::min(mi, schemas.size() - 1)];
+    if (!ParsePcMeshInfo(f, static_cast<size_t>(c0), c0_sz, mp.hash, mp.target, info))
+      return false;
+    // PC comp1 stores [vertices][indices] per submesh in MAT-patch order; the first submesh's
+    // index block starts 2 bytes after its vertices (observed in rvb000/rvbigc000).
+    info.v_off = static_cast<uint32_t>(cursor);
+    cursor += static_cast<uint64_t>(info.v_count) * 48;
+    if (mi == 0) cursor += 2;
+    info.i_off = static_cast<uint32_t>(cursor);
+    cursor += static_cast<uint64_t>(info.i_count) * 2;
+    // Required source attributes (PC D3D declaration): UV, TANGENT, POSITION, NORMAL, COLOR,
+    // BLENDWEIGHT, BLENDINDICES, BINORMAL.
+    uint16_t off_uv = 0, off_tan = 0, off_pos = 0, off_nrm = 0, off_col = 0, off_bw = 0,
+             off_bi = 0, off_bin = 0;
+    if (!FindField(info, 5, 15, &off_uv) || !FindField(info, 6, 16, &off_tan) ||
+        !FindField(info, 0, 10, &off_pos) || !FindField(info, 3, 16, &off_nrm) ||
+        !FindField(info, 10, 4, &off_col) || !FindField(info, 1, 8, &off_bw) ||
+        !FindField(info, 2, 5, &off_bi) || !FindField(info, 7, 16, &off_bin))
+      return false;
+    if (info.v_off + static_cast<uint64_t>(info.v_count) * 48 > c1_sz) return false;
+    if (info.i_off + static_cast<uint64_t>(info.i_count) * 2 > c1_sz) return false;
+    const uint8_t* vb = f.data() + c1 + info.v_off;
+    const uint8_t* ib = f.data() + c1 + info.i_off;
+    if (info.v_count > 65535) return false;
+    Group* g = nullptr;
+    for (auto& gr : groups) {
+      if (gr.mat_hash == mp.hash) { g = &gr; break; }
+    }
+    if (!g) {
+      groups.push_back({mp.hash, 0, {}, {}});
+      g = &groups.back();
+    }
+    g->base_vertex = static_cast<uint32_t>(g->verts.size() / 36);
+    const size_t vbase = g->verts.size();
+    g->verts.resize(vbase + static_cast<size_t>(info.v_count) * 36);
+    for (uint32_t vi = 0; vi < info.v_count; ++vi) {
+      const uint8_t* src = vb + static_cast<size_t>(vi) * 48;
+      uint8_t* dst = g->verts.data() + vbase + static_cast<size_t>(vi) * 36;
+      std::memset(dst, 0, 36);
+      // TEXCOORD0: half2 (u,v) -> guest BE half2.
+      PutBe16(dst + 0, HalfBits(HalfToFloat(Le16(src + off_uv))));
+      PutBe16(dst + 2, HalfBits(HalfToFloat(Le16(src + off_uv + 2))));
+      // TANGENT/NORMAL/BINORMAL: half4 xyz -> DEC3N 10:10:10:2.
+      auto pack_half_vec = [&](uint16_t off, uint8_t* to) {
+        const float x = HalfToFloat(Le16(src + off));
+        const float y = HalfToFloat(Le16(src + off + 2));
+        const float z = HalfToFloat(Le16(src + off + 4));
+        PutBe32(to, PackDec3(x, y, z));
+      };
+      pack_half_vec(off_tan, dst + 4);
+      pack_half_vec(off_nrm, dst + 16);
+      pack_half_vec(off_bin, dst + 32);
+      // POSITION0: SHORT4N -> four BE i16.
+      for (int k = 0; k < 4; ++k)
+        PutBe16(dst + 8 + k * 2, Le16(src + off_pos + k * 2));
+      // COLOR0: D3DCOLOR (LE u32) stored BE so CopyVertexBytes yields B8G8R8A8 host order.
+      PutBe32(dst + 20, Le32(src + off_col));
+      // BLENDWEIGHT0 (UBYTE4N) / BLENDINDICES0 (UBYTE4): BE u32 preserves byte lanes after swap.
+      PutBe32(dst + 24, Le32(src + off_bw));
+      PutBe32(dst + 28, Le32(src + off_bi));
+    }
+    const size_t ibase = g->indices.size();
+    g->indices.resize(ibase + info.i_count);
+    for (uint32_t ii = 0; ii < info.i_count; ++ii) {
+      const uint16_t idx = Le16(ib + static_cast<size_t>(ii) * 2);
+      if (idx >= info.v_count) return false;
+      g->indices[ibase + ii] = g->base_vertex + idx;
+    }
+  }
+  for (auto& g : groups) {
+    if (g.verts.empty() || g.indices.empty()) continue;
+    PcModelPart part;
+    part.material_hash = g.mat_hash;
+    part.vertex_count = static_cast<uint32_t>(g.verts.size() / 36);
+    part.index_count = static_cast<uint32_t>(g.indices.size());
+    part.vertices = std::move(g.verts);
+    part.indices = std::move(g.indices);
+    out.parts.push_back(std::move(part));
+  }
+  return out.Valid();
+}
+
+bool ParsePcWrapMat(const std::vector<uint8_t>& f, std::vector<uint32_t>& tex_hashes) {
+  tex_hashes.clear();
+  if (f.size() < 0x60 || std::memcmp(f.data(), "WRAP", 4) != 0) return false;
+  // External patch table follows the same WRAP layout as mesh: count at 0x30, rel at 0x34.
+  const uint32_t ext_count = Le32(f.data() + 0x30);
+  const uint32_t ext_rel = Le32(f.data() + 0x34);
+  const uint64_t ext_off = 0x34ull + ext_rel;
+  if (ext_count > 4096 || ext_off + size_t(ext_count) * 16 > f.size()) return false;
+  for (uint32_t i = 0; i < ext_count; ++i) {
+    const uint8_t* r = f.data() + ext_off + i * 16ull;
+    if (std::memcmp(r, "TEX\0", 4) == 0 || std::memcmp(r, "TEX ", 4) == 0)
+      tex_hashes.push_back(Le32(r + 4));
+  }
+  return !tex_hashes.empty();
+}
+
 void Initialize(const std::filesystem::path& mods_root, const std::filesystem::path& game_root,
                 const std::filesystem::path& cache_root,
                 const std::filesystem::path& legacy_tex_dir) {
@@ -1076,6 +1415,14 @@ std::shared_ptr<const PcTextureReplacement> FindPcReplacement(uint64_t base_hash
     }
   }
   return nullptr;
+}
+
+std::shared_ptr<const PcModelReplacement> FindActiveModel() {
+  State& s = GetState();
+  if (s.active_models.empty()) return nullptr;
+  std::lock_guard lock(s.lock);
+  if (s.active_models.empty()) return nullptr;
+  return s.active_models.front();
 }
 
 std::shared_ptr<const std::vector<uint8_t>> FindRawReplacement(uint64_t hash,

@@ -4019,14 +4019,19 @@ void TouchOverlay::DrawModsSection(int& row_cursor, int nav_delta_x, bool nav_co
           any_model_textures_skipped = true;
           hint += std::to_string(m.matched_count) + "/" + std::to_string(eligible) +
                   " textures  |  " + std::to_string(m.skipped_count) +
-                  " skipped (mesh model)";
+                  " skipped (unparsed model)";
         } else {
           hint += std::to_string(m.matched_count) + "/" + std::to_string(m.texture_count) +
                   " textures";
         }
+      }
+      if (m.model_applied_count > 0) {
+        if (!hint.empty()) hint += "  |  ";
+        hint += std::to_string(m.model_applied_count) + " model mesh" +
+                (m.model_applied_count == 1 ? "" : "es");
       } else if (m.model_override_count > 0) {
         if (!hint.empty()) hint += "  |  ";
-        hint += "Model mesh overrides not supported";
+        hint += "Model overrides unsupported";
       }
       if (hint.empty()) {
         hint = m.is_archive ? "Texture mod archive (.wosmod)." : "Texture mod folder.";
@@ -4039,8 +4044,8 @@ void TouchOverlay::DrawModsSection(int& row_cursor, int nav_delta_x, bool nav_co
   }
   if (any_model_textures_skipped) {
     MenuNoteF(
-        "Model mesh overrides are not applied yet; their UV-dependent textures are skipped so "
-        "stock meshes stay clean.");
+        "Textures for model meshes that could not be parsed are skipped so stock meshes stay "
+        "clean.");
   }
   if (DrawActionRow("##m_rescan", "Rescan Mods", "RESCAN", row_cursor, selected_row_, nav_delta_x,
                     nav_confirm, is_focused,

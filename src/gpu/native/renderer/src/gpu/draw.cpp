@@ -56,6 +56,7 @@ extern "C" void wos_regs_overlay(uint32_t device, uint8_t *image, uint32_t image
 #include "gpu/taa.h"
 #include "gpu/trace.h"
 #include "gpu/vertex_layout.h"
+#include "wos/tex_mods.h"
 
 extern "C" bool wos_depth_shells();  // wos/app/wos_ps5_native_renderer.cpp (fix60)
 extern "C" bool wos_debug_no_shadow_maps();  // (fix68)
@@ -810,6 +811,9 @@ struct GeometryPlan {
   u32 guestIndexCount = 0;
   // (fix117) a quad list drawn with the shared index pattern: no index list of its own
   bool quadPattern = false;
+  // PC model-mod geometry replacing a stock suit draw (see wos/tex_mods.h).
+  std::shared_ptr<const wos::mods::PcModelReplacement> modelHold;
+  const wos::mods::PcModelPart *modelPart = nullptr;
 };
 
 bool ReadGuestIndices(u32 ib_va, u32 start_index, u32 count, std::vector<u32> &out) {
@@ -3559,12 +3563,72 @@ bool CaptureDraw(VideoState &s, u32 device_va, u32 prim, GeometryPlan &geom,
     return false;
   }
   pk.layout = layout;
+  // PC model-mod support: substitute converted PC suit geometry for the stock suit draws that
+  // use the canonical 8-element stride-36 layout. Stock submesh order is [body(tex1), small
+  // (tex1), body(tex2), eyes]; converted material groups are [tex1, tex2], so submesh 0 draws
+  // the tex1 group and submesh 2 draws the tex2 group, the helper submeshes are dropped.
+  if (geom.indexed && !geom.rectList && layout && layout->streamMask == 1 &&
+      layout->streamExtent[0] == 36 && layout->elements.size() == 8 && layout->packedDec3 != 0 &&
+      layout->swappedTexcoords && layout->swappedPositions && layout->swappedNormals &&
+      layout->swappedTangents && layout->swappedBinormals && layout->swappedBlendWeights &&
+      layout->spec == 0) {
+    static u64 suit_frame = ~0ull;
+    static u32 suit_ord = 0;
+    if (s.guest_frames != suit_frame) {
+      suit_frame = s.guest_frames;
+      suit_ord = 0;
+    }
+    if (auto model = wos::mods::FindActiveModel(); model && model->Valid()) {
+      const u32 slot = suit_ord++ & 3u;
+      const wos::mods::PcModelPart *part = nullptr;
+      if (slot == 0 && !model->parts.empty())
+        part = &model->parts[0];
+      else if (slot == 2 && model->parts.size() > 1)
+        part = &model->parts[1];
+      if (!part) return false;
+      geom.modelHold = model;
+      geom.modelPart = part;
+      geom.cached = nullptr;
+      geom.rectList = false;
+      geom.quadPattern = false;
+      geom.indexed = true;
+      geom.indices = part->indices;
+      geom.baseVertex = 0;
+      geom.startVertex = 0;
+      geom.vertexCount = part->vertex_count;
+      geom.topology = plume::RenderPrimitiveTopology::TRIANGLE_LIST;
+      pk.indexed = true;
+      pk.rectList = false;
+      pk.vertexCount = part->vertex_count;
+      pk.topology = plume::RenderPrimitiveTopology::TRIANGLE_LIST;
+      static u64 logged_gen = ~0ull;
+      static u32 logged = 0;
+      if (wos::mods::Generation() != logged_gen) {
+        logged_gen = wos::mods::Generation();
+        logged = 0;
+      }
+      if (logged < 16) {
+        ++logged;
+        EOT_INFO("[modelmod] f{} slot {} -> '{}' part {} mat {:#x}: {} verts, {} tris",
+                 s.guest_frames, slot, model->name, slot == 0 ? 0 : 1, part->material_hash,
+                 part->vertex_count, part->index_count / 3);
+      }
+    }
+  }
   mark(4);
   lap(s.perf.setup_ms);
   StreamInfo streams[16];
   for (u32 S = 0; S < 16; ++S) {
     if (!(layout->streamMask & (1u << S)))
       continue;
+    if (S == 0 && geom.modelPart) {
+      streams[0] = StreamInfo{};
+      streams[0].stream = 0;
+      streams[0].stride = 36;
+      streams[0].data = geom.modelPart->vertices.data();
+      streams[0].sizeBytes = static_cast<u32>(geom.modelPart->vertices.size());
+      continue;
+    }
     if (S == 0 && geom.stream0OverrideVa) {
       streams[0].stream = 0;
       streams[0].stride = geom.stream0OverrideStride;
@@ -3823,12 +3887,12 @@ bool CaptureDraw(VideoState &s, u32 device_va, u32 prim, GeometryPlan &geom,
   }
 
   if (!pk.targets.colorCount && pk.targets.depthVa && !ps && !geom.rectList &&
-      !geom.stream0OverrideVa && ShadowTileWords(pk.targets.depthWords))
+      !geom.stream0OverrideVa && !geom.modelPart && ShadowTileWords(pk.targets.depthWords))
     NoteShadowCaster(s, dev, *vs, streams, lo, hi);
 
   pk.velocity = false;
-  if (Settings::MotionVectors() && ps && !geom.rectList && vs->entry && ps->entry &&
-      vs->entry->usesFloatConstants && VelocityCandidate(dev, pk.targets) &&
+  if (Settings::MotionVectors() && ps && !geom.rectList && !geom.modelPart && vs->entry &&
+      ps->entry && vs->entry->usesFloatConstants && VelocityCandidate(dev, pk.targets) &&
       VsVariantFor(vs->entry, ps->entry, false, true) == VsVariant::Velocity) {
     const StreamInfo &s0 = streams[0];
     u64 key = 0x51ED270B0E9A4C3Dull;
@@ -3923,7 +3987,7 @@ bool CaptureDraw(VideoState &s, u32 device_va, u32 prim, GeometryPlan &geom,
   // fix108: shader instancing - N from the VS's instance_params (c6.y)
   static const bool instancing_on = wos_instancing();
   u32 inst_mask = 0, inst_n = 0;
-  if (instancing_on && !geom.rectList && !geom.stream0OverrideVa && vs && hi >= lo)
+  if (instancing_on && !geom.rectList && !geom.stream0OverrideVa && !geom.modelPart && vs && hi >= lo)
     if ((inst_mask = InstanceStreamMask(*layout, vs->hash)) != 0) {
       const f32 n = dev.F32(dev::kVsFloatConstants + 16 * 6 + 4);
       if (n >= 1.0f && n <= 1048576.0f && n == std::floor(n)) {
@@ -3944,7 +4008,7 @@ bool CaptureDraw(VideoState &s, u32 device_va, u32 prim, GeometryPlan &geom,
   static const bool defer_on = wos_defer_vertices();
   static const bool defer_verify = wos_defer_verify();
   const bool defer_this = defer_on && RenderThreadActive() && !geom.rectList && !geom.stream0OverrideVa &&
-                          !layout->morphStreams && !pk.velocity;
+                          !geom.modelPart && !layout->morphStreams && !pk.velocity;
   pk.deferVertices = defer_this;
   pk.dLo = lo;
   pk.dHi = hi;

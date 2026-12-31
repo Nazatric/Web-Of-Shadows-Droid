@@ -108,6 +108,70 @@ std::vector<uint8_t> MakeStoreZip(
   return out;
 }
 
+
+void SetU16(std::vector<uint8_t>& b, size_t off, uint16_t v) {
+  b[off] = static_cast<uint8_t>(v);
+  b[off + 1] = static_cast<uint8_t>(v >> 8);
+}
+void SetU32(std::vector<uint8_t>& b, size_t off, uint32_t v) {
+  b[off] = static_cast<uint8_t>(v);
+  b[off + 1] = static_cast<uint8_t>(v >> 8);
+  b[off + 2] = static_cast<uint8_t>(v >> 16);
+  b[off + 3] = static_cast<uint8_t>(v >> 24);
+}
+
+// Minimal one-submesh PC WRAP .mesh (3 vertices, 1 triangle) in the observed layout.
+std::vector<uint8_t> BuildMinimalPcMesh() {
+  constexpr size_t kC0 = 0x100;
+  constexpr size_t kC0Size = 0x200;
+  constexpr size_t kC1 = kC0 + kC0Size;
+  constexpr size_t kC1Size = 3 * 48 + 2 + 3 * 2;
+  std::vector<uint8_t> b(kC1 + kC1Size, 0);
+  std::memcpy(b.data(), "WRAP", 4);
+  SetU32(b, 0x0c, 2);                  // two components
+  SetU32(b, 0x14, kC0Size);            // comp0 size
+  SetU32(b, 0x18, kC0 - 0x18);         // comp0 rel (payload = 0x18 + rel)
+  SetU32(b, 0x1c, kC1Size);            // comp1 size
+  SetU32(b, 0x20, kC1 - 0x20);         // comp1 rel (payload = 0x20 + rel)
+  SetU32(b, 0x30, 1);                  // one external patch
+  SetU32(b, 0x34, 0x50 - 0x34);        // external table at 0x50
+  std::memcpy(b.data() + 0x50, "MAT\0", 4);
+  SetU32(b, 0x54, 0x11223344u);        // material hash
+  SetU32(b, 0x58, 0xFFFFFFFFu);
+  SetU32(b, 0x5c, (kC0 + 0x70 + 0x20) - (0x50 + 12));  // target MeshInfo+0x20
+  SetU32(b, kC0 + 0x04, 0xAABBCCDDu);  // mesh hash
+  // MeshInfo at comp0+0x70: vertex count 3, index count 3.
+  SetU32(b, kC0 + 0x70 + 0x20, 0x11223344u);
+  SetU32(b, kC0 + 0x70 + 0x34, 3);
+  SetU32(b, kC0 + 0x70 + 0x44, 3);
+  // Schema: {u16 pad, u16 offset, u16 type, u16 usage}.
+  const uint16_t schema[8][3] = {
+      {0, 15, 5}, {4, 16, 6}, {12, 10, 0}, {20, 16, 3},
+      {28, 4, 10}, {32, 8, 1}, {36, 5, 2}, {40, 16, 7}};
+  for (int i = 0; i < 8; ++i) {
+    const size_t r = kC0 + 0xf2 + static_cast<size_t>(i) * 8;
+    SetU16(b, r + 2, schema[i][0]);
+    SetU16(b, r + 4, schema[i][1]);
+    SetU16(b, r + 6, schema[i][2]);
+  }
+  // Three vertices: UV/tangent/position/normal/color/weights/indices/binormal.
+  for (int v = 0; v < 3; ++v) {
+    const size_t o = kC1 + static_cast<size_t>(v) * 48;
+    SetU16(b, o + 0, 0x3C00);      // uv.u = 1.0 half
+    SetU16(b, o + 2, 0x3800);      // uv.v = 0.5 half
+    SetU16(b, o + 20 + 0, 0x3C00); // normal.x = 1.0 half
+    SetU32(b, o + 28, 0xFFFFFFFFu);
+    b[o + 32] = 200;
+    b[o + 36] = static_cast<uint8_t>(v);
+  }
+  // Vertices 144 bytes, 2-byte pad, indices (0,1,2) LE16.
+  const size_t ib = kC1 + 3 * 48 + 2;
+  SetU16(b, ib + 0, 0);
+  SetU16(b, ib + 2, 1);
+  SetU16(b, ib + 4, 2);
+  return b;
+}
+
 const wos::mods::ModEntry* FindMod(const std::vector<wos::mods::ModEntry>& mods,
                                    const std::string& id) {
   auto it = std::find_if(mods.begin(), mods.end(),
@@ -165,6 +229,37 @@ void Run() {
   WriteFile(flat_model_dir / "skin.mesh", "mesh");
   WriteFile(flat_model_dir / "skin.tex", "texture");
 
+  // Valid converted PC mesh folder: textures in that pack are no longer skipped.
+  const std::filesystem::path valid_model_dir = mods_root / "e_valid_model_folder";
+  WriteFile(valid_model_dir / "mod.wosmeta", meta_model);
+  WriteFile(valid_model_dir / megacity_mesh, BuildMinimalPcMesh());
+  WriteFile(valid_model_dir / megacity_tex, "texture");
+
+  {
+    wos::mods::PcModelReplacement model;
+    const auto mesh = BuildMinimalPcMesh();
+    Check(wos::mods::ParsePcWrapMesh(mesh, megacity_mesh, "unit", model),
+          "minimal PC WRAP mesh parses");
+    Check(model.Valid() && model.parts.size() == 1, "minimal mesh has one material group");
+    Check(model.parts.size() == 1 && model.parts[0].vertex_count == 3 &&
+              model.parts[0].index_count == 3,
+          "minimal mesh counts match");
+    if (!model.parts.empty()) {
+      Check(model.parts[0].indices.size() == 3 && model.parts[0].indices[0] == 0 &&
+                model.parts[0].indices[1] == 1 && model.parts[0].indices[2] == 2,
+            "minimal mesh indices converted to triangle list");
+      Check(model.parts[0].vertices.size() == 3 * 36, "minimal mesh vertices converted to stride 36");
+      // UV half BE at +0: 1.0 half = 0x3C00, 0.5 half = 0x3800.
+      Check(model.parts[0].vertices[0] == 0x3C && model.parts[0].vertices[1] == 0x00 &&
+                model.parts[0].vertices[2] == 0x38 && model.parts[0].vertices[3] == 0x00,
+            "UV halves stored big-endian");
+      // Normal DEC3N: x=511 low 10 bits, written BE (0x000001ff -> bytes 00 00 01 ff).
+      Check(model.parts[0].vertices[16] == 0x00 && model.parts[0].vertices[17] == 0x00 &&
+                model.parts[0].vertices[18] == 0x01 && model.parts[0].vertices[19] == 0xFF,
+            "normal packed as DEC3N big-endian");
+    }
+  }
+
   wos::mods::Initialize(mods_root, game_root, cache_root);
   const auto mods = wos::mods::ListMods();
 
@@ -200,6 +295,15 @@ void Run() {
     Check(m->skipped_count == 1, "flat model folder conservatively skips texture");
   } else {
     Check(false, "flat model folder is listed");
+  }
+
+  if (const auto* m = FindMod(mods, "e_valid_model_folder")) {
+    Check(m->model_override_count == 1, "valid model folder detects mesh override");
+    Check(m->model_applied_count == 1, "valid model folder applies converted mesh");
+    Check(m->texture_count == 1, "valid model folder counts texture");
+    Check(m->skipped_count == 0, "valid model folder no longer skips its textures");
+  } else {
+    Check(false, "valid model folder is listed");
   }
 
   std::error_code ec;
