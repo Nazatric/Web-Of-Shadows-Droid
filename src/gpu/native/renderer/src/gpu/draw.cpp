@@ -5455,14 +5455,57 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
     ++s.probe_full16f_draws;
   }
   auto can_discard_fullscreen_pass = [&]() -> bool {
-    return targets.colorCount == 1 && !targets.depth && targets.colorImage[0] &&
+    if (targets.colorCount != 1 || targets.depth || !targets.colorImage[0])
+      return false;
+    const float w = static_cast<float>(targets.colorImage[0]->width);
+    const float h = static_cast<float>(targets.colorImage[0]->height);
+    return st.vsHash == 0xb3a008449dbb3fa1ull &&
+           !IsAffectedStockAdreno618CrashDriver(s.device.get()) &&
            !st.blend[0].blendEnabled && st.blend[0].renderTargetWriteMask == 0xFu &&
            !st.alphaToCoverage && !(st.spec & kSpecAlphaTest) &&
            !(dev.U32(dev::kColorControl) & 0x8u) &&
            vp.scissor.left <= 0 && vp.scissor.top <= 0 &&
            vp.scissor.right >= static_cast<i32>(targets.colorImage[0]->width) &&
-           vp.scissor.bottom >= static_cast<i32>(targets.colorImage[0]->height);
+           vp.scissor.bottom >= static_cast<i32>(targets.colorImage[0]->height) &&
+           vp.vp.x <= 0.0f && vp.vp.y <= 0.0f &&
+           vp.vp.x + vp.vp.width >= w && vp.vp.y + vp.vp.height >= h;
   };
+  // Bounded diagnostic: track full-frame 8-bit HUD/UI draws per guest frame (after tonemap
+  // 0x539fc9f00bfb0b9c) so the next device log proves whether flickering HUD frames dropped
+  // HUD draws on the guest/renderer side or wiped them after rendering.
+  if (targets.colorCount && targets.colorImage[0] &&
+      targets.width == kGuestRenderWidth && targets.height == kGuestRenderHeight &&
+      targets.colorImage[0]->format == plume::RenderFormat::R8G8B8A8_UNORM &&
+      s.gameplay_active.load(std::memory_order_acquire)) {
+    static u64 s_hud_frame = ~0ull;
+    static u32 s_hud_draws = 0;
+    static u32 s_hud_tonemap = 0;
+    static u32 s_hud_prev_draws = 0;
+    static u32 s_hud_last_rt = 0;
+    static u32 s_hud_logs = 0;
+    const u64 cur_f = s.guest_frames + 1;
+    if (s_hud_frame != cur_f) {
+      if (s_hud_frame != ~0ull && s_hud_logs < 24 &&
+          ((s_hud_draws == 0 && s_hud_prev_draws >= 4) ||
+           (s_hud_draws >= 4 && s_hud_prev_draws == 0))) {
+        ++s_hud_logs;
+        EOT_INFO("[hud-diag] f{} -> f{}: full8_draws {} -> {} (tonemap={}, rt0={:#x})",
+                 s_hud_frame, cur_f, s_hud_prev_draws, s_hud_draws, s_hud_tonemap,
+                 s_hud_last_rt);
+      }
+      s_hud_prev_draws = s_hud_draws;
+      s_hud_frame = cur_f;
+      s_hud_draws = 0;
+      s_hud_tonemap = 0;
+      s_hud_last_rt = 0;
+    }
+    if (st.psHash == 0x539fc9f00bfb0b9cull) {
+      ++s_hud_tonemap;
+    } else if (targets.color[0]) {
+      ++s_hud_draws;
+      s_hud_last_rt = targets.color[0]->va;
+    }
+  }
   if (pk.rectList) {
     plume::RenderIndexBufferView ib(
         plume::RenderBufferReference(pk.index_alloc.buffer, pk.index_alloc.offset), index_count * 4,
