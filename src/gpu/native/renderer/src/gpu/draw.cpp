@@ -3567,10 +3567,14 @@ bool CaptureDraw(VideoState &s, u32 device_va, u32 prim, GeometryPlan &geom,
   // use the canonical 8-element stride-36 layout. Stock submesh order is [body(tex1), small
   // (tex1), body(tex2), eyes]; converted material groups are [tex1, tex2], so submesh 0 draws
   // the tex1 group and submesh 2 draws the tex2 group, the helper submeshes are dropped.
+  // Match the verified Xbox 360 suit skinning layout (059.log vs c03b94b072238697):
+  //   stride 36, 8 elements, streamMask==1, DEC3N normal/tangent/binormal (32-bit, NOT swapped!),
+  //   16-bit TEXCOORD0 (+0, fmt 27) & POSITION0 (+8, fmt 13) (swappedTexcoords/swappedPositions=1).
+  // Prior check required swappedNormals/Tangents/Binormals/BlendWeights which are ALWAYS 0 because
+  // SetSwapBit only runs for 16-bit formats — so substitution never fired in 059.log!
   if (geom.indexed && !geom.rectList && layout && layout->streamMask == 1 &&
       layout->streamExtent[0] == 36 && layout->elements.size() == 8 && layout->packedDec3 != 0 &&
-      layout->swappedTexcoords && layout->swappedPositions && layout->swappedNormals &&
-      layout->swappedTangents && layout->swappedBinormals && layout->swappedBlendWeights &&
+      (layout->swappedTexcoords & 1u) != 0 && (layout->swappedPositions & 1u) != 0 &&
       layout->spec == 0) {
     static u64 suit_frame = ~0ull;
     static u32 suit_ord = 0;
