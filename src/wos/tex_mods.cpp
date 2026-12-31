@@ -1285,9 +1285,9 @@ bool ParsePcWrapMesh(const std::vector<uint8_t>& f, const std::string& entry_nam
       if (int idx = find_in(tgt, tgt_n, bid); idx >= 0) return static_cast<uint8_t>(idx);
       // Nearest-ancestor fallback within the same target palette (only 4 bones unshared).
       if (!use_sub2) {
-        if (bid == 32 || bid == 35) bid = 31;
-        else if (bid == 61 || bid == 62 || bid == 65) bid = 60;
-        else if (bid == 70 || bid == 75) bid = 66;
+        if (bid == 32 || bid == 35) bid = 31;                   // right forearm -> right bicep
+        else if (bid == 61 || bid == 62 || bid == 65) bid = 60; // left arm -> left shoulder
+        else if (bid == 70 || bid == 75) bid = 0;               // upper thighs -> pelvis (bone 0, NOT wrist 66!)
       } else {
         if (bid == 4 || bid == 5) bid = 3;
         else if (bid == 2) bid = 1;
