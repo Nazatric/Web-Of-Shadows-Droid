@@ -1248,6 +1248,53 @@ bool ParsePcWrapMesh(const std::vector<uint8_t>& f, const std::string& entry_nam
       groups.push_back({mp.hash, 0, {}, {}});
       g = &groups.back();
     }
+    // Read PC submesh bone palette from comp0 MeshInfo (+0x28 count, +0x58 uint16_t[count]).
+    std::vector<uint16_t> pc_bones;
+    const size_t info_base = static_cast<size_t>(c0) + mp.target;
+    if (info_base + 0x58 <= f.size()) {
+      const uint32_t nb = Le32(f.data() + info_base + 0x28);
+      if (nb > 0 && nb <= 128 && info_base + 0x58 + nb * 2 <= static_cast<size_t>(c0) + c0_sz) {
+        pc_bones.resize(nb);
+        for (uint32_t bi_i = 0; bi_i < nb; ++bi_i)
+          pc_bones[bi_i] = Le16(f.data() + info_base + 0x58 + bi_i * 2);
+      }
+    }
+    // Remap PC submesh-local BLENDINDICES0 -> stock Xbox 360 rvb000 palette slot indices
+    // (verified from MEGACITY.XEPACK x360mesh.0.bin: sub0=48 bones for mat 0x1bb85418/slot 0,
+    //  sub2=25 bones for mat 0x1bb85419/slot 2). Unshared minor bones map to nearest parent
+    // in the same target palette so zero vertices ever read an out-of-bounds/wrong bone matrix.
+    static constexpr uint16_t kX360Sub0[48] = {
+        0,  1,  2,  3,  4,  5,  8,  11, 12, 13, 14, 15, 16, 17, 18, 19,
+        20, 21, 22, 23, 24, 25, 26, 30, 31, 36, 38, 41, 42, 43, 44, 45,
+        46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 60, 66, 72, 73, 78};
+    static constexpr uint16_t kX360Sub2[25] = {
+        0,  1,  3,  8,  11, 30, 31, 32, 35, 36, 38, 41, 60,
+        61, 62, 65, 66, 70, 71, 72, 73, 75, 76, 77, 78};
+    auto find_in = [](const uint16_t* pal, size_t n, uint16_t id) -> int {
+      for (size_t k = 0; k < n; ++k)
+        if (pal[k] == id) return static_cast<int>(k);
+      return -1;
+    };
+    auto remap_bone_rvb000 = [&](uint8_t raw_idx, uint32_t mat_hash) -> uint8_t {
+      if (out.mesh_hash != 0x8c78caa6u || pc_bones.empty() || raw_idx >= pc_bones.size())
+        return raw_idx;
+      uint16_t bid = pc_bones[raw_idx];
+      const bool use_sub2 = (mat_hash == 0x1bb85419u);
+      const uint16_t* tgt = use_sub2 ? kX360Sub2 : kX360Sub0;
+      const size_t tgt_n = use_sub2 ? 25u : 48u;
+      if (int idx = find_in(tgt, tgt_n, bid); idx >= 0) return static_cast<uint8_t>(idx);
+      // Nearest-ancestor fallback within the same target palette (only 4 bones unshared).
+      if (!use_sub2) {
+        if (bid == 32 || bid == 35) bid = 31;
+        else if (bid == 61 || bid == 62 || bid == 65) bid = 60;
+        else if (bid == 70 || bid == 75) bid = 66;
+      } else {
+        if (bid == 4 || bid == 5) bid = 3;
+        else if (bid == 2) bid = 1;
+      }
+      if (int idx = find_in(tgt, tgt_n, bid); idx >= 0) return static_cast<uint8_t>(idx);
+      return 0;
+    };
     g->base_vertex = static_cast<uint32_t>(g->verts.size() / 36);
     const size_t vbase = g->verts.size();
     g->verts.resize(vbase + static_cast<size_t>(info.v_count) * 36);
@@ -1274,8 +1321,17 @@ bool ParsePcWrapMesh(const std::vector<uint8_t>& f, const std::string& entry_nam
       // COLOR0: D3DCOLOR (LE u32) stored BE so CopyVertexBytes yields B8G8R8A8 host order.
       PutBe32(dst + 20, Le32(src + off_col));
       // BLENDWEIGHT0 (UBYTE4N) / BLENDINDICES0 (UBYTE4): BE u32 preserves byte lanes after swap.
-      PutBe32(dst + 24, Le32(src + off_bw));
-      PutBe32(dst + 28, Le32(src + off_bi));
+      const uint8_t* bw_p = src + off_bw;
+      const uint8_t* bi_p = src + off_bi;
+      const uint8_t rbi[4] = {
+          bw_p[0] ? remap_bone_rvb000(bi_p[0], mp.hash) : uint8_t{0},
+          bw_p[1] ? remap_bone_rvb000(bi_p[1], mp.hash) : uint8_t{0},
+          bw_p[2] ? remap_bone_rvb000(bi_p[2], mp.hash) : uint8_t{0},
+          bw_p[3] ? remap_bone_rvb000(bi_p[3], mp.hash) : uint8_t{0}};
+      PutBe32(dst + 24, Le32(bw_p));
+      PutBe32(dst + 28, static_cast<uint32_t>(rbi[0]) | (static_cast<uint32_t>(rbi[1]) << 8) |
+                            (static_cast<uint32_t>(rbi[2]) << 16) |
+                            (static_cast<uint32_t>(rbi[3]) << 24));
     }
     const size_t ibase = g->indices.size();
     g->indices.resize(ibase + info.i_count);
