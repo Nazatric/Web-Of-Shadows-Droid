@@ -3997,12 +3997,13 @@ void TouchOverlay::DrawModsSection(int& row_cursor, int nav_delta_x, bool nav_co
   if (mods.empty()) {
     MenuNoteF("NO MODS FOUND.");
     MenuParagraphF(
-        "Place .wosmod archives or extracted texture mod folders into the WOB/mods folder, "
-        "then tap Rescan Mods below.");
+        "Place .wosmod archives, .tpf texture mods or extracted texture mod folders into the "
+        "WOB/mods folder, then tap Rescan Mods below.");
   } else {
     for (size_t i = 0; i < mods.size() && i < 32; ++i) {
       const auto& m = mods[i];
       const std::string id = "##m_row" + std::to_string(i);
+      const bool is_tpf = (m.type == "TPF");
       std::string hint;
       if (!m.author.empty()) {
         hint += "By " + m.author;
@@ -4016,10 +4017,11 @@ void TouchOverlay::DrawModsSection(int& row_cursor, int nav_delta_x, bool nav_co
         const uint32_t eligible =
             m.texture_count >= m.skipped_count ? m.texture_count - m.skipped_count : 0;
         if (m.skipped_count > 0) {
-          any_model_textures_skipped = true;
+          if (!is_tpf) any_model_textures_skipped = true;
           hint += std::to_string(m.matched_count) + "/" + std::to_string(eligible) +
                   " textures  |  " + std::to_string(m.skipped_count) +
-                  " skipped (unparsed model)";
+                  (is_tpf ? " skipped (unsupported/corrupt image)"
+                          : " skipped (unparsed model)");
         } else {
           hint += std::to_string(m.matched_count) + "/" + std::to_string(m.texture_count) +
                   " textures";
@@ -4034,9 +4036,11 @@ void TouchOverlay::DrawModsSection(int& row_cursor, int nav_delta_x, bool nav_co
         hint += "Model overrides unsupported";
       }
       if (hint.empty()) {
-        hint = m.is_archive ? "Texture mod archive (.wosmod)." : "Texture mod folder.";
+        hint = is_tpf ? "TPF texture mod (.tpf)."
+                      : (m.is_archive ? "Texture mod archive (.wosmod)." : "Texture mod folder.");
       }
-      if (DrawToggleRow(id.c_str(), m.name.c_str(), m.enabled, row_cursor, selected_row_,
+      const std::string display_name = is_tpf ? ("[TPF] " + m.name) : m.name;
+      if (DrawToggleRow(id.c_str(), display_name.c_str(), m.enabled, row_cursor, selected_row_,
                         nav_delta_x, nav_confirm, is_focused, hint.c_str())) {
         wos::mods::SetModEnabled(m.id, !m.enabled);
       }
@@ -4052,7 +4056,7 @@ void TouchOverlay::DrawModsSection(int& row_cursor, int nav_delta_x, bool nav_co
                     "Reload mods from the WOB/mods folder without restarting.")) {
     wos::mods::Rescan();
   }
-  MenuNoteF("Drop .wosmod or texture mod folders into WOB/mods. Toggles apply live in-game.");
+  MenuNoteF("Drop .wosmod, .tpf or texture mod folders into WOB/mods. Toggles apply live in-game.");
 }
 
 namespace {

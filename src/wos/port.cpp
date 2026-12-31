@@ -26,6 +26,7 @@
 #include "touch/settings.h"
 #include "wos/loose_gamepad.h"
 #include "wos/tex_mods.h"
+#include "wos/tpf_loader.h"
 #include "wos/video_settings.h"
 #if defined(WOS_ENABLE_NATIVE_RENDERER)
 #include "gpu/native/native_renderer.h"
@@ -330,6 +331,11 @@ rex::Result<void> Port::Init(rex::ui::IUISystem& ui, rex::gpu::IGraphicsSystem* 
     const auto found_mods = wos::mods::ListMods();
     REXLOG_INFO("wos: [texmods] scanned {} -> {} mod(s) found", mods_root.string(),
                 found_mods.size());
+    const auto tpf_summary = wos::mods::tpf::GetSummary();
+    if (tpf_summary.loaded_mods > 0 || tpf_summary.active_overrides > 0) {
+      REXLOG_INFO("wos: [tpf] summary: loaded {} .tpf mods, {} active overrides, {} applied",
+                  tpf_summary.loaded_mods, tpf_summary.active_overrides, tpf_summary.applied);
+    }
   }
   touch::StartPhysicalControllerMonitor();
   {

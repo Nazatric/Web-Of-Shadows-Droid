@@ -16,6 +16,7 @@
 #include <zlib.h>
 
 #include "wos/asset_pack.h"
+#include "wos/tpf_loader.h"
 
 namespace wos::mods {
 
@@ -701,6 +702,23 @@ void RebuildLocked(State& s) {
       return a.path().filename().string() < b.path().filename().string();
     });
 
+    std::vector<std::string> tpf_ids;
+    for (const auto& entry : entries) {
+      std::error_code tec;
+      const std::string tid = entry.path().filename().string();
+      if (!tid.empty() && tid[0] != '.' && entry.is_regular_file(tec) &&
+          EndsWithInsensitive(tid, ".tpf")) {
+        tpf_ids.push_back(tid);
+      }
+    }
+    std::vector<tpf::ModInfo> tpf_infos;
+    if (!tpf_ids.empty()) {
+      tpf::Rebuild(s.mods_root, tpf_ids, s.enabled_overrides, tpf_infos);
+    } else {
+      tpf::Clear();
+    }
+    size_t tpf_idx = 0;
+
     for (const auto& entry : entries) {
       const std::string id = entry.path().filename().string();
       if (id.empty() || id[0] == '.' || id == "mods_state.txt") {
@@ -715,6 +733,25 @@ void RebuildLocked(State& s) {
             RegisterRawBinFile(s, tex.path(), raw_count);
           }
         }
+        continue;
+      }
+
+      if (entry.is_regular_file(ec) && EndsWithInsensitive(id, ".tpf")) {
+        ModEntry mod;
+        mod.id = id;
+        mod.path = entry.path().string();
+        mod.is_archive = true;
+        mod.name = entry.path().stem().string();
+        mod.type = "TPF";
+        const auto ov = s.enabled_overrides.find(id);
+        mod.enabled = (ov == s.enabled_overrides.end()) ? true : ov->second;
+        if (tpf_idx < tpf_infos.size() && tpf_infos[tpf_idx].id == id) {
+          const auto& info = tpf_infos[tpf_idx++];
+          mod.texture_count = info.texture_count;
+          mod.matched_count = info.matched_count;
+          mod.skipped_count = info.skipped_count;
+        }
+        s.mods.push_back(std::move(mod));
         continue;
       }
 
@@ -855,6 +892,8 @@ void RebuildLocked(State& s) {
       }
       s.mods.push_back(std::move(mod));
     }
+  } else {
+    tpf::Clear();
   }
 
   // Backward-compatible legacy `<state_root>/mods/textures/*.bin`.
@@ -869,7 +908,8 @@ void RebuildLocked(State& s) {
   }
 
   const bool any = !s.pc_by_base_hash.empty() || !s.pc_by_full_hash.empty() ||
-                   !s.raw_paths.empty() || !s.active_models.empty();
+                   !s.raw_paths.empty() || !s.active_models.empty() ||
+                   tpf::HasActiveOverrides();
   s.has_any_mods.store(any, std::memory_order_release);
   s.generation.fetch_add(1, std::memory_order_acq_rel);
 }

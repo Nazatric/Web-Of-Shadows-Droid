@@ -39,6 +39,7 @@
 #include "gpu/bc_decode.h"
 #include "gpu/touch_prompt_sheets.h"
 #include "wos/tex_mods.h"
+#include "wos/tpf_loader.h"
 
 extern "C" const char *prospero_state_root();
 
@@ -485,6 +486,12 @@ void EnsureModHashRegistered() {
                m.id, m.enabled ? 1 : 0, m.matched_count, eligible, m.skipped_count,
                m.model_override_count, m.model_applied_count);
     }
+    if (wos::mods::tpf::GetSummary().loaded_mods > 0 ||
+        wos::mods::tpf::HasActiveOverrides()) {
+      const auto ts = wos::mods::tpf::GetSummary();
+      EOT_INFO("[tpf] summary: loaded {} .tpf mods, {} active overrides, {} applied",
+               ts.loaded_mods, ts.active_overrides, ts.applied);
+    }
     // Sync seen_mod_gen AFTER SetHashFunction finishes rebuilding with real XXH3-64 so boot does
     // not immediately trigger a redundant full-cache eviction loop.
     g_seen_mod_gen.store(wos::mods::Generation(), std::memory_order_release);
@@ -644,6 +651,233 @@ bool UploadPcModTexture(VideoState &s, GuestTexture &t, const TextureInfo &info,
     EOT_INFO("[texmods] PC mod '{}' replaced '{}' ({}x{} -> {}x{} mips={} fmt={})",
              pc.mod_id, pc.name, InfoWidth(info), InfoHeight(info), pc.width, pc.height,
              pc.mip_count, static_cast<u32>(target_fmt));
+  }
+  return true;
+}
+
+// Drop-in TexMod `.tpf` replacements. The hash key is computed from the same untiled,
+// endian-swapped, tightly packed linear mip0 bytes a PC texture surface would contain.
+bool ComputeTexModCrcForGuest(const TextureInfo &info, const tu::TextureGuestLayout &layout,
+                              const FormatInfo *fi, u32 width, u32 height, u32 bpb,
+                              uint32_t &out_crc) {
+  if (!fi || !fi->block_width || !fi->block_height || !bpb || !info.memory.base_address ||
+      layout.base.row_pitch_bytes == 0 || layout.base.level_data_extent_bytes == 0)
+    return false;
+  if (!mem::gpu_readable(info.memory.base_address, layout.base.level_data_extent_bytes))
+    return false;
+  const u8 *src_base = mem::gpu<u8>(info.memory.base_address);
+  if (!src_base) return false;
+  const u32 bw = (width + fi->block_width - 1) / fi->block_width;
+  const u32 bh = (height + fi->block_height - 1) / fi->block_height;
+  if (!bw || !bh) return false;
+  const u64 row_bytes = u64(bw) * bpb;
+  const u64 total = row_bytes * bh;
+  if (total == 0 || total > (128ull << 20)) return false;
+  std::vector<u8> linear(static_cast<size_t>(total));
+  const u32 guest_pitch_blocks = layout.base.row_pitch_bytes / bpb;
+  if (guest_pitch_blocks == 0) return false;
+  if (info.is_tiled) {
+    tc::UntileInfo ui{};
+    ui.width = bw;
+    ui.height = bh;
+    ui.input_pitch = guest_pitch_blocks;
+    ui.output_pitch = bw;
+    ui.input_format_info = fi;
+    ui.output_format_info = fi;
+    UntileLevel(linear.data(), src_base, ui, bpb, info.endianness);
+  } else {
+    for (u32 y = 0; y < bh; ++y) {
+      const u8 *row = src_base + u64(y) * layout.base.row_pitch_bytes;
+      tc::CopySwapBlock(info.endianness, linear.data() + u64(y) * row_bytes, row, row_bytes);
+    }
+  }
+  out_crc = wos::mods::tpf::Crc32TexMod(linear.data(), linear.size());
+  return out_crc != 0;
+}
+
+struct RgbaLevel {
+  u32 width = 0;
+  u32 height = 0;
+  std::vector<u8> pixels;
+};
+
+std::vector<u8> ResizeRgba(const std::vector<u8> &src, u32 sw, u32 sh, u32 dw, u32 dh) {
+  std::vector<u8> out(static_cast<size_t>(dw) * dh * 4u, 0);
+  if (sw == dw && sh == dh) {
+    out = src;
+    return out;
+  }
+  if (dw <= sw && dh <= sh) {
+    for (u32 dy = 0; dy < dh; ++dy) {
+      const u32 sy0 = static_cast<u32>(u64(dy) * sh / dh);
+      const u32 sy1 = std::max(sy0 + 1u, static_cast<u32>(u64(dy + 1) * sh / dh));
+      for (u32 dx = 0; dx < dw; ++dx) {
+        const u32 sx0 = static_cast<u32>(u64(dx) * sw / dw);
+        const u32 sx1 = std::max(sx0 + 1u, static_cast<u32>(u64(dx + 1) * sw / dw));
+        u64 sum[4] = {0, 0, 0, 0};
+        u64 count = 0;
+        for (u32 sy = sy0; sy < std::min(sy1, sh); ++sy) {
+          for (u32 sx = sx0; sx < std::min(sx1, sw); ++sx) {
+            const u8 *p = src.data() + (static_cast<size_t>(sy) * sw + sx) * 4u;
+            sum[0] += p[0];
+            sum[1] += p[1];
+            sum[2] += p[2];
+            sum[3] += p[3];
+            ++count;
+          }
+        }
+        u8 *d = out.data() + (static_cast<size_t>(dy) * dw + dx) * 4u;
+        if (count) {
+          for (int c = 0; c < 4; ++c)
+            d[c] = static_cast<u8>((sum[c] + count / 2) / count);
+        }
+      }
+    }
+    return out;
+  }
+  for (u32 dy = 0; dy < dh; ++dy) {
+    const f32 fy = std::clamp(((static_cast<f32>(dy) + 0.5f) * sh / dh) - 0.5f, 0.0f,
+                              static_cast<f32>(sh - 1u));
+    const u32 y0 = static_cast<u32>(fy);
+    const u32 y1 = std::min(y0 + 1u, sh - 1u);
+    const f32 wy = fy - static_cast<f32>(y0);
+    for (u32 dx = 0; dx < dw; ++dx) {
+      const f32 fx = std::clamp(((static_cast<f32>(dx) + 0.5f) * sw / dw) - 0.5f, 0.0f,
+                                static_cast<f32>(sw - 1u));
+      const u32 x0 = static_cast<u32>(fx);
+      const u32 x1 = std::min(x0 + 1u, sw - 1u);
+      const f32 wx = fx - static_cast<f32>(x0);
+      const u8 *p00 = src.data() + (static_cast<size_t>(y0) * sw + x0) * 4u;
+      const u8 *p10 = src.data() + (static_cast<size_t>(y0) * sw + x1) * 4u;
+      const u8 *p01 = src.data() + (static_cast<size_t>(y1) * sw + x0) * 4u;
+      const u8 *p11 = src.data() + (static_cast<size_t>(y1) * sw + x1) * 4u;
+      u8 *d = out.data() + (static_cast<size_t>(dy) * dw + dx) * 4u;
+      for (int c = 0; c < 4; ++c) {
+        const f32 top = p00[c] + (p10[c] - p00[c]) * wx;
+        const f32 bot = p01[c] + (p11[c] - p01[c]) * wx;
+        d[c] = static_cast<u8>(std::clamp(top + (bot - top) * wy + 0.5f, 0.0f, 255.0f));
+      }
+    }
+  }
+  return out;
+}
+
+std::vector<RgbaLevel> BuildTpfMipChain(const wos::mods::tpf::DecodedImage &image, u32 target_w,
+                                        u32 target_h) {
+  std::vector<RgbaLevel> levels;
+  levels.push_back({target_w, target_h,
+                    ResizeRgba(image.rgba8, image.width, image.height, target_w, target_h)});
+  while (levels.size() < 14) {
+    const RgbaLevel &prev = levels.back();
+    if (prev.width == 1 && prev.height == 1) break;
+    RgbaLevel next;
+    next.width = std::max(1u, prev.width >> 1);
+    next.height = std::max(1u, prev.height >> 1);
+    next.pixels.assign(static_cast<size_t>(next.width) * next.height * 4u, 0);
+    for (u32 y = 0; y < next.height; ++y) {
+      const u32 sy0 = std::min(2u * y, prev.height - 1u);
+      const u32 sy1 = std::min(2u * y + 1u, prev.height - 1u);
+      for (u32 x = 0; x < next.width; ++x) {
+        const u32 sx0 = std::min(2u * x, prev.width - 1u);
+        const u32 sx1 = std::min(2u * x + 1u, prev.width - 1u);
+        const u8 *p00 = prev.pixels.data() + (static_cast<size_t>(sy0) * prev.width + sx0) * 4u;
+        const u8 *p10 = prev.pixels.data() + (static_cast<size_t>(sy0) * prev.width + sx1) * 4u;
+        const u8 *p01 = prev.pixels.data() + (static_cast<size_t>(sy1) * prev.width + sx0) * 4u;
+        const u8 *p11 = prev.pixels.data() + (static_cast<size_t>(sy1) * prev.width + sx1) * 4u;
+        u8 *d = next.pixels.data() + (static_cast<size_t>(y) * next.width + x) * 4u;
+        for (int c = 0; c < 4; ++c)
+          d[c] = static_cast<u8>((p00[c] + p10[c] + p01[c] + p11[c] + 2u) >> 2);
+      }
+    }
+    levels.push_back(std::move(next));
+  }
+  return levels;
+}
+
+bool UploadTpfModTexture(VideoState &s, GuestTexture &t, const TextureInfo &info,
+                         const wos::mods::tpf::OverrideTexture &ov) {
+  if (!ov.Valid() || !ov.image || !ov.image->Valid()) return false;
+  HostTexture &host = t.host;
+  if (!host.texture || host.isDepth || host.renderable) return false;
+  const u32 target_w = host.width ? host.width : InfoWidth(info);
+  const u32 target_h = host.height ? host.height : InfoHeight(info);
+  if (!target_w || !target_h || target_w > 8192 || target_h > 8192) return false;
+  std::vector<RgbaLevel> levels = BuildTpfMipChain(*ov.image, target_w, target_h);
+  if (levels.empty()) return false;
+  const plume::RenderFormat target_fmt =
+      t.gammaSigned ? plume::RenderFormat::R8G8B8A8_UNORM_SRGB
+                    : plume::RenderFormat::R8G8B8A8_UNORM;
+  bool touched = false;
+  auto restore_original = [&]() {
+    if (host.texture) ParkHostTexture(s, host);
+    host = HostTexture{};
+    CreateHostImage(s, t, info);
+    t.uploadFailed = false;
+  };
+  if (!host.texture || host.isDepth || host.renderable || host.width != target_w ||
+      host.height != target_h || host.mipLevels != levels.size() || host.format != target_fmt ||
+      host.arraySize != 1 || host.depth != 1) {
+    if (host.texture) ParkHostTexture(s, host);
+    plume::RenderTextureDesc desc{};
+    desc.dimension = plume::RenderTextureDimension::TEXTURE_2D;
+    desc.width = target_w;
+    desc.height = target_h;
+    desc.depth = 1;
+    desc.arraySize = 1;
+    desc.mipLevels = static_cast<u32>(levels.size());
+    desc.format = target_fmt;
+    host.format = desc.format;
+    host.width = desc.width;
+    host.height = desc.height;
+    host.depth = desc.depth;
+    host.mipLevels = desc.mipLevels;
+    host.arraySize = desc.arraySize;
+    host.viewDimension = plume::RenderTextureViewDimension::TEXTURE_2D;
+    host.isDepth = false;
+    host.renderable = false;
+    CreateOrRecycleHostTexture(s, host, desc, "tpf-texmod");
+    if (!host.texture) {
+      t.uploadFailed = true;
+      return false;
+    }
+    touched = true;
+  }
+  TransitionLocked(s, host, plume::RenderTextureLayout::COPY_DEST);
+  for (u32 level = 0; level < levels.size(); ++level) {
+    const RgbaLevel &lv = levels[level];
+    const u64 row_bytes = u64(lv.width) * 4u;
+    const u64 out_pitch = (row_bytes + kTextureRowPitchAlignment - 1) /
+                          kTextureRowPitchAlignment * kTextureRowPitchAlignment;
+    const u64 out_bytes = (out_pitch * lv.height + kTexturePlacementAlignment - 1) /
+                          kTexturePlacementAlignment * kTexturePlacementAlignment;
+    UploadAlloc staging;
+    if (!UploadAllocate(out_bytes, kTexturePlacementAlignment, &staging)) {
+      if (touched) restore_original();
+      return false;
+    }
+    std::memset(staging.cpu, 0, out_bytes);
+    for (u32 y = 0; y < lv.height; ++y) {
+      std::memcpy(staging.cpu + y * out_pitch,
+                  lv.pixels.data() + static_cast<size_t>(y) * row_bytes, row_bytes);
+    }
+    GpuTimingMark(s, s.command_list, kGpuCatUpload);
+    s.command_list->copyTextureRegion(
+        plume::RenderTextureCopyLocation::Subresource(host.texture.get(), level, 0),
+        plume::RenderTextureCopyLocation::PlacedFootprint(
+            staging.buffer, target_fmt, lv.width, lv.height, 1,
+            static_cast<u32>(out_pitch / 4u), staging.offset),
+        0, 0, 0);
+  }
+  t.uploaded = true;
+  host.needsClear = false;
+  t.storeSwapRB = false;
+  wos::mods::tpf::MarkApplied();
+  static std::atomic<u32> tpf_logs{0};
+  if (tpf_logs.fetch_add(1, std::memory_order_relaxed) < 64) {
+    EOT_INFO("[tpf] applied {:08x} '{}' from '{}' ({}x{} {} -> {}x{} mips={} {})",
+             ov.hash, ov.name, ov.mod_id, ov.source_width, ov.source_height, ov.format,
+             target_w, target_h, levels.size(),
+             target_fmt == plume::RenderFormat::R8G8B8A8_UNORM_SRGB ? "sRGB" : "linear");
   }
   return true;
 }
@@ -845,6 +1079,21 @@ void UploadFromGuest(VideoState &s, GuestTexture &t, const TextureInfo &info) {
                                       layout.mips_total_extent_bytes)) {
       if (UploadPcModTexture(s, t, info, *pc_mod))
         return;
+    }
+  }
+
+  // Drop-in .tpf (TexMod) replacements are additive and sit after the existing PC-mod path so
+  // unmodified behavior and existing .wosmod priority stay untouched.
+  if (!is_3d && slices == 1 && has_base && !t.resolveOwned && !host.renderable &&
+      info.mip_min_level == 0 && wos::mods::tpf::HasActiveOverrides()) {
+    uint32_t tpf_crc = 0;
+    if (ComputeTexModCrcForGuest(info, layout, fi, width, height, bpb, tpf_crc)) {
+      if (auto tpf_mod = wos::mods::tpf::FindOverride(tpf_crc)) {
+        if (UploadTpfModTexture(s, t, info, *tpf_mod))
+          return;
+        if (!host.texture)
+          return;
+      }
     }
   }
 
@@ -1265,6 +1514,11 @@ void EvictStaleGuestTextures(VideoState &s) {
       if (mod_evicted > 0 || s_mod_evict_retries == 1u) {
         EOT_INFO("[texmods] mod toggle evict: {} texture(s) cleared (retry={}, gen={})",
                  mod_evicted, retry_needed ? 1 : 0, cur_mod_gen);
+        if (wos::mods::tpf::GetSummary().loaded_mods > 0) {
+          const auto ts = wos::mods::tpf::GetSummary();
+          EOT_INFO("[tpf] summary: loaded {} .tpf mods, {} active overrides, {} applied",
+                   ts.loaded_mods, ts.active_overrides, ts.applied);
+        }
       }
     }
   }
