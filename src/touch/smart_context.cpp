@@ -199,6 +199,12 @@ SmartContext SmartContextResolver::RawClassify(const SmartContextInputs& in) con
   if (in.ui_mode == GameUiMode::kUnknown || in.ui_mode == GameUiMode::kLoading) {
     return SmartContext::kHidden;
   }
+  // Verified RVB Choose-a-Path overlay takes precedence over generic dialog_visible kMenu/kCutscene
+  // misclassification, except when the real Pause/Main/Upgrades menus are open.
+  if (s.story_choice_active && !s.pause_widget_visible && !s.main_menu_visible &&
+      !s.map_or_upgrade_visible) {
+    return SmartContext::kStoryChoice;
+  }
   // Priority 2: Game Menus (Main / Pause / Load / Upgrades / Map / Dialog / Start Screen)
   if (in.ui_mode == GameUiMode::kMenu || in.ui_mode == GameUiMode::kStartScreen) {
     return SmartContext::kGameMenu;

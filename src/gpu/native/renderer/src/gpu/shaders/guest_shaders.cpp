@@ -5076,6 +5076,14 @@ void GuestShadersStartPrewarm(VideoState &s) {
   auto &c = cache();
   if (!s.device || !c.ready || c.blob.empty() || g_shaderCacheEntryCount == 0)
     return;
+  if (IsPowerVrDevice(s.device.get())) {
+    // PowerVR (vendor 0x1010): the background prewarm bakes thousands of shader modules
+    // (5659 variants on this title) through the same serialized libufwriter compiler that
+    // cold pipelines need; skip it and compile shaders lazily as draws ask for them.
+    EOT_INFO("[shaders] background prewarm skipped on PowerVR (vendor 0x1010, serialized "
+             "shader compiler)");
+    return;
+  }
   std::lock_guard lock(pw.life_mutex);
   if (pw.started.exchange(true, std::memory_order_acq_rel))
     return;

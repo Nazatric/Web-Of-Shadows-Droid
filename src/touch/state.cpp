@@ -202,6 +202,24 @@ void ControlState::QueuePulseLocked(uint16_t button, int64_t duration_ms, int64_
   }
 }
 
+void ControlState::QueueStoryChoiceLocked(int dpad_horizontal_steps, bool confirm,
+                                          int64_t now_ms) {
+  if (dpad_horizontal_steps != 0 || confirm) {
+    pulses_.clear();
+    pulse_end_ms_ = 0;
+    pulse_reads_ = 0;
+  }
+  const int steps = std::clamp(std::abs(dpad_horizontal_steps), 0, 1);
+  const uint16_t dir = dpad_horizontal_steps >= 0 ? kDPadRight : kDPadLeft;
+  for (int i = 0; i < steps; ++i) {
+    QueuePulseLocked(dir, 90, now_ms, 1);
+    QueuePulseLocked(0, 55, now_ms, 1);
+  }
+  if (confirm) {
+    QueuePulseLocked(kA, 130, now_ms, 2);
+  }
+}
+
 void ControlState::SetLayout(const Layout& layout) {
   std::lock_guard lock(mutex_);
   layout_ = layout;
@@ -1081,6 +1099,12 @@ std::vector<UiPill> ControlState::BuildUiPillsLocked(int64_t now_ms) const {
     pills.push_back(std::move(p));
   };
 
+  if (guest_snapshot_.story_choice_active) {
+    // The story-choice overlay draws its own visible Red / Black / Confirm controls and handles
+    // its own hitboxes in PointerDown; suppress Skip/Pause/menu pills so nothing false is shown.
+    return pills;
+  }
+
   switch (ui_mode_) {
     case wos::hooks::GameUiMode::kStartScreen:
       add("ui_start_prompt", "TAP ANYWHERE TO START", "touch_tap",
@@ -1230,6 +1254,40 @@ void ControlState::PointerDown(uint32_t pointer_id, float x, float y, int64_t no
     // Touch controls were auto-hidden while the physical controller was active; this touch brings
     // them back visibly without firing a blind click on a button that was not drawn yet.
     LogPointer("down", ui_mode_, "(woke touch controls from controller)", now_ms);
+    return;
+  }
+
+  // Choose-a-Path RVB overlay is a gameplay context even when generic dialog_visible makes the
+  // guest UI mode kMenu/kCutscene. Handle its visible Red/Black/Confirm hitboxes BEFORE pill routing
+  // so the old Skip/Pause-only menu row can never swallow the choice.
+  if (guest_snapshot_.story_choice_active) {
+    const float min_dim = std::min(width_, height_);
+    const float ry = 0.68f * height_;
+    const float sr = 0.120f * min_dim;
+    const wos::hooks::MenuTapAction action =
+        wos::hooks::ResolveStoryChoiceTapAction(guest_snapshot_, nx, ny);
+    bool confirmed_hit = action.send_confirm;
+    if (!confirmed_hit && nx >= 0.38f && nx <= 0.62f && ny >= 0.815f && ny <= 0.925f) {
+      confirmed_hit = true;
+    }
+    int hsteps = action.dpad_horizontal_steps;
+    if (hsteps == 0 && !confirmed_hit) {
+      if (Length(x - 0.325f * width_, y - ry) <= sr) {
+        hsteps = guest_snapshot_.rvb_selected_black ? -1 : 0;
+      } else if (Length(x - 0.675f * width_, y - ry) <= sr) {
+        hsteps = guest_snapshot_.rvb_selected_black ? 0 : 1;
+      }
+    }
+    if (hsteps != 0 || confirmed_hit) {
+      QueueStoryChoiceLocked(hsteps, confirmed_hit, now_ms);
+      EmitHapticLocked(22);
+      LogPointer("down", ui_mode_,
+                 confirmed_hit ? "story_choice_confirm"
+                               : (hsteps < 0 ? "story_choice_red" : "story_choice_black"),
+                 now_ms);
+    } else {
+      LogPointer("down", ui_mode_, "story_choice_miss", now_ms);
+    }
     return;
   }
 
@@ -1425,12 +1483,13 @@ void ControlState::PointerDown(uint32_t pointer_id, float x, float y, int64_t no
   }
 
   // ST[3] Simultaneous 2-Button QTE Chord Bridge (1-thumb tap sets BOTH bits in SAME PadState!).
-  if (qte_chord_button_ && guest_snapshot_.qte_active && guest_snapshot_.qte_is_dual_chord &&
+  if (guest_snapshot_.qte_active && guest_snapshot_.qte_is_dual_chord &&
       guest_snapshot_.qte_prompt_count >= 2) {
     float p0x, p0y, p1x, p1y, bx, by, br;
     if (ComputeDualQteGeometryLocked(p0x, p0y, p1x, p1y, bx, by, br)) {
       const float min_dim = std::min(width_, height_);
-      if (Length(x - bx * width_, y - by * height_) <= br * min_dim * 1.15f) {
+      if (qte_chord_button_ &&
+          Length(x - bx * width_, y - by * height_) <= br * min_dim * 1.15f) {
         uint16_t mask = 0;
         uint8_t lt = 0, rt = 0;
         for (int i = 0; i < 2; ++i) {
@@ -2333,6 +2392,8 @@ DrawList ControlState::SnapshotAt(int64_t now_ms) const {
                        : QteDefaultLabelForButtonId(list.qte_button_id);
   list.story_choice_active =
       guest_snapshot_.story_choice_active || (ctx == GameplayContext::kStory);
+  list.story_selected_black = guest_snapshot_.rvb_selected_black;
+  list.story_confirmed = guest_snapshot_.rvb_confirmed;
   // Populate Dual QTE chord bridge & temporary RS/D-Pad/LS-rotate halos when active.
   if (list.qte_active && list.qte_is_dual_chord && list.qte_prompt_count >= 2) {
     (void)ComputeDualQteGeometryLocked(list.qte_p0_nx, list.qte_p0_ny, list.qte_p1_nx,

@@ -175,6 +175,12 @@ bool IsStockAdrenoDevice(plume::RenderDevice *device) {
 #endif
 }
 
+bool IsPowerVrDevice(plume::RenderDevice *device) {
+  if (!device)
+    return false;
+  return static_cast<u32>(device->getDescription().vendor) == 0x1010u;
+}
+
 bool UsesDynamicSsboPath(plume::RenderDevice *device) {
 #if defined(__ANDROID__) && !defined(EOT_D3D12)
   if (!device)

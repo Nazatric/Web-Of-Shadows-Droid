@@ -929,14 +929,50 @@ void TestV4TouchSystem() {
   g.qte_in_cutscene = false;
   g.qte_label = nullptr;
   g.story_choice_active = true;
+  g.rvb_widget_valid = true;
+  g.rvb_shown = true;
+  g.rvb_selected = 0;
+  g.rvb_selected_black = false;
   state.SetUiContext(GameUiMode::kGameplay, g, 2250);
   {
     const DrawList dl = state.SnapshotAt(2250);
     Check(dl.gameplay_context == GameplayContext::kStory &&
               (dl.items.empty() || (dl.items.size() == 1 && dl.items[0].control->id == "pause")),
           "Story choice hides combat buttons (only visible pause stays reachable)");
+    Check(dl.story_choice_active && !dl.story_selected_black,
+          "Story choice snapshot exposes RVB selected path");
   }
+  {
+    const MenuTapAction red = ResolveStoryChoiceTapAction(g, 0.325f, 0.68f);
+    Check(red.dpad_horizontal_steps == 0 && !red.send_confirm,
+          "Red tap on already-selected Red emits nothing");
+    const MenuTapAction blk = ResolveStoryChoiceTapAction(g, 0.675f, 0.68f);
+    Check(blk.dpad_horizontal_steps == 1 && !blk.send_confirm,
+          "Black tap from Red selects Black with D-pad Right");
+    const MenuTapAction ok = ResolveStoryChoiceTapAction(g, 0.50f, 0.87f);
+    Check(ok.send_confirm, "CONFIRM region emits Select/A");
+  }
+  // Story choice must still be reachable when generic dialog_visible classifies ui_mode as cutscene/menu.
+  state.SetUiContext(GameUiMode::kCutscene, g, 2260);
+  {
+    const DrawList dl = state.SnapshotAt(2260);
+    Check(dl.ui_pills.empty(), "Story choice suppresses Skip/Pause-only cutscene pills");
+  }
+  state.SetUiContext(GameUiMode::kGameplay, g, 2270);
+  state.PointerDown(31, 0.675f * w, 0.68f * h, 2275);
+  state.PointerUp(31, 2280);
+  const PadState story_right = state.ReadAt(2285);
+  Check((story_right.buttons & kDPadRight) != 0,
+        "Tapping Black path emits D-pad Right selection pulse");
+  for (int i = 0; i < 12; ++i) (void)state.ReadAt(2290 + i * 40);
+  state.PointerDown(32, 0.50f * w, 0.87f * h, 2300);
+  state.PointerUp(32, 2305);
+  Check((state.ReadAt(2310).buttons & kA) != 0,
+        "Tapping visible CONFIRM sends Select/A to RVB choice widget");
+  for (int i = 0; i < 10; ++i) (void)state.ReadAt(2320 + i * 60);
   g.story_choice_active = false;
+  g.rvb_widget_valid = false;
+  g.rvb_shown = false;
   g.combo_count = 0;
   g.is_locked_on = false;
   g.is_black_suit = false;
@@ -2180,6 +2216,22 @@ void TestSmartTouchAndQteSystem() {
   (void)st.ReadAt(2060);
   (void)st.ReadAt(2090);
   (void)st.ReadAt(2200);
+
+  // Even with the optional chord bridge button disabled, each cutscene dual-QTE half stays
+  // directly tappable (Visual == Hitbox invariant: both prompts are still drawn).
+  st.SetQteChordButton(false);
+  st.SetUiContext(GameUiMode::kGameplay, dual, 2201);
+  st.PointerDown(11, 0.30f * w, 0.72f * h, 2210);
+  st.PointerUp(11, 2230);
+  Check((st.ReadAt(2235).buttons & kX) != 0,
+        "Cutscene dual QTE first button is tappable with chord button disabled");
+  for (int i = 0; i < 12; ++i) (void)st.ReadAt(2240 + i * 40);
+  st.PointerDown(12, 0.70f * w, 0.72f * h, 2300);
+  st.PointerUp(12, 2320);
+  Check((st.ReadAt(2325).buttons & kB) != 0,
+        "Cutscene dual QTE second button is tappable with chord button disabled");
+  for (int i = 0; i < 12; ++i) (void)st.ReadAt(2330 + i * 40);
+  st.SetQteChordButton(true);
 
   // ST[2] Dual Stick QTE: LS + RS independent multi-touch.
   GuestSnapshot dstick = dual;

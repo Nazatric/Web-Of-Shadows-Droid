@@ -1148,8 +1148,14 @@ bool BlitDualSuitIcon(ImDrawList& dl, const Atlas& atlas, std::string_view logic
     if (pressed && try_blit("icon_grab", symbiote, true)) return true;
     if (try_blit("icon_grab", symbiote, false)) return true;
   }
-  if (pressed && try_blit(slot, !symbiote, true)) return true;
-  if (try_blit(slot, !symbiote, false)) return true;
+  // NEVER fall back from Black/Symbiote to the Classic red-blue (blue-tinted) artist sheet:
+  // that was the source of blue icons/hints appearing while using the Black Suit. Only the
+  // Classic request may borrow a Symbiote variant; Symbiote falls through to the monochrome
+  // legacy silhouette (tinted by the caller's suit color).
+  if (!symbiote) {
+    if (pressed && try_blit(slot, true, true)) return true;
+    if (try_blit(slot, true, false)) return true;
+  }
   // Legacy white silhouette fallback (for missing artist icons like pause/camera/call/dismiss).
   BlitWosSprite(dl, atlas, logical_name, center, half_size * 0.62f, legacy_tint);
   return false;
@@ -1262,7 +1268,7 @@ void TouchOverlay::DrawSpecialWheel(ImDrawList& dl, const DrawList& list, float 
   const float cy = (sp ? sp->y : 0.410f) * list.height;
   const float min_dim = std::min(list.width, list.height);
   const float r = min_dim * 0.155f;
-  const ImU32 accent = list.use_symbiote_icons ? IM_COL32(216, 220, 255, 255)
+  const ImU32 accent = list.use_symbiote_icons ? IM_COL32(224, 36, 58, 255)
                                                : IM_COL32(255, 57, 74, 255);
   const char* icons[3] = {"icon_attack", "icon_strike",
                           list.use_symbiote_icons ? "icon_grab" : "icon_shot"};
@@ -1338,6 +1344,18 @@ void TouchOverlay::DrawQtePrompt(ImDrawList& dl, const DrawList& list, float alp
         BlitDualSuitIcon(dl, wos_atlas_, "icon_reject_x", list.use_symbiote_icons, false, cp,
                          btn_r * 0.90f, 0.95f, WithAlpha(crimson, 0.95f));
       }
+      const std::string_view qlabel =
+          (qp.label && qp.label[0] != '\0') ? std::string_view(qp.label)
+                                            : QteLabelForButtonId(qp.btn_id);
+      const float lfsz = std::max(11.0f, min_dim * 0.020f);
+      dl.AddRectFilled(
+          ImVec2(cp.x - MenuTextWidth(std::string(qlabel).c_str(), lfsz) * 0.5f - 7.0f,
+                 cp.y + btn_r * 1.18f),
+          ImVec2(cp.x + MenuTextWidth(std::string(qlabel).c_str(), lfsz) * 0.5f + 7.0f,
+                 cp.y + btn_r * 1.18f + MenuLineHeight(lfsz) + 5.0f),
+          WithAlpha(IM_COL32(18, 12, 16, 225), alpha), 5.0f);
+      MenuText(dl, ImVec2(cp.x, cp.y + btn_r * 1.18f + 2.5f), std::string(qlabel).c_str(), lfsz,
+               WithAlpha(IM_COL32(255, 246, 220, 255), alpha), wos::ui::TextAlign::kCenter);
     }
     return;
   }
@@ -1389,14 +1407,54 @@ void TouchOverlay::DrawStoryChoice(ImDrawList& dl, const DrawList& list, float a
   const ImVec2 left(list.width * 0.325f, list.height * 0.68f);
   const ImVec2 right(list.width * 0.675f, list.height * 0.68f);
   const ImU32 red_accent = IM_COL32(255, 57, 74, 255);
-  const ImU32 black_accent = IM_COL32(216, 220, 255, 255);
+  // Symbiote/Black path uses deep WoS crimson, never bluish lavender.
+  const ImU32 black_accent = IM_COL32(220, 32, 52, 255);
+  const ImU32 white = IM_COL32(255, 255, 255, 255);
+  const bool sel_black = list.story_selected_black;
   const float ring_w = std::clamp(r * 0.045f, 2.2f, 3.5f);
-  dl.AddCircle(left, r * 1.06f, WithAlpha(red_accent, alpha), 40, ring_w);
-  BlitDualSuitIcon(dl, wos_atlas_, "icon_choice_red", false, false, left, r, alpha,
-                   WithAlpha(red_accent, alpha));
-  dl.AddCircle(right, r * 1.06f, WithAlpha(black_accent, alpha), 40, ring_w);
-  BlitDualSuitIcon(dl, wos_atlas_, "icon_choice_black", true, false, right, r, alpha,
-                   WithAlpha(black_accent, alpha));
+  const float fsz = std::max(13.0f, min_dim * 0.024f);
+  const float label_dy = r * 1.34f;
+
+  auto draw_side = [&](const ImVec2& c, bool black_side, const char* icon, const char* label,
+                       ImU32 accent) {
+    const bool selected = (black_side == sel_black);
+    const float a = alpha * (selected ? 1.0f : 0.72f);
+    if (selected) {
+      dl.AddCircleFilled(c, r * 1.20f, WithAlpha(accent, alpha * 0.18f), 48);
+      dl.AddCircle(c, r * 1.22f, WithAlpha(accent, alpha * 0.95f), 48, ring_w + 2.2f);
+    }
+    dl.AddCircleFilled(c, r * 1.10f, WithAlpha(IM_COL32(12, 10, 16, 205), alpha), 40);
+    dl.AddCircle(c, r * 1.06f, WithAlpha(accent, a), 40, selected ? ring_w + 1.4f : ring_w);
+    BlitDualSuitIcon(dl, wos_atlas_, icon, black_side, selected, c, r, a,
+                     WithAlpha(white, a));
+    MenuText(dl, ImVec2(c.x, c.y + label_dy), label, fsz,
+             WithAlpha(selected ? white : IM_COL32(205, 205, 215, 255), a),
+             wos::ui::TextAlign::kCenter);
+    if (selected) {
+      MenuText(dl, ImVec2(c.x, c.y + label_dy + MenuLineHeight(fsz) * 1.05f), "SELECTED",
+               std::max(11.0f, min_dim * 0.018f), WithAlpha(accent, alpha * 0.95f),
+               wos::ui::TextAlign::kCenter);
+    }
+  };
+  draw_side(left, false, "icon_choice_red", "RED PATH", red_accent);
+  draw_side(right, true, "icon_choice_black", "BLACK PATH", black_accent);
+
+  // Visible bottom SELECT / CONFIRM button; hitbox matches this exact rect (PointerDown).
+  const float bw = 0.24f * list.width;
+  const float bh = 0.095f * list.height;
+  const ImVec2 bc(list.width * 0.50f, list.height * 0.87f);
+  const ImVec2 p0(bc.x - bw * 0.5f, bc.y - bh * 0.5f);
+  const ImVec2 p1(bc.x + bw * 0.5f, bc.y + bh * 0.5f);
+  const ImU32 confirm_col = sel_black ? black_accent : red_accent;
+  dl.AddRectFilled(p0, p1, WithAlpha(IM_COL32(16, 12, 18, 225), alpha), 8.0f);
+  dl.AddRect(p0, p1, WithAlpha(confirm_col, alpha * 0.95f), 8.0f, 0, 2.4f);
+  const char* confirm_label = list.story_confirmed ? "CONFIRMED" : "CONFIRM";
+  const float cfsz = std::max(13.0f, min_dim * 0.024f);
+  MenuText(dl, ImVec2(bc.x, bc.y - MenuLineHeight(cfsz) * 0.5f), confirm_label, cfsz,
+           WithAlpha(white, alpha), wos::ui::TextAlign::kCenter);
+  MenuText(dl, ImVec2(list.width * 0.50f, list.height * 0.955f), "NAVIGATE  •  SELECT",
+           std::max(10.5f, min_dim * 0.018f), WithAlpha(IM_COL32(225, 225, 235, 255), alpha * 0.8f),
+           wos::ui::TextAlign::kCenter);
 }
 
 void TouchOverlay::DrawAlliesDrawer(ImDrawList& dl, const DrawList& list, float alpha) {
@@ -1427,7 +1485,7 @@ void TouchOverlay::DrawControls(ImGuiIO& io, const DrawList& list, bool behind_w
   constexpr float kThinRim = 2.2f;
   const bool have_wos = wos_atlas_.EnsureWos();
   const bool auto_sprint = Settings().auto_sprint.Get();
-  const ImU32 accent = list.is_black_suit ? IM_COL32(216, 220, 255, 255)
+  const ImU32 accent = list.is_black_suit ? IM_COL32(224, 36, 58, 255)
                                           : IM_COL32(255, 57, 74, 255);
   const ImU32 white = IM_COL32(255, 255, 255, 255);
   const ImU32 pressed_col = IM_COL32(255, 232, 234, 255);
@@ -1496,7 +1554,7 @@ void TouchOverlay::DrawControls(ImGuiIO& io, const DrawList& list, bool behind_w
             // TOTAL_SUIT_CONTROL mid-combo switch glow (crimson <-> indigo).
             dl.AddCircle(center, r * 1.09f, WithAlpha(IM_COL32(255, 57, 74, 255), alpha * 0.90f),
                          36, 2.4f);
-            dl.AddCircle(center, r * 1.16f, WithAlpha(IM_COL32(165, 145, 255, 255), alpha * 0.72f),
+            dl.AddCircle(center, r * 1.16f, WithAlpha(IM_COL32(132, 24, 36, 255), alpha * 0.72f),
                          36, 1.8f);
           } else if (item.pulse_ready) {
             const float p = 0.5f + 0.5f * std::sin(static_cast<float>(ControlState::NowMs()) * 0.008f);
@@ -1535,13 +1593,13 @@ void TouchOverlay::DrawControls(ImGuiIO& io, const DrawList& list, bool behind_w
             BlitWosSprite(dl, wos_atlas_, item.icon_name, center, r * 0.60f, legacy_tint);
           } else if (item.pressed && !item.is_qte_target) {
             const ImU32 press_halo = list.use_symbiote_icons
-                                         ? IM_COL32(216, 220, 255, 255)
+                                         ? IM_COL32(255, 78, 92, 255)
                                          : IM_COL32(130, 220, 255, 255);
             dl.AddCircle(center, r * 1.06f, WithAlpha(press_halo, alpha * 0.92f), 40, 2.8f);
           } else if (item.active && !item.pressed && !item.is_qte_target) {
             // Subtle sleek soft-cyan halo (never a harsh stuck red error ring around glossy buttons).
             const ImU32 active_halo = list.use_symbiote_icons
-                                          ? IM_COL32(216, 220, 255, 255)
+                                          ? IM_COL32(232, 58, 76, 255)
                                           : IM_COL32(195, 232, 255, 255);
             dl.AddCircle(center, r * 1.05f, WithAlpha(active_halo, alpha * 0.65f), 40, 2.0f);
           }

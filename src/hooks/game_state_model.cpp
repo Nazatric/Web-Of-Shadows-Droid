@@ -208,6 +208,32 @@ MenuTapAction ResolveMenuTapAction(const GuestSnapshot& s, float nx, float ny) n
   return MenuTapAction{};
 }
 
+MenuTapAction ResolveStoryChoiceTapAction(const GuestSnapshot& s, float nx, float ny) noexcept {
+  if (!s.story_choice_active) {
+    return MenuTapAction{};
+  }
+  const int current = s.rvb_selected != 0u ? 1 : 0;
+  constexpr float kLeftX = 0.325f;
+  constexpr float kRightX = 0.675f;
+  constexpr float kPathY = 0.68f;
+  constexpr float kPathR = 0.115f;
+  const float ldx = nx - kLeftX;
+  const float ldy = ny - kPathY;
+  if (ldx * ldx + ldy * ldy <= kPathR * kPathR) {
+    return MenuTapAction{.dpad_horizontal_steps = (0 - current), .send_confirm = false};
+  }
+  const float rdx = nx - kRightX;
+  const float rdy = ny - kPathY;
+  if (rdx * rdx + rdy * rdy <= kPathR * kPathR) {
+    return MenuTapAction{.dpad_horizontal_steps = (1 - current), .send_confirm = false};
+  }
+  // Central bottom SELECT/CONFIRM button drawn by DrawStoryChoice.
+  if (nx >= 0.38f && nx <= 0.62f && ny >= 0.815f && ny <= 0.925f) {
+    return MenuTapAction{.send_confirm = true};
+  }
+  return MenuTapAction{};
+}
+
 namespace {
 
 char AsciiLower(char c) noexcept {

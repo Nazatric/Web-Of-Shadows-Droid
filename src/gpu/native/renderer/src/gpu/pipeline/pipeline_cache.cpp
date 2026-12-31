@@ -487,6 +487,11 @@ void PsoCachePrecache() {
     std::unique_lock lock(c.mutex);
     c.capture = true;
   }
+  if (IsPowerVrDevice(s.device.get())) {
+    EOT_INFO("[pso] PowerVR (vendor 0x1010): lazy on-demand pipeline creation only; skipping "
+             "the bundled pipeline precache queue (serialized libufwriter compiler)");
+    return;
+  }
   PsoPrecacheStart();
 
   size_t compiled_in = 0, local = 0, queued = 0, per_package = 0;

@@ -152,6 +152,8 @@ struct DrawList {
   int32_t qte_button_id = -1;
   std::string_view qte_label;
   bool story_choice_active = false;
+  bool story_selected_black = false;  // RVB +0x162: live selected side (0=Red, 1=Black)
+  bool story_confirmed = false;       // RVB +0x161: confirm already committed
   float idle_dim = 1.0f;
   float auto_hide_alpha = 1.0f;  // 1.0 = visible, fades to 0.0 after auto_hide_seconds idle.
   bool idle_hidden = false;
@@ -410,6 +412,7 @@ class ControlState {
   float ComputeFlashLocked(std::string_view id, bool pressed, int64_t now_ms) const;
   void QueuePulseLocked(uint16_t button, int64_t duration_ms, int64_t now_ms, int min_reads = 1,
                         uint8_t lt = 0, uint8_t rt = 0);
+  void QueueStoryChoiceLocked(int dpad_horizontal_steps, bool confirm, int64_t now_ms);
   PadState ComputeUiNavPadLocked(int64_t now_ms) const;
   std::vector<UiPill> BuildUiPillsLocked(int64_t now_ms) const;
   bool PillsActiveLocked() const;

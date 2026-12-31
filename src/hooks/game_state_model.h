@@ -81,6 +81,19 @@ inline constexpr uint32_t kVideoGlobalsWidescreenOffset = 0x0Au;
 
 inline constexpr uint32_t kFrontEndHeroSpecialOffset = 0x0B8u;   // IGO3DSpecialMeterWidget* (0x82633508)
 inline constexpr uint32_t kFrontEndDialogOffset = 0x0E8u;
+// Verified story-choice overlay (REA/Ghidra 0x82638fc0, 0x82632f20, 0x827909b0):
+// UIFrontEnd+0x160 = IGO3DConversation* (800 B); UIFrontEnd+0x164 = live ui_hud_rvb_choice*.
+inline constexpr uint32_t kFrontEndConversationOffset = 0x160u;
+inline constexpr uint32_t kFrontEndRvbChoiceOffset = 0x164u;
+inline constexpr uint32_t kRvbChoiceVtableDerived = 0x8203DA0Cu;
+inline constexpr uint32_t kRvbChoiceVtableBase = 0x8203D92Cu;
+inline constexpr uint32_t kRvbShownOffset = 0x160u;      // u8 live while choice widget is shown
+inline constexpr uint32_t kRvbConfirmedOffset = 0x161u;  // u8 set by confirm slot 0x825D5BD8
+inline constexpr uint32_t kRvbSelectedOffset = 0x162u;   // u8 selected parity (0=Red, 1=Black)
+inline constexpr uint32_t kRvbPathArgOffset = 0x163u;    // u8 arg passed to 0x825D5AE8
+inline constexpr uint32_t kRvbStateOffset = 0x164u;      // u32 state counter (2 on Show)
+inline constexpr uint32_t kRvbActiveFlagOffset = 0x17Cu; // u8 intro/animation flag
+inline constexpr uint32_t kRvbAlphaOffset = 0x1B0u;      // f32 alpha / transition scalar
 inline constexpr uint32_t kFrontEndHeroHealthOffset = 0x0D8u;    // IGO3DHeroHealthWidget*
 inline constexpr uint32_t kFrontEndHeroPortraitOffset = 0x0DCu;  // IGO3DHeroPortraitWidget*
 inline constexpr uint32_t kFrontEndBossMeterOffset = 0x0E4u;     // IGO3DBossMeterSystem*
@@ -387,6 +400,20 @@ struct GuestSnapshot {
   int32_t qte_button_id = -1;      // 0..11 (kGameBtn*), -1 when none active
   const char* qte_label = nullptr; // Concise action label (e.g. "WEB-ZIP", "SAVE", "WEB SHOT")
   uint32_t qte_widget_flags = 0;   // Raw flags from active IGO3DFaceButtonSystem widget for diagnostics.
+  // Verified ui_hud_rvb_choice overlay (UIFrontEnd+0x164) + conversation (UIFrontEnd+0x160).
+  // Only a confirmed RVB vtable + shown flag + !confirmed makes story_choice_active true;
+  // generic dialog_visible is never used for Choose a Path (it stays set through Pause in Log 073).
+  uint32_t conversation_ptr = 0;
+  uint32_t rvb_widget_ptr = 0;
+  uint32_t rvb_vtable = 0;
+  bool rvb_widget_valid = false;
+  bool rvb_shown = false;
+  bool rvb_confirmed = false;
+  uint8_t rvb_selected = 0;        // +0x162 parity: 0 = Red path, 1 = Black path
+  bool rvb_selected_black = false;
+  uint8_t rvb_path_arg = 0;        // +0x163
+  uint32_t rvb_state = 0;          // +0x164
+  uint8_t rvb_active_flag = 0;     // +0x17C
   bool story_choice_active = false;
   bool map_unlocked = false;       // False during Prelude / locked states (verified mission 4 locked).
   bool special_ready = false;      // False until real special-attack unlock/meter is verified.
@@ -394,6 +421,7 @@ struct GuestSnapshot {
 
 struct MenuTapAction {
   int dpad_steps = 0;       // Positive = D-pad Down, negative = D-pad Up
+  int dpad_horizontal_steps = 0;  // Positive = D-pad Right, negative = D-pad Left
   bool send_confirm = false;
 };
 
@@ -442,5 +470,11 @@ PresentAspectPlan ComputePresentAspectPlan(AspectMode mode, bool movie_playing, 
  * and a confirm click when a known menu list is open.
  */
 MenuTapAction ResolveMenuTapAction(const GuestSnapshot& s, float nx, float ny) noexcept;
+
+/**
+ * Resolves a tap on the native Choose-a-Path Red/Black RVB overlay into guest D-pad Left/Right
+ * selection pulses and an optional confirm (A). Geometry matches TouchOverlay::DrawStoryChoice.
+ */
+MenuTapAction ResolveStoryChoiceTapAction(const GuestSnapshot& s, float nx, float ny) noexcept;
 
 }  // namespace wos::hooks

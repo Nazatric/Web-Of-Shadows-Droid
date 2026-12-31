@@ -4678,21 +4678,28 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
     static PipelineState last_state{};
     static plume::RenderPipeline *last_pipeline = nullptr;
     bool pipeline_skipped = false;
-    pipeline = last_pipeline;
-    if (!pipeline || std::memcmp(reinterpret_cast<const u8 *>(&st) + kPipelineKeyOffset,
-                                 reinterpret_cast<const u8 *>(&last_state) + kPipelineKeyOffset,
-                                 sizeof(st) - kPipelineKeyOffset) != 0) {
-      pipeline = GetOrCreatePipeline(s, st, false, PsoSource::Draw, 0xFFFF, &pipeline_skipped);
-      if (pipeline) {
-        last_state = st;
-        last_pipeline = pipeline;
+    // WoS port (PowerVR 0x1010): every cold pipeline creation costs seconds on the
+    // single-threaded libufwriter compiler. Defer the normal pipeline on PowerVR so the
+    // slim-shader pass below builds only the slim pipeline when one applies, instead of
+    // building both the normal and the slim pipeline for every new state.
+    const bool defer_pipeline = IsPowerVrDevice(s.device.get());
+    if (!defer_pipeline) {
+      pipeline = last_pipeline;
+      if (!pipeline || std::memcmp(reinterpret_cast<const u8 *>(&st) + kPipelineKeyOffset,
+                                   reinterpret_cast<const u8 *>(&last_state) + kPipelineKeyOffset,
+                                   sizeof(st) - kPipelineKeyOffset) != 0) {
+        pipeline = GetOrCreatePipeline(s, st, false, PsoSource::Draw, 0xFFFF, &pipeline_skipped);
+        if (pipeline) {
+          last_state = st;
+          last_pipeline = pipeline;
+        }
       }
-    }
-    if (!pipeline) {
-      if (pipeline_skipped)
+      if (!pipeline) {
+        if (pipeline_skipped)
+          return;
+        Dropped("pipeline creation failed", 0x6008);
         return;
-      Dropped("pipeline creation failed", 0x6008);
-      return;
+      }
     }
 
     vp = ComputeViewport(dev, targets, jitter_x, jitter_y);
@@ -4847,6 +4854,20 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
         memo->slimPs = resolved_slim_ps;
         memo->slimCached = true;
       }
+    }
+  }
+  if (!pipeline) {
+    // WoS port (PowerVR 0x1010): no pipeline was built yet (the slim pass did not resolve
+    // one); build the normal pipeline now.
+    bool pipeline_skipped = false;
+    pipeline = GetOrCreatePipeline(s, st, false, PsoSource::Draw, 0xFFFF, &pipeline_skipped);
+    if (memo && pipeline)
+      memo->pipeline = pipeline;
+    if (!pipeline) {
+      if (pipeline_skipped)
+        return;
+      Dropped("pipeline creation failed", 0x6008);
+      return;
     }
   }
   if (pk.hasCameraVP)

@@ -290,6 +290,12 @@ TokenPtr PsoPrecacheScreenToken() {
 }
 
 bool PsoPrecacheEnqueue(const PsoRecord &rec, PsoSource source, PsoLane lane, TokenPtr token) {
+  // PowerVR (vendor 0x1010): libufwriter compiles one cold pipeline at a time and takes
+  // seconds per pipeline, so a precache queue (boot records, package rows, predictor slots)
+  // keeps the compiler busy for minutes and starves the pipelines the game draws now. Build
+  // only what is actually drawn, lazily, and let VkPipelineCache persist it.
+  if (IsPowerVrDevice(state().device.get()))
+    return false;
   auto &p = pool();
   const u64 key = HashPipelineState(rec.state);
   {

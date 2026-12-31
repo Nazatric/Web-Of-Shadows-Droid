@@ -477,6 +477,10 @@ namespace {
 std::atomic<int64_t> g_tilde_qte_seen_ms{0};
 std::atomic<int32_t> g_tilde_qte_btn_id{-1};
 std::atomic<const char*> g_tilde_qte_label{nullptr};
+constexpr int kLiveTildeSlots = 4;
+std::atomic<int64_t> g_live_tilde_seen[kLiveTildeSlots];
+std::atomic<int32_t> g_live_tilde_btn[kLiveTildeSlots];
+std::atomic<const char*> g_live_tilde_label[kLiveTildeSlots];
 std::atomic<int64_t> g_loading_tip_seen_ms{0};
 std::atomic<float> g_camera_aspect_override{16.0f / 9.0f};
 
@@ -644,6 +648,37 @@ REX_MIDASM_HOOK(WoSOnParseTildeToken, (PPCContext& ctx)) {
     const int32_t prev_bid = g_tilde_qte_btn_id.exchange(bid, std::memory_order_release);
     g_tilde_qte_label.store(label, std::memory_order_release);
     const int64_t prev_ms = g_tilde_qte_seen_ms.exchange(now_ms, std::memory_order_release);
+    // Multi-button QTE support: retain every distinct simultaneously-live ~token so a sentence
+    // containing two prompts (e.g. "~square ... and ~circle ...") exposes BOTH buttons.
+    int slot = -1;
+    for (int i = 0; i < kLiveTildeSlots; ++i) {
+      const int64_t ss = g_live_tilde_seen[i].load(std::memory_order_acquire);
+      const int32_t sb = g_live_tilde_btn[i].load(std::memory_order_acquire);
+      if (ss != 0 && now_ms >= ss && (now_ms - ss) <= 600 && sb == bid) {
+        slot = i;
+        break;
+      }
+    }
+    if (slot < 0) {
+      int empty = -1;
+      int stale = -1;
+      for (int i = 0; i < kLiveTildeSlots; ++i) {
+        const int64_t ss = g_live_tilde_seen[i].load(std::memory_order_acquire);
+        if (ss == 0) {
+          if (empty < 0) empty = i;
+        } else if (now_ms < ss || (now_ms - ss) > 600) {
+          if (stale < 0) stale = i;
+        }
+      }
+      slot = empty >= 0 ? empty : stale;
+      if (slot >= 0) {
+        g_live_tilde_btn[slot].store(bid, std::memory_order_release);
+      }
+    }
+    if (slot >= 0) {
+      g_live_tilde_label[slot].store(label, std::memory_order_release);
+      g_live_tilde_seen[slot].store(now_ms, std::memory_order_release);
+    }
     if (prev_bid != bid || (now_ms - prev_ms) > 1000) {
       REXLOG_INFO("wos: tilde qte detected btn={} label='{}' tok='{}' txt='{}'", bid,
                   label ? label : "", tok, sentence);
@@ -991,17 +1026,55 @@ uint32_t DrainQteEvents(QteEvent* out_events, uint32_t max_events) noexcept {
   return count;
 }
 
+int QueryLiveTildeQtes(int64_t now_ms, LiveTildeQte* out, int max_out) noexcept {
+  if (!out || max_out <= 0) {
+    return 0;
+  }
+  int count = 0;
+  for (int i = 0; i < kLiveTildeSlots && count < max_out; ++i) {
+    const int64_t seen = g_live_tilde_seen[i].load(std::memory_order_acquire);
+    if (seen == 0 || now_ms < seen || (now_ms - seen) > 600) {
+      continue;
+    }
+    const int32_t bid = g_live_tilde_btn[i].load(std::memory_order_acquire);
+    if (bid < 0) {
+      continue;
+    }
+    bool dup = false;
+    for (int j = 0; j < count; ++j) {
+      if (out[j].btn_id == bid) {
+        dup = true;
+        break;
+      }
+    }
+    if (dup) {
+      continue;
+    }
+    out[count].btn_id = bid;
+    out[count].label = g_live_tilde_label[i].load(std::memory_order_acquire);
+    ++count;
+  }
+  if (count == 0) {
+    const int64_t seen = g_tilde_qte_seen_ms.load(std::memory_order_acquire);
+    if (seen != 0 && now_ms >= seen && (now_ms - seen) <= 600) {
+      const int32_t bid = g_tilde_qte_btn_id.load(std::memory_order_acquire);
+      if (bid >= 0) {
+        out[0].btn_id = bid;
+        out[0].label = g_tilde_qte_label.load(std::memory_order_acquire);
+        count = 1;
+      }
+    }
+  }
+  return count;
+}
+
 bool QueryLiveTildeQte(int64_t now_ms, int32_t* out_button_id, const char** out_label) noexcept {
-  const int64_t seen = g_tilde_qte_seen_ms.load(std::memory_order_acquire);
-  if (seen == 0 || now_ms < seen || (now_ms - seen) > 600) {
+  LiveTildeQte slots[1];
+  if (QueryLiveTildeQtes(now_ms, slots, 1) <= 0) {
     return false;
   }
-  const int32_t bid = g_tilde_qte_btn_id.load(std::memory_order_acquire);
-  if (bid < 0) {
-    return false;
-  }
-  if (out_button_id) *out_button_id = bid;
-  if (out_label) *out_label = g_tilde_qte_label.load(std::memory_order_acquire);
+  if (out_button_id) *out_button_id = slots[0].btn_id;
+  if (out_label) *out_label = slots[0].label;
   return true;
 }
 

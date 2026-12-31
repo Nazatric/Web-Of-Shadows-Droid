@@ -473,6 +473,38 @@ GuestSnapshot SampleGuestSnapshot(const rex::kernel::GuestMemory& mem) noexcept 
   if (const auto dialog = TryLoadU32(mem, fe_ptr + guest_addrs::kFrontEndDialogOffset)) {
     s.dialog_visible = IsWidgetVisible(mem, *dialog);
   }
+
+  // Choose-a-Path / moral choice overlay: verified RVB widget at fe+0x164 (constructed by
+  // 0x82638fc0 -> 0x82632f20, 448 B, derived vtable 0x8203DA0C) plus IGO3DConversation at fe+0x160.
+  // Generic dialog_visible stays set across pause/menu transitions, so require the widget's real
+  // vtable and its own +0x160 shown / +0x161 confirmed bytes before treating it as a story choice.
+  if (const auto conv = TryLoadU32(mem, fe_ptr + guest_addrs::kFrontEndConversationOffset)) {
+    if (IsPlausibleGuestPtr(*conv)) {
+      s.conversation_ptr = *conv;
+    }
+  }
+  if (const auto rvb = TryLoadU32(mem, fe_ptr + guest_addrs::kFrontEndRvbChoiceOffset)) {
+    if (IsPlausibleGuestPtr(*rvb)) {
+      s.rvb_widget_ptr = *rvb;
+      if (const auto vt = TryLoadU32(mem, *rvb)) {
+        s.rvb_vtable = *vt;
+        s.rvb_widget_valid = (*vt == guest_addrs::kRvbChoiceVtableDerived ||
+                              *vt == guest_addrs::kRvbChoiceVtableBase);
+      }
+      if (s.rvb_widget_valid) {
+        s.rvb_shown =
+            TryLoadU8(mem, *rvb + guest_addrs::kRvbShownOffset).value_or(0u) != 0u;
+        s.rvb_confirmed =
+            TryLoadU8(mem, *rvb + guest_addrs::kRvbConfirmedOffset).value_or(0u) != 0u;
+        s.rvb_selected = TryLoadU8(mem, *rvb + guest_addrs::kRvbSelectedOffset).value_or(0u);
+        s.rvb_selected_black = (s.rvb_selected & 1u) != 0u;
+        s.rvb_path_arg = TryLoadU8(mem, *rvb + guest_addrs::kRvbPathArgOffset).value_or(0u);
+        s.rvb_state = TryLoadU32(mem, *rvb + guest_addrs::kRvbStateOffset).value_or(0u);
+        s.rvb_active_flag = TryLoadU8(mem, *rvb + guest_addrs::kRvbActiveFlagOffset).value_or(0u);
+        s.story_choice_active = s.rvb_shown && !s.rvb_confirmed;
+      }
+    }
+  }
   if (const auto start_w = TryLoadU32(mem, fe_ptr + guest_addrs::kFrontEndStartScreenOffset)) {
     s.start_screen_visible = IsWidgetVisible(mem, *start_w);
   }
@@ -516,6 +548,10 @@ GuestSnapshot SampleGuestSnapshot(const rex::kernel::GuestMemory& mem) noexcept 
       const auto b = TryLoadU8(mem, *map_mgr + guest_addrs::kMapMgrFlagBOffset);
       s.map_or_upgrade_visible = (a && *a != 0) || (b && *b != 0);
     }
+  }
+  // Never let the RVB choice overlay override a real Pause/Main/Upgrades menu opened on top.
+  if (s.pause_widget_visible || s.main_menu_visible || s.map_or_upgrade_visible) {
+    s.story_choice_active = false;
   }
 
   if (const auto main_menu = TryLoadU32(mem, fe_ptr + guest_addrs::kFrontEndMainMenuOffset)) {
@@ -606,6 +642,24 @@ GuestSnapshot SampleGuestSnapshot(const rex::kernel::GuestMemory& mem) noexcept 
     }
   }
 
+  // Promote a 2+ prompt set to the simultaneous ST[3] chord / ST[2] dual-stick QTE mode.
+  const auto classify_dual_qte = [&s]() {
+    if (s.qte_prompt_count < 2u) {
+      return;
+    }
+    const bool has_ls =
+        (s.qte_prompts[0].btn_id == guest_addrs::kGameBtnLS ||
+         s.qte_prompts[1].btn_id == guest_addrs::kGameBtnLS);
+    const bool has_rs =
+        (s.qte_prompts[0].btn_id == guest_addrs::kGameBtnRS ||
+         s.qte_prompts[1].btn_id == guest_addrs::kGameBtnRS);
+    if (has_ls && has_rs) {
+      s.qte_is_dual_stick = true;
+    } else {
+      s.qte_is_dual_chord = true;
+    }
+  };
+
   // Active game-button / QTE widgets on UIFrontEnd + 0x124 (IGO3DFaceButtonSystem*).
   // FIXED (Doc 03 §1): Active widgets live in a circular doubly-linked std::list<Widget*>
   // sentinel at btn_sys + 0x14 (count at +0x18), NOT the template widget at +0x0C!
@@ -674,19 +728,7 @@ GuestSnapshot SampleGuestSnapshot(const rex::kernel::GuestMemory& mem) noexcept 
         }
         cur_node = TryLoadU32(mem, cur_node).value_or(0u);
       }
-      if (s.qte_prompt_count >= 2u) {
-        const bool has_ls =
-            (s.qte_prompts[0].btn_id == guest_addrs::kGameBtnLS ||
-             s.qte_prompts[1].btn_id == guest_addrs::kGameBtnLS);
-        const bool has_rs =
-            (s.qte_prompts[0].btn_id == guest_addrs::kGameBtnRS ||
-             s.qte_prompts[1].btn_id == guest_addrs::kGameBtnRS);
-        if (has_ls && has_rs) {
-          s.qte_is_dual_stick = true;
-        } else {
-          s.qte_is_dual_chord = true;
-        }
-      }
+      classify_dual_qte();
     }
   }
   if (qte_now_ms < s_global_x_until_ms) {
@@ -904,12 +946,22 @@ GuestSnapshot SampleGuestSnapshot(const rex::kernel::GuestMemory& mem) noexcept 
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch())
             .count();
-    int32_t live_bid = -1;
-    const char* live_label = nullptr;
-    if (QueryLiveTildeQte(now_ms, &live_bid, &live_label)) {
+    // Merge ALL simultaneously-live tilde QTE prompts (two-button strings such as
+    // "press ~square ... and ~circle ..." arrive as separate ParseTildeToken calls). Never drop
+    // the second prompt behind a single-slot global.
+    LiveTildeQte live[4]{};
+    const int live_count = QueryLiveTildeQtes(now_ms, live, 4);
+    for (int i = 0; i < live_count; ++i) {
+      const int32_t live_bid = live[i].btn_id;
+      const char* live_label = live[i].label;
+      if (live_bid < 0 || live_bid > 11) {
+        continue;
+      }
       s.qte_active = true;
-      s.qte_button_id = live_bid;
-      s.qte_label = live_label;
+      if (s.qte_prompt_count == 0u) {
+        s.qte_button_id = live_bid;
+        s.qte_label = live_label;
+      }
       if (live_label && std::string_view(live_label) == "MASH") {
         s.qte_is_mash = true;
       } else if (live_label && std::string_view(live_label) == "SAVE") {
@@ -919,11 +971,27 @@ GuestSnapshot SampleGuestSnapshot(const rex::kernel::GuestMemory& mem) noexcept 
       } else if (live_label && std::string_view(live_label) == "FINISH") {
         s.boss_finisher_active = true;
       }
-      if (s.qte_prompt_count == 0u) {
-        s.qte_prompts[0].btn_id = live_bid;
-        s.qte_prompts[0].label = live_label;
-        s.qte_prompt_count = 1u;
+      bool present = false;
+      for (uint8_t p = 0; p < s.qte_prompt_count && p < 4; ++p) {
+        if (s.qte_prompts[p].btn_id == live_bid) {
+          present = true;
+          if (!s.qte_prompts[p].label) s.qte_prompts[p].label = live_label;
+          break;
+        }
       }
+      if (!present && s.qte_prompt_count < 4u) {
+        QtePromptSlot& slot = s.qte_prompts[s.qte_prompt_count++];
+        slot.btn_id = live_bid;
+        slot.label = live_label;
+      }
+    }
+    if (live_count > 0 && s.qte_prompt_count == 0u) {
+      s.qte_prompt_count = 1u;
+      s.qte_prompts[0].btn_id = s.qte_button_id;
+      s.qte_prompts[0].label = s.qte_label;
+    }
+    if (live_count > 0) {
+      classify_dual_qte();
     }
     if (!s.main_menu_visible && !s.pause_widget_visible && IsLiveLoadingTipVisible(now_ms)) {
       s.loading_tip_active = true;
@@ -979,18 +1047,29 @@ void RefreshProcessGameState() noexcept {
     }
     REXLOG_INFO(
         "wos: ui mode {} -> {} (fe=0x{:08X} state={} start={} legal={} menu={} pause={} "
-        "tab={} opt={} map={} dialog={} movie={}/0x{:X} cs={}/{} cp={} toa={} quad={} frz={} "
-        "acam={} qte={}/{} banner={} mode={})",
+        "tab={} opt={} map={} dialog={} rvb={}/{} shown={} conf={} sel={} st={} movie={}/0x{:X} "
+        "cs={}/{} cp={} toa={} quad={} frz={} acam={} qte={}/{} banner={} mode={})",
         GameUiModeName(prev_mode), GameUiModeName(next_mode), next.frontend_ptr, next.frontend_state,
         next.start_screen_visible ? 1 : 0, next.legal_screen_visible ? 1 : 0,
         next.main_menu_visible ? 1 : 0, next.pause_widget_visible ? 1 : 0, next.pause_active_tab,
         next.in_options_menu ? 1 : 0, next.map_or_upgrade_visible ? 1 : 0,
-        next.dialog_visible ? 1 : 0, next.movie_state, next.bink_stream_handle,
+        next.dialog_visible ? 1 : 0, next.rvb_widget_valid ? 1 : 0, next.rvb_vtable,
+        next.rvb_shown ? 1 : 0, next.rvb_confirmed ? 1 : 0, next.rvb_selected,
+        next.rvb_state, next.movie_state, next.bink_stream_handle,
         next.cutscene_active_byte, next.cutscene_mgr_playing,
         next.cutscene_player_playing ? 1 : 0, next.toa_active ? 1 : 0,
         next.display_cutscene_quad ? 1 : 0, next.hero_frozen ? 1 : 0,
         next.animated_cam_active ? 1 : 0, next.qte_active ? 1 : 0, next.qte_button_id,
         next.qte_banner_active ? 1 : 0, next.spidey_mode);
+  }
+  if (next.story_choice_active != prev_snapshot.story_choice_active ||
+      next.rvb_selected != prev_snapshot.rvb_selected ||
+      next.rvb_confirmed != prev_snapshot.rvb_confirmed) {
+    REXLOG_INFO("wos: story choice active={} rvb_ptr=0x{:08X} vt=0x{:08X} shown={} conf={} "
+                "sel={} path={} state={} conv=0x{:08X}",
+                next.story_choice_active ? 1 : 0, next.rvb_widget_ptr, next.rvb_vtable,
+                next.rvb_shown ? 1 : 0, next.rvb_confirmed ? 1 : 0, next.rvb_selected,
+                next.rvb_path_arg, next.rvb_state, next.conversation_ptr);
   }
   if (next.qte_active != prev_snapshot.qte_active ||
       next.qte_button_id != prev_snapshot.qte_button_id ||

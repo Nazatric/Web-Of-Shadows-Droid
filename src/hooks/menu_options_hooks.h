@@ -52,9 +52,17 @@ struct QteEvent {
 /** Drains up to max_events pending QTE events from the lock-free SPSC ring. Returns count read. */
 uint32_t DrainQteEvents(QteEvent* out_events, uint32_t max_events) noexcept;
 
+struct LiveTildeQte {
+  int32_t btn_id = -1;
+  const char* label = nullptr;
+};
+
 /** Queries live ~button QTE prompt detected by WoSOnParseTildeToken (0x825B6CC8). */
 bool QueryLiveTildeQte(int64_t now_ms, int32_t* out_button_id,
                        const char** out_label = nullptr) noexcept;
+
+/** Queries ALL simultaneously-active ~button QTE prompts (multi-button QTEs). */
+int QueryLiveTildeQtes(int64_t now_ms, LiveTildeQte* out, int max_out) noexcept;
 
 /** True while a loading tip containing "Target-Lock"/"LOADING" was just rendered. */
 bool IsLiveLoadingTipVisible(int64_t now_ms) noexcept;
