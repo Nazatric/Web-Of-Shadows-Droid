@@ -917,7 +917,8 @@ std::shared_ptr<const std::vector<u8>> TextureModFor(u32 tex_va, u32 base, u32 m
         if (prompt_logs.fetch_add(1, std::memory_order_relaxed) < 24) {
           EOT_INFO("[texmods] prompt sheet {:016x} ({}x{} va={:#x} base={:#x} size={}) -> {}",
                    hash, InfoWidth(info), InfoHeight(info), tex_va, base, size,
-                   prompt_mode == 2 ? "Touch Menu" : "Touch Gameplay");
+                   prompt_mode == 2 ? "Touch Menu"
+                   : (prompt_mode == 3 ? "Touch Symbiote" : "Touch Gameplay"));
         }
         auto buf = std::make_shared<std::vector<u8>>(sheet->data, sheet->data + sheet->size);
         *bytes = sheet->size;
@@ -1445,7 +1446,8 @@ void EvictStaleGuestTextures(VideoState &s) {
       const int pm = g_touch_prompt_mode.load(std::memory_order_acquire);
       EOT_INFO("[texmods] prompt evict: {} texture(s) cleared (retry={}, target={})",
                prompt_evicted, retry_needed ? 1 : 0,
-               pm == 2 ? "Touch Menu" : (pm == 1 ? "Touch Gameplay" : "Xbox 360"));
+               pm == 2 ? "Touch Menu"
+               : (pm == 3 ? "Touch Symbiote" : (pm == 1 ? "Touch Gameplay" : "Xbox 360")));
     }
   }
   // Live texture mod toggle: when the user enables/disables a mod in the MODS Options tab,
@@ -2506,12 +2508,14 @@ u32 ResolveSamplerSlotLocked(const plume::RenderSamplerDesc &desc) {
 }  // namespace eot::gpu
 
 extern "C" void wos_set_touch_prompt_mode(int mode) {
-  const int clamped = (mode >= 0 && mode <= 2) ? mode : 0;
+  const int clamped = (mode >= 0 && mode <= 3) ? mode : 0;
   const int prev = eot::gpu::g_touch_prompt_mode.exchange(clamped, std::memory_order_acq_rel);
   if (prev != clamped) {
     eot::gpu::g_prompt_evict_pending.store(true, std::memory_order_release);
     EOT_INFO("[texmods] switched in-game button prompts -> {}",
-             clamped == 2 ? "Touch Menu" : (clamped == 1 ? "Touch Gameplay" : "Xbox 360"));
+             clamped == 2 ? "Touch Menu"
+             : (clamped == 3 ? "Touch Symbiote"
+                             : (clamped == 1 ? "Touch Gameplay" : "Xbox 360")));
   }
 }
 

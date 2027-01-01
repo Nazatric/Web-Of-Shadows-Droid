@@ -704,12 +704,11 @@ bool ControlState::IsControlVisibleInContextLocked(const Control& c, GameplayCon
     if (c.id == "map" && !guest_snapshot_.map_unlocked) {
       return false;
     }
-    if (c.id == "allies" && (!guest_snapshot_.can_summon || !guest_snapshot_.special_ready) &&
-        !guest_snapshot_.ally_active && !allies_open_) {
+    if (c.id == "allies" && !guest_snapshot_.can_summon && !guest_snapshot_.ally_active &&
+        !allies_open_) {
       return false;
     }
-    if (c.id == "special" &&
-        (!special_wheel_enabled_ || !guest_snapshot_.special_ready) && !special_open_) {
+    if (c.id == "special" && !special_wheel_enabled_ && !special_open_) {
       return false;
     }
     if (c.id == "special" && guest_snapshot_.abilities.valid && !special_open_) {
@@ -787,11 +786,11 @@ std::string_view ControlState::DynamicIconForControlLocked(const Control& c,
                                                                              : "icon_jump";
   }
   if (c.id == "climb") {
-    if (guest_snapshot_.spidey_mode == 7u) {
+    // LB is Wall Run / Wall Sprint in wall traversal (mode 2 crawl and mode 7 sprint);
+    // the two-hand wall-cling glyph (icon_wall) is not the LB action.
+    if (guest_snapshot_.spidey_mode == 2u || guest_snapshot_.spidey_mode == 7u ||
+        ctx == GameplayContext::kWall || ctx == GameplayContext::kWallCombat) {
       return "icon_sprint";
-    }
-    if (ctx == GameplayContext::kWall || ctx == GameplayContext::kWallCombat) {
-      return "icon_wall";
     }
     return "icon_climb";
   }
@@ -1007,6 +1006,11 @@ bool ControlState::WantsTouchPrompts(bool in_menu_ui) const {
   // descriptions reflect touch controls consistently (also eliminates menu<->gameplay prompt
   // eviction thrashing observed right before Mali-G720 crashes in runs 033/034).
   return !physical_controller_connected_ && modality_ == InputModality::kTouch;
+}
+
+bool ControlState::UseSymbioteIcons() const {
+  std::lock_guard lock(mutex_);
+  return smart_resolver_.ResolveUseSymbioteIcons(BuildSmartInputsLocked(NowMs()));
 }
 
 void ControlState::PulseButton(uint16_t button, int64_t duration_ms, int64_t now_ms) {

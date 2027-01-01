@@ -312,7 +312,7 @@ bool SmartContextResolver::IsSpecialSlotUnlocked(
 }
 
 bool SmartContextResolver::IsSpecialWheelAvailable(const SmartContextInputs& in) const noexcept {
-  if (!in.special_wheel_enabled || !in.snapshot.special_ready) {
+  if (!in.special_wheel_enabled) {
     return false;
   }
   const bool symbiote = ResolveUseSymbioteIcons(in);
@@ -333,14 +333,15 @@ bool SmartContextResolver::IsUppercutSlideEnabled(
 
 bool SmartContextResolver::ShouldSuppressAutoSprint(const SmartContextInputs& in,
                                                     SmartContext ctx) const noexcept {
-  // Doc 04 §3 conflict guard: never emit auto-sprint LB hold during QTEs or combat+special_ready!
+  // Doc 04 §3 conflict guard: never emit auto-sprint LB hold during QTEs or ground combat
+  // (the Specials radial always runs LB+X/Y/B while combat is active).
   if (in.snapshot.qte_active || in.snapshot.toa_active || in.snapshot.qte_prompt_count > 0) {
     return true;
   }
   if (ctx == SmartContext::kQteCutscene || ctx == SmartContext::kQteGameplay) {
     return true;
   }
-  if (ctx == SmartContext::kGroundCombat && in.snapshot.special_ready) {
+  if (ctx == SmartContext::kGroundCombat) {
     return true;
   }
   return false;

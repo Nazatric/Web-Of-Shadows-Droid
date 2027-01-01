@@ -853,11 +853,18 @@ GuestSnapshot SampleGuestSnapshot(const rex::kernel::GuestMemory& mem) noexcept 
                 dbg_s532 = *lock_b;
                 s.is_suit_locked = (*lock_b != 0u);
               }
+              bool cmd_near_grabbable = false;
               if (const auto cmds = TryLoadU32(mem, spidey + 0x520u);
                   cmds && IsPlausibleGuestPtr(*cmds)) {
                 if (auto f = mem.Load<rex::be_u16>(*cmds + 0x15ACu + 0x4Au)) {
                   dbg_bcmd = static_cast<uint16_t>(*f);
                 }
+                // REA/13 command gates: CAR_FINISHER (+0x0CC4) and GRAB_OBJ (+0x134C) are
+                // enabled by the guest while a grabbable car/object is in front of Spider-Man.
+                const auto grab_obj = mem.Load<rex::be_u16>(*cmds + 0x134Cu + 0x4Au);
+                const auto car_fin = mem.Load<rex::be_u16>(*cmds + 0x0CC4u + 0x4Au);
+                cmd_near_grabbable = (grab_obj && (*grab_obj & 0x10u) != 0u) ||
+                                     (car_fin && (*car_fin & 0x10u) != 0u);
               }
               static uint8_t s_prev_s531 = 0xFFu, s_prev_s532 = 0xFFu;
               static uint16_t s_prev_bcmd = 0xFFFFu;
@@ -877,6 +884,7 @@ GuestSnapshot SampleGuestSnapshot(const rex::kernel::GuestMemory& mem) noexcept 
                       TryLoadU32(mem, spidey + guest_addrs::kSpideyPropToThrowOffset)) {
                 s.is_carrying_prop = (*prop != 0u);
               }
+              s.near_vehicle = cmd_near_grabbable && !s.is_carrying_prop;
             }
             const uint32_t combo_comp = lookup_comp(*container, guest_addrs::kCompIdComboCounter);
             if (combo_comp != 0u) {

@@ -309,6 +309,8 @@ class ControlState {
   int32_t PhysicalControllerSdlType() const;
   /** [texmods] prompt decision: never Touch prompts while a physical controller is connected. */
   bool WantsTouchPrompts(bool in_menu_ui) const;
+  /** True when active icon theme/suit resolves to Black/Symbiote (RED'S/) icons. */
+  bool UseSymbioteIcons() const;
 
   /** The window size in physical pixels, which the pointer coordinates are in. */
   void SetWindowSize(float width, float height);

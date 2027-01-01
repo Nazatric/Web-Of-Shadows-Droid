@@ -719,7 +719,9 @@ bool TouchOverlay::Draw(ImGuiIO& io) {
         (cur_mode == wos::hooks::GameUiMode::kMenu && snapshot.main_menu_visible &&
          !snapshot.pause_widget_visible);
     const bool want_touch = controls_.WantsTouchPrompts(in_front_menu);
-    const int prompt_mode = want_touch ? (in_front_menu ? 2 : 1) : 0;
+    const bool symbiote_prompts = !in_front_menu && controls_.UseSymbioteIcons();
+    const int prompt_mode =
+        want_touch ? (in_front_menu ? 2 : (symbiote_prompts ? 3 : 1)) : 0;
     native_renderer::SetTouchPromptMode(prompt_mode);
   }
 #endif
@@ -1111,7 +1113,6 @@ void BlitWosSprite(ImDrawList& dl, const Atlas& atlas, std::string_view name,
 
 std::string_view MapManifestSlotName(std::string_view logical) noexcept {
   if (logical == "icon_suit_red" || logical == "icon_suit_black") return "icon_suit_switch";
-  if (logical == "icon_throw") return "icon_car_throw";
   if (logical == "icon_map") return "icon_map_upgrades";
   return logical;
 }
@@ -2909,10 +2910,11 @@ bool TouchOverlay::BackHeld() const {
 }
 
 bool TouchOverlay::PadOptionsEntryPressed() {
+  // Only a real gamepad/imGui Y may open Port Options from the guest pause menu. Synthetic
+  // touch-pill nav latches are excluded: the Auto-Upg pill emits kY for the guest pause menu,
+  // and merging ReadUiNavPad() here made that tap open Port Options instead of Auto Upgrade.
   const auto lg = wos::hid_bridge::LooseGamepad().Read();
-  const PadState tp = controls_.ReadUiNavPad();
-  const uint16_t btns = static_cast<uint16_t>(lg.buttons | tp.buttons);
-  const bool down = (btns & kY) != 0 || ImGui::IsKeyDown(ImGuiKey_Y) ||
+  const bool down = (lg.buttons & kY) != 0 || ImGui::IsKeyDown(ImGuiKey_Y) ||
                     ImGui::IsKeyDown(ImGuiKey_GamepadFaceUp);
   const bool edge = down && !prev_entry_down_;
   prev_entry_down_ = down;
@@ -4851,7 +4853,7 @@ const char* ElementDescription(std::string_view id) noexcept {
   if (id == "climb") return "Climb / Wall Run — Sprint along walls & poles";
   if (id == "shield") return "Block — Guard incoming attacks & counter";
   if (id == "dodge") return "Evade — Dodge rolls & quick combat dashes";
-  if (id == "special") return "Specials — Open radial suit special attacks";
+  if (id == "special") return "Specials — Open unlocked radial suit special attacks";
   if (id == "talk") return "Interact — Speak with allies & trigger prompts";
   return "Tap or drag any button or HUD element to customize";
 }

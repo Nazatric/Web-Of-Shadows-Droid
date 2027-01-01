@@ -884,12 +884,12 @@ void TestV4TouchSystem() {
   Check(find_item(state.SnapshotAt(2160), "shot")->icon_name == "icon_interact",
         "civilian rescue swaps B to icon_interact");
   g.grab_civ_active = false;
-  // Wall-crawl (mode 2) shows icon_wall on LB; wall-sprint (mode 7) shows icon_sprint on LB.
+  // Wall-crawl (mode 2) AND wall-sprint (mode 7) both use icon_sprint on LB (wall-run action).
   g.is_wall_crawling = true;
   g.spidey_mode = 2;
   state.SetUiContext(GameUiMode::kGameplay, g, 2165);
-  Check(find_item(state.SnapshotAt(2165), "climb")->icon_name == "icon_wall",
-        "wall-crawl mode 2 swaps LB to icon_wall");
+  Check(find_item(state.SnapshotAt(2165), "climb")->icon_name == "icon_sprint",
+        "wall-crawl mode 2 swaps LB to icon_sprint (wall-run action)");
   g.spidey_mode = 7;
   state.SetUiContext(GameUiMode::kGameplay, g, 2170);
   Check(find_item(state.SnapshotAt(2170), "climb")->icon_name == "icon_sprint",
@@ -1166,7 +1166,9 @@ void TestV4TouchSystem() {
   webzip.map_unlocked = false;
   webzip.can_summon = false;
   webzip.ally_active = false;
-  webzip.special_ready = false;
+  webzip.special_ready = false;  // Legacy flag MUST NOT gate the live radial.
+  webzip.abilities = UnlockedAbilities{};
+  webzip.abilities.valid = true;  // No suit Specials purchased yet -> radial hides by ability check.
   webzip.is_suit_locked = true;
   state.SetUiContext(GameUiMode::kGameplay, webzip, 6100);
   {
