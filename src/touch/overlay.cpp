@@ -4124,6 +4124,10 @@ constexpr const char* kDiscordInviteUrl = "https://discord.gg/FzecdcgCC";
 
 #if defined(__ANDROID__)
 extern "C" bool wos_android_open_url(const char* url);
+extern "C" bool wos_android_check_updates();
+extern "C" int wos_android_poll_update_check(int* status, char* tag, size_t tag_cap, char* url,
+                                             size_t url_cap, char* message,
+                                             size_t message_cap);
 #endif
 
 bool OpenExternalUrl(const char* url) {
@@ -4197,10 +4201,44 @@ void TouchOverlay::DrawAboutSection(int& row_cursor, int nav_delta_x, bool nav_c
   }
   if (DrawActionRow("##ab_updates", "CHECK FOR UPDATES", "CHECK", row_cursor, selected_row_,
                     nav_delta_x, nav_confirm, is_focused,
-                    "Checks GitHub Releases once public releases are published.")) {
-    about_status_ =
-        "Update checker is currently disconnected — no GitHub releases have been published yet.";
+                    "Checks GitHub Releases and opens the latest release page when newer.")) {
+    about_status_ = "Checking GitHub Releases...";
+    bool started = false;
+#if defined(__ANDROID__)
+    started = wos_android_check_updates();
+#endif
+    if (started) {
+      update_check_pending_ = true;
+    } else {
+      update_check_pending_ = false;
+      about_status_ = "Update check is unavailable — visit " + std::string(kGitHubRepoUrl) +
+                      "/releases";
+    }
   }
+#if defined(__ANDROID__)
+  if (update_check_pending_) {
+    int status = 0;
+    char tag[96]{};
+    char url[512]{};
+    char message[256]{};
+    if (wos_android_poll_update_check(&status, tag, sizeof(tag), url, sizeof(url), message,
+                                      sizeof(message))) {
+      update_check_pending_ = false;
+      if (status == 3 && url[0] != '\0') {
+        if (OpenExternalUrl(url)) {
+          about_status_ = std::string("Update available (") + tag +
+                          ") — opened the latest release page in your browser.";
+        } else {
+          about_status_ = std::string("Update available: ") + tag + " — " + url;
+        }
+      } else if (message[0] != '\0') {
+        about_status_ = message;
+      } else {
+        about_status_ = "Could not check for updates.";
+      }
+    }
+  }
+#endif
   if (!about_status_.empty()) {
     MenuNoteF("%s", about_status_.c_str());
   }

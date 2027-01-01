@@ -22,11 +22,21 @@ import android.view.WindowManager;
 
 import org.libsdl.app.SDLActivity;
 import org.libsdl.app.SDLControllerManager;
+import org.json.JSONObject;
 
-import java.util.ArrayList;
+import java.io.BufferedReader;
 import java.io.File;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * The SDL activity: the game itself, in its own process (the manifest's android:process) so that
@@ -83,6 +93,145 @@ public class MainActivity extends SDLActivity {
     private static native void nativeSetAndroidGamepad(boolean connected, String name,
                                                        int vendorId, int productId);
     private native void nativeRegisterHaptics();
+    private native void nativeUpdateCheckResult(int status, String tag, String url, String message);
+
+    private static final String GITHUB_LATEST_RELEASE_URL =
+            "https://api.github.com/repos/Nazatric/Web-Of-Shadows-Droid/releases/latest";
+    private final ExecutorService updateExecutor = Executors.newSingleThreadExecutor();
+    private final AtomicBoolean updateCheckRunning = new AtomicBoolean(false);
+
+    /**
+     * Starts a non-blocking check of the latest public GitHub Release. The result is delivered to
+     * native code through {@link #nativeUpdateCheckResult}; status codes are 2 = up to date,
+     * 3 = update available, 4 = no releases published, 5 = error.
+     */
+    public boolean checkForUpdates() {
+        if (!nativeBridgeReady || mBrokenLibraries) {
+            return false;
+        }
+        if (!updateCheckRunning.compareAndSet(false, true)) {
+            return true;
+        }
+        updateExecutor.execute(() -> {
+            int status = 5;
+            String tag = "";
+            String url = "";
+            String message = "Could not check for updates.";
+            HttpURLConnection connection = null;
+            try {
+                connection = (HttpURLConnection) new URL(GITHUB_LATEST_RELEASE_URL).openConnection();
+                connection.setRequestMethod("GET");
+                connection.setConnectTimeout(8000);
+                connection.setReadTimeout(10000);
+                connection.setRequestProperty("Accept", "application/vnd.github+json");
+                connection.setRequestProperty("User-Agent", "Wos-Android/" + appVersionName());
+                int code = connection.getResponseCode();
+                if (code == 404) {
+                    status = 4;
+                    message = "No public releases have been published yet.";
+                } else if (code < 200 || code >= 300) {
+                    status = 5;
+                    message = "GitHub returned HTTP " + code + ".";
+                } else {
+                    String body = readResponse(connection.getInputStream());
+                    JSONObject json = new JSONObject(body);
+                    String latest = json.optString("tag_name", "").trim();
+                    String releaseUrl = json.optString("html_url", "").trim();
+                    if (latest.isEmpty() || releaseUrl.isEmpty()) {
+                        status = 5;
+                        message = "Latest GitHub Release data is incomplete.";
+                    } else if (isNewerVersion(latest, appVersionName())) {
+                        status = 3;
+                        tag = latest;
+                        url = releaseUrl;
+                        message = "Update available: " + latest;
+                    } else {
+                        status = 2;
+                        tag = latest;
+                        url = releaseUrl;
+                        message = "You are on the latest version (" + latest + ").";
+                    }
+                }
+            } catch (Throwable failure) {
+                status = 5;
+                message = "Could not reach GitHub. Check your connection.";
+            } finally {
+                if (connection != null) {
+                    connection.disconnect();
+                }
+                updateCheckRunning.set(false);
+            }
+            try {
+                nativeUpdateCheckResult(status, tag, url, message);
+            } catch (Throwable ignored) {
+                // Native side is not available; the UI keeps its retryable status text.
+            }
+        });
+        return true;
+    }
+
+    private String appVersionName() {
+        try {
+            return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+        } catch (Throwable ignored) {
+            return "0";
+        }
+    }
+
+    private static String readResponse(InputStream stream) throws Exception {
+        StringBuilder out = new StringBuilder();
+        try (BufferedReader reader =
+                     new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = reader.readLine()) != null && out.length() < 524288) {
+                out.append(line).append('\n');
+            }
+        }
+        return out.toString();
+    }
+
+    private static int[] parseVersionParts(String version) {
+        int[] parts = new int[8];
+        if (version == null) {
+            return parts;
+        }
+        String text = version.trim();
+        if (text.startsWith("v") || text.startsWith("V")) {
+            text = text.substring(1);
+        }
+        String[] tokens = text.split("[.\\-_+]");
+        int index = 0;
+        for (String token : tokens) {
+            if (index >= parts.length || token.isEmpty()) {
+                continue;
+            }
+            long value = 0;
+            for (int i = 0; i < token.length(); i++) {
+                char ch = token.charAt(i);
+                if (ch < '0' || ch > '9') {
+                    break;
+                }
+                value = value * 10 + (ch - '0');
+                if (value > Integer.MAX_VALUE) {
+                    value = Integer.MAX_VALUE;
+                    break;
+                }
+            }
+            parts[index++] = (int) value;
+        }
+        return parts;
+    }
+
+    private static boolean isNewerVersion(String latest, String current) {
+        int[] lhs = parseVersionParts(latest);
+        int[] rhs = parseVersionParts(current);
+        for (int i = 0; i < lhs.length; i++) {
+            if (lhs[i] != rhs[i]) {
+                return lhs[i] > rhs[i];
+            }
+        }
+        return false;
+    }
 
     /** Opens an HTTP/HTTPS URL in the user's browser or matching app (GitHub, Discord). */
     public boolean openExternalUrl(final String url) {
@@ -141,6 +290,7 @@ public class MainActivity extends SDLActivity {
             inputManager.unregisterInputDeviceListener(looseDeviceListener);
             inputManager = null;
         }
+        updateExecutor.shutdownNow();
         super.onDestroy();
     }
 

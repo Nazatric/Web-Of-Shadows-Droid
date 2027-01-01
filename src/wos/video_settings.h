@@ -73,6 +73,8 @@ class VideoSettings final : public rex::SettingOwner {
               "Internal marker: legacy v2 migration (superseded by v3)");
   REX_SETTING(bool, mobile_defaults_v3, false,
               "Internal marker: one-time migration off legacy heavy desktop mobile defaults");
+  REX_SETTING(bool, mobile_defaults_v4, false,
+              "Internal marker: one-time recovery of heavy configs left after the v3 migration");
   REX_SETTING(int32_t, vrs_mode, 0,
               "Variable Rate Shading mode on supported GPUs "
               "(0=off, 1=vfx 2x2 blended, 2=balanced 2x1/2x2, 3=max 2x2)",

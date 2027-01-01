@@ -132,6 +132,7 @@ class TouchOverlay final : public rex::ui::DialogBase {
   int exit_confirm_ = 0;  // 0 none, 1 restart, 2 quit
   int64_t exit_confirm_deadline_ms_ = 0;
   std::string about_status_;
+  bool update_check_pending_ = false;
   int selected_row_ = 0;
   int row_count_ = 1;
   uint16_t prev_nav_mask_ = 0;

@@ -289,48 +289,59 @@ void SyncInitialEotSettings(rex::ui::WindowSize win_size) {
   MobileBootOverrides boot_override;
 #if defined(__ANDROID__)
   // One-time migration off legacy heavy desktop defaults (main.138 021.log proved msaa=2 +
-  // shadow=4096 + shadow_d32=1 + r11g11b10=0 cost +7.01 ms GPU: 22.85 ms vs 15.84 ms). Bumped to
-  // v3 because main.139 wrote mobile_defaults_v2=true while kRequiresRestart kept the old values
-  // on disk (observed in Spiderman Web Of Shadows.toml and main.140 024.log).
-  if (!wos::Video().mobile_defaults_v3.Get()) {
-    bool changed = false;
+  // shadow=4096 + shadow_d32=1 + r11g11b10=0 cost +7.01 ms GPU: 22.85 ms vs 15.84 ms). v3 fixed
+  // older configs; v4 also recovers configs that already carried the v3 marker but still contained
+  // the legacy heavy tuple (main.187 090.log: heavy mobile config active msaa=4 shadow=4096 d32=1
+  // r11g11b10=0 -> ~30 FPS).
+  if (!wos::Video().mobile_defaults_v4.Get()) {
+    const bool had_v3 = wos::Video().mobile_defaults_v3.Get();
     const int32_t cur_msaa = wos::Video().msaa.Get();
     const int32_t cur_shadow = wos::Video().shadow_map_size.Get();
     const bool cur_d32 = wos::Video().shadow_d32.Get();
     const bool cur_r11 = wos::Video().hdr_r11g11b10.Get();
+    const bool legacy_heavy_after_v3 =
+        had_v3 && cur_msaa >= 2 && cur_shadow >= 4096 && cur_d32 && !cur_r11;
+    const bool reset_legacy = !had_v3 || legacy_heavy_after_v3;
+    bool changed = false;
     int32_t new_msaa = cur_msaa;
     int32_t new_shadow = cur_shadow;
     bool new_d32 = cur_d32;
     bool new_r11 = cur_r11;
-    if (cur_msaa >= 2) {
-      new_msaa = 0;
-      (void)wos::Video().msaa.Set(0);
-      changed = true;
-    }
-    if (cur_shadow > 2048) {
-      new_shadow = 2048;
-      (void)wos::Video().shadow_map_size.Set(2048);
-      changed = true;
-    }
-    if (cur_d32) {
-      new_d32 = false;
-      (void)wos::Video().shadow_d32.Set(false);
-      changed = true;
-    }
-    if (!cur_r11) {
-      new_r11 = true;
-      (void)wos::Video().hdr_r11g11b10.Set(true);
-      changed = true;
+    if (reset_legacy) {
+      if (cur_msaa >= 2) {
+        new_msaa = 0;
+        (void)wos::Video().msaa.Set(0);
+        changed = true;
+      }
+      if (cur_shadow > 2048) {
+        new_shadow = 1024;
+        (void)wos::Video().shadow_map_size.Set(1024);
+        changed = true;
+      }
+      if (cur_d32) {
+        new_d32 = false;
+        (void)wos::Video().shadow_d32.Set(false);
+        changed = true;
+      }
+      if (!cur_r11) {
+        new_r11 = true;
+        (void)wos::Video().hdr_r11g11b10.Set(true);
+        changed = true;
+      }
+      if (legacy_heavy_after_v3) {
+        (void)wos::Video().perf_preset.Set("fast");
+      }
     }
     (void)wos::Video().mobile_defaults_v2.Set(true);
     (void)wos::Video().mobile_defaults_v3.Set(true);
+    (void)wos::Video().mobile_defaults_v4.Set(true);
     if (changed) {
       boot_override.active = true;
       boot_override.msaa = new_msaa;
       boot_override.shadow_map_size = new_shadow;
       boot_override.shadow_d32 = new_d32;
       boot_override.hdr_r11g11b10 = new_r11;
-      REXLOG_INFO("wos: migrated legacy mobile config v3 (msaa {}->{}, shadow {}->{}, d32 {}->{}, "
+      REXLOG_INFO("wos: migrated legacy mobile config v4 (msaa {}->{}, shadow {}->{}, d32 {}->{}, "
                   "r11g11b10 {}->{}); users can still override manually",
                   cur_msaa, new_msaa, cur_shadow, new_shadow,
                   cur_d32 ? 1 : 0, new_d32 ? 1 : 0, cur_r11 ? 1 : 0, new_r11 ? 1 : 0);
@@ -356,7 +367,10 @@ void SyncInitialEotSettings(rex::ui::WindowSize win_size) {
             if (!replace_key("msaa", std::to_string(new_msaa)) &&
                 !replace_key("shadow_map_size", std::to_string(new_shadow)) &&
                 !replace_key("shadow_d32", new_d32 ? "true" : "false")) {
-              (void)replace_key("hdr_r11g11b10", new_r11 ? "true" : "false");
+              if (!replace_key("hdr_r11g11b10", new_r11 ? "true" : "false") &&
+                  legacy_heavy_after_v3) {
+                (void)replace_key("perf_preset", "'fast'");
+              }
             }
             content += line;
             content.push_back('\n');

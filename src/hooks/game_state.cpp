@@ -1051,7 +1051,9 @@ void RefreshProcessGameState() noexcept {
     if (prev_mode == GameUiMode::kUnknown && next_mode != GameUiMode::kUnknown) {
       boot::Mark("guest front end first frame");
     }
-    if (prev_mode != GameUiMode::kGameplay && next_mode == GameUiMode::kGameplay) {
+    static std::atomic<bool> first_gameplay_marked{false};
+    if (prev_mode != GameUiMode::kGameplay && next_mode == GameUiMode::kGameplay &&
+        !first_gameplay_marked.exchange(true, std::memory_order_acq_rel)) {
       boot::Mark("first gameplay frame");
     }
     REXLOG_INFO(
