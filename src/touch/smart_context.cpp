@@ -315,7 +315,9 @@ bool SmartContextResolver::IsSpecialWheelAvailable(const SmartContextInputs& in)
   if (!in.special_wheel_enabled) {
     return false;
   }
-  const bool symbiote = ResolveUseSymbioteIcons(in);
+  // Specials are suit-bound abilities: use actual active suit, independent of icon theme.
+  const bool symbiote = in.suit_override_valid ? in.suit_override_black
+                                               : in.snapshot.is_black_suit;
   const auto& ab = in.snapshot.abilities;
   if (!ab.valid) {
     return true;

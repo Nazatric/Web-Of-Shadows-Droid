@@ -1114,19 +1114,45 @@ void BlitWosSprite(ImDrawList& dl, const Atlas& atlas, std::string_view name,
 std::string_view MapManifestSlotName(std::string_view logical) noexcept {
   if (logical == "icon_suit_red" || logical == "icon_suit_black") return "icon_suit_switch";
   if (logical == "icon_map") return "icon_map_upgrades";
-  // Never route gameplay controls to legacy white-silhouette sprites: aliases keep old layouts
-  // and rare QTE prompts on the new artist icon set.
+  // Legacy logical names from older layouts map onto existing dual-suit manifest slots.
   if (logical == "icon_throw") return "icon_shot";
+  if (logical == "icon_call") return "icon_talk";
+  if (logical == "icon_dismiss") return "icon_reject_x";
   if (logical == "icon_dpad_arrow") return "icon_next";
   if (logical == "icon_camera") return "icon_sense";
   if (logical == "icon_repeat") return "icon_confirm";
+  if (logical == "icon_kick") return "icon_attack";
+  if (logical == "icon_mission") return "icon_map_upgrades";
   return logical;
+}
+
+// Vector fallback for the rare logical icon with no manifest slot (e.g. pause). Old legacy
+// white-silhouette sprites are no longer shipped in the embedded atlas.
+void DrawVectorFallbackButton(ImDrawList& dl, std::string_view logical, ImVec2 center,
+                              float half_size, float alpha, ImU32 tint) {
+  const float r = half_size * 0.94f;
+  dl.AddCircleFilled(center, r, IM_COL32(20, 16, 24, static_cast<int>(220.0f * alpha)), 32);
+  dl.AddCircle(center, r, WithAlpha(tint, alpha * 0.88f), 32,
+               std::max(1.5f, half_size * 0.075f));
+  const ImU32 glyph = WithAlpha(tint, alpha);
+  if (logical == "icon_pause") {
+    const float bw = std::max(1.5f, half_size * 0.14f);
+    const float bh = half_size * 0.62f;
+    const float gap = half_size * 0.16f;
+    dl.AddRectFilled(ImVec2(center.x - gap - bw, center.y - bh * 0.5f),
+                     ImVec2(center.x - gap, center.y + bh * 0.5f), glyph, bw * 0.4f);
+    dl.AddRectFilled(ImVec2(center.x + gap, center.y - bh * 0.5f),
+                     ImVec2(center.x + gap + bw, center.y + bh * 0.5f), glyph, bw * 0.4f);
+    return;
+  }
+  // Generic minimal mark for unmapped legacy layout names.
+  dl.AddCircleFilled(center, half_size * 0.18f, glyph, 20);
 }
 
 // Draws a full-color custom dual-suit artist button (BLUE/ = Classic, RED'S/ = Symbiote) with
 // instant _pressed swap and ZERO tint wash. Returns true if a baked full-color plate PNG was
-// rendered (caller must NOT draw plate_default behind it!). Returns false if a legacy white
-// silhouette sprite was drawn instead.
+// rendered, or a vector fallback button when a logical slot has no manifest art. Always returns
+// true and never depends on removed legacy silhouette sprites.
 bool BlitDualSuitIcon(ImDrawList& dl, const Atlas& atlas, std::string_view logical_name,
                       bool symbiote, bool pressed, ImVec2 center, float half_size, float alpha,
                       ImU32 legacy_tint) {
@@ -1163,9 +1189,10 @@ bool BlitDualSuitIcon(ImDrawList& dl, const Atlas& atlas, std::string_view logic
     if (pressed && try_blit(slot, true, true)) return true;
     if (try_blit(slot, true, false)) return true;
   }
-  // Legacy white silhouette fallback (for missing artist icons like pause/camera/call/dismiss).
-  BlitWosSprite(dl, atlas, logical_name, center, half_size * 0.62f, legacy_tint);
-  return false;
+  // No legacy silhouette sprites are shipped; draw a crisp vector fallback button instead and
+  // report handled so callers never try to composite a legacy plate behind it.
+  DrawVectorFallbackButton(dl, logical_name, center, half_size, alpha, legacy_tint);
+  return true;
 }
 
 void DrawQteRotateArcHint(ImDrawList& dl, ImVec2 center, float radius, int32_t anim_id,
@@ -1275,14 +1302,16 @@ void TouchOverlay::DrawSpecialWheel(ImDrawList& dl, const DrawList& list, float 
   const float cy = (sp ? sp->y : 0.410f) * list.height;
   const float min_dim = std::min(list.width, list.height);
   const float r = min_dim * 0.155f;
-  const ImU32 accent = list.use_symbiote_icons ? IM_COL32(224, 36, 58, 255)
-                                               : IM_COL32(255, 57, 74, 255);
+  // Specials follow the ACTUAL active suit, not the cosmetic icon theme.
+  const bool black_specials = list.is_black_suit;
+  const ImU32 accent = black_specials ? IM_COL32(224, 36, 58, 255)
+                                      : IM_COL32(255, 57, 74, 255);
   const char* icons[3] = {"icon_attack", "icon_strike",
-                          list.use_symbiote_icons ? "icon_grab" : "icon_shot"};
+                          black_specials ? "icon_grab" : "icon_shot"};
   const char* names[3] = {
-      list.use_symbiote_icons ? "POUND" : "RISING",
-      list.use_symbiote_icons ? "BEATDOWN" : "FURY",
-      list.use_symbiote_icons ? "GRASP" : "BLIZZARD",
+      black_specials ? "POUND" : "RISING",
+      black_specials ? "BEATDOWN" : "FURY",
+      black_specials ? "GRASP" : "BLIZZARD",
   };
   const ImVec2 offsets[3] = {ImVec2(-1.02f * r, -0.10f * r), ImVec2(-0.76f * r, 0.72f * r),
                              ImVec2(0.02f * r, 0.98f * r)};
@@ -1293,15 +1322,8 @@ void TouchOverlay::DrawSpecialWheel(ImDrawList& dl, const DrawList& list, float 
     const ImVec2 pos(cx + offsets[i].x, cy + offsets[i].y);
     const float br = min_dim * 0.052f;
     const bool hover = (list.special_hover_sector == i);
-    const bool baked = BlitDualSuitIcon(dl, wos_atlas_, icons[i], list.use_symbiote_icons, hover,
-                                        pos, br, hover ? 1.0f : alpha,
-                                        WithAlpha(IM_COL32(255, 255, 255, 255), alpha));
-    if (!baked) {
-      BlitWosSprite(dl, wos_atlas_, hover ? "plate_primary" : "plate_default", pos, br,
-                    WithAlpha(IM_COL32(255, 255, 255, 255), alpha));
-      BlitWosSprite(dl, wos_atlas_, icons[i], pos, br * 0.60f,
-                    hover ? WithAlpha(accent, alpha) : WithAlpha(IM_COL32(255, 255, 255, 255), alpha));
-    }
+    BlitDualSuitIcon(dl, wos_atlas_, icons[i], black_specials, hover, pos, br,
+                     hover ? 1.0f : alpha, WithAlpha(IM_COL32(255, 255, 255, 255), alpha));
     if (hover) {
       dl.AddCircle(pos, br * 1.06f, WithAlpha(accent, 1.0f), 36, 2.8f);
       const float fsz = std::max(10.5f, min_dim * 0.019f);
@@ -1339,14 +1361,9 @@ void TouchOverlay::DrawQtePrompt(ImDrawList& dl, const DrawList& list, float alp
       const auto& qp = list.qte_prompts[i];
       dl.AddCircleFilled(cp, btn_r * 1.18f, WithAlpha(crimson, alpha * (0.14f + 0.10f * pulse)), 40);
       dl.AddCircle(cp, btn_r * (1.08f + 0.07f * pulse), WithAlpha(warm_gold, alpha), 40, 3.4f);
-      const bool baked = BlitDualSuitIcon(dl, wos_atlas_, QteIconForButtonId(qp.btn_id),
-                                          list.use_symbiote_icons, false, cp, btn_r, alpha,
-                                          WithAlpha(IM_COL32(255, 255, 255, 255), alpha));
-      if (!baked) {
-        BlitWosSprite(dl, wos_atlas_, "plate_qte", cp, btn_r, WithAlpha(IM_COL32(255, 255, 255, 255), alpha));
-        BlitWosSprite(dl, wos_atlas_, QteIconForButtonId(qp.btn_id), cp, btn_r * 0.62f,
-                      WithAlpha(IM_COL32(255, 255, 255, 255), alpha));
-      }
+      BlitDualSuitIcon(dl, wos_atlas_, QteIconForButtonId(qp.btn_id),
+                       list.use_symbiote_icons, false, cp, btn_r, alpha,
+                       WithAlpha(IM_COL32(255, 255, 255, 255), alpha));
       if (qp.x_rejected) {
         BlitDualSuitIcon(dl, wos_atlas_, "icon_reject_x", list.use_symbiote_icons, false, cp,
                          btn_r * 0.90f, 0.95f, WithAlpha(crimson, 0.95f));
@@ -1376,15 +1393,9 @@ void TouchOverlay::DrawQtePrompt(ImDrawList& dl, const DrawList& list, float alp
                WithAlpha(crimson, alpha * (0.35f + 0.30f * pulse)), 48, 4.2f);
   dl.AddCircle(center, r * (1.04f + 0.05f * pulse),
                WithAlpha(warm_gold, alpha * (0.72f + 0.28f * pulse)), 48, 2.8f);
-  const bool baked = BlitDualSuitIcon(dl, wos_atlas_, QteIconForButtonId(list.qte_button_id),
-                                      list.use_symbiote_icons, false, center, r, alpha,
-                                      WithAlpha(IM_COL32(255, 255, 255, 255), alpha));
-  if (!baked) {
-    BlitWosSprite(dl, wos_atlas_, "plate_qte", center, r, WithAlpha(IM_COL32(255, 255, 255, 255), alpha));
-    dl.AddCircleFilled(center, r * 0.92f, WithAlpha(crimson, alpha * (0.16f + 0.10f * pulse)), 40);
-    BlitWosSprite(dl, wos_atlas_, QteIconForButtonId(list.qte_button_id), center, r * 0.62f,
-                  WithAlpha(IM_COL32(255, 255, 255, 255), alpha));
-  }
+  BlitDualSuitIcon(dl, wos_atlas_, QteIconForButtonId(list.qte_button_id),
+                   list.use_symbiote_icons, false, center, r, alpha,
+                   WithAlpha(IM_COL32(255, 255, 255, 255), alpha));
   if (list.qte_x_rejected) {
     BlitDualSuitIcon(dl, wos_atlas_, "icon_reject_x", list.use_symbiote_icons, false, center,
                      r * 0.92f, 0.95f, WithAlpha(crimson, 0.95f));
@@ -1471,10 +1482,8 @@ void TouchOverlay::DrawAlliesDrawer(ImDrawList& dl, const DrawList& list, float 
   const char* icons[4] = {"icon_previous", "icon_call", "icon_dismiss", "icon_next"};
   for (int i = 0; i < 4; ++i) {
     const ImVec2 p(list.width * (0.065f + 0.068f * static_cast<float>(i)), y);
-    BlitWosSprite(dl, wos_atlas_, "plate_default", p, br,
-                  WithAlpha(IM_COL32(255, 255, 255, 255), alpha));
-    BlitWosSprite(dl, wos_atlas_, icons[i], p, br * 0.58f,
-                  WithAlpha(IM_COL32(255, 255, 255, 255), alpha));
+    BlitDualSuitIcon(dl, wos_atlas_, icons[i], list.use_symbiote_icons, false, p, br, alpha,
+                     WithAlpha(IM_COL32(255, 255, 255, 255), alpha));
   }
 }
 
@@ -1526,10 +1535,8 @@ void TouchOverlay::DrawControls(ImGuiIO& io, const DrawList& list, bool behind_w
       if (have_wos) {
         const bool symbiote = list.use_symbiote_icons;
         if (c.IsStick()) {
-          if (!BlitDualSuitIcon(dl, wos_atlas_, "stick_base", symbiote, item.pressed, center, r,
-                                alpha, WithAlpha(white, alpha))) {
-            BlitWosSprite(dl, wos_atlas_, "stick_base", center, r, WithAlpha(white, alpha));
-          }
+          BlitDualSuitIcon(dl, wos_atlas_, "stick_base", symbiote, item.pressed, center, r,
+                           alpha, WithAlpha(white, alpha));
           if (list.ls_qte_rotate_active) {
             DrawQteRotateArcHint(dl, center, r * 1.10f, list.ls_qte_anim, 1.0f,
                                  static_cast<float>(ControlState::NowMs()) * 0.001f);
@@ -1540,10 +1547,8 @@ void TouchOverlay::DrawControls(ImGuiIO& io, const DrawList& list, bool behind_w
             }
           }
           const ImVec2 knob(item.x + item.knob_dx * 0.72f, item.y + item.knob_dy * 0.72f);
-          if (!BlitDualSuitIcon(dl, wos_atlas_, "stick_thumb", symbiote, item.pressed, knob,
-                                r * 0.42f, alpha, WithAlpha(white, alpha))) {
-            BlitWosSprite(dl, wos_atlas_, "stick_thumb", knob, r * 0.42f, WithAlpha(white, alpha));
-          }
+          BlitDualSuitIcon(dl, wos_atlas_, "stick_thumb", symbiote, item.pressed, knob,
+                           r * 0.42f, alpha, WithAlpha(white, alpha));
         } else {
           // Outer rings ONLY — never cover the glossy custom artist icon inside!
           if (item.is_qte_target && list.qte_assist_highlight) {
@@ -1583,22 +1588,9 @@ void TouchOverlay::DrawControls(ImGuiIO& io, const DrawList& list, bool behind_w
                          : WithAlpha(flash > 0.1f ? pressed_col : white, alpha));
           // Keep thin-lined swing art bright and unmistakable while held (never dim/disappear!).
           const bool use_pressed_art = item.pressed && (c.id != "swing");
-          const bool drew_baked = BlitDualSuitIcon(dl, wos_atlas_, item.icon_name, symbiote,
-                                                   use_pressed_art, center, r, alpha, legacy_tint);
-          if (!drew_baked) {
-            const std::string_view plate =
-                item.is_qte_target ? "plate_qte"
-                                   : (item.is_prompt ? "plate_prompt" : "plate_default");
-            BlitWosSprite(dl, wos_atlas_, plate, center, r, WithAlpha(white, alpha));
-            if (item.pressed || item.active || item.is_qte_target) {
-              dl.AddCircleFilled(center, r * 0.92f,
-                                 WithAlpha(accent, item.is_qte_target ? 0.22f : alpha * 0.16f), 36);
-              if (!item.is_qte_target) {
-                dl.AddCircle(center, r * 0.97f, WithAlpha(accent, alpha * 0.95f), 40, kThinRim);
-              }
-            }
-            BlitWosSprite(dl, wos_atlas_, item.icon_name, center, r * 0.60f, legacy_tint);
-          } else if (item.pressed && !item.is_qte_target) {
+          BlitDualSuitIcon(dl, wos_atlas_, item.icon_name, symbiote,
+                           use_pressed_art, center, r, alpha, legacy_tint);
+          if (item.pressed && !item.is_qte_target) {
             const ImU32 press_halo = list.use_symbiote_icons
                                          ? IM_COL32(255, 78, 92, 255)
                                          : IM_COL32(130, 220, 255, 255);

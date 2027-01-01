@@ -80,11 +80,34 @@ void TestLayout() {
   Check(lstick && lstick->floating && lstick->zone.Contains(0.15f, 0.6f) &&
             !lstick->zone.Contains(0.75f, 0.6f),
         "the left stick floats over the left movement zone");
+  auto manifest_slot_for = [](std::string name) -> std::string {
+    if (name == "icon_suit_red" || name == "icon_suit_black") return "icon_suit_switch";
+    if (name == "icon_map") return "icon_map_upgrades";
+    if (name == "icon_throw") return "icon_shot";
+    if (name == "icon_call") return "icon_talk";
+    if (name == "icon_dismiss") return "icon_reject_x";
+    if (name == "icon_dpad_arrow") return "icon_next";
+    if (name == "icon_camera") return "icon_sense";
+    if (name == "icon_repeat") return "icon_confirm";
+    if (name == "icon_kick") return "icon_attack";
+    if (name == "icon_mission") return "icon_map_upgrades";
+    return name;
+  };
   for (const Control& c : layout.controls) {
     for (const Control& d : layout.controls) {
       Check(&c == &d || c.id != d.id, "control ids are unique");
     }
-    Check(wos_sprites::Find(c.sprite) != nullptr, "every v4 default control sprite exists in wos atlas");
+    const std::string slot = manifest_slot_for(c.sprite);
+    const bool vector_ok = c.sprite == "icon_pause";
+    Check(vector_ok || wos_sprites::Find(slot + "__classic") != nullptr,
+          "every default control sprite resolves to a packed dual-suit manifest icon");
+  }
+  for (const char* legacy : {"plate_default", "plate_primary", "plate_prompt", "plate_qte",
+                             "ring_solid", "icon_pause", "icon_throw", "icon_swipe",
+                             "icon_call", "icon_dismiss", "stick_base", "stick_thumb",
+                             "icon_kick__classic", "icon_mission__classic",
+                             "icon_add_plus__classic"}) {
+    Check(wos_sprites::Find(legacy) == nullptr, "legacy touch sprite removed from shipped atlas");
   }
   Check(sprites::Find("icon_prev") != nullptr && sprites::Find("icon_next") != nullptr &&
             sprites::Find("icon_video") != nullptr && sprites::Find("icon_game_start") != nullptr &&
@@ -1716,7 +1739,7 @@ void TestPolishAndQol() {
   CheckNear(state.GetLayout().hud_minimap.x, def.hud_minimap.x, 1e-4f,
             "ResetHudWidget restores Top-Left default");
 
-  // 4. Swing Boost Assist: sliding from Swing toward Boost latches LS alongside RT=255.
+  // 4. Swing Boost Assist: sliding from Swing toward Boost latches A (Boost), NEVER L3/LS.
   state.SetSwingBoostAssist(true);
   const Control* sw = base_layout.Find("swing");
   const Control* bo = base_layout.Find("boost");
@@ -1725,13 +1748,19 @@ void TestPolishAndQol() {
   Check(state.ReadAt(16505).right_trigger == 255 &&
             (state.ReadAt(16505).buttons & kLeftThumb) == 0,
         "holding Swing emits RT=255 without LS before slide");
+  state.PointerMove(63, sw->x * w, sw->y * h - 0.16f * h, 16510);
+  const PadState swipe_vert = state.ReadAt(16512);
+  Check(swipe_vert.right_trigger == 255 && (swipe_vert.buttons & kLeftThumb) == 0,
+        "swiping Swing vertically never triggers Suit Switch (L3)");
   state.PointerMove(63, bo->x * w, bo->y * h, 16520);
   const PadState boosted = state.ReadAt(16525);
-  Check(boosted.right_trigger == 255 && (boosted.buttons & kLeftThumb) != 0,
-        "sliding Swing toward Boost latches LS while keeping RT=255");
+  Check(boosted.right_trigger == 255 && (boosted.buttons & kA) != 0 &&
+            (boosted.buttons & kLeftThumb) == 0,
+        "sliding Swing toward Boost latches A boost while keeping RT=255 and never L3");
   state.PointerUp(63, 16540);
-  Check(state.ReadAt(16545).right_trigger == 0 && (state.ReadAt(16545).buttons & kLeftThumb) == 0,
-        "releasing Swing clears both RT and LS boost");
+  Check(state.ReadAt(16545).right_trigger == 0 && (state.ReadAt(16545).buttons & kA) == 0 &&
+            (state.ReadAt(16545).buttons & kLeftThumb) == 0,
+        "releasing Swing clears both RT and boost");
 
   // 5. Focus-loss / backgrounding clears all held inputs & Android Back pauses kGameplay.
   state.PointerDown(64, atk->x * w, atk->y * h, 16600);
@@ -2020,30 +2049,36 @@ void TestUpgradesPreviewMovieAndControllerLock() {
 void TestHudHealthMigration() {
   // Regression for Poco X7 Pro (036.log): saved {0.255, 0.100} and old default {0.285, 0.105}
   // were skipped by the old exact {0.238, 0.095} migration and projected to (-353.20, 804.40).
+  const wos::touch::Layout def_ui = wos::touch::DefaultLayout();
+  Check(std::fabs(def_ui.hud_health.x - 0.795f) < 0.001f &&
+            std::fabs(def_ui.hud_health.y - 0.870f) < 0.001f &&
+            std::fabs(def_ui.hud_health.scale - 1.00f) < 0.001f,
+        "hud_health default matches exact guest node baseline (0.795, 0.870, 1.0)");
+
   const std::string legacy_poco = R"({"version":7,"hud_widgets":{"health":{"x":0.255,"y":0.100,"scale":1.0}}})";
   const auto migrated_poco = wos::touch::LayoutFromJson(legacy_poco);
   Check(migrated_poco.has_value() &&
-            std::fabs(migrated_poco->hud_health.x - 0.900f) < 0.001f &&
-            std::fabs(migrated_poco->hud_health.y - 0.920f) < 0.001f &&
-            std::fabs(migrated_poco->hud_health.scale - 0.80f) < 0.001f,
-        "legacy top-left hud_health (0.255, 0.100) migrates to (0.900, 0.920, 0.80)");
+            std::fabs(migrated_poco->hud_health.x - 0.795f) < 0.001f &&
+            std::fabs(migrated_poco->hud_health.y - 0.870f) < 0.001f &&
+            std::fabs(migrated_poco->hud_health.scale - 1.00f) < 0.001f,
+        "legacy top-left hud_health (0.255, 0.100) migrates to native baseline");
 
   const std::string legacy_default = R"({"version":7,"hud_widgets":{"health":{"x":0.285,"y":0.105,"scale":1.1}}})";
   const auto migrated_def = wos::touch::LayoutFromJson(legacy_default);
   Check(migrated_def.has_value() &&
-            std::fabs(migrated_def->hud_health.x - 0.900f) < 0.001f &&
-            std::fabs(migrated_def->hud_health.y - 0.920f) < 0.001f &&
-            std::fabs(migrated_def->hud_health.scale - 0.80f) < 0.001f,
-        "legacy default hud_health (0.285, 0.105) migrates to new corner baseline");
+            std::fabs(migrated_def->hud_health.x - 0.795f) < 0.001f &&
+            std::fabs(migrated_def->hud_health.y - 0.870f) < 0.001f &&
+            std::fabs(migrated_def->hud_health.scale - 1.00f) < 0.001f,
+        "legacy default hud_health (0.285, 0.105) migrates to native baseline");
 
   const std::string old_bottom_default =
-      R"({"version":7,"hud_widgets":{"health":{"x":0.795,"y":0.870,"scale":1.0}}})";
+      R"({"version":7,"hud_widgets":{"health":{"x":0.900,"y":0.920,"scale":0.80}}})";
   const auto migrated_bottom = wos::touch::LayoutFromJson(old_bottom_default);
   Check(migrated_bottom.has_value() &&
-            std::fabs(migrated_bottom->hud_health.x - 0.900f) < 0.001f &&
-            std::fabs(migrated_bottom->hud_health.y - 0.920f) < 0.001f &&
-            std::fabs(migrated_bottom->hud_health.scale - 0.80f) < 0.001f,
-        "old bottom-right default health migrates clear of A/Dodge buttons");
+            std::fabs(migrated_bottom->hud_health.x - 0.795f) < 0.001f &&
+            std::fabs(migrated_bottom->hud_health.y - 0.870f) < 0.001f &&
+            std::fabs(migrated_bottom->hud_health.scale - 1.00f) < 0.001f,
+        "f64ec74 migrated health (0.900, 0.920, 0.80) returns to native baseline");
 
   const std::string valid_bottom = R"({"version":7,"hud_widgets":{"health":{"x":0.74,"y":0.84,"scale":0.95}}})";
   const auto kept = wos::touch::LayoutFromJson(valid_bottom);
@@ -2051,6 +2086,121 @@ void TestHudHealthMigration() {
             std::fabs(kept->hud_health.x - 0.74f) < 0.001f &&
             std::fabs(kept->hud_health.y - 0.84f) < 0.001f,
         "custom bottom-right hud_health position is preserved");
+
+  // Moving health further right/down than native baseline would clip off-frame: clamp it.
+  const std::string clipped =
+      R"({"version":7,"hud_widgets":{"health":{"x":0.900,"y":0.930,"scale":1.0}}})";
+  const auto clamped = wos::touch::LayoutFromJson(clipped);
+  Check(clamped.has_value() && clamped->hud_health.x <= 0.7951f &&
+            clamped->hud_health.y <= 0.8701f,
+        "off-screen bottom-right hud_health positions clamp to native baseline bounds");
+  wos::touch::ControlState hs;
+  hs.SetLayout(wos::touch::DefaultLayout());
+  hs.MoveHudWidget("hud_health", 0.890f, 0.910f);
+  Check(hs.GetLayout().hud_health.x <= 0.7951f && hs.GetLayout().hud_health.y <= 0.8701f,
+        "HUD editor cannot drag health off the bottom-right corner");
+}
+
+void TestSpecialWheelAllSuits() {
+  using namespace wos::touch;
+  using namespace wos::hooks;
+  using UA = UnlockedAbilities;
+
+  UnlockedAbilities all{};
+  all.valid = true;
+  for (const char* id : {"RISING_WEB_1", "MULTI_FURY_1", "WEB_BLIZZARD_1", "GROUND_POUND_1",
+                         "BEATDOWN_1", "ICHOR_GRASP_1"}) {
+    ApplyUpgradeIdToAbilities(id, 3, all);
+  }
+  Check(all.Has(UA::kRedSpecialRisingWeb) && all.Has(UA::kRedSpecialMultiFury) &&
+            all.Has(UA::kRedSpecialWebBlizzard) && all.Has(UA::kBlackSpecialGroundPound) &&
+            all.Has(UA::kBlackSpecialBeatdown) && all.Has(UA::kBlackSpecialIchorGrasp),
+        "UpgradeMgr decodes all 3 Red + all 3 Black Special attacks");
+
+  const float w = 2400.0f;
+  const float h = 1080.0f;
+  const Control* sp = DefaultLayout().Find("special");
+  Check(sp != nullptr, "default layout has Special control");
+
+  auto configure_state = [&](ControlState& st, bool black_suit, bool red_only, bool black_only,
+                             IconTheme theme) {
+    st.SetLayout(DefaultLayout());
+    st.SetEnabled(true);
+    st.SetWindowSize(w, h);
+    st.SetSmartMorph(false);
+    st.SetIconTheme(theme);
+    GuestSnapshot snap{};
+    snap.memory_ready = true;
+    snap.gameplay_state_valid = true;
+    snap.frontend_state = 4;
+    snap.game_ptr = 0x40000000u;
+    snap.world_ready_byte = 1;
+    snap.spidey_mode = 1;
+    snap.combo_count = 5;  // ground combat exposes Special
+    snap.is_black_suit = black_suit;
+    snap.abilities = all;
+    if (red_only) {
+      snap.abilities.bits &= ~(UA::kBlackSpecialGroundPound | UA::kBlackSpecialBeatdown |
+                               UA::kBlackSpecialIchorGrasp);
+    }
+    if (black_only) {
+      snap.abilities.bits &= ~(UA::kRedSpecialRisingWeb | UA::kRedSpecialMultiFury |
+                               UA::kRedSpecialWebBlizzard);
+    }
+    st.SetUiContext(GameUiMode::kGameplay, snap, 1000);
+  };
+
+  auto banner_item = [](const DrawList& dl) -> const DrawItem* {
+    for (const DrawItem& it : dl.items) {
+      if (it.control && it.control->id == "special") return &it;
+    }
+    return nullptr;
+  };
+
+  // Red suit while cosmetic icon theme is locked to Symbiote: all 3 Red specials still work.
+  {
+    ControlState st;
+    configure_state(st, false, true, false, IconTheme::kSymbiote);
+    const DrawList dl = st.SnapshotAt(1010);
+    Check(banner_item(dl) != nullptr, "Red suit Special stays visible with locked Symbiote theme");
+    Check(dl.special_slots_unlocked[0] && dl.special_slots_unlocked[1] &&
+              dl.special_slots_unlocked[2],
+          "all 3 Red specials available regardless of cosmetic icon theme");
+    st.SetSpecialWheelOpen(true);
+    Check(st.SnapshotAt(1020).special_slots_unlocked[0] &&
+              st.SnapshotAt(1020).special_slots_unlocked[1] &&
+              st.SnapshotAt(1020).special_slots_unlocked[2],
+          "Red special radial exposes RISING/FURY/BLIZZARD");
+  }
+  // Black suit while cosmetic icon theme is locked to Classic: all 3 Black specials still work.
+  {
+    ControlState st;
+    configure_state(st, true, false, true, IconTheme::kClassic);
+    const DrawList dl = st.SnapshotAt(1010);
+    Check(banner_item(dl) != nullptr, "Black suit Special stays visible with locked Classic theme");
+    Check(dl.special_slots_unlocked[0] && dl.special_slots_unlocked[1] &&
+              dl.special_slots_unlocked[2],
+          "all 3 Black specials available regardless of cosmetic icon theme");
+    st.SetSpecialWheelOpen(true);
+    Check(st.SnapshotAt(1020).special_slots_unlocked[0] &&
+              st.SnapshotAt(1020).special_slots_unlocked[1] &&
+              st.SnapshotAt(1020).special_slots_unlocked[2],
+          "Black special radial exposes POUND/BEATDOWN/GRASP");
+    // Hold-slide each Black petal emits exact LB+X / LB+Y / LB+B.
+    const float r = std::min(w, h) * 0.155f;
+    const float ox[3] = {-1.02f * r, -0.76f * r, 0.02f * r};
+    const float oy[3] = {-0.10f * r, 0.72f * r, 0.98f * r};
+    const uint16_t faces[3] = {kX, kY, kB};
+    for (int i = 0; i < 3; ++i) {
+      const int64_t t = 2000 + i * 400;
+      st.PointerDown(100 + i, sp->x * w, sp->y * h, t);
+      st.PointerMove(100 + i, sp->x * w + ox[i], sp->y * h + oy[i], t + 10);
+      st.PointerUp(100 + i, t + 20);
+      const PadState p = st.ReadAt(t + 25);
+      Check((p.buttons & (kLeftShoulder | faces[i])) == (kLeftShoulder | faces[i]),
+            "Black special petal fires atomic LB + X/Y/B");
+    }
+  }
 }
 
 void TestPromptSwitchingAndControllerLock() {
@@ -2372,6 +2522,7 @@ int main() {
   TestPhysicalControllerMode();
   TestUpgradesPreviewMovieAndControllerLock();
   TestHudHealthMigration();
+  TestSpecialWheelAllSuits();
   TestPromptSwitchingAndControllerLock();
   TestSmartTouchAndQteSystem();
   if (g_failures != 0) {

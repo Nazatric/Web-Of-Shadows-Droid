@@ -334,19 +334,22 @@ std::optional<Layout> LayoutFromJson(std::string_view text) {
     };
     decode_hud(hud["minimap"], layout.hud_minimap);
     decode_hud(hud["health"], layout.hud_health);
-    // Migrate ANY old top-left hud_health config (e.g. (0.238,0.095), (0.255,0.100), (0.285,0.105))
-    // and the old bottom-right default (0.795, 0.870) to the new bottom-right corner baseline
-    // (0.900, 0.920, 0.80) that clears the A/Dodge action buttons.
-    if (layout.hud_health.x < 0.45f && layout.hud_health.y < 0.35f) {
-      layout.hud_health.x = 0.900f;
-      layout.hud_health.y = 0.920f;
-      layout.hud_health.scale = 0.80f;
-    } else if (std::fabs(layout.hud_health.x - 0.795f) < 0.002f &&
-               std::fabs(layout.hud_health.y - 0.870f) < 0.002f) {
-      layout.hud_health.x = 0.900f;
-      layout.hud_health.y = 0.920f;
-      layout.hud_health.scale = 0.80f;
+    // The guest HUD node has a fixed native baseline at (0.795, 0.870) scale 1.0. Writing any
+    // non-baseline delta to the node can move the health/karma cluster off-screen, so migrate
+    // legacy top-left configs AND the short-lived (0.900, 0.920, 0.80) migration back to the
+    // exact no-op baseline.
+    const bool legacy_top_left = layout.hud_health.x < 0.45f && layout.hud_health.y < 0.35f;
+    const bool bad_090_092 = std::fabs(layout.hud_health.x - 0.900f) < 0.002f &&
+                             std::fabs(layout.hud_health.y - 0.920f) < 0.002f;
+    if (legacy_top_left || bad_090_092) {
+      layout.hud_health.x = 0.795f;
+      layout.hud_health.y = 0.870f;
+      layout.hud_health.scale = 1.00f;
     }
+    // Never accept positions beyond the native bottom-right anchor: the cluster cannot move
+    // further right/down without clipping out of the frame.
+    if (layout.hud_health.x > 0.795f) layout.hud_health.x = 0.795f;
+    if (layout.hud_health.y > 0.870f) layout.hud_health.y = 0.870f;
     decode_hud(hud["boss_bar"], layout.hud_boss_bar);
     decode_hud(hud["fps"], layout.hud_fps);
   }

@@ -352,7 +352,7 @@ class ControlState {
     float down_y = 0.0f;
     int64_t down_ms = 0;
     float max_travel_px = 0.0f;
-    bool swing_boost_active = false;  // Sliding from Swing toward Boost latches LS alongside RT.
+    bool swing_boost_active = false;  // Sliding from Swing toward Boost latches A (Boost) alongside RT.
     bool uppercut_fired = false;      // Sliding X -> A fired atomic kX|kA once this press.
     bool qte_rs_halo = false;         // Finger owns temporary Right Stick QTE halo.
     bool allies_gesture = false;      // Finger owns Allies pill tap/swipe gesture.
@@ -421,6 +421,7 @@ class ControlState {
   bool GameplayItemsActiveLocked() const;
   GameplayContext ActiveGameplayContextLocked() const;
   bool IsControlVisibleInContextLocked(const Control& c, GameplayContext ctx) const;
+  bool ActiveSuitIsBlackLocked() const;
   std::string_view DynamicIconForControlLocked(const Control& c, GameplayContext ctx) const;
   SmartContextInputs BuildSmartInputsLocked(int64_t now_ms) const;
   bool ComputeDualQteGeometryLocked(float& p0x, float& p0y, float& p1x, float& p1y,

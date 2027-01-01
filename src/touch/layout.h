@@ -104,7 +104,7 @@ struct Layout {
   bool left_handed = false;
   // Customizable in-game HUD widget positions/scales (new mobile-friendly defaults):
   HudWidgetLayout hud_minimap{0.090f, 0.165f, 0.90f};   /**< Top-Left (clear of left thumb). */
-  HudWidgetLayout hud_health{0.900f, 0.920f, 0.80f};    /**< Bottom-right corner, clear of A/Dodge. */
+  HudWidgetLayout hud_health{0.795f, 0.870f, 1.00f};    /**< Exact guest node baseline (no-op until moved). */
   HudWidgetLayout hud_boss_bar{0.500f, 0.085f, 1.00f};  /**< Top-Center (clear of Health & FPS). */
   HudWidgetLayout hud_fps{0.580f, 0.085f, 0.92f};       /**< Clears < Tab, PAUSE MENU, Back & Banner. */
 

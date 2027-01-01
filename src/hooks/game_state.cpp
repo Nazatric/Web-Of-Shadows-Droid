@@ -13,6 +13,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -1366,12 +1367,22 @@ void SyncGuestHudWidgets(const HudWidgetsConfig& cfg) noexcept {
     // Clamp final transformed coordinates to safe visible widget bounds (relative to each node's
     // native baseline so valid off-center nodes are never clipped, while bad configs cannot throw
     // hero_health / hero_portrait / hero_special off to (-353, 804)).
-    const float min_x = std::min(slot->base_x, 40.0f);
-    const float max_x = std::max(slot->base_x, 580.0f);
-    const float min_y = std::min(slot->base_y, 10.0f);
-    const float max_y = std::max(slot->base_y, 440.0f);
-    const float tx = std::clamp(slot->base_x + dx_norm * 1280.0f, min_x, max_x);
-    const float ty = std::clamp(slot->base_y - dy_norm * 720.0f, min_y, max_y);
+    float min_x = std::min(slot->base_x, 40.0f);
+    float max_x = std::max(slot->base_x, 580.0f);
+    float min_y = std::min(slot->base_y, 10.0f);
+    float max_y = std::max(slot->base_y, 440.0f);
+    // The hero health/portrait/special cluster sits flush in the bottom-right corner. Moving it
+    // further right or down pushes it off-screen, so only allow left/up moves from its baseline.
+    const std::string_view node_name(name);
+    if (node_name == "hero_health" || node_name == "hero_portrait" ||
+        node_name == "hero_special") {
+      max_x = slot->base_x;
+      min_y = slot->base_y;
+    }
+    // Guest node coordinates live in a 640x480 space centered at (320, 240); use the exact
+    // node-space extent (not 1280x720, which doubled every move delta and threw widgets off-screen).
+    const float tx = std::clamp(slot->base_x + dx_norm * 640.0f, min_x, max_x);
+    const float ty = std::clamp(slot->base_y - dy_norm * 480.0f, min_y, max_y);
     const float ts = slot->base_scale * std::clamp(scale_mul, 0.60f, 1.60f);
     if (std::fabs(tx - slot->last_x) < 0.25f && std::fabs(ty - slot->last_y) < 0.25f &&
         std::fabs(ts - slot->last_scale) < 0.005f) {

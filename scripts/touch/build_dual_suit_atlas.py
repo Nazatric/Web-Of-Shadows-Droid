@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-Builds the 2048x2048 RGBA dual-suit full-color custom touch atlas from
-"Android touch control implementation/icon_manifest.json", preserving all 38 legacy
-chrome/fallback sprites from the previous src/touch/wos_touch_atlas.png.
+Builds the compact RGBA dual-suit full-color custom touch atlas from
+"Android touch control implementation/icon_manifest.json". Legacy white-silhouette
+sprites are no longer shipped or copied.
 
 Zero external Python dependencies: uses Pillow if installed, otherwise ffmpeg (lanczos) + stdlib zlib.
 Outputs:
@@ -20,8 +20,6 @@ import zlib
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 MANIFEST_PATH = os.path.join(REPO_ROOT, "Android touch control implementation", "icon_manifest.json")
-LEGACY_PNG_PATH = os.path.join(REPO_ROOT, "src", "touch", "wos_touch_atlas.png")
-LEGACY_CPP_PATH = os.path.join(REPO_ROOT, "src", "touch", "wos_touch_sprites.cpp")
 OUT_PNG_PATH = os.path.join(REPO_ROOT, "src", "touch", "wos_touch_atlas.png")
 OUT_CPP_PATH = os.path.join(REPO_ROOT, "src", "touch", "wos_touch_sprites.cpp")
 
@@ -75,14 +73,6 @@ def write_png_rgba(path: str, width: int, height: int, rgba: bytearray) -> None:
         f.write(out)
 
 
-def parse_legacy_sprites(cpp_path: str) -> list[tuple[str, int, int, int, int]]:
-    text = open(cpp_path, "r", encoding="utf-8").read()
-    sprites = []
-    for m in re.finditer(r'\{"([^"]+)",\s*(\d+),\s*(\d+),\s*(\d+),\s*(\d+)\}', text):
-        sprites.append((m.group(1), int(m.group(2)), int(m.group(3)), int(m.group(4)), int(m.group(5))))
-    return sprites
-
-
 def blit_with_bleed(atlas: bytearray, cell_idx: int, src: bytearray, sw: int, sh: int, bleed: int) -> tuple[int, int, int, int]:
     cx = (cell_idx % COLS) * CELL
     cy = (cell_idx // COLS) * CELL
@@ -117,34 +107,18 @@ def blit_with_bleed(atlas: bytearray, cell_idx: int, src: bytearray, sw: int, sh
 
 
 def main() -> int:
+    global ATLAS_H
     manifest = json.load(open(MANIFEST_PATH, "r", encoding="utf-8"))
     icon_root = os.path.join(REPO_ROOT, manifest["icon_root"])
 
-    atlas = bytearray(ATLAS_W * ATLAS_H * 4)
-    entries: list[tuple[str, int, int, int, int]] = []
-    cell_idx = 0
-
-    # 1. Preserve all legacy chrome/fallback sprites verbatim (skipped if already __ variant)
-    legacy_sprites = [s for s in parse_legacy_sprites(LEGACY_CPP_PATH) if "__" not in s[0]]
-    leg_w, leg_h, leg_rgba = decode_rgba_ffmpeg(LEGACY_PNG_PATH)
-    for name, lx, ly, lw, lh in legacy_sprites:
-        if cell_idx >= MAX_SLOTS:
-            raise RuntimeError("Atlas full during legacy copy!")
-        crop = bytearray(lw * lh * 4)
-        for y in range(lh):
-            s_off = ((ly + y) * leg_w + lx) * 4
-            d_off = y * lw * 4
-            crop[d_off:d_off + lw * 4] = leg_rgba[s_off:s_off + lw * 4]
-        ox, oy, sw, sh = blit_with_bleed(atlas, cell_idx, crop, lw, lh, BLEED)
-        entries.append((name, ox, oy, sw, sh))
-        cell_idx += 1
-
-    print(f"Preserved {len(legacy_sprites)} legacy sprites ({cell_idx} cells used).")
-
-    # 2. Pack all real artist dual-suit + _pressed icons from icon_manifest.json
-    packed_artist = 0
+    # Collect only manifest slots actually referenced by runtime touch code. Legacy art and
+    # manifest slots with zero runtime references are never packed into the shipped atlas.
+    unused_slots = {"icon_kick", "icon_mission", "icon_add_plus"}
+    work: list[tuple[str, str]] = []
     for slot in manifest["slots"]:
         slot_id = slot["id"]
+        if slot_id in unused_slots:
+            continue
         for variant in ("classic", "classic_pressed", "symbiote", "symbiote_pressed"):
             rel = slot.get(variant)
             if not rel:
@@ -153,15 +127,21 @@ def main() -> int:
             if not os.path.isfile(full_path):
                 print(f"WARNING: missing artist icon {slot_id}/{variant}: {rel}", file=sys.stderr)
                 continue
-            if cell_idx >= MAX_SLOTS:
-                raise RuntimeError(f"Atlas full at {slot_id}/{variant}!")
-            sw, sh, pixels = decode_rgba_ffmpeg(full_path, INNER, INNER)
-            ox, oy, pw, ph = blit_with_bleed(atlas, cell_idx, pixels, sw, sh, BLEED)
-            entries.append((f"{slot_id}__{variant}", ox, oy, pw, ph))
-            cell_idx += 1
-            packed_artist += 1
+            work.append((f"{slot_id}__{variant}", full_path))
+    if len(work) > MAX_SLOTS:
+        raise RuntimeError(f"Too many manifest icons: {len(work)} > {MAX_SLOTS}")
+    ATLAS_H = max(1, (len(work) + COLS - 1) // COLS) * CELL
 
-    print(f"Packed {packed_artist} artist dual-suit PNGs ({cell_idx}/{MAX_SLOTS} cells used).")
+    atlas = bytearray(ATLAS_W * ATLAS_H * 4)
+    entries: list[tuple[str, int, int, int, int]] = []
+    cell_idx = 0
+    for name, full_path in work:
+        sw, sh, pixels = decode_rgba_ffmpeg(full_path, INNER, INNER)
+        ox, oy, pw, ph = blit_with_bleed(atlas, cell_idx, pixels, sw, sh, BLEED)
+        entries.append((name, ox, oy, pw, ph))
+        cell_idx += 1
+
+    print(f"Packed {len(entries)} artist dual-suit PNGs ({cell_idx}/{MAX_SLOTS} cells used).")
 
     write_png_rgba(OUT_PNG_PATH, ATLAS_W, ATLAS_H, atlas)
     png_bytes = os.path.getsize(OUT_PNG_PATH)

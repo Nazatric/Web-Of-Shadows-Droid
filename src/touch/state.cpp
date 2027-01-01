@@ -761,9 +761,13 @@ bool ControlState::IsControlActiveInContext(std::string_view id, GameplayContext
   return c != nullptr && IsControlVisibleInContextLocked(*c, ctx);
 }
 
+bool ControlState::ActiveSuitIsBlackLocked() const {
+  return suit_override_.has_value() ? *suit_override_ : guest_snapshot_.is_black_suit;
+}
+
 std::string_view ControlState::DynamicIconForControlLocked(const Control& c,
                                                            GameplayContext ctx) const {
-  const bool black = suit_override_.has_value() ? *suit_override_ : guest_snapshot_.is_black_suit;
+  const bool black = ActiveSuitIsBlackLocked();
   if (c.id == "suit") {
     return black ? "icon_suit_black" : "icon_suit_red";
   }
@@ -1402,8 +1406,7 @@ void ControlState::PointerDown(uint32_t pointer_id, float x, float y, int64_t no
     special_open_ = false;
     special_hover_sector_ = -1;
     if (sec >= 0) {
-      const bool sym =
-          smart_resolver_.ResolveUseSymbioteIcons(BuildSmartInputsLocked(now_ms));
+      const bool sym = ActiveSuitIsBlackLocked();
       if (smart_resolver_.IsSpecialSlotUnlocked(sec, sym, guest_snapshot_.abilities)) {
         const uint16_t face = (sec == 0) ? kX : (sec == 1 ? kY : kB);
         QueuePulseLocked(static_cast<uint16_t>(kLeftShoulder | face), 160, now_ms, 3);
@@ -2030,7 +2033,7 @@ void ControlState::PointerUp(uint32_t pointer_id, int64_t now_ms) {
     special_open_ = false;
     special_hover_sector_ = -1;
     if (chosen >= 0) {
-      const bool sym = smart_resolver_.ResolveUseSymbioteIcons(BuildSmartInputsLocked(now_ms));
+      const bool sym = ActiveSuitIsBlackLocked();
       if (smart_resolver_.IsSpecialSlotUnlocked(chosen, sym, guest_snapshot_.abilities)) {
         // Smooth hold-and-slide radial: releasing on an unlocked sector fires LB + X/Y/B atomically.
         const uint16_t face = (chosen == 0) ? kX : (chosen == 1 ? kY : kB);
@@ -2242,7 +2245,9 @@ PadState ControlState::ReadAt(int64_t now_ms) const {
   for (const auto& [pid, a] : active_) {
     (void)pid;
     if (a.swing_boost_active) {
-      out.buttons = static_cast<uint16_t>(out.buttons | kLeftThumb);
+      // Boost is the Jump/Boost control (GAMEPAD_X / A). Never synthesize kLeftThumb here:
+      // L3 is Suit Switch, so sliding Swing up/down while swinging toggled the suit.
+      out.buttons = static_cast<uint16_t>(out.buttons | kA);
       break;
     }
   }
@@ -2362,9 +2367,11 @@ DrawList ControlState::SnapshotAt(int64_t now_ms) const {
   list.spider_sense_active = guest_snapshot_.spider_sense_active;
   list.special_open = special_open_ && special_wheel_enabled_;
   list.special_hover_sector = special_hover_sector_;
+  // Special wheel availability follows the ACTUAL active suit (not the cosmetic icon theme),
+  // so all 3 Red or all 3 Black specials stay reachable even with a locked icon theme.
   for (int i = 0; i < 3; ++i) {
     list.special_slots_unlocked[i] = smart_resolver_.IsSpecialSlotUnlocked(
-        i, list.use_symbiote_icons, guest_snapshot_.abilities);
+        i, list.is_black_suit, guest_snapshot_.abilities);
   }
   list.allies_open = allies_open_;
   list.can_summon = guest_snapshot_.can_summon;
@@ -2742,8 +2749,10 @@ void ControlState::MoveHudWidget(std::string_view id, float x, float y) {
   if (HudWidgetLayout* hw = FindHudWidgetMutable(layout_, id)) {
     const float nx = snap_grid_ ? SnapCoord(x, 0.015f) : x;
     const float ny = snap_grid_ ? SnapCoord(y, 0.020f) : y;
-    hw->x = std::clamp(nx, 0.05f, 0.95f);
-    hw->y = std::clamp(ny, 0.05f, 0.95f);
+    const float max_x = (id == "hud_health") ? 0.795f : 0.95f;
+    const float max_y = (id == "hud_health") ? 0.870f : 0.95f;
+    hw->x = std::clamp(nx, 0.05f, max_x);
+    hw->y = std::clamp(ny, 0.05f, max_y);
   }
 }
 
