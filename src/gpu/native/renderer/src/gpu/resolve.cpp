@@ -796,7 +796,11 @@ void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
       s.bound_draw_targets_valid = false;
       const plume::RenderFormat color_fmt = target.host.format;
       const u32 store_swizzle = depth_source ? 0u : ResolveStoreSwizzle(target.fetch[3]);
-      const bool use_fast_blit = !ms_src && !depth_source && !clampFixed && store_swizzle == 0u;
+      // 1x1 exposure targets need blit_ps mode 3 (Extra.z == 3: NaN -> 0.4, clamp >= 0.02);
+      // blit_fast_ps only implements the 7e3 clamp (Extra.z > 0.5: NaN -> 0, min 0), so keep
+      // clampExposure1x1 on the full blit pipeline. (Wall-crawl black-3D-frame fix.)
+      const bool use_fast_blit = !ms_src && !depth_source && !clampFixed && !clampExposure1x1 &&
+                                 store_swizzle == 0u;
       plume::RenderPipeline *pso =
           ms_src ? GetResolveMsaaPipeline(s, depth_source ? target.host.format : color_fmt,
                                           src_host->sampleCount, depth_source)

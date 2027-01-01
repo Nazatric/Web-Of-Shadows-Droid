@@ -117,6 +117,12 @@ if (WOS_TOUCH_TESTS_ONLY)
   target_compile_features(wos_swapchain_rotation_test PRIVATE cxx_std_23)
   add_test(NAME wos_swapchain_rotation_test COMMAND wos_swapchain_rotation_test)
 
+  add_executable(wos_wallcrawl_flicker_test tests/wallcrawl_flicker_test.cpp)
+  target_compile_definitions(wos_wallcrawl_flicker_test PRIVATE
+    WOS_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+  target_compile_features(wos_wallcrawl_flicker_test PRIVATE cxx_std_23)
+  add_test(NAME wos_wallcrawl_flicker_test COMMAND wos_wallcrawl_flicker_test)
+
   add_executable(wos_tex_mods_test tests/tex_mods_test.cpp src/wos/tex_mods.cpp
                                   src/wos/tpf_loader.cpp src/wos/asset_pack.cpp)
   target_include_directories(wos_tex_mods_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -612,6 +618,12 @@ if (WOS_BUILD_TESTS)
   target_include_directories(wos_swapchain_rotation_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_compile_features(wos_swapchain_rotation_test PRIVATE cxx_std_23)
   add_test(NAME wos_swapchain_rotation_test COMMAND wos_swapchain_rotation_test)
+
+  add_executable(wos_wallcrawl_flicker_test tests/wallcrawl_flicker_test.cpp)
+  target_compile_definitions(wos_wallcrawl_flicker_test PRIVATE
+    WOS_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+  target_compile_features(wos_wallcrawl_flicker_test PRIVATE cxx_std_23)
+  add_test(NAME wos_wallcrawl_flicker_test COMMAND wos_wallcrawl_flicker_test)
 
   add_executable(wos_tex_mods_test tests/tex_mods_test.cpp src/wos/tex_mods.cpp
                                   src/wos/tpf_loader.cpp src/wos/asset_pack.cpp)
