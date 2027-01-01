@@ -150,7 +150,7 @@ Built on open-source work in `third_party/` and related dependencies:
 - SMOL-V (`third_party/smolv`, public domain, Aras Pranckevicius) for SPIR-V compression
 - Zstandard (`third_party/zstd`, BSD/GPLv2, Meta Platforms) for module compression
 - RenderDoc API header (`third_party/renderdoc`, MIT, Baldur Karlsson)
-- Kenney Mobile Controls (`third_party/kenney-mobile-controls`, CC0, Kenney) for touch sprite artwork
+- Thank You @Seez for Making the Touch Controls icons
 - Chakra Petch (`assets/fonts/ChakraPetch-Regular.ttf`, SIL Open Font License 1.1, Cadson Demak) for the bundled UI font
 - SDL3 for windowing, input and Android surface integration through the ReXGlue SDK
 
