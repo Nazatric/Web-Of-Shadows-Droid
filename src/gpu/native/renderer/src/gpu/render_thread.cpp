@@ -49,6 +49,9 @@ struct Queue {
   alignas(64) std::atomic<u64> head{0};
   alignas(64) std::atomic<u64> tail{0};
   alignas(64) std::atomic<u64> executed{0};
+  // Threads blocked in RenderThreadWait. PublishExecuted skips the condition-variable
+  // lock/notify while this is zero, so publishing after every queued command is cheap.
+  alignas(64) std::atomic<u32> waiters{0};
   alignas(64) std::atomic<bool> consumer_sleeping{false};
   std::atomic<bool> producer_sleeping{false};
   std::atomic<bool> active{false};
@@ -79,9 +82,11 @@ Queue &queue() {
 }
 
 void PublishExecuted(Queue &q, u64 seq) {
-  q.executed.store(seq, std::memory_order_release);
-  std::lock_guard lock(q.cv_mutex);
-  q.cv_done.notify_all();
+  q.executed.store(seq, std::memory_order_seq_cst);
+  if (q.waiters.load(std::memory_order_seq_cst) != 0) {
+    std::lock_guard lock(q.cv_mutex);
+    q.cv_done.notify_all();
+  }
 }
 
 void Prefetch(const RenderCommand &c) {
@@ -111,7 +116,6 @@ void Execute(VideoState &s, Queue &q, RenderCommand &c) {
     break;
   case RenderCommandType::Present:
     PresentLocked(s, c.va);
-    PublishExecuted(q, c.seq);
     break;
   case RenderCommandType::Unlock:
     NotifyResourceUnlockedLocked(s, c.va);
@@ -239,6 +243,7 @@ void WorkerMain() {
           Prefetch(q.slots[(head + sort_order[i + 1]) & kQueueMask]);
         Execute(s, q, q.slots[(head + sort_order[i]) & kQueueMask]);
       }
+      PublishExecuted(q, q.slots[(head + run - 1) & kQueueMask].seq);
       head += run;
       s.perf.sorted_draws += run;
       s.perf.sort_runs++;
@@ -260,6 +265,10 @@ void WorkerMain() {
       if (i + 1 < n)
         Prefetch(q.slots[(head + 1) & kQueueMask]);
       Execute(s, q, c);
+      // Advance the honest-fence sequence for every command, not only Present: the guest
+      // waits on fences issued for draws mid-frame (e.g. streaming/resource reuse) and would
+      // otherwise block in wos_rt_wait until a Present that cannot be reached while it waits.
+      PublishExecuted(q, c.seq);
       ++head;
       if ((head & (kPublishEvery - 1)) == 0 || i + 1 == n)
         PublishHead(q, head);
@@ -368,10 +377,12 @@ void RenderThreadWait(u64 seq) {
   if (q.executed.load(std::memory_order_acquire) >= seq)
     return;
   std::unique_lock lock(q.cv_mutex);
+  q.waiters.fetch_add(1, std::memory_order_seq_cst);
   q.cv_done.wait(lock, [&] {
-    return q.executed.load(std::memory_order_acquire) >= seq ||
+    return q.executed.load(std::memory_order_seq_cst) >= seq ||
            q.stop.load(std::memory_order_relaxed) || !q.active.load(std::memory_order_relaxed);
   });
+  q.waiters.fetch_sub(1, std::memory_order_seq_cst);
 }
 
 void RenderThreadUnlock(u32 resource_va) {
