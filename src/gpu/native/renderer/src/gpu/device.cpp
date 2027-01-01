@@ -332,9 +332,18 @@ bool BuildNullTextureDescriptors(VideoState &s) {
       EOT_ERROR("Create null texture view {} failed", i);
       return false;
     }
-    s.texture_descriptor_set->setTexture(i, texture.get(),
-                                         plume::RenderTextureLayout::SHADER_READ,
-                                         view.get());
+    if (i == kNullTextureCubeDescriptorIndex && s.cube_descriptor_set) {
+      auto *cube_view = view.get();
+      for (u32 slot = 0; slot < s.cube_texture_count; ++slot) {
+        if (slot < kNullTextureDescriptorCount)
+          s.cube_descriptor_set->setTexture(slot, texture.get(),
+                                            plume::RenderTextureLayout::SHADER_READ, cube_view);
+      }
+    } else {
+      s.texture_descriptor_set->setTexture(i, texture.get(),
+                                           plume::RenderTextureLayout::SHADER_READ,
+                                           view.get());
+    }
     s.null_textures[i] = std::move(texture);
     s.null_texture_views[i] = std::move(view);
   }
@@ -1447,7 +1456,8 @@ std::unique_ptr<plume::RenderShader> CreateHostShaderPatched(VideoState &s, cons
                                                              const char *name) {
   if (!s.device->getCapabilities().descriptorIndexing && data && size) {
     std::vector<u8> patched(static_cast<const u8 *>(data), static_cast<const u8 *>(data) + size);
-    if (!PatchSpirvNonBindless(patched, s.bindless_texture_count, s.bindless_sampler_count)) {
+    if (!PatchSpirvNonBindless(patched, s.bindless_texture_count, s.cube_texture_count,
+                              s.bindless_sampler_count)) {
       EOT_ERROR("[gpu] PatchSpirvNonBindless failed for host shader {}", name ? name : "?");
       return nullptr;
     }
@@ -1588,12 +1598,78 @@ bool BuildPipelineLayout(VideoState &s) {
   s.ssbo_offset_alignment = std::max<u64>(256u, caps.minStorageBufferOffsetAlignment);
 
   const u32 device_bindless = caps.maxBindlessTextures;
-  const u32 max_tex_cap = caps.descriptorIndexing ? kBindlessTextureCount : 4096u;
-  s.bindless_texture_count =
-      device_bindless > 0 ? std::min(device_bindless, max_tex_cap) : max_tex_cap;
-  if (s.bindless_texture_count < kNullTextureDescriptorCount + 4u) {
-    EOT_ERROR("[gpu] device texture descriptor limit too small: {}", s.bindless_texture_count);
-    return false;
+#if defined(EOT_D3D12)
+  const bool split_nonbindless = false;
+#else
+  const bool split_nonbindless = !caps.descriptorIndexing;
+#endif
+  const u32 max_tex_cap =
+      (caps.descriptorIndexing || !split_nonbindless) ? kBindlessTextureCount : 4096u;
+  u32 total_texture_budget = 0;
+  if (!split_nonbindless) {
+    s.bindless_texture_count =
+        device_bindless > 0 ? std::min(device_bindless, max_tex_cap) : max_tex_cap;
+    s.cube_texture_count = s.bindless_texture_count;
+    if (s.bindless_texture_count < kNullTextureDescriptorCount + 4u) {
+      EOT_ERROR("[gpu] device texture descriptor limit too small: {}", s.bindless_texture_count);
+      return false;
+    }
+  } else {
+    // On non-bindless drivers, the two image descriptor sets at sets 0 and 2 both count
+    // against maxDescriptorSetSampledImages (per set) and maxPerStageDescriptorSampledImages
+    // (across sets in the pipeline layout, including the 1-slot dummy set 1 when used).
+    u32 per_set_limit = device_bindless;
+    u32 per_stage_limit = device_bindless > 0 ? device_bindless * 2u : 4096u;
+#if !defined(EOT_D3D12)
+    if (auto *vk_dev = static_cast<plume::VulkanDevice *>(s.device.get())) {
+      const auto &limits = vk_dev->physicalDeviceProperties.limits;
+      if (limits.maxDescriptorSetSampledImages > 0)
+        per_set_limit = std::min<u32>(limits.maxDescriptorSetSampledImages, 4096u);
+      if (limits.maxPerStageDescriptorSampledImages > 0)
+        per_stage_limit = std::min<u32>(limits.maxPerStageDescriptorSampledImages, 4096u);
+    }
+#endif
+    if (per_set_limit == 0 || per_stage_limit == 0) {
+      EOT_ERROR("[gpu] device sampled-image limits unavailable (set {}, stage {})",
+                per_set_limit, per_stage_limit);
+      return false;
+    }
+    const u32 dummy_images = s.use_dynamic_ssbo ? 0u : 1u;
+    const u32 min_per_heap = kNullTextureDescriptorCount + 4u;
+    if (per_set_limit < min_per_heap ||
+        per_stage_limit < dummy_images + 2u * min_per_heap) {
+      EOT_ERROR("[gpu] device sampled-image per-stage budget too small for split heaps: {} "
+                "(per-set {}, dummy {})", per_stage_limit, per_set_limit, dummy_images);
+      return false;
+    }
+    const u32 total_cap = std::min<u32>(per_set_limit * 2u, per_stage_limit - dummy_images);
+    u32 cube_slots = std::max<u32>(min_per_heap, total_cap / 4u);
+    cube_slots = std::min<u32>(cube_slots, per_set_limit);
+    cube_slots = std::min<u32>(cube_slots, total_cap - min_per_heap);
+    if (cube_slots < min_per_heap) {
+      EOT_ERROR("[gpu] device cube heap budget too small: {} (per-set {}, per-stage {})",
+                cube_slots, per_set_limit, per_stage_limit);
+      return false;
+    }
+    u32 noncube_slots = std::min<u32>(per_set_limit, total_cap - cube_slots);
+    if (noncube_slots < min_per_heap) {
+      noncube_slots = min_per_heap;
+      if (cube_slots + noncube_slots > per_stage_limit - dummy_images) {
+        cube_slots = per_stage_limit - dummy_images - noncube_slots;
+        if (cube_slots < min_per_heap) {
+          EOT_ERROR("[gpu] device texture heaps cannot split within limits: per-set {}, "
+                    "per-stage {}, min {}", per_set_limit, per_stage_limit, min_per_heap);
+          return false;
+        }
+      }
+    }
+    s.cube_texture_count = cube_slots;
+    s.bindless_texture_count = noncube_slots;
+    total_texture_budget = noncube_slots + cube_slots;
+    EOT_INFO("[gpu] non-bindless texture heaps split: set0 non-cube={} set2 cube={} total={} "
+             "(per-set {}, per-stage {}, set1_dummy={})",
+             s.bindless_texture_count, s.cube_texture_count, total_texture_budget,
+             per_set_limit, per_stage_limit, dummy_images);
   }
   if (s.bindless_texture_count < kBindlessTextureCount) {
     EOT_WARN("[gpu] clamping texture heap from {} to {} slots (device limit {}, bindless={})",
@@ -1618,6 +1694,19 @@ bool BuildPipelineLayout(VideoState &s) {
     EOT_ERROR("createDescriptorSet for the texture heap failed");
     return false;
   }
+  plume::RenderDescriptorSetBuilder cube_set_builder;
+  if (split_nonbindless) {
+    cube_set_builder.begin();
+    cube_set_builder.addTexture(0, s.cube_texture_count);
+    cube_set_builder.end(false, s.cube_texture_count);
+    s.cube_descriptor_set = cube_set_builder.create(s.device.get());
+    if (!s.cube_descriptor_set) {
+      EOT_ERROR("createDescriptorSet for the cube texture heap failed");
+      return false;
+    }
+  } else {
+    s.cube_descriptor_set.reset();
+  }
   for (auto &graveyard : s.descriptor_graveyard)
     graveyard.clear();
   s.descriptor_slot_used.assign(s.bindless_texture_count, false);
@@ -1631,15 +1720,39 @@ bool BuildPipelineLayout(VideoState &s) {
   s.descriptor_peak = s.descriptor_active;
   s.descriptor_exhausted = 0;
   s.descriptor_recycled = 0;
+  if (s.cube_descriptor_set) {
+    s.cube_descriptor_slot_used.assign(s.cube_texture_count, false);
+    s.cube_descriptor_free_list.clear();
+    s.cube_descriptor_free_list.reserve(s.cube_texture_count - kNullTextureDescriptorCount);
+    for (u32 i = s.cube_texture_count; i > kNullTextureDescriptorCount; --i)
+      s.cube_descriptor_free_list.push_back(i - 1);
+    for (u32 i = 0; i < kNullTextureDescriptorCount; ++i)
+      s.cube_descriptor_slot_used[i] = true;
+    s.cube_descriptor_active = kNullTextureDescriptorCount;
+    s.cube_descriptor_peak = s.cube_descriptor_active;
+    s.cube_descriptor_exhausted = 0;
+    s.cube_descriptor_recycled = 0;
+  }
   if (!BuildNullTextureDescriptors(s))
     return false;
-  // On non-bindless drivers (e.g. Adreno 618 Vulkan 1.1) fill every unused slot with the null 2D
+  // On non-bindless drivers (e.g. Adreno 618 Vulkan 1.1) fill every unused slot with the null
   // view so no descriptor in the fixed-size array is ever left uninitialized.
-  if (!caps.descriptorIndexing) {
+  if (split_nonbindless) {
+    auto *null2d = s.null_textures[kNullTexture2DDescriptorIndex].get();
+    auto *null2d_view = s.null_texture_views[kNullTexture2DDescriptorIndex].get();
+    s.texture_descriptor_set->setTexture(kNullTextureCubeDescriptorIndex, null2d,
+                                         plume::RenderTextureLayout::SHADER_READ, null2d_view);
     for (u32 i = kNullTextureDescriptorCount; i < s.bindless_texture_count; ++i) {
-      s.texture_descriptor_set->setTexture(i, s.null_textures[kNullTexture2DDescriptorIndex].get(),
-                                           plume::RenderTextureLayout::SHADER_READ,
-                                           s.null_texture_views[kNullTexture2DDescriptorIndex].get());
+      s.texture_descriptor_set->setTexture(i, null2d,
+                                           plume::RenderTextureLayout::SHADER_READ, null2d_view);
+    }
+    if (s.cube_descriptor_set) {
+      auto *null_cube = s.null_textures[kNullTextureCubeDescriptorIndex].get();
+      auto *null_cube_view = s.null_texture_views[kNullTextureCubeDescriptorIndex].get();
+      for (u32 i = kNullTextureDescriptorCount; i < s.cube_texture_count; ++i) {
+        s.cube_descriptor_set->setTexture(i, null_cube,
+                                          plume::RenderTextureLayout::SHADER_READ, null_cube_view);
+      }
     }
   }
   // WoS port (fix101): opaque white, sampled in place of a resolve target whose memory a
@@ -1694,7 +1807,10 @@ bool BuildPipelineLayout(VideoState &s) {
     layout_builder.addDescriptorSet(dummy_set_builder);
   }
 
-  layout_builder.addDescriptorSet(tex_set_builder);
+  if (s.cube_descriptor_set)
+    layout_builder.addDescriptorSet(cube_set_builder);
+  else
+    layout_builder.addDescriptorSet(tex_set_builder);
 
   plume::RenderDescriptorSetBuilder sampler_set_builder;
   sampler_set_builder.begin();

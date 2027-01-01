@@ -54,7 +54,8 @@ bool HostShaderSpecConstantsBaked(VideoState &s);
 // WoS port: rewrite image/sampler OpTypeRuntimeArray declarations to fixed-size OpTypeArray
 // and strip descriptor-indexing capabilities/extensions/NonUniform decorations for drivers with
 // descriptorIndexing == false (e.g. Adreno 618 Vulkan 1.1). Returns false if malformed.
-bool PatchSpirvNonBindless(std::vector<u8> &spirv, u32 tex_count, u32 sampler_count);
+bool PatchSpirvNonBindless(std::vector<u8> &spirv, u32 tex_count, u32 cube_count,
+                           u32 sampler_count);
 
 // WoS port: guard every GLSL.std.450 Log2(x) call with FMax(x, 1.17549435e-38f) and strip
 // RelaxedPrecision on its result so Log2(0.0) cannot produce undefined fog/pow values on mobile
@@ -63,7 +64,7 @@ bool GuardSpirvLog2(std::vector<u8> &spirv);
 
 // Exposed for standalone spirv-val verification across all 1,161 guest shaders.
 bool BakeSpirvForStockAdreno(std::vector<u8> &spirv, u32 spec_value, bool bindless_supported,
-                             u32 tex_count, u32 sampler_count);
+                             u32 tex_count, u32 cube_count, u32 sampler_count);
 
 plume::RenderShader *ResolveHostShader(VideoState &s, GuestShader &shader, u32 spec_mask,
                                        VsVariant variant = VsVariant::Trimmed);

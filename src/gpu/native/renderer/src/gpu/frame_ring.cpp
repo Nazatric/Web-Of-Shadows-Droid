@@ -88,7 +88,7 @@ void BeginCommandList(VideoState &s) {
   s.command_list->setGraphicsDescriptorSet(s.texture_descriptor_set.get(), 0);
   if (!s.use_dynamic_ssbo && s.dummy_descriptor_set)
     s.command_list->setGraphicsDescriptorSet(s.dummy_descriptor_set.get(), 1);
-  s.command_list->setGraphicsDescriptorSet(s.texture_descriptor_set.get(), 2);
+  s.command_list->setGraphicsDescriptorSet(CubeTextureDescriptorSet(s), 2);
   s.command_list->setGraphicsDescriptorSet(s.sampler_descriptor_set.get(), 3);
   s.command_list_open = true;
   // Resolve copies queued before this list opened (see gpu/resolve.cpp) are recorded here.
@@ -217,6 +217,9 @@ void ParkHostTexture(VideoState &s, HostTexture &host) {
   const u64 bytes = host.texture ? HostTextureBytes(host) : 0;
   if (host.texture && s.host_texture_pool.size() < kHostTexturePoolMax &&
       bytes <= kHostTexturePoolMaxBytes) {
+    // Parked textures are not sampled while idle; release their descriptor slots now so
+    // non-bindless fixed heaps do not stay occupied by pooled host images.
+    ReleaseTextureSRVLocked(s, host);
     VideoState::PooledHostTexture entry;
     entry.host = std::move(host);
     entry.freedFrame = s.guest_frames;
@@ -532,35 +535,49 @@ void UploadRingFlushSlot(u32 slot) {
   }
 }
 
-u32 AllocateDescriptorSlot(VideoState &s) {
-  while (!s.descriptor_free_list.empty()) {
-    const u32 slot = s.descriptor_free_list.back();
-    s.descriptor_free_list.pop_back();
-    if (slot < kNullTextureDescriptorCount || slot >= s.descriptor_slot_used.size() ||
-        s.descriptor_slot_used[slot])
+u32 AllocateDescriptorSlotInternal(VideoState &s, bool use_cube) {
+  bool use_cube_heap = use_cube && s.cube_descriptor_set != nullptr;
+  auto &free_list = use_cube_heap ? s.cube_descriptor_free_list : s.descriptor_free_list;
+  auto &slot_used = use_cube_heap ? s.cube_descriptor_slot_used : s.descriptor_slot_used;
+  u32 &active = use_cube_heap ? s.cube_descriptor_active : s.descriptor_active;
+  u32 &peak = use_cube_heap ? s.cube_descriptor_peak : s.descriptor_peak;
+  u64 &recycled = use_cube_heap ? s.cube_descriptor_recycled : s.descriptor_recycled;
+  while (!free_list.empty()) {
+    const u32 slot = free_list.back();
+    free_list.pop_back();
+    if (slot < kNullTextureDescriptorCount || slot >= slot_used.size() || slot_used[slot])
       continue;
-    s.descriptor_slot_used[slot] = true;
-    s.descriptor_active++;
-    s.descriptor_peak = std::max(s.descriptor_peak, s.descriptor_active);
-    s.descriptor_recycled++;
+    slot_used[slot] = true;
+    active++;
+    peak = std::max(peak, active);
+    recycled++;
     return slot;
   }
   return kInvalidDescriptorIndex;
 }
 
+u32 AllocateDescriptorSlot(VideoState &s) {
+  return AllocateDescriptorSlotInternal(s, false);
+}
+
 void DrainDescriptorSlotsLocked(VideoState &s, u32 slot) {
   for (const auto &d : s.descriptor_graveyard[slot]) {
-    if (s.texture_descriptor_set) {
-      s.texture_descriptor_set->setTexture(d.slot, s.null_textures[d.null_index].get(),
-                                           plume::RenderTextureLayout::SHADER_READ,
-                                           s.null_texture_views[d.null_index].get());
+    const bool use_cube_heap = d.cube && s.cube_descriptor_set != nullptr;
+    plume::RenderDescriptorSet *set =
+        use_cube_heap ? s.cube_descriptor_set.get() : s.texture_descriptor_set.get();
+    if (set) {
+      set->setTexture(d.slot, s.null_textures[d.null_index].get(),
+                      plume::RenderTextureLayout::SHADER_READ,
+                      s.null_texture_views[d.null_index].get());
     }
-    if (d.slot >= kNullTextureDescriptorCount && d.slot < s.descriptor_slot_used.size() &&
-        s.descriptor_slot_used[d.slot]) {
-      s.descriptor_slot_used[d.slot] = false;
-      if (s.descriptor_active > 0)
-        s.descriptor_active--;
-      s.descriptor_free_list.push_back(d.slot);
+    auto &slot_used = use_cube_heap ? s.cube_descriptor_slot_used : s.descriptor_slot_used;
+    auto &free_list = use_cube_heap ? s.cube_descriptor_free_list : s.descriptor_free_list;
+    u32 &active = use_cube_heap ? s.cube_descriptor_active : s.descriptor_active;
+    if (d.slot >= kNullTextureDescriptorCount && d.slot < slot_used.size() && slot_used[d.slot]) {
+      slot_used[d.slot] = false;
+      if (active > 0)
+        active--;
+      free_list.push_back(d.slot);
     }
   }
   s.descriptor_graveyard[slot].clear();
@@ -602,17 +619,42 @@ plume::RenderSwizzle ToHostSwizzle(u32 source) {
 }
 
 u32 PublishView(VideoState &s, HostTexture &host, plume::RenderTextureView *view) {
-  const u32 slot = AllocateDescriptorSlot(s);
+  const bool use_cube_heap =
+      s.cube_descriptor_set != nullptr &&
+      host.viewDimension == plume::RenderTextureViewDimension::TEXTURE_CUBE;
+  if (s.cube_descriptor_set && !s.device->getCapabilities().descriptorIndexing) {
+    auto &free_list = use_cube_heap ? s.cube_descriptor_free_list : s.descriptor_free_list;
+    const size_t low_water = use_cube_heap ? 8u : 16u;
+    u64 &heap_idx = use_cube_heap ? s.descriptor_pressure_frame[1] : s.descriptor_pressure_frame[0];
+    if (free_list.size() <= low_water && heap_idx != s.guest_frames) {
+      heap_idx = s.guest_frames;
+      ReclaimGuestTexturesForDescriptorPressure(s, use_cube_heap, use_cube_heap ? 16u : 32u);
+    }
+  }
+  const u32 slot = AllocateDescriptorSlotInternal(s, use_cube_heap);
   if (slot == kInvalidDescriptorIndex) {
-    s.descriptor_exhausted++;
-    if (s.descriptor_exhausted <= 8)
-      EOT_ERROR("bindless texture heap full at {} slots (active {}, peak {}, retired pending {}+{})",
-                s.bindless_texture_count, s.descriptor_active, s.descriptor_peak,
+    u32 &exhausted = use_cube_heap ? s.cube_descriptor_exhausted : s.descriptor_exhausted;
+    const u32 capacity = use_cube_heap ? s.cube_texture_count : s.bindless_texture_count;
+    const u32 active = use_cube_heap ? s.cube_descriptor_active : s.descriptor_active;
+    const u32 peak = use_cube_heap ? s.cube_descriptor_peak : s.descriptor_peak;
+    exhausted++;
+    if (exhausted <= 8) {
+      EOT_ERROR("{} texture heap full at {} slots (active {}, peak {}, retired pending {}+{})",
+                use_cube_heap ? "cube" : "bindless", capacity, active, peak,
                 s.descriptor_graveyard[0].size(), s.descriptor_graveyard[1].size());
+    }
+    if (!s.device->getCapabilities().descriptorIndexing) {
+      u32 heap_idx = use_cube_heap ? 1u : 0u;
+      if (s.descriptor_pressure_frame[heap_idx] != s.guest_frames) {
+        s.descriptor_pressure_frame[heap_idx] = s.guest_frames;
+        ReclaimGuestTexturesForDescriptorPressure(s, use_cube_heap, 24);
+      }
+    }
     return kInvalidDescriptorIndex;
   }
-  s.texture_descriptor_set->setTexture(slot, host.texture.get(),
-                                       plume::RenderTextureLayout::SHADER_READ, view);
+  plume::RenderDescriptorSet *set =
+      use_cube_heap ? s.cube_descriptor_set.get() : s.texture_descriptor_set.get();
+  set->setTexture(slot, host.texture.get(), plume::RenderTextureLayout::SHADER_READ, view);
   return slot;
 }
 
@@ -657,18 +699,24 @@ u32 BindStencilSRVLocked(VideoState &s, HostTexture &host) {
 
 void ReleaseTextureSRVLocked(VideoState &s, HostTexture &host) {
   const u32 null_index = NullIndexFor(host);
+  const bool use_cube_heap =
+      s.cube_descriptor_set != nullptr &&
+      host.viewDimension == plume::RenderTextureViewDimension::TEXTURE_CUBE;
   s.texture_generation.fetch_add(1, std::memory_order_relaxed);
   if (host.descriptorIndex != kInvalidDescriptorIndex) {
-    s.descriptor_graveyard[s.recording_slot()].push_back({host.descriptorIndex, null_index});
+    s.descriptor_graveyard[s.recording_slot()].push_back(
+        {host.descriptorIndex, null_index, use_cube_heap});
     host.descriptorIndex = kInvalidDescriptorIndex;
   }
   if (host.stencilDescriptorIndex != kInvalidDescriptorIndex) {
-    s.descriptor_graveyard[s.recording_slot()].push_back({host.stencilDescriptorIndex, null_index});
+    s.descriptor_graveyard[s.recording_slot()].push_back(
+        {host.stencilDescriptorIndex, null_index, false});
     host.stencilDescriptorIndex = kInvalidDescriptorIndex;
   }
   for (auto &[swizzle, srv] : host.swizzledSrvs) {
     if (srv.descriptorIndex != kInvalidDescriptorIndex)
-      s.descriptor_graveyard[s.recording_slot()].push_back({srv.descriptorIndex, null_index});
+      s.descriptor_graveyard[s.recording_slot()].push_back(
+          {srv.descriptorIndex, null_index, use_cube_heap});
     if (srv.view)
       ParkView(s, std::move(srv.view));
   }

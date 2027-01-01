@@ -240,8 +240,10 @@ struct VideoState {
 
   std::unique_ptr<plume::RenderPipelineLayout> pipeline_layout;
   std::unique_ptr<plume::RenderDescriptorSet> texture_descriptor_set;
+  std::unique_ptr<plume::RenderDescriptorSet> cube_descriptor_set;
   std::unique_ptr<plume::RenderDescriptorSet> dummy_descriptor_set;
   u32 bindless_texture_count = kBindlessTextureCount;
+  u32 cube_texture_count = kBindlessTextureCount;
   u32 bindless_sampler_count = kBindlessSamplerCount;
   bool use_dynamic_ssbo = false;
   u64 ssbo_offset_alignment = 256;
@@ -253,6 +255,14 @@ struct VideoState {
   u32 descriptor_peak = 0;
   u32 descriptor_exhausted = 0;
   u64 descriptor_recycled = 0;
+  // Non-bindless split heaps: set 0 = 2D/3D (non-cube), set 2 = cube.
+  std::vector<bool> cube_descriptor_slot_used;
+  std::vector<u32> cube_descriptor_free_list;
+  u32 cube_descriptor_active = 0;
+  u32 cube_descriptor_peak = 0;
+  u32 cube_descriptor_exhausted = 0;
+  u64 cube_descriptor_recycled = 0;
+  u64 descriptor_pressure_frame[2] = {~0ull, ~0ull};
   std::unique_ptr<plume::RenderTexture> null_textures[kNullTextureDescriptorCount];
   std::unique_ptr<plume::RenderTextureView> null_texture_views[kNullTextureDescriptorCount];
   bool null_texture_barriers_submitted = false;
@@ -324,6 +334,7 @@ struct VideoState {
   struct RetiredDescriptorSlot {
     u32 slot;
     u32 null_index;
+    bool cube = false;
   };
   std::vector<RetiredDescriptorSlot> descriptor_graveyard[kNumFrames];
 
@@ -547,6 +558,10 @@ void DestroyHostTexture(VideoState &s, HostTexture &host);
 
 u32 AllocateDescriptorSlot(VideoState &s);
 u32 BindTextureSRVLocked(VideoState &s, HostTexture &host);
+u32 ReclaimGuestTexturesForDescriptorPressure(VideoState &s, bool cube_heap, u32 want);
+inline plume::RenderDescriptorSet *CubeTextureDescriptorSet(VideoState &s) {
+  return s.cube_descriptor_set ? s.cube_descriptor_set.get() : s.texture_descriptor_set.get();
+}
 u32 BindTextureSRVSwizzledLocked(VideoState &s, HostTexture &host, u32 swizzle);
 void ReleaseTextureSRVLocked(VideoState &s, HostTexture &host);
 void DrainDescriptorSlotsLocked(VideoState &s, u32 slot);

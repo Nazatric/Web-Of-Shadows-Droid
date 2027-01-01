@@ -135,7 +135,8 @@ bool OverlayDrawer::EnsureResources(VideoState &s) {
 #if !defined(EOT_D3D12)
   if (!s.device->getCapabilities().descriptorIndexing) {
     std::vector<u8> patched(g_imgui_ps_spirv, g_imgui_ps_spirv + sizeof(g_imgui_ps_spirv));
-    if (PatchSpirvNonBindless(patched, s.bindless_texture_count, s.bindless_sampler_count))
+    if (PatchSpirvNonBindless(patched, s.bindless_texture_count, s.cube_texture_count,
+                              s.bindless_sampler_count))
       ps_ = s.device->createShader(patched.data(), patched.size(), "main", kHostShaderFormat);
   } else
 #endif

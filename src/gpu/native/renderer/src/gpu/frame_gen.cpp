@@ -1371,7 +1371,7 @@ FgFrameResult FrameGenProcessFrame(VideoState &s, HostTexture &front, u32 src_sr
   if (!s.use_dynamic_ssbo && s.dummy_descriptor_set) {
     cmd->setGraphicsDescriptorSet(s.dummy_descriptor_set.get(), 1);
   }
-  cmd->setGraphicsDescriptorSet(s.texture_descriptor_set.get(), 2);
+  cmd->setGraphicsDescriptorSet(CubeTextureDescriptorSet(s), 2);
   cmd->setGraphicsDescriptorSet(s.sampler_descriptor_set.get(), 3);
   s.bound_pipeline = nullptr;
   s.bound_framebuffer = nullptr;
@@ -1452,7 +1452,7 @@ bool FrameGenPresentRealAfterMidpoint(VideoState &s, HostTexture &front_tex, u32
   if (!s.use_dynamic_ssbo && s.dummy_descriptor_set) {
     cmd->setGraphicsDescriptorSet(s.dummy_descriptor_set.get(), 1);
   }
-  cmd->setGraphicsDescriptorSet(s.texture_descriptor_set.get(), 2);
+  cmd->setGraphicsDescriptorSet(CubeTextureDescriptorSet(s), 2);
   cmd->setGraphicsDescriptorSet(s.sampler_descriptor_set.get(), 3);
 
   plume::RenderTexture *back = s.swap_chain->getTexture(image);

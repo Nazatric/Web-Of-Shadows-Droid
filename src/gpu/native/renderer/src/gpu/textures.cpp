@@ -1582,6 +1582,102 @@ void EvictStaleGuestTextures(VideoState &s) {
   }
   if (evicted)
     s.texture_generation.fetch_add(1, std::memory_order_relaxed);
+  // Non-bindless split heaps have a small fixed capacity (e.g. 192 non-cube + 64 cube on
+  // Mali). Keep headroom by retiring least-recently-used idle uploaded textures before the
+  // descriptor arrays fill, so live draws and UI atlases can always bind.
+  if (!s.device->getCapabilities().descriptorIndexing && s.cube_descriptor_set) {
+    const u32 pending = static_cast<u32>(s.descriptor_graveyard[0].size() +
+                                         s.descriptor_graveyard[1].size());
+    if (s.descriptor_free_list.size() < 24 && pending < 24)
+      ReclaimGuestTexturesForDescriptorPressure(s, false, 24);
+    if (s.cube_descriptor_free_list.size() < 12 && pending < 24)
+      ReclaimGuestTexturesForDescriptorPressure(s, true, 12);
+  }
+}
+
+u32 ReclaimGuestTexturesForDescriptorPressure(VideoState &s, bool cube_heap, u32 want) {
+  if (want == 0 || !s.cube_descriptor_set)
+    return 0;
+  struct Candidate {
+    u64 last_use;
+    u32 va;
+  };
+  std::vector<Candidate> candidates;
+  candidates.reserve(s.textures.size());
+  for (const auto &kv : s.textures) {
+    const auto &slot = kv.second;
+    if (!slot || !slot->host.texture || slot->resolveOwned || slot->host.isDepth)
+      continue;
+    const bool is_cube =
+        slot->host.viewDimension == plume::RenderTextureViewDimension::TEXTURE_CUBE;
+    if (is_cube != cube_heap)
+      continue;
+    if (slot->host.descriptorIndex == kInvalidDescriptorIndex &&
+        slot->host.stencilDescriptorIndex == kInvalidDescriptorIndex &&
+        slot->host.swizzledSrvs.empty())
+      continue;
+    if (slot->lastUseFrame + kNumFrames > s.guest_frames)
+      continue;
+    bool bound = false;
+    for (GuestTexture *b : s.draw_bound_textures)
+      bound = bound || (b == slot.get());
+    if (bound)
+      continue;
+    if (!ReadyToRetire(s, slot))
+      continue;
+    candidates.push_back({slot->lastUseFrame, kv.first});
+  }
+  std::sort(candidates.begin(), candidates.end(),
+            [](const Candidate &a, const Candidate &b) {
+              if (a.last_use != b.last_use)
+                return a.last_use < b.last_use;
+              return a.va < b.va;
+            });
+  u32 reclaimed = 0;
+  for (const Candidate &c : candidates) {
+    if (reclaimed >= want)
+      break;
+    auto it = s.textures.find(c.va);
+    if (it == s.textures.end() || !it->second || it->second->resolveOwned ||
+        it->second->lastUseFrame + kNumFrames > s.guest_frames)
+      continue;
+    auto slot = it->second;
+    if (slot.use_count() != 1 || !ReadyToRetire(s, slot))
+      continue;
+    if (s.pending_transition_count > 0 && s.command_list_open) {
+      const u32 n = s.pending_transition_count;
+      s.pending_transition_count = 0;
+      TransitionManyLocked(s, s.pending_transitions, n);
+    } else {
+      s.pending_transition_count = 0;
+    }
+    for (GuestTexture *&b : s.draw_bound_textures) {
+      if (b == slot.get())
+        b = nullptr;
+    }
+    TextureReleaseBorrower(s, *slot);
+    FlushAliasDependents(s, *slot);
+    ParkHostTexture(s, slot->host);
+    BuryGuestTexture(slot);
+    infos().erase(it->first);
+    s.textures.erase(it);
+    s.perf.textures_evicted++;
+    reclaimed++;
+  }
+  if (reclaimed > 0) {
+    s.texture_generation.fetch_add(1, std::memory_order_relaxed);
+    static std::atomic<u32> pressure_logs{0};
+    if (pressure_logs.fetch_add(1, std::memory_order_relaxed) < 32) {
+      EOT_INFO("[gpu] descriptor pressure evict: reclaimed {} {} texture(s) (free {} / {}, "
+               "active {}/{})",
+               reclaimed, cube_heap ? "cube" : "non-cube",
+               cube_heap ? s.cube_descriptor_free_list.size() : s.descriptor_free_list.size(),
+               cube_heap ? s.cube_texture_count : s.bindless_texture_count,
+               cube_heap ? s.cube_descriptor_active : s.descriptor_active,
+               cube_heap ? s.cube_texture_count : s.bindless_texture_count);
+    }
+  }
+  return reclaimed;
 }
 
 void PreloadAnnouncedTextures(VideoState &s, f64 budget_ms) {
@@ -1990,6 +2086,7 @@ static bool GuestBaseHasData(const GuestTexture &t, const TextureInfo &info) {
 u32 PrepareTextureForSampling(VideoState &s, GuestTexture &t, u32 swizzle) {
   if (!t.host.texture)
     return kInvalidDescriptorIndex;
+  t.lastUseFrame = s.guest_frames;
   swizzle = SamplingSwizzle(t, swizzle);
   const u64 seq = ResourceUnlockSeq(t.va);
   // WoS port (fix82): the black blocks on the roads. Memory the game once resolved into stays

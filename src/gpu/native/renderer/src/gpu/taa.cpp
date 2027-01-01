@@ -232,7 +232,8 @@ bool EnsureShader(VideoState &s, State &st, plume::RenderFormat format) {
 #if !defined(EOT_D3D12)
     if (!s.device->getCapabilities().descriptorIndexing) {
       std::vector<u8> patched(g_taa_ps_spirv, g_taa_ps_spirv + sizeof(g_taa_ps_spirv));
-      if (PatchSpirvNonBindless(patched, s.bindless_texture_count, s.bindless_sampler_count))
+      if (PatchSpirvNonBindless(patched, s.bindless_texture_count, s.cube_texture_count,
+                              s.bindless_sampler_count))
         st.ps = s.device->createShader(patched.data(), patched.size(), "main", kHostShaderFormat);
     } else
 #endif
@@ -806,7 +807,8 @@ bool EnsureResolvePipeline(VideoState &s, u32 samples) {
 #if !defined(EOT_D3D12)
       if (!s.device->getCapabilities().descriptorIndexing) {
         std::vector<u8> patched(static_cast<const u8 *>(data), static_cast<const u8 *>(data) + size);
-        if (!PatchSpirvNonBindless(patched, s.bindless_texture_count, s.bindless_sampler_count))
+        if (!PatchSpirvNonBindless(patched, s.bindless_texture_count, s.cube_texture_count,
+                              s.bindless_sampler_count))
           return std::unique_ptr<plume::RenderShader>{};
         return s.device->createShader(patched.data(), patched.size(), "main", kHostShaderFormat);
       }

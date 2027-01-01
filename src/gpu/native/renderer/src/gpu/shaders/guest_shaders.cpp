@@ -940,7 +940,8 @@ bool RewritePsb64ToDynamicSsbo(std::vector<u8> &spirv) {
 
 } // namespace
 
-bool PatchSpirvNonBindless(std::vector<u8> &spirv, u32 tex_count, u32 sampler_count) {
+bool PatchSpirvNonBindless(std::vector<u8> &spirv, u32 tex_count, u32 cube_count,
+                           u32 sampler_count) {
   constexpr u32 kSpirvMagic = 0x07230203u;
   constexpr u32 kOpExtension = 10;
   constexpr u32 kOpCapability = 17;
@@ -949,9 +950,12 @@ bool PatchSpirvNonBindless(std::vector<u8> &spirv, u32 tex_count, u32 sampler_co
   constexpr u32 kOpTypeSampler = 26;
   constexpr u32 kOpTypeArray = 28;
   constexpr u32 kOpTypeRuntimeArray = 29;
+  constexpr u32 kOpTypePointer = 32;
   constexpr u32 kOpConstant = 43;
+  constexpr u32 kOpVariable = 59;
   constexpr u32 kOpDecorate = 71;
   constexpr u32 kDecorationNonUniform = 39;
+  constexpr u32 kDecorationDescriptorSet = 34;
   constexpr u32 kCapabilityShaderNonUniform = 5301;
   constexpr u32 kCapabilityRuntimeDescriptorArray = 5302;
   constexpr u32 kCapabilitySampledImageArrayNonUniformIndexing = 5305;
@@ -967,14 +971,19 @@ bool PatchSpirvNonBindless(std::vector<u8> &spirv, u32 tex_count, u32 sampler_co
     return false;
 
   tex_count = std::max(tex_count, 1u);
+  cube_count = std::max(cube_count, 1u);
   sampler_count = std::max(sampler_count, 1u);
 
   u32 bound = in[3];
   u32 uint_ty = 0;
   size_t uint_ty_pos = 0;
-  std::unordered_set<u32> image_types;
+  std::unordered_map<u32, u32> image_dims;  // OpTypeImage id -> Dim operand
   std::unordered_set<u32> sampler_types;
-  std::unordered_map<u32, u32> rta_to_len; // runtime-array result id -> fixed length
+  std::unordered_map<u32, u32> pointer_pointee;
+  std::unordered_map<u32, u32> var_ptr_type;
+  std::unordered_map<u32, u32> var_descriptor_set;
+  std::vector<u32> rta_ids;
+  std::unordered_map<u32, u32> rta_element;
   bool needs_change = false;
   for (size_t i = 5; i < count;) {
     const u32 wc = in[i] >> 16;
@@ -985,17 +994,18 @@ bool PatchSpirvNonBindless(std::vector<u8> &spirv, u32 tex_count, u32 sampler_co
       uint_ty = in[i + 1];
       uint_ty_pos = i;
     } else if (op == kOpTypeImage && wc >= 4) {
-      image_types.insert(in[i + 1]);
+      image_dims[in[i + 1]] = in[i + 3];
     } else if (op == kOpTypeSampler && wc == 2) {
       sampler_types.insert(in[i + 1]);
+    } else if (op == kOpTypePointer && wc >= 4) {
+      pointer_pointee[in[i + 1]] = in[i + 3];
     } else if (op == kOpTypeRuntimeArray && wc == 3) {
-      if (image_types.count(in[i + 2])) {
-        rta_to_len[in[i + 1]] = tex_count;
-        needs_change = true;
-      } else if (sampler_types.count(in[i + 2])) {
-        rta_to_len[in[i + 1]] = sampler_count;
-        needs_change = true;
-      }
+      rta_ids.push_back(in[i + 1]);
+      rta_element[in[i + 1]] = in[i + 2];
+    } else if (op == kOpVariable && wc >= 4) {
+      var_ptr_type[in[i + 1]] = in[i + 2];
+    } else if (op == kOpDecorate && wc >= 4 && in[i + 2] == kDecorationDescriptorSet) {
+      var_descriptor_set[in[i + 1]] = in[i + 3];
     } else if (op == kOpCapability && wc == 2 &&
                (in[i + 1] == kCapabilityRuntimeDescriptorArray ||
                 in[i + 1] == kCapabilityShaderNonUniform ||
@@ -1015,22 +1025,83 @@ bool PatchSpirvNonBindless(std::vector<u8> &spirv, u32 tex_count, u32 sampler_co
     }
     i += wc;
   }
+
+  std::unordered_set<u32> image_rta;
+  std::unordered_set<u32> sampler_rta;
+  for (u32 rta : rta_ids) {
+    auto elem = rta_element.find(rta);
+    if (elem != rta_element.end()) {
+      if (image_dims.count(elem->second))
+        image_rta.insert(rta);
+      else if (sampler_types.count(elem->second))
+        sampler_rta.insert(rta);
+    }
+  }
+  // Split bindless heaps on non-bindless drivers: set 0 (2D/3D) uses tex_count slots,
+  // set 2 (cube) uses cube_count slots. Map each image runtime array from its variable's
+  // descriptor set (falling back to the image Dim for unreferenced arrays).
+  std::unordered_map<u32, u32> image_rta_length;
+  for (const auto &[var_id, ptr_type] : var_ptr_type) {
+    auto pt = pointer_pointee.find(ptr_type);
+    if (pt == pointer_pointee.end() || !image_rta.count(pt->second))
+      continue;
+    const u32 rta = pt->second;
+    auto ds = var_descriptor_set.find(var_id);
+    u32 dim = 0;
+    auto elem = rta_element.find(rta);
+    if (elem != rta_element.end()) {
+      auto im = image_dims.find(elem->second);
+      if (im != image_dims.end())
+        dim = im->second;
+    }
+    // Descriptor set 0 is the non-cube heap and set 2 is the cube heap on non-bindless
+    // drivers. If the variable carries no DescriptorSet decoration, fall back to the image Dim.
+    const bool is_cube =
+        ds != var_descriptor_set.end() ? (ds->second == 2u) : (dim == 3u);
+    auto cur = image_rta_length.find(rta);
+    if (cur == image_rta_length.end())
+      image_rta_length[rta] = is_cube ? cube_count : tex_count;
+    else if (is_cube)
+      cur->second = cube_count;
+  }
+  std::unordered_map<u32, u32> rta_to_len;  // runtime-array result id -> fixed length
+  for (u32 rta : rta_ids) {
+    if (image_rta.count(rta)) {
+      auto it = image_rta_length.find(rta);
+      if (it != image_rta_length.end()) {
+        rta_to_len[rta] = it->second;
+      } else {
+        u32 len = tex_count;
+        auto elem = rta_element.find(rta);
+        if (elem != rta_element.end()) {
+          auto im = image_dims.find(elem->second);
+          if (im != image_dims.end() && im->second == 3u)
+            len = cube_count;
+        }
+        rta_to_len[rta] = len;
+      }
+      needs_change = true;
+    } else if (sampler_rta.count(rta)) {
+      rta_to_len[rta] = sampler_count;
+      needs_change = true;
+    }
+  }
   if (!needs_change)
     return true;
 
-  const bool create_uint_ty = (uint_ty == 0);
+  const bool have_lengths = !rta_to_len.empty();
+  const bool create_uint_ty = have_lengths && uint_ty == 0;
   if (create_uint_ty)
     uint_ty = bound++;
-  u32 tex_len_id = 0, sampler_len_id = 0;
-  bool need_tex_len = false, need_sampler_len = false;
+  std::unordered_map<u32, u32> len_to_const;
+  std::vector<std::pair<u32, u32>> len_consts;  // (value, id)
   for (const auto &[_, len] : rta_to_len) {
-    if (len == tex_count) need_tex_len = true;
-    if (len == sampler_count) need_sampler_len = true;
+    if (len_to_const.count(len))
+      continue;
+    const u32 id = bound++;
+    len_to_const[len] = id;
+    len_consts.emplace_back(len, id);
   }
-  if (need_tex_len)
-    tex_len_id = bound++;
-  if (need_sampler_len)
-    sampler_len_id = (tex_count == sampler_count && need_tex_len) ? tex_len_id : bound++;
 
   // If uint_ty appeared after the first rewritten OpTypeArray, hoist it right before.
   bool hoist_uint_ty = create_uint_ty;
@@ -1048,7 +1119,7 @@ bool PatchSpirvNonBindless(std::vector<u8> &spirv, u32 tex_count, u32 sampler_co
   }
 
   std::vector<u32> out;
-  out.reserve(count + 16);
+  out.reserve(count + 24 + len_consts.size() * 3);
   out.insert(out.end(), in.begin(), in.begin() + 5);
   out[3] = bound;
 
@@ -1063,17 +1134,11 @@ bool PatchSpirvNonBindless(std::vector<u8> &spirv, u32 tex_count, u32 sampler_co
       out.push_back(32u);
       out.push_back(0u);
     }
-    if (need_tex_len) {
+    for (const auto &[len, id] : len_consts) {
       out.push_back((4u << 16) | kOpConstant);
       out.push_back(uint_ty);
-      out.push_back(tex_len_id);
-      out.push_back(tex_count);
-    }
-    if (need_sampler_len && sampler_len_id != tex_len_id) {
-      out.push_back((4u << 16) | kOpConstant);
-      out.push_back(uint_ty);
-      out.push_back(sampler_len_id);
-      out.push_back(sampler_count);
+      out.push_back(id);
+      out.push_back(len);
     }
   };
 
@@ -1111,7 +1176,7 @@ bool PatchSpirvNonBindless(std::vector<u8> &spirv, u32 tex_count, u32 sampler_co
       auto it = rta_to_len.find(ins[1]);
       if (it != rta_to_len.end()) {
         emit_len_consts();
-        const u32 len_id = (it->second == tex_count && need_tex_len) ? tex_len_id : sampler_len_id;
+        const u32 len_id = len_to_const[it->second];
         out.push_back((4u << 16) | kOpTypeArray);
         out.push_back(ins[1]);
         out.push_back(ins[2]);
@@ -1436,7 +1501,7 @@ bool GuardSpirvLog2(std::vector<u8> &spirv) {
 //    bindings (set 1, bindings 0..2), supporting both int64=0 Adreno 6xx and int64=1 Adreno 7xx.
 // 5. On !bindless_supported (Adreno 618), rewrite image/sampler RuntimeArrays to fixed arrays.
 bool BakeSpirvForStockAdreno(std::vector<u8> &spirv, u32 spec_value, bool bindless_supported,
-                             u32 tex_count, u32 sampler_count) {
+                             u32 tex_count, u32 cube_count, u32 sampler_count) {
   constexpr u32 kSpirvMagic = 0x07230203u;
   constexpr u32 kSpirvVersion13 = 0x00010300u;
   constexpr u32 kOpExtension = 10;
@@ -1732,7 +1797,8 @@ bool BakeSpirvForStockAdreno(std::vector<u8> &spirv, u32 spec_value, bool bindle
   std::memcpy(spirv.data(), out.data(), spirv.size());
   if (!RewritePsb64ToDynamicSsbo(spirv))
     return false;
-  if (!bindless_supported && !PatchSpirvNonBindless(spirv, tex_count, sampler_count))
+  if (!bindless_supported &&
+      !PatchSpirvNonBindless(spirv, tex_count, cube_count, sampler_count))
     return false;
   if (!GuardSpirvLog2(spirv))
     return false;
@@ -2206,7 +2272,7 @@ plume::RenderShader *GetHostShaderByHash(VideoState &s, u64 hash, u32 spec_mask,
     if (use_dynamic_ssbo && !decoded.empty()) {
       const bool bindless_ok = s.device->getCapabilities().descriptorIndexing;
       if (!BakeSpirvForStockAdreno(decoded, effective, bindless_ok, s.bindless_texture_count,
-                                   s.bindless_sampler_count)) {
+                                   s.cube_texture_count, s.bindless_sampler_count)) {
         EOT_ERROR("[shaders] dynamic-SSBO SPIR-V bake unsupported for {:016x} spec {:#x}; "
                   "refusing the module", hash, effective);
         bake_failed = true;
@@ -2227,7 +2293,8 @@ plume::RenderShader *GetHostShaderByHash(VideoState &s, u64 hash, u32 spec_mask,
         EOT_WARN("[shaders] GuardSpirvLog2 skipped for {:016x}", hash);
       }
       if (!s.device->getCapabilities().descriptorIndexing &&
-          !PatchSpirvNonBindless(decoded, s.bindless_texture_count, s.bindless_sampler_count)) {
+          !PatchSpirvNonBindless(decoded, s.bindless_texture_count, s.cube_texture_count,
+                               s.bindless_sampler_count)) {
         EOT_ERROR("[shaders] PatchSpirvNonBindless failed for {:016x}", hash);
         bake_failed = true;
         decoded.clear();
@@ -2423,7 +2490,7 @@ plume::RenderShader *ResolveFastTonemap539fc9f0Shader(VideoState &s) {
   bool ok = true;
   if (use_dynamic_ssbo) {
     ok = BakeSpirvForStockAdreno(spv, 0u, bindless_ok, s.bindless_texture_count,
-                                 s.bindless_sampler_count);
+                                 s.cube_texture_count, s.bindless_sampler_count);
   } else {
     // Strip all RelaxedPrecision decorations on kFastTonemap539fc9f0Spv so it executes in exact
     // FP32 (verified max_err=0.0 across 10,000 random vectors) while keeping the 68->1 CFG block,
@@ -2452,7 +2519,8 @@ plume::RenderShader *ResolveFastTonemap539fc9f0Shader(VideoState &s) {
     if (!GuardSpirvLog2(spv))
       EOT_WARN("[shaders] GuardSpirvLog2 skipped for fast tonemap 539fc9f0");
     if (!bindless_ok &&
-        !PatchSpirvNonBindless(spv, s.bindless_texture_count, s.bindless_sampler_count))
+        !PatchSpirvNonBindless(spv, s.bindless_texture_count, s.cube_texture_count,
+                               s.bindless_sampler_count))
       ok = false;
   }
   std::unique_ptr<plume::RenderShader> host;
@@ -4762,7 +4830,7 @@ plume::RenderShader *GetSlimPixelShaderByHash(VideoState &s, u64 hash, u32 spec_
     const bool bindless_ok = s.device->getCapabilities().descriptorIndexing;
     if (use_dynamic_ssbo) {
       ok = BakeSpirvForStockAdreno(decoded, effective, bindless_ok, s.bindless_texture_count,
-                                   s.bindless_sampler_count);
+                                   s.cube_texture_count, s.bindless_sampler_count);
     } else {
       (void)StripUnsafeRelaxedPrecision(decoded);
       (void)GuardSpirvLog2(decoded);
@@ -4773,7 +4841,8 @@ plume::RenderShader *GetSlimPixelShaderByHash(VideoState &s, u64 hash, u32 spec_
         (void)RelaxBloomColorOpsFp16(decoded);
       }
       if (!bindless_ok &&
-          !PatchSpirvNonBindless(decoded, s.bindless_texture_count, s.bindless_sampler_count)) {
+          !PatchSpirvNonBindless(decoded, s.bindless_texture_count, s.cube_texture_count,
+                               s.bindless_sampler_count)) {
         ok = false;
       }
     }
