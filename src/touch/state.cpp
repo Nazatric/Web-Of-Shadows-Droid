@@ -768,9 +768,6 @@ std::string_view ControlState::DynamicIconForControlLocked(const Control& c,
     return black ? "icon_suit_black" : "icon_suit_red";
   }
   if (c.id == "shot") {
-    if (guest_snapshot_.is_carrying_prop) {
-      return "icon_throw";
-    }
     if (black && guest_snapshot_.near_vehicle &&
         (!guest_snapshot_.abilities.valid ||
          guest_snapshot_.abilities.Has(wos::hooks::UnlockedAbilities::kCarThrow))) {

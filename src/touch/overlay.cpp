@@ -1114,6 +1114,12 @@ void BlitWosSprite(ImDrawList& dl, const Atlas& atlas, std::string_view name,
 std::string_view MapManifestSlotName(std::string_view logical) noexcept {
   if (logical == "icon_suit_red" || logical == "icon_suit_black") return "icon_suit_switch";
   if (logical == "icon_map") return "icon_map_upgrades";
+  // Never route gameplay controls to legacy white-silhouette sprites: aliases keep old layouts
+  // and rare QTE prompts on the new artist icon set.
+  if (logical == "icon_throw") return "icon_shot";
+  if (logical == "icon_dpad_arrow") return "icon_next";
+  if (logical == "icon_camera") return "icon_sense";
+  if (logical == "icon_repeat") return "icon_confirm";
   return logical;
 }
 

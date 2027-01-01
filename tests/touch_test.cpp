@@ -868,8 +868,8 @@ void TestV4TouchSystem() {
   }
   g.is_carrying_prop = true;
   state.SetUiContext(GameUiMode::kGameplay, g, 2150);
-  Check(find_item(state.SnapshotAt(2150), "shot")->icon_name == "icon_throw",
-        "carrying prop swaps shot/grab to throw");
+  Check(find_item(state.SnapshotAt(2150), "shot")->icon_name == "icon_grab",
+        "carrying prop keeps new Symbiote web/grab icon (never legacy icon_throw)");
   g.is_carrying_prop = false;
 
   // Black suit near vehicle swaps shot -> icon_car_throw; civilian rescue swaps -> icon_interact.
@@ -2023,17 +2023,27 @@ void TestHudHealthMigration() {
   const std::string legacy_poco = R"({"version":7,"hud_widgets":{"health":{"x":0.255,"y":0.100,"scale":1.0}}})";
   const auto migrated_poco = wos::touch::LayoutFromJson(legacy_poco);
   Check(migrated_poco.has_value() &&
-            std::fabs(migrated_poco->hud_health.x - 0.795f) < 0.001f &&
-            std::fabs(migrated_poco->hud_health.y - 0.870f) < 0.001f,
-        "legacy top-left hud_health (0.255, 0.100) migrates to (0.795, 0.870)");
+            std::fabs(migrated_poco->hud_health.x - 0.900f) < 0.001f &&
+            std::fabs(migrated_poco->hud_health.y - 0.920f) < 0.001f &&
+            std::fabs(migrated_poco->hud_health.scale - 0.80f) < 0.001f,
+        "legacy top-left hud_health (0.255, 0.100) migrates to (0.900, 0.920, 0.80)");
 
   const std::string legacy_default = R"({"version":7,"hud_widgets":{"health":{"x":0.285,"y":0.105,"scale":1.1}}})";
   const auto migrated_def = wos::touch::LayoutFromJson(legacy_default);
   Check(migrated_def.has_value() &&
-            std::fabs(migrated_def->hud_health.x - 0.795f) < 0.001f &&
-            std::fabs(migrated_def->hud_health.y - 0.870f) < 0.001f &&
-            std::fabs(migrated_def->hud_health.scale - 1.1f) < 0.001f,
-        "legacy default hud_health (0.285, 0.105) migrates while preserving scale");
+            std::fabs(migrated_def->hud_health.x - 0.900f) < 0.001f &&
+            std::fabs(migrated_def->hud_health.y - 0.920f) < 0.001f &&
+            std::fabs(migrated_def->hud_health.scale - 0.80f) < 0.001f,
+        "legacy default hud_health (0.285, 0.105) migrates to new corner baseline");
+
+  const std::string old_bottom_default =
+      R"({"version":7,"hud_widgets":{"health":{"x":0.795,"y":0.870,"scale":1.0}}})";
+  const auto migrated_bottom = wos::touch::LayoutFromJson(old_bottom_default);
+  Check(migrated_bottom.has_value() &&
+            std::fabs(migrated_bottom->hud_health.x - 0.900f) < 0.001f &&
+            std::fabs(migrated_bottom->hud_health.y - 0.920f) < 0.001f &&
+            std::fabs(migrated_bottom->hud_health.scale - 0.80f) < 0.001f,
+        "old bottom-right default health migrates clear of A/Dodge buttons");
 
   const std::string valid_bottom = R"({"version":7,"hud_widgets":{"health":{"x":0.74,"y":0.84,"scale":0.95}}})";
   const auto kept = wos::touch::LayoutFromJson(valid_bottom);
