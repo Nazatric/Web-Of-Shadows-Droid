@@ -242,13 +242,10 @@ bool IsShadowTile(const GuestSurface &surface) { return ShadowTileShape(surface)
 plume::RenderFormat SurfaceHostFormat(const GuestSurface &surface) {
   if (surface.isDepth)
     return ShadowTileShape(surface) ? ShadowDepthFormat() : DepthRenderTargetFormat();
-  // WoS port: all 6 bloom shaders + tonemap 539fc9f00bfb0b9c have zero alpha reads (verified via
-  // SPIR-V audit across 06ec6133, 07133487, 13db8eca, 2773a0f7, 58ede5dc, 6811817f, 539fc9f0).
-  // Halve bloom bandwidth & tile footprint using R11G11B10_FLOAT while keeping 1x1 eye-adaptation
-  // on full RGBA16F.
-  if (surface.colorFormat == 7 && surface.width <= 512 && surface.height <= 256 &&
-      !(surface.width == 1 && surface.height == 1) && HdrR11G11B10Enabled())
-    return plume::RenderFormat::R11G11B10_FLOAT;
+  // WoS port: keep cfmt 7 (RGBA16F) intact across the bloom/luminance pyramid (<=512x256) so
+  // alpha-channel eye-adaptation/exposure values feeding t2.w in tonemap 539fc9f00bfb0b9c are never
+  // replaced with 1.0 (which darkened Fast HDR on every device). Only cfmt 3/12 (7e3 full-frame
+  // world target) uses R11G11B10_FLOAT when Fast HDR is enabled (saving ~4.9 ms on full 8@1x).
   return ConvertColorRenderTargetFormat(surface.colorFormat);
 }
 
