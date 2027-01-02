@@ -22,7 +22,9 @@
 #include <imgui.h>
 
 #include <rex/app/app.h>
+#if defined(WOS_ENABLE_NATIVE_RENDERER)
 #include <rex/cvar.h>
+#endif
 #include <rex/logging/log_category.h>
 #include <rex/path_settings.h>
 #include <rex/setting.h>
@@ -3014,9 +3016,11 @@ void TouchOverlay::DrawGameSection(int& row_cursor, int nav_delta_x, bool nav_co
                       "Adjust overall gameplay brightness (saved automatically across restarts).",
                       &next)) {
       (void)wos::Video().brightness.Set(next);
+#if defined(WOS_ENABLE_NATIVE_RENDERER)
       const auto adj = wos::MapBrightnessToHostAdjust(next);
       rex::cvar::SetFlagByName("eot_brightness", std::to_string(adj.offset));
       rex::cvar::SetFlagByName("eot_gamma", std::to_string(adj.gamma));
+#endif
       (void)wos::hooks::WriteGuestGamma(static_cast<float>(next));
       SaveAllSettingsToConfig();
       g_setting_changed_this_frame = true;

@@ -492,6 +492,10 @@ if (WOS_ENABLE_NATIVE_RENDERER)
     PROPERTIES
     INCLUDE_DIRECTORIES "${wos_renderer_includes}"
     COMPILE_OPTIONS "-w")
+  # The overlay updates the host brightness cvars through the SDK compatibility shim.
+  set_source_files_properties(
+    src/touch/overlay.cpp
+    PROPERTIES INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/native/compat")
   target_compile_definitions(wos_common PRIVATE WOS_ENABLE_NATIVE_RENDERER=1 PLUME_NO_VOLK_IMPLEMENTATION)
 endif ()
 
