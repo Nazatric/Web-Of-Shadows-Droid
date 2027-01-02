@@ -1643,9 +1643,10 @@ bool BuildPipelineLayout(VideoState &s) {
       return false;
     }
     const u32 total_cap = std::min<u32>(per_set_limit * 2u, per_stage_limit - dummy_images);
-    // Cube maps are rare (sky/reflection probes); cap set 2 at 32 slots so set 0 keeps the vast
-    // majority of the per-stage sampled-image budget on Mali-G52/G72 (e.g. 224 2D + 32 cube).
-    u32 cube_slots = std::max<u32>(min_per_heap, std::min<u32>(32u, total_cap / 8u));
+    // Cube maps are rare (sky/reflection probes); cap set 2 at 32 slots (16 on <=256-slot GPUs
+    // like Mali-G52) so set 0 keeps as much of the per-stage sampled-image budget as possible.
+    const u32 max_cube_cap = total_cap <= 256u ? 16u : 32u;
+    u32 cube_slots = std::max<u32>(min_per_heap, std::min<u32>(max_cube_cap, total_cap / 8u));
     cube_slots = std::min<u32>(cube_slots, per_set_limit);
     cube_slots = std::min<u32>(cube_slots, total_cap - min_per_heap);
     if (cube_slots < min_per_heap) {

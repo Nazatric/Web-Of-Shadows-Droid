@@ -1239,13 +1239,22 @@ void PresentLocked(VideoState &s, u32 front_buffer_texture_va) {
     }
   }
   if (!acquired) {
+#if !defined(EOT_D3D12)
+    // Transient acquire timeouts/not-ready on mobile TBDR drivers (e.g. Mali-G57 MC2 returning
+    // VK_TIMEOUT = 0x2 in 075.log) must NEVER tear down and rebuild the swapchain mid-frame;
+    // doing so causes severe flickering and instability. Only recover on actual surface loss.
+    const bool transient_acquire =
+        (last_acquire_result == VK_TIMEOUT || last_acquire_result == VK_NOT_READY);
+#else
+    const bool transient_acquire = false;
+#endif
     u32 n;
     if (DiagShouldLog(0x8001, &n)) {
 #if !defined(EOT_D3D12)
-      EOT_WARN("[present] acquireTexture failed ({} = {:#010x}, image={}, framebuffers={}); "
-               "scheduling swap-chain recovery",
+      EOT_WARN("[present] acquireTexture failed ({} = {:#010x}, image={}, framebuffers={}); {}",
                VkResultName(last_acquire_result), last_acquire_result, image,
-               static_cast<u32>(s.swap_framebuffers.size()));
+               static_cast<u32>(s.swap_framebuffers.size()),
+               transient_acquire ? "skipping frame (transient)" : "scheduling swap-chain recovery");
 #else
       EOT_WARN("[present] acquireTexture failed (result={:#010x}, image={}, framebuffers={}); "
                "scheduling recovery",
@@ -1255,16 +1264,18 @@ void PresentLocked(VideoState &s, u32 front_buffer_texture_va) {
 #if defined(EOT_D3D12)
     s.resize_requested.store(true, std::memory_order_release);
 #else
-    // A foreground surface loss/out-of-date error must never latch surface_suspended: that flag
-    // is reserved for real lifecycle suspension and would otherwise freeze frames forever until
-    // a resume event that never arrives. Rebuild in-place on the next present.
-    s.recover_swapchain_requested = true;
-    s.recover_not_before_ns = 0;
-    s.recover_attempts = 0;
+    if (!transient_acquire) {
+      // A foreground surface loss/out-of-date error must never latch surface_suspended: that flag
+      // is reserved for real lifecycle suspension and would otherwise freeze frames forever until
+      // a resume event that never arrives. Rebuild in-place on the next present.
+      s.recover_swapchain_requested = true;
+      s.recover_not_before_ns = 0;
+      s.recover_attempts = 0;
+    }
 #endif
     SubmitOpenListLocked(s);
     AdvanceAndWaitReused(s);
-    std::this_thread::sleep_for(std::chrono::milliseconds(16));
+    std::this_thread::sleep_for(std::chrono::milliseconds(transient_acquire ? 4 : 16));
     return;
   }
 

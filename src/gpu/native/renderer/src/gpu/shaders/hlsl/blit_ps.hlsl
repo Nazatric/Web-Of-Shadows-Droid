@@ -203,23 +203,23 @@ float4 main(in float4 position : SV_Position, in float2 texCoord : TEXCOORD) : S
     // as the EDRAM would have (NaN to 0), and the 2-bit alpha to 0..1.
     if (g_PushConstants.Extra.z > 2.5)
     {
-        // (Extra.z = 3: 1x1 eye-adaptation / exposure target. Replace NaN with neutral ~0.4
-        // matching the observed gameplay luminance ~0.4185 and clamp away from zero so 1/t2.w in
+        // (Extra.z = 3: 1x1 eye-adaptation / exposure target. Replace NaN or +/-Inf with neutral
+        // ~0.4 matching the observed gameplay luminance ~0.4185 and clamp away from zero so 1/t2.w in
         // tonemap ps=539fc9f00bfb0b9c can never divide by zero or poison the entire 3D scene black
         // behind the 2D HUD.)
-        rgb = select(isnan(rgb), float3(0.4, 0.4, 0.4), clamp(rgb, 0.02, 31.875));
-        a = isnan(a) ? 0.4 : clamp(a, 0.02, 1.0);
+        rgb = select(isnan(rgb) || isinf(rgb), float3(0.4, 0.4, 0.4), clamp(rgb, 0.02, 31.875));
+        a = (isnan(a) || isinf(a)) ? 0.4 : clamp(a, 0.02, 1.0);
     }
     else if (g_PushConstants.Extra.z > 1.5)
     {
         // (Extra.z = 2: the 16-bit fixed-point formats, -32..32 in every channel)
-        rgb = select(isnan(rgb), float3(0.0, 0.0, 0.0), clamp(rgb, -32.0, 32.0));
-        a = isnan(a) ? 0.0 : clamp(a, -32.0, 32.0);
+        rgb = select(isnan(rgb) || isinf(rgb), float3(0.0, 0.0, 0.0), clamp(rgb, -32.0, 32.0));
+        a = (isnan(a) || isinf(a)) ? 0.0 : clamp(a, -32.0, 32.0);
     }
     else if (g_PushConstants.Extra.z > 0.5)
     {
-        rgb = select(isnan(rgb), float3(0.0, 0.0, 0.0), clamp(rgb, 0.0, 31.875));
-        a = isnan(a) ? 0.0 : saturate(a);
+        rgb = select(isnan(rgb) || isinf(rgb), float3(0.0, 0.0, 0.0), clamp(rgb, 0.0, 31.875));
+        a = (isnan(a) || isinf(a)) ? 0.0 : saturate(a);
     }
     return float4(rgb, a);
 }
