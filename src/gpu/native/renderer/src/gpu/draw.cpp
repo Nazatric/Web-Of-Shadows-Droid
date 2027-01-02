@@ -3582,14 +3582,86 @@ bool CaptureDraw(VideoState &s, u32 device_va, u32 prim, GeometryPlan &geom,
   pk.layout = layout;
   // PC model-mod support: substitute converted PC suit geometry for the stock suit draws that
   // use the canonical 8-element stride-36 layout (059/062.log vs c03b94b072238697).
-  // Stock submesh order is [body(tex1), small(tex1), body(tex2), eyes]; converted material groups
-  // are [tex1, tex2], so submesh 0 draws the tex1 group, submesh 2 draws the tex2 group, and the
-  // helper submeshes (1, 3) are dropped.
+  // Only run on colour passes (pk.targets.colorCount > 0) so depth-only shadow passes never shift
+  // the submesh slot counter or contaminate the bone-palette caches.
+  // Stock X360 rvb000 submesh order (verified in MEGACITY.XEPACK @ 0xeb7780):
+  //   0: body/arms/hands (48 bones, ic=10158) -> PC tex1 part (target_slot=0)
+  //   1: small extra     (14 bones, ic=174)   -> dropped when mod active
+  //   2: head/legs       (25 bones, ic=8258)  -> PC tex2 part (target_slot=2)
+  //   3: eyes            (1 bone,   ic=740)   -> dropped when mod active
+  static u64 s_mm_gen = ~0ull;
+  static u64 s_mm_cb0_frame = ~0ull, s_mm_cb2_frame = ~0ull;
+  static u64 s_mm_last_frame = ~0ull;
+  static bool s_mm_has_cb0 = false, s_mm_has_cb2 = false;
+  static int s_mm_bone_base = -1, s_mm_bone_stride = 0;
+  static u32 s_mm_bone_matched = 0;
+  static bool s_mm_logged_bones = false;
+  static u32 s_mm_draw_diag = 0;
+  alignas(16) static u8 s_mm_cb0[256 * 16];
+  alignas(16) static u8 s_mm_cb2[256 * 16];
+  auto mm_reset_if_needed = [](u64 cur_frame) {
+    const u64 cur_gen = wos::mods::Generation();
+    if (cur_gen != s_mm_gen ||
+        (s_mm_last_frame != ~0ull && cur_frame > s_mm_last_frame + 12)) {
+      s_mm_gen = cur_gen;
+      s_mm_has_cb0 = s_mm_has_cb2 = false;
+      s_mm_cb0_frame = s_mm_cb2_frame = ~0ull;
+      s_mm_bone_base = -1;
+      s_mm_bone_stride = 0;
+      s_mm_bone_matched = 0;
+      s_mm_logged_bones = false;
+      s_mm_draw_diag = 0;
+    }
+    s_mm_last_frame = cur_frame;
+  };
+  auto mm_read_be_f32 = [](const u8 *p) noexcept -> f32 {
+    u32 u = (u32(p[0]) << 24) | (u32(p[1]) << 16) | (u32(p[2]) << 8) | u32(p[3]);
+    f32 f = 0.0f;
+    std::memcpy(&f, &u, 4);
+    return f;
+  };
+  auto mm_bone_close = [&](int base, int st, int i0, int i2, f32 tol,
+                           f32 *out_max_diff = nullptr) noexcept -> bool {
+    const u8 *p0 = s_mm_cb0 + (base + i0 * st) * 16;
+    const u8 *p2 = s_mm_cb2 + (base + i2 * st) * 16;
+    f32 md = 0.0f;
+    for (int k = 0; k < st * 4; ++k) {
+      const f32 a = mm_read_be_f32(p0 + k * 4);
+      const f32 b = mm_read_be_f32(p2 + k * 4);
+      if (!std::isfinite(a) || !std::isfinite(b)) return false;
+      const f32 d = std::fabs(a - b);
+      if (d > md) md = d;
+      if (d > tol) {
+        if (out_max_diff) *out_max_diff = md;
+        return false;
+      }
+    }
+    if (out_max_diff) *out_max_diff = md;
+    return true;
+  };
+  auto mm_bone_valid_nonzero = [&](const u8 *cb, int base, int st, int idx) noexcept -> bool {
+    const u8 *p = cb + (base + idx * st) * 16;
+    f32 sum = 0.0f;
+    for (int k = 0; k < st * 4; ++k) {
+      const f32 a = mm_read_be_f32(p + k * 4);
+      if (!std::isfinite(a)) return false;
+      sum += std::fabs(a);
+    }
+    return sum > 0.1f && sum < 1.0e6f;
+  };
+  // All 15 bone IDs shared between X360 rvb000 sub0[48] and sub2[25].
+  struct SharedBonePair { u8 i0, i2, bone_id; };
+  static constexpr SharedBonePair kMmSharedBones[15] = {
+      {0, 0, 0},   {1, 1, 1},   {3, 2, 3},   {6, 3, 8},   {7, 4, 11},
+      {23, 5, 30}, {24, 6, 31}, {25, 9, 36}, {26, 10, 38}, {27, 11, 41},
+      {43, 12, 60}, {44, 16, 66}, {45, 19, 72}, {46, 20, 73}, {47, 24, 78}};
+
+  const wos::mods::PcModelPart *mm_pending_part = nullptr;
   if (vs && vs->hash == 0xc03b94b072238697ull) {
     static bool logged_suit_probe = false;
     if (!logged_suit_probe) {
       logged_suit_probe = true;
-      const auto probe_model = wos::mods::FindActiveModel();
+      const auto probe_model = wos::mods::FindActiveModel(0x8c78caa6u);
       EOT_INFO("[modelmod-probe] vs={:016x} indexed={} rect={} mask={:#x} ext0={} elems={} "
                "dec3={:#x} swapTex={:#x} swapPos={:#x} spec={:#x} model={} name='{}' parts={}",
                vs->hash, geom.indexed ? 1 : 0, geom.rectList ? 1 : 0, layout->streamMask,
@@ -3600,49 +3672,140 @@ bool CaptureDraw(VideoState &s, u32 device_va, u32 prim, GeometryPlan &geom,
                probe_model ? probe_model->parts.size() : 0);
     }
   }
-  if (geom.indexed && !geom.rectList && layout && layout->streamMask == 1 &&
-      layout->streamExtent[0] == 36 && layout->elements.size() == 8 &&
+  if (geom.indexed && !geom.rectList && pk.targets.colorCount > 0 && layout &&
+      layout->streamMask == 1 && layout->streamExtent[0] == 36 && layout->elements.size() == 8 &&
       vs && vs->hash == 0xc03b94b072238697ull) {
+    mm_reset_if_needed(s.guest_frames);
     static u64 suit_frame = ~0ull;
     static u32 suit_ord = 0;
     if (s.guest_frames != suit_frame) {
       suit_frame = s.guest_frames;
       suit_ord = 0;
     }
-    if (auto model = wos::mods::FindActiveModel(); model && model->Valid()) {
-      const u32 slot = suit_ord++ & 3u;
-      const wos::mods::PcModelPart *part = nullptr;
-      if (slot == 0 && !model->parts.empty())
-        part = &model->parts[0];
-      else if (slot == 2 && model->parts.size() > 1)
-        part = &model->parts[1];
-      if (!part) return false;
-      geom.modelHold = model;
-      geom.modelPart = part;
-      geom.cached = nullptr;
-      geom.rectList = false;
-      geom.quadPattern = false;
-      geom.indexed = true;
-      geom.indices = part->indices;
-      geom.baseVertex = 0;
-      geom.startVertex = 0;
-      geom.vertexCount = part->vertex_count;
-      geom.topology = plume::RenderPrimitiveTopology::TRIANGLE_LIST;
-      pk.indexed = true;
-      pk.rectList = false;
-      pk.vertexCount = part->vertex_count;
-      pk.topology = plume::RenderPrimitiveTopology::TRIANGLE_LIST;
-      static u64 logged_gen = ~0ull;
-      static u32 logged = 0;
-      if (wos::mods::Generation() != logged_gen) {
-        logged_gen = wos::mods::Generation();
-        logged = 0;
+    if (auto model = wos::mods::FindActiveModel(0x8c78caa6u);
+        model && model->Valid() &&
+        (model->mesh_hash == 0x8c78caa6u || model->mesh_hash == 0xd18daa59u)) {
+      const u32 ord = suit_ord++;
+      u32 slot = ord & 3u;
+      const char *match_kind = "ord";
+      // Prefer exact X360 rvb000 strip index counts when present so extra/culled draws can never
+      // shift slot assignment.
+      switch (geom.guestIndexCount) {
+        case 10158u: slot = 0u; match_kind = "ic"; break;
+        case 174u:   slot = 1u; match_kind = "ic"; break;
+        case 8258u:  slot = 2u; match_kind = "ic"; break;
+        case 740u:   slot = 3u; match_kind = "ic"; break;
+        default: break;
       }
-      if (logged < 16) {
-        ++logged;
-        EOT_INFO("[modelmod] f{} slot {} -> '{}' part {} mat {:#x}: {} verts, {} tris",
-                 s.guest_frames, slot, model->name, slot == 0 ? 0 : 1, part->material_hash,
-                 part->vertex_count, part->index_count / 3);
+      if (s_mm_draw_diag < 12) {
+        ++s_mm_draw_diag;
+        EOT_INFO("[modelmod-draw] f{} ord={} slot={}({}) gic={} vc={} base={} rt={}x{} c={} d={}",
+                 s.guest_frames, ord, slot, match_kind, geom.guestIndexCount, geom.vertexCount,
+                 geom.baseVertex, pk.targets.width, pk.targets.height, pk.targets.colorCount,
+                 pk.targets.depthVa ? 1 : 0);
+      }
+
+      const u32 regs = std::clamp(vs->floatConstantRegs, 16u, 256u);
+      if (slot == 0u || slot == 2u) {
+        if (const u8 *cur = dev.Bytes(dev::kVsFloatConstants, regs * 16)) {
+          if (slot == 2u) {
+            std::memcpy(s_mm_cb2, cur, regs * 16);
+            s_mm_cb2_frame = s.guest_frames;
+            s_mm_has_cb2 = true;
+          } else {
+            std::memcpy(s_mm_cb0, cur, regs * 16);
+            s_mm_cb0_frame = s.guest_frames;
+            s_mm_has_cb0 = true;
+          }
+          // Detect and verify bone base/stride using ALL 15 shared bones between sub0 and sub2.
+          if (s_mm_bone_base < 0 && s_mm_has_cb0 && s_mm_has_cb2) {
+            int best_base = -1, best_stride = 0;
+            u32 best_matched = 0;
+            for (int st : {3, 4}) {
+              for (int base = 0; base + 48 * st <= int(regs); ++base) {
+                if (!mm_bone_valid_nonzero(s_mm_cb0, base, st, 0) ||
+                    !mm_bone_valid_nonzero(s_mm_cb0, base, st, 1))
+                  continue;
+                u32 matched = 0;
+                for (const auto &bp : kMmSharedBones) {
+                  if (mm_bone_close(base, st, bp.i0, bp.i2, 1e-2f)) ++matched;
+                }
+                if (matched > best_matched) {
+                  best_matched = matched;
+                  best_base = base;
+                  best_stride = st;
+                }
+                if (matched == 15u) break;
+              }
+              if (best_matched == 15u) break;
+            }
+            if (best_matched >= 10u) {
+              s_mm_bone_base = best_base;
+              s_mm_bone_stride = best_stride;
+              s_mm_bone_matched = best_matched;
+            }
+            if (!s_mm_logged_bones) {
+              s_mm_logged_bones = true;
+              EOT_INFO("[modelmod-bones] base=c{} stride={} regs={} matched={}/15 "
+                       "cb0_f={} cb2_f={} c5=({:.3f},{:.3f},{:.3f}) c6=({:.3f},{:.3f},{:.3f})",
+                       best_base, best_stride, regs, best_matched, s_mm_cb0_frame, s_mm_cb2_frame,
+                       mm_read_be_f32(s_mm_cb0 + 5 * 16), mm_read_be_f32(s_mm_cb0 + 5 * 16 + 4),
+                       mm_read_be_f32(s_mm_cb0 + 5 * 16 + 8),
+                       mm_read_be_f32(s_mm_cb0 + 6 * 16), mm_read_be_f32(s_mm_cb0 + 6 * 16 + 4),
+                       mm_read_be_f32(s_mm_cb0 + 6 * 16 + 8));
+              if (best_base >= 0 && best_matched < 15u) {
+                for (const auto &bp : kMmSharedBones) {
+                  f32 md = 0.0f;
+                  if (!mm_bone_close(best_base, best_stride, bp.i0, bp.i2, 1e-2f, &md)) {
+                    EOT_WARN("[modelmod-bones] mismatch bone {} (sub0[{}] vs sub2[{}]) max_diff={:.4f}",
+                             bp.bone_id, bp.i0, bp.i2, md);
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      // Only substitute once bone palette base/stride is verified and both sub0 & sub2 palettes
+      // are fresh (<= 2 frames old). Otherwise fall back cleanly to vanilla geometry so limbs can
+      // never explode on unmerged bone slots.
+      const bool bones_ready =
+          s_mm_bone_base >= 0 && s_mm_has_cb0 && s_mm_has_cb2 &&
+          s.guest_frames <= s_mm_cb0_frame + 2 && s.guest_frames <= s_mm_cb2_frame + 2;
+      if (bones_ready) {
+        if (slot == 1u || slot == 3u) return false;
+        const wos::mods::PcModelPart *part = model->PartForSlot(slot);
+        if (!part) return false;
+        mm_pending_part = part;
+        geom.modelHold = model;
+        geom.modelPart = part;
+        geom.cached = nullptr;
+        geom.rectList = false;
+        geom.quadPattern = false;
+        geom.indexed = true;
+        geom.indices = part->indices;
+        geom.baseVertex = 0;
+        geom.startVertex = 0;
+        geom.vertexCount = part->vertex_count;
+        geom.topology = plume::RenderPrimitiveTopology::TRIANGLE_LIST;
+        pk.indexed = true;
+        pk.rectList = false;
+        pk.vertexCount = part->vertex_count;
+        pk.topology = plume::RenderPrimitiveTopology::TRIANGLE_LIST;
+        static u64 logged_gen = ~0ull;
+        static u32 logged = 0;
+        if (wos::mods::Generation() != logged_gen) {
+          logged_gen = wos::mods::Generation();
+          logged = 0;
+        }
+        if (logged < 16) {
+          ++logged;
+          EOT_INFO("[modelmod] f{} slot {} -> '{}' part mat {:#x}: {} verts, {} tris (unmapped={} pad={})",
+                   s.guest_frames, slot, model->name, part->material_hash,
+                   part->vertex_count, part->index_count / 3, part->unmapped_bone_count,
+                   model->detected_pad);
+        }
       }
     }
   }
@@ -3953,91 +4116,48 @@ bool CaptureDraw(VideoState &s, u32 device_va, u32 prim, GeometryPlan &geom,
   bool vs_consts_merged = false;
   // PC model-mod bone palette merge: combine the 7 extra sub2 bones [32,35,61,62,65,70,75] into
   // slot 0's free slots 48..54, and the 2 extra sub0 bones [4,5] into slot 2's free slots 25..26,
-  // auto-detecting the bone palette base register and matrix row stride (3 or 4 float4s).
+  // using the 15-bone-verified bone palette base register and matrix row stride.
   if (geom.modelPart && !pk.velocity && vs && vs->hash == 0xc03b94b072238697ull &&
-      geom.modelHold && geom.modelHold->mesh_hash == 0x8c78caa6u) {
-    alignas(16) static u8 s_cb0[256 * 16];
-    alignas(16) static u8 s_cb2[256 * 16];
-    static bool s_has_cb0 = false, s_has_cb2 = false;
-    static int s_bone_base = -1, s_bone_stride = 0;
-    static bool s_logged_bones = false;
+      s_mm_bone_base >= 0 && s_mm_has_cb0 && s_mm_has_cb2 &&
+      geom.modelHold &&
+      (geom.modelHold->mesh_hash == 0x8c78caa6u || geom.modelHold->mesh_hash == 0xd18daa59u)) {
     const u32 regs = std::clamp(vs->floatConstantRegs, 16u, 256u);
-    const bool is_sub2 = (geom.modelPart->material_hash == 0x1bb85419u);
+    const bool is_sub2 = (geom.modelPart->target_slot == 2u);
     if (const u8 *cur = dev.Bytes(dev::kVsFloatConstants, regs * 16)) {
-      if (is_sub2) {
-        std::memcpy(s_cb2, cur, regs * 16);
-        s_has_cb2 = true;
-      } else {
-        std::memcpy(s_cb0, cur, regs * 16);
-        s_has_cb0 = true;
-      }
-      if (s_bone_base < 0 && s_has_cb0 && s_has_cb2) {
-        auto bone_eq = [&](int base, int st, int i0, int i2) {
-          const int o0 = (base + i0 * st) * 16;
-          const int o2 = (base + i2 * st) * 16;
-          return std::memcmp(s_cb0 + o0, s_cb2 + o2, size_t(st) * 16) == 0;
+      const u32 st = static_cast<u32>(s_mm_bone_stride);
+      const u32 need_regs = is_sub2 ? static_cast<u32>(s_mm_bone_base + 27 * st)
+                                    : static_cast<u32>(s_mm_bone_base + 55 * st);
+      if (need_regs <= 256u) {
+        alignas(16) static u8 merged[256 * 16];
+        alignas(16) static u8 swapped[256 * 16];
+        const u32 out_regs = std::max(regs, need_regs);
+        std::memset(merged, 0, out_regs * 16);
+        std::memcpy(merged, cur, regs * 16);
+        auto copy_bone = [&](const u8 *src_cb, u32 dst_slot, u32 src_slot) {
+          std::memcpy(merged + (s_mm_bone_base + dst_slot * st) * 16,
+                      src_cb + (s_mm_bone_base + src_slot * st) * 16, st * 16);
         };
-        auto bone_nonzero = [&](int base, int st, int i0) {
-          const u8 *p = s_cb0 + (base + i0 * st) * 16;
-          for (int k = 0; k < st * 16; ++k)
-            if (p[k] != 0) return true;
-          return false;
-        };
-        // Shared bones between X360 sub0 & sub2: 0(0==0), 1(1==1), 3(3==2), 8(6==3), 11(7==4).
-        for (int st : {3, 4}) {
-          for (int base = 0; base + 48 * st <= int(regs); ++base) {
-            if (bone_nonzero(base, st, 0) && bone_nonzero(base, st, 1) &&
-                bone_eq(base, st, 0, 0) && bone_eq(base, st, 1, 1) &&
-                bone_eq(base, st, 3, 2) && bone_eq(base, st, 6, 3) &&
-                bone_eq(base, st, 7, 4)) {
-              s_bone_base = base;
-              s_bone_stride = st;
-              break;
-            }
-          }
-          if (s_bone_base >= 0) break;
+        if (!is_sub2) {
+          // sub0 ext 48..54 <- sub2 bones [32,35,61,62,65,70,75]
+          static constexpr u32 kSrc2[7] = {7, 8, 13, 14, 15, 17, 21};
+          for (u32 k = 0; k < 7; ++k) copy_bone(s_mm_cb2, 48 + k, kSrc2[k]);
+        } else {
+          // sub2 ext 25..26 <- sub0 bones [4,5] (neck, head)
+          copy_bone(s_mm_cb0, 25, 4);
+          copy_bone(s_mm_cb0, 26, 5);
         }
-        if (!s_logged_bones) {
-          s_logged_bones = true;
-          EOT_INFO("[modelmod-bones] base=c{} stride={} regs={}",
-                   s_bone_base, s_bone_stride, regs);
-        }
-      }
-      if (s_bone_base >= 0 && s_has_cb0 && s_has_cb2) {
-        const u32 st = static_cast<u32>(s_bone_stride);
-        const u32 need_regs = is_sub2 ? static_cast<u32>(s_bone_base + 27 * st)
-                                      : static_cast<u32>(s_bone_base + 55 * st);
-        if (need_regs <= 256u) {
-          alignas(16) static u8 merged[256 * 16];
-          alignas(16) static u8 swapped[256 * 16];
-          const u32 out_regs = std::max(regs, need_regs);
-          std::memset(merged, 0, out_regs * 16);
-          std::memcpy(merged, cur, regs * 16);
-          auto copy_bone = [&](const u8 *src_cb, u32 dst_slot, u32 src_slot) {
-            std::memcpy(merged + (s_bone_base + dst_slot * st) * 16,
-                        src_cb + (s_bone_base + src_slot * st) * 16, st * 16);
-          };
-          if (!is_sub2) {
-            // sub0 ext 48..54 <- sub2 bones [32,35,61,62,65,70,75]
-            static constexpr u32 kSrc2[7] = {7, 8, 13, 14, 15, 17, 21};
-            for (u32 k = 0; k < 7; ++k) copy_bone(s_cb2, 48 + k, kSrc2[k]);
-          } else {
-            // sub2 ext 25..26 <- sub0 bones [4,5] (neck, head)
-            copy_bone(s_cb0, 25, 4);
-            copy_bone(s_cb0, 26, 5);
-          }
-          rex::memory::copy_and_swap_32_unaligned(
-              swapped, reinterpret_cast<const u32 *>(merged), out_regs * 4);
-          if (UploadAllocate(out_regs * 16,
-                             std::max<u64>(kConstantBufferAlignment, s.ssbo_offset_alignment),
-                             &pk.vs_consts)) {
-            std::memcpy(pk.vs_consts.cpu, swapped, out_regs * 16);
-            vs_consts_merged = true;
-          }
+        rex::memory::copy_and_swap_32_unaligned(
+            swapped, reinterpret_cast<const u32 *>(merged), out_regs * 4);
+        if (UploadAllocate(out_regs * 16,
+                           std::max<u64>(kConstantBufferAlignment, s.ssbo_offset_alignment),
+                           &pk.vs_consts)) {
+          std::memcpy(pk.vs_consts.cpu, swapped, out_regs * 16);
+          vs_consts_merged = true;
         }
       }
     }
   }
+  (void)mm_pending_part;
   if ((!pk.velocity && !vs_consts_merged &&
        !UploadFloatFile(s, dev, dev::kVsFloatConstants, 0, vs->floatConstantRegs,
                         s.vs_float_constants_stale, &pk.vs_consts,

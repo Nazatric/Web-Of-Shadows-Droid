@@ -56,8 +56,11 @@ struct PcTextureReplacement {
 // stride-36 layout matching the stock suit shader/input layout; indices are triangle-list u32.
 struct PcModelPart {
   uint32_t material_hash = 0;
+  uint32_t target_slot = 0;  // 0 = tex1 (X360 sub0), 2 = tex2 (X360 sub2)
   uint32_t vertex_count = 0;
   uint32_t index_count = 0;
+  uint32_t unmapped_bone_count = 0;
+  std::vector<uint16_t> bone_palette;  // target X360 palette bone IDs (slots 0..N-1)
   std::vector<uint8_t> vertices;
   std::vector<uint32_t> indices;
 };
@@ -66,7 +69,25 @@ struct PcModelReplacement {
   std::string name;
   uint32_t mesh_hash = 0;
   std::string mod_id;
-  std::vector<PcModelPart> parts;  // grouped by material in first-seen submesh order
+  std::string pack_name;
+  uint32_t total_submeshes = 0;
+  uint32_t unmapped_bones = 0;
+  uint32_t detected_pad = 0;
+  std::vector<PcModelPart> parts;  // grouped by material hash
+
+  const PcModelPart* PartForMaterial(uint32_t mat_hash) const noexcept {
+    for (const auto& p : parts) {
+      if (p.material_hash == mat_hash) return &p;
+    }
+    return nullptr;
+  }
+
+  const PcModelPart* PartForSlot(uint32_t slot) const noexcept {
+    for (const auto& p : parts) {
+      if (p.target_slot == slot) return &p;
+    }
+    return nullptr;
+  }
 
   bool Valid() const noexcept {
     return !parts.empty() && parts[0].vertex_count > 0 && !parts[0].indices.empty();
@@ -167,9 +188,17 @@ bool ParsePcWrapMesh(const std::vector<uint8_t>& file_bytes, const std::string& 
 bool ParsePcWrapMat(const std::vector<uint8_t>& file_bytes, std::vector<uint32_t>& tex_hashes);
 
 /**
- * Returns the active converted suit model (nullptr when no valid model override is enabled).
+ * Maps a PC skeleton bone ID to its merged Xbox 360 palette slot for known suit meshes
+ * (`rvb000` 0x8c78caa6 and `rvbigc000` 0xd18daa59). Returns false if the mesh/bone is unmapped.
  */
-std::shared_ptr<const PcModelReplacement> FindActiveModel();
+bool RemapSuitBoneId(uint32_t mesh_hash, uint32_t mat_hash, uint16_t bone_id,
+                     uint8_t& out_slot) noexcept;
+
+/**
+ * Returns the active converted suit model matching `mesh_hash` (or prefers rvb000 / first valid
+ * model when `mesh_hash == 0`). Returns nullptr when no valid model override is enabled.
+ */
+std::shared_ptr<const PcModelReplacement> FindActiveModel(uint32_t mesh_hash = 0);
 
 /**
  * Computes the exact XXH3-64 fingerprint used to match Xbox 360 guest textures.

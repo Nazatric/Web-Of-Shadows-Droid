@@ -782,12 +782,31 @@ void RebuildLocked(State& s) {
           model_override_packs.insert(std::move(pack));
         }
       };
+      std::unordered_set<uint32_t> seen_mesh_hashes;
       auto apply_mesh = [&](std::string_view entry_path, const std::vector<uint8_t>& bytes) -> bool {
+        if (bytes.size() >= 0x20 && std::memcmp(bytes.data(), "WRAP", 4) == 0 &&
+            Le32(bytes.data() + 0x0c) >= 1) {
+          const uint32_t c0_sz = Le32(bytes.data() + 0x14);
+          const uint64_t c0_off = 0x18ull + Le32(bytes.data() + 0x18);
+          if (c0_sz >= 8 && c0_off + 8 <= bytes.size()) {
+            const uint32_t mh = Le32(bytes.data() + c0_off + 4);
+            if (mh != 0 && seen_mesh_hashes.count(mh) > 0) {
+              // Identical mesh hash repeated across mission PCAPKs (e.g. rvbigc000 x31).
+              std::string pack = PackNameFromEntry(entry_path);
+              if (!pack.empty()) parsed_model_packs.insert(std::move(pack));
+              return true;
+            }
+          }
+        }
         auto model = std::make_shared<PcModelReplacement>();
         if (!ParsePcWrapMesh(bytes, std::string(entry_path), mod.id, *model))
           return false;
+        if (model->mesh_hash != 0) seen_mesh_hashes.insert(model->mesh_hash);
         std::string pack = PackNameFromEntry(entry_path);
-        if (!pack.empty()) parsed_model_packs.insert(std::move(pack));
+        if (!pack.empty()) {
+          model->pack_name = pack;
+          parsed_model_packs.insert(std::move(pack));
+        }
         if (mod.enabled) {
           ++mod.model_applied_count;
           s.active_models.push_back(std::move(model));
@@ -1106,6 +1125,19 @@ inline float HalfToFloat(uint16_t h) noexcept {
   return f;
 }
 inline uint32_t PackDec3(float x, float y, float z) noexcept {
+  if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
+    x = 0.0f;
+    y = 1.0f;
+    z = 0.0f;
+  } else {
+    const float len2 = x * x + y * y + z * z;
+    if (len2 > 1.0004f) {
+      const float inv = 1.0f / std::sqrt(len2);
+      x *= inv;
+      y *= inv;
+      z *= inv;
+    }
+  }
   auto enc = [](float v) -> uint32_t {
     int32_t q = static_cast<int32_t>(std::lround(std::clamp(v, -1.0f, 1.0f) * 511.0f));
     if (q < -512) q = -512;
@@ -1187,7 +1219,49 @@ const PcSchemaField* FindField(const PcMeshInfo& m, uint16_t usage, uint16_t typ
   return nullptr;
 }
 
+// Canonical merged X360 suit bone palettes (verified from MEGACITY.XEPACK rvb000 @ 0xeb7780):
+//   - sub0 (tex1): 0..47 = stock X360 sub0[48], 48..54 = 7 extra bones from sub2
+//     ([32, 35, 61, 62, 65, 70, 75] — filled in draw.cpp from sub2's VS float constants).
+//   - sub2 (tex2): 0..24 = stock X360 sub2[25], 25..26 = 2 extra bones from sub0
+//     ([4, 5] — neck & head, filled in draw.cpp from sub0's VS float constants).
+constexpr uint16_t kX360Sub0Ext[55] = {
+    0,  1,  2,  3,  4,  5,  8,  11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
+    23, 24, 25, 26, 30, 31, 36, 38, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51,
+    52, 53, 54, 55, 56, 60, 66, 72, 73, 78, 32, 35, 61, 62, 65, 70, 75};
+constexpr uint16_t kX360Sub2Ext[27] = {
+    0,  1,  3,  8,  11, 30, 31, 32, 35, 36, 38, 41, 60, 61,
+    62, 65, 66, 70, 71, 72, 73, 75, 76, 77, 78, 4,  5};
+
+// Returns canonical target X360 slot (0 = tex1/sub0, 2 = tex2/sub2) for known suit materials,
+// or -1 if unknown.
+int CanonicalSuitSlotForMaterial(uint32_t mesh_hash, uint32_t mat_hash) noexcept {
+  if (mesh_hash == 0x8c78caa6u) {  // ch_spiderman_rvb000
+    if (mat_hash == 0x1bb85418u) return 0;
+    if (mat_hash == 0x1bb85419u) return 2;
+  } else if (mesh_hash == 0xd18daa59u) {  // ch_spiderman_rvbigc000
+    if (mat_hash == 0x03692a2bu) return 0;
+    if (mat_hash == 0x03692a2cu) return 2;
+  }
+  return -1;
+}
+
 }  // namespace
+
+bool RemapSuitBoneId(uint32_t mesh_hash, uint32_t mat_hash, uint16_t bone_id,
+                     uint8_t& out_slot) noexcept {
+  const int slot = CanonicalSuitSlotForMaterial(mesh_hash, mat_hash);
+  if (slot < 0) return false;
+  const uint16_t* tgt = (slot == 2) ? kX360Sub2Ext : kX360Sub0Ext;
+  const size_t tgt_n = (slot == 2) ? (sizeof(kX360Sub2Ext) / sizeof(kX360Sub2Ext[0]))
+                                   : (sizeof(kX360Sub0Ext) / sizeof(kX360Sub0Ext[0]));
+  for (size_t k = 0; k < tgt_n; ++k) {
+    if (tgt[k] == bone_id) {
+      out_slot = static_cast<uint8_t>(k);
+      return true;
+    }
+  }
+  return false;
+}
 
 bool ParsePcWrapMesh(const std::vector<uint8_t>& f, const std::string& entry_name,
                      const std::string& mod_id, PcModelReplacement& out) {
@@ -1208,10 +1282,11 @@ bool ParsePcWrapMesh(const std::vector<uint8_t>& f, const std::string& entry_nam
   const uint64_t c0 = comp_off(0, c0_sz);
   const uint64_t c1 = comp_off(1, c1_sz);
   if (!c0 || !c1 || c0_sz < 0x100 || c1_sz < 16) return false;
-  if (c0 + 4 > f.size()) return false;
+  if (c0 + 8 > f.size()) return false;
   out.mesh_hash = Le32(f.data() + c0 + 4);
   out.name = MeshShortName(entry_name);
   out.mod_id = mod_id;
+  out.pack_name = PackNameFromEntry(entry_name);
 
   // External material patches: external table count at 0x30, rel at 0x34 -> table at 0x34+rel.
   const uint32_t ext_count = Le32(f.data() + 0x30);
@@ -1234,154 +1309,362 @@ bool ParsePcWrapMesh(const std::vector<uint8_t>& f, const std::string& entry_nam
     }
   }
   if (mats.empty()) return false;
+  out.total_submeshes = static_cast<uint32_t>(mats.size());
 
-  // Vertex declarations live inline in comp0 (variable placement per submesh). Scan for valid
-  // 8-record declarations and pair them with the MAT-patch submeshes in order.
-  std::vector<PcMeshInfo> schemas;
+  // Fallback global schema scan in case a submesh's schema is placed outside the bone-table tail.
+  std::vector<PcMeshInfo> fallback_schemas;
   {
     const uint8_t* c0p = f.data() + c0;
     for (size_t off = 0; off + 64 <= c0_sz; ++off) {
       PcMeshInfo tmp;
       size_t stride = 0;
       if (ValidPcSchemaAt(c0p + off, tmp, &stride)) {
-        schemas.push_back(tmp);
+        fallback_schemas.push_back(tmp);
         off += 63;
       }
     }
   }
-  if (schemas.empty()) return false;
+  if (fallback_schemas.empty()) return false;
 
-  struct Group { uint32_t mat_hash; uint32_t base_vertex; std::vector<uint8_t> verts; std::vector<uint32_t> indices; };
-  std::vector<Group> groups;
-  uint64_t cursor = 0;
-  for (size_t mi = 0; mi < mats.size(); ++mi) {
-    const auto& mp = mats[mi];
-    PcMeshInfo info = schemas[std::min(mi, schemas.size() - 1)];
-    if (!ParsePcMeshInfo(f, static_cast<size_t>(c0), c0_sz, mp.hash, mp.target, info))
-      return false;
-    // PC comp1 stores [vertices][indices] per submesh in MAT-patch order; the first submesh's
-    // index block starts 2 bytes after its vertices (observed in rvb000/rvbigc000).
-    info.v_off = static_cast<uint32_t>(cursor);
-    cursor += static_cast<uint64_t>(info.v_count) * 48;
-    if (mi == 0) cursor += 2;
-    info.i_off = static_cast<uint32_t>(cursor);
-    cursor += static_cast<uint64_t>(info.i_count) * 2;
-    // Required source attributes (PC D3D declaration): UV, TANGENT, POSITION, NORMAL, COLOR,
-    // BLENDWEIGHT, BLENDINDICES, BINORMAL.
+  // First pass: parse per-submesh metadata, bone table, and vertex declaration right after bones.
+  struct SubMeta {
+    PcMeshInfo info;
+    std::vector<uint16_t> pc_bones;
     uint16_t off_uv = 0, off_tan = 0, off_pos = 0, off_nrm = 0, off_col = 0, off_bw = 0,
              off_bi = 0, off_bin = 0;
-    if (!FindField(info, 5, 15, &off_uv) || !FindField(info, 6, 16, &off_tan) ||
-        !FindField(info, 0, 10, &off_pos) || !FindField(info, 3, 16, &off_nrm) ||
-        !FindField(info, 10, 4, &off_col) || !FindField(info, 1, 8, &off_bw) ||
-        !FindField(info, 2, 5, &off_bi) || !FindField(info, 7, 16, &off_bin))
+    uint32_t v_off = 0, i_off = 0;
+  };
+  std::vector<SubMeta> subs;
+  subs.reserve(mats.size());
+  uint64_t raw_sum = 0;
+  for (size_t mi = 0; mi < mats.size(); ++mi) {
+    const auto& mp = mats[mi];
+    SubMeta sm;
+    if (!ParsePcMeshInfo(f, static_cast<size_t>(c0), c0_sz, mp.hash, mp.target, sm.info))
       return false;
-    if (info.v_off + static_cast<uint64_t>(info.v_count) * 48 > c1_sz) return false;
-    if (info.i_off + static_cast<uint64_t>(info.i_count) * 2 > c1_sz) return false;
-    const uint8_t* vb = f.data() + c1 + info.v_off;
-    const uint8_t* ib = f.data() + c1 + info.i_off;
-    if (info.v_count > 65535) return false;
-    Group* g = nullptr;
-    for (auto& gr : groups) {
-      if (gr.mat_hash == mp.hash) { g = &gr; break; }
-    }
-    if (!g) {
-      groups.push_back({mp.hash, 0, {}, {}});
-      g = &groups.back();
-    }
-    // Read PC submesh bone palette from comp0 MeshInfo (+0x28 count, +0x58 uint16_t[count]).
-    std::vector<uint16_t> pc_bones;
+    if (sm.info.v_count > 65535u) return false;
+    raw_sum += static_cast<uint64_t>(sm.info.v_count) * 48u +
+               static_cast<uint64_t>(sm.info.i_count) * 2u;
+
     const size_t info_base = static_cast<size_t>(c0) + mp.target;
-    if (info_base + 0x58 <= f.size()) {
-      const uint32_t nb = Le32(f.data() + info_base + 0x28);
-      if (nb > 0 && nb <= 128 && info_base + 0x58 + nb * 2 <= static_cast<size_t>(c0) + c0_sz) {
-        pc_bones.resize(nb);
-        for (uint32_t bi_i = 0; bi_i < nb; ++bi_i)
-          pc_bones[bi_i] = Le16(f.data() + info_base + 0x58 + bi_i * 2);
+    uint32_t nb = 0;
+    if (info_base + 0x58 <= static_cast<size_t>(c0) + c0_sz) {
+      const uint32_t p_bones = Le32(f.data() + info_base + 0x24);
+      const uint32_t cand_nb = Le32(f.data() + info_base + 0x28);
+      if ((p_bones == 0x34u || p_bones == 0u) && cand_nb > 0 && cand_nb <= 128 &&
+          info_base + 0x58 + static_cast<size_t>(cand_nb) * 2 <= static_cast<size_t>(c0) + c0_sz) {
+        nb = cand_nb;
+        sm.pc_bones.resize(nb);
+        for (uint32_t bi_i = 0; bi_i < nb; ++bi_i) {
+          sm.pc_bones[bi_i] = Le16(f.data() + info_base + 0x58 + bi_i * 2);
+        }
       }
     }
-    // Full exact PC -> merged X360 rvb000 palette mapping (100% of all 55 bones, ZERO fallbacks!):
-    //   - mat 0x1bb85418 (slot 0, tex1): 0..47 = X360 sub0[48], 48..54 = 7 extra bones from sub2
-    //     ([32, 35, 61, 62, 65, 70, 75] — filled in draw.cpp from slot 2's VS float constants).
-    //   - mat 0x1bb85419 (slot 2, tex2): 0..24 = X360 sub2[25], 25..26 = 2 extra bones from sub0
-    //     ([4, 5] — neck & head, filled in draw.cpp from slot 0's VS float constants).
-    static constexpr uint16_t kX360Sub0Ext[55] = {
-        0,  1,  2,  3,  4,  5,  8,  11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
-        23, 24, 25, 26, 30, 31, 36, 38, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51,
-        52, 53, 54, 55, 56, 60, 66, 72, 73, 78, 32, 35, 61, 62, 65, 70, 75};
-    static constexpr uint16_t kX360Sub2Ext[27] = {
-        0,  1,  3,  8,  11, 30, 31, 32, 35, 36, 38, 41, 60, 61,
-        62, 65, 66, 70, 71, 72, 73, 75, 76, 77, 78, 4,  5};
-    auto find_in = [](const uint16_t* pal, size_t n, uint16_t id) -> int {
-      for (size_t k = 0; k < n; ++k)
-        if (pal[k] == id) return static_cast<int>(k);
-      return -1;
+
+    // Locate this submesh's own 8-record vertex schema immediately following its bone table.
+    bool found_schema = false;
+    if (info_base + 0x58 <= static_cast<size_t>(c0) + c0_sz) {
+      const size_t start_rel =
+          static_cast<size_t>(mp.target) + 0x58 + ((static_cast<size_t>(nb) * 2 + 3) & ~size_t(3));
+      const size_t end_rel = std::min<size_t>(c0_sz, start_rel + 0x40);
+      for (size_t off = start_rel; off + 64 <= std::min<size_t>(c0_sz, end_rel + 64); ++off) {
+        PcMeshInfo tmp;
+        size_t stride = 0;
+        if (ValidPcSchemaAt(f.data() + c0 + off, tmp, &stride)) {
+          sm.info.fields = tmp.fields;
+          found_schema = true;
+          break;
+        }
+      }
+    }
+    if (!found_schema) {
+      sm.info.fields = fallback_schemas[std::min(mi, fallback_schemas.size() - 1)].fields;
+    }
+
+    if (!FindField(sm.info, 5, 15, &sm.off_uv) || !FindField(sm.info, 6, 16, &sm.off_tan) ||
+        !FindField(sm.info, 0, 10, &sm.off_pos) || !FindField(sm.info, 3, 16, &sm.off_nrm) ||
+        !FindField(sm.info, 10, 4, &sm.off_col) || !FindField(sm.info, 1, 8, &sm.off_bw) ||
+        !FindField(sm.info, 2, 5, &sm.off_bi) || !FindField(sm.info, 7, 16, &sm.off_bin)) {
+      return false;
+    }
+    subs.push_back(std::move(sm));
+  }
+
+  if (raw_sum > c1_sz) return false;
+  const uint64_t total_pad = static_cast<uint64_t>(c1_sz) - raw_sum;
+
+  // Validate a candidate comp1 (v_off, i_off) layout across all submeshes by checking bounds,
+  // indices, blend-weight sanity, bone-index ranges, and finite unit-ish normals.
+  auto score_layout = [&](const std::vector<std::pair<uint32_t, uint32_t>>& offs,
+                          bool strict_wsum) -> bool {
+    for (size_t mi = 0; mi < subs.size(); ++mi) {
+      const SubMeta& sm = subs[mi];
+      const uint64_t vo = offs[mi].first;
+      const uint64_t io = offs[mi].second;
+      const uint64_t vb_bytes = static_cast<uint64_t>(sm.info.v_count) * 48u;
+      const uint64_t ib_bytes = static_cast<uint64_t>(sm.info.i_count) * 2u;
+      if (vo + vb_bytes > c1_sz || io + ib_bytes > c1_sz) return false;
+      const uint8_t* vb = f.data() + c1 + vo;
+      const uint8_t* ib = f.data() + c1 + io;
+      for (uint32_t ii = 0; ii < sm.info.i_count; ++ii) {
+        if (Le16(ib + static_cast<size_t>(ii) * 2) >= sm.info.v_count) return false;
+      }
+      const uint32_t step = std::max(1u, sm.info.v_count / 64u);
+      const size_t nb = sm.pc_bones.size();
+      for (uint32_t vi = 0; vi < sm.info.v_count; vi += step) {
+        const uint8_t* v = vb + static_cast<size_t>(vi) * 48u;
+        const uint8_t* bw = v + sm.off_bw;
+        const uint8_t* bi = v + sm.off_bi;
+        const int wsum = int(bw[0]) + int(bw[1]) + int(bw[2]) + int(bw[3]);
+        if (strict_wsum) {
+          if (wsum > 0 && (wsum < 245 || wsum > 265)) return false;
+        } else {
+          if (wsum > 265) return false;
+        }
+        if (nb > 0) {
+          for (int k = 0; k < 4; ++k) {
+            if (bw[k] > 0 && bi[k] >= nb) return false;
+          }
+        }
+        const float nx = HalfToFloat(Le16(v + sm.off_nrm));
+        const float ny = HalfToFloat(Le16(v + sm.off_nrm + 2));
+        const float nz = HalfToFloat(Le16(v + sm.off_nrm + 4));
+        const float n2 = nx * nx + ny * ny + nz * nz;
+        if (!std::isfinite(n2) || n2 < 0.25f || n2 > 2.25f) return false;
+      }
+    }
+    return true;
+  };
+
+  auto build_layout = [&](uint32_t mode, size_t pad_idx,
+                          uint32_t pad_bytes) -> std::vector<std::pair<uint32_t, uint32_t>> {
+    // mode 0: no pad (or pad at end), mode 1: pad before sub0 verts,
+    // mode 2: pad after sub[pad_idx] verts, mode 3: pad after sub[pad_idx] indices
+    std::vector<std::pair<uint32_t, uint32_t>> offs(subs.size());
+    uint64_t cur = (mode == 1) ? pad_bytes : 0u;
+    for (size_t mi = 0; mi < subs.size(); ++mi) {
+      offs[mi].first = static_cast<uint32_t>(cur);
+      cur += static_cast<uint64_t>(subs[mi].info.v_count) * 48u;
+      if (mode == 2 && mi == pad_idx) cur += pad_bytes;
+      offs[mi].second = static_cast<uint32_t>(cur);
+      cur += static_cast<uint64_t>(subs[mi].info.i_count) * 2u;
+      if (mode == 3 && mi == pad_idx) cur += pad_bytes;
+    }
+    return offs;
+  };
+
+  auto try_find_layout = [&](bool strict_wsum,
+                             std::vector<std::pair<uint32_t, uint32_t>>& out_offs,
+                             uint32_t& out_pad) -> bool {
+    // 1. Observed WRAP padding first when total_pad > 0 (verified: pad=2 after sub0 verts on
+    //    rvb000 & rvbigc000), checking non-degenerate index uniqueness too.
+    if (total_pad > 0 && total_pad <= 16) {
+      const uint32_t pad_b = static_cast<uint32_t>(total_pad);
+      auto has_nondegen_tris = [&](const std::vector<std::pair<uint32_t, uint32_t>>& offs) -> bool {
+        uint32_t good = 0, total = 0;
+        for (size_t mi = 0; mi < subs.size(); ++mi) {
+          const uint8_t* ib = f.data() + c1 + offs[mi].second;
+          const uint32_t n = std::min<uint32_t>(subs[mi].info.i_count, 300u);
+          for (uint32_t ii = 0; ii + 2 < n; ii += 3) {
+            const uint16_t a = Le16(ib + ii * 2);
+            const uint16_t b = Le16(ib + (ii + 1) * 2);
+            const uint16_t c = Le16(ib + (ii + 2) * 2);
+            ++total;
+            if (a != b && b != c && a != c) ++good;
+          }
+        }
+        return total == 0 || good * 2 >= total;
+      };
+      for (uint32_t mode : {2u, 3u, 1u}) {
+        const size_t max_i = (mode == 1u) ? 1u : subs.size();
+        for (size_t pi = 0; pi < max_i; ++pi) {
+          auto cand = build_layout(mode, pi, pad_b);
+          if (score_layout(cand, strict_wsum) && has_nondegen_tris(cand)) {
+            out_offs = std::move(cand);
+            out_pad = pad_b;
+            return true;
+          }
+        }
+      }
+    }
+    // 2. Exact tightly packed (or trailing pad).
+    {
+      auto cand = build_layout(0, 0, 0);
+      if (score_layout(cand, strict_wsum)) {
+        out_offs = std::move(cand);
+        out_pad = 0;
+        return true;
+      }
+    }
+    // 3. Fallback: 4-byte aligned buffers inside comp1.
+    std::vector<std::pair<uint32_t, uint32_t>> cand(subs.size());
+    uint64_t cur = 0;
+    for (size_t mi = 0; mi < subs.size(); ++mi) {
+      cur = (cur + 3u) & ~3ull;
+      cand[mi].first = static_cast<uint32_t>(cur);
+      cur += static_cast<uint64_t>(subs[mi].info.v_count) * 48u;
+      cur = (cur + 3u) & ~3ull;
+      cand[mi].second = static_cast<uint32_t>(cur);
+      cur += static_cast<uint64_t>(subs[mi].info.i_count) * 2u;
+    }
+    if (cur <= c1_sz && score_layout(cand, strict_wsum)) {
+      out_offs = std::move(cand);
+      out_pad = static_cast<uint32_t>(total_pad);
+      return true;
+    }
+    return false;
+  };
+
+  std::vector<std::pair<uint32_t, uint32_t>> chosen;
+  uint32_t detected_pad = 0;
+  // Pass 1 requires strict blend-weight sums (~255) for maximum alignment discrimination;
+  // Pass 2 accepts unnormalized weights (which are normalized to 255 during conversion below).
+  const bool layout_ok = try_find_layout(true, chosen, detected_pad) ||
+                         try_find_layout(false, chosen, detected_pad);
+  if (!layout_ok) return false;
+  out.detected_pad = detected_pad;
+
+  struct Group {
+    uint32_t mat_hash = 0;
+    uint32_t target_slot = 0;
+    uint32_t base_vertex = 0;
+    uint32_t unmapped_bones = 0;
+    std::vector<uint16_t> bone_palette;
+    std::vector<uint8_t> verts;
+    std::vector<uint32_t> indices;
+  };
+  std::vector<Group> groups;
+  uint32_t next_fallback_slot = 0;
+  for (size_t mi = 0; mi < subs.size(); ++mi) {
+    SubMeta& sm = subs[mi];
+    sm.v_off = chosen[mi].first;
+    sm.i_off = chosen[mi].second;
+    const uint8_t* vb = f.data() + c1 + sm.v_off;
+    const uint8_t* ib = f.data() + c1 + sm.i_off;
+
+    Group* g = nullptr;
+    for (auto& gr : groups) {
+      if (gr.mat_hash == sm.info.mat_hash) {
+        g = &gr;
+        break;
+      }
+    }
+    if (!g) {
+      Group ng;
+      ng.mat_hash = sm.info.mat_hash;
+      const int canon_slot = CanonicalSuitSlotForMaterial(out.mesh_hash, sm.info.mat_hash);
+      if (canon_slot >= 0) {
+        ng.target_slot = static_cast<uint32_t>(canon_slot);
+        const uint16_t* pal = (canon_slot == 2) ? kX360Sub2Ext : kX360Sub0Ext;
+        const size_t pal_n = (canon_slot == 2) ? (sizeof(kX360Sub2Ext) / sizeof(kX360Sub2Ext[0]))
+                                               : (sizeof(kX360Sub0Ext) / sizeof(kX360Sub0Ext[0]));
+        ng.bone_palette.assign(pal, pal + pal_n);
+      } else {
+        ng.target_slot = next_fallback_slot;
+        next_fallback_slot += 2;
+        ng.bone_palette = sm.pc_bones;
+      }
+      groups.push_back(std::move(ng));
+      g = &groups.back();
+    }
+
+    auto remap_bone = [&](uint8_t raw_idx) -> uint8_t {
+      if (sm.pc_bones.empty()) return raw_idx;
+      if (raw_idx >= sm.pc_bones.size()) {
+        ++g->unmapped_bones;
+        return 0;
+      }
+      const uint16_t bid = sm.pc_bones[raw_idx];
+      if (CanonicalSuitSlotForMaterial(out.mesh_hash, sm.info.mat_hash) >= 0) {
+        uint8_t mapped = 0;
+        if (RemapSuitBoneId(out.mesh_hash, sm.info.mat_hash, bid, mapped)) return mapped;
+        ++g->unmapped_bones;
+        return 0;
+      }
+      return raw_idx;
     };
-    auto remap_bone_rvb000 = [&](uint8_t raw_idx, uint32_t mat_hash) -> uint8_t {
-      if (out.mesh_hash != 0x8c78caa6u || pc_bones.empty() || raw_idx >= pc_bones.size())
-        return raw_idx;
-      const uint16_t bid = pc_bones[raw_idx];
-      const bool use_sub2 = (mat_hash == 0x1bb85419u);
-      const uint16_t* tgt = use_sub2 ? kX360Sub2Ext : kX360Sub0Ext;
-      const size_t tgt_n = use_sub2 ? 27u : 55u;
-      if (int idx = find_in(tgt, tgt_n, bid); idx >= 0) return static_cast<uint8_t>(idx);
-      return 0;
-    };
+
     g->base_vertex = static_cast<uint32_t>(g->verts.size() / 36);
     const size_t vbase = g->verts.size();
-    g->verts.resize(vbase + static_cast<size_t>(info.v_count) * 36);
-    for (uint32_t vi = 0; vi < info.v_count; ++vi) {
+    g->verts.resize(vbase + static_cast<size_t>(sm.info.v_count) * 36);
+    for (uint32_t vi = 0; vi < sm.info.v_count; ++vi) {
       const uint8_t* src = vb + static_cast<size_t>(vi) * 48;
       uint8_t* dst = g->verts.data() + vbase + static_cast<size_t>(vi) * 36;
       std::memset(dst, 0, 36);
       // TEXCOORD0: half2 (u,v) -> guest BE half2.
-      PutBe16(dst + 0, HalfBits(HalfToFloat(Le16(src + off_uv))));
-      PutBe16(dst + 2, HalfBits(HalfToFloat(Le16(src + off_uv + 2))));
-      // TANGENT/NORMAL/BINORMAL: half4 xyz -> DEC3N 10:10:10:2.
+      PutBe16(dst + 0, HalfBits(HalfToFloat(Le16(src + sm.off_uv))));
+      PutBe16(dst + 2, HalfBits(HalfToFloat(Le16(src + sm.off_uv + 2))));
+      // TANGENT/NORMAL/BINORMAL: half4 xyz -> DEC3N 10:10:10:2 (NaN-safe, normalized).
       auto pack_half_vec = [&](uint16_t off, uint8_t* to) {
         const float x = HalfToFloat(Le16(src + off));
         const float y = HalfToFloat(Le16(src + off + 2));
         const float z = HalfToFloat(Le16(src + off + 4));
         PutBe32(to, PackDec3(x, y, z));
       };
-      pack_half_vec(off_tan, dst + 4);
-      pack_half_vec(off_nrm, dst + 16);
-      pack_half_vec(off_bin, dst + 32);
+      pack_half_vec(sm.off_tan, dst + 4);
+      pack_half_vec(sm.off_nrm, dst + 16);
+      pack_half_vec(sm.off_bin, dst + 32);
       // POSITION0: SHORT4N -> four BE i16.
       for (int k = 0; k < 4; ++k)
-        PutBe16(dst + 8 + k * 2, Le16(src + off_pos + k * 2));
+        PutBe16(dst + 8 + k * 2, Le16(src + sm.off_pos + k * 2));
       // COLOR0: D3DCOLOR (LE u32) stored BE so CopyVertexBytes yields B8G8R8A8 host order.
-      PutBe32(dst + 20, Le32(src + off_col));
-      // BLENDWEIGHT0 (UBYTE4N) / BLENDINDICES0 (UBYTE4): BE u32 preserves byte lanes after swap.
-      const uint8_t* bw_p = src + off_bw;
-      const uint8_t* bi_p = src + off_bi;
+      PutBe32(dst + 20, Le32(src + sm.off_col));
+      // BLENDWEIGHT0 (UBYTE4N): normalize if sum != 255.
+      uint8_t bw_n[4] = {src[sm.off_bw + 0], src[sm.off_bw + 1], src[sm.off_bw + 2],
+                         src[sm.off_bw + 3]};
+      const int wsum = int(bw_n[0]) + int(bw_n[1]) + int(bw_n[2]) + int(bw_n[3]);
+      if (wsum > 0 && wsum != 255) {
+        int acc = 0;
+        int best_k = 0;
+        for (int k = 0; k < 4; ++k) {
+          bw_n[k] = static_cast<uint8_t>(std::lround(double(bw_n[k]) * 255.0 / double(wsum)));
+          acc += bw_n[k];
+          if (bw_n[k] > bw_n[best_k]) best_k = k;
+        }
+        const int diff = 255 - acc;
+        bw_n[best_k] = static_cast<uint8_t>(std::clamp(int(bw_n[best_k]) + diff, 0, 255));
+      }
+      // BLENDINDICES0 (UBYTE4): remap active lanes only; zero inactive lanes.
+      const uint8_t* bi_p = src + sm.off_bi;
       const uint8_t rbi[4] = {
-          bw_p[0] ? remap_bone_rvb000(bi_p[0], mp.hash) : uint8_t{0},
-          bw_p[1] ? remap_bone_rvb000(bi_p[1], mp.hash) : uint8_t{0},
-          bw_p[2] ? remap_bone_rvb000(bi_p[2], mp.hash) : uint8_t{0},
-          bw_p[3] ? remap_bone_rvb000(bi_p[3], mp.hash) : uint8_t{0}};
-      PutBe32(dst + 24, Le32(bw_p));
+          bw_n[0] ? remap_bone(bi_p[0]) : uint8_t{0},
+          bw_n[1] ? remap_bone(bi_p[1]) : uint8_t{0},
+          bw_n[2] ? remap_bone(bi_p[2]) : uint8_t{0},
+          bw_n[3] ? remap_bone(bi_p[3]) : uint8_t{0}};
+      PutBe32(dst + 24, static_cast<uint32_t>(bw_n[0]) | (static_cast<uint32_t>(bw_n[1]) << 8) |
+                            (static_cast<uint32_t>(bw_n[2]) << 16) |
+                            (static_cast<uint32_t>(bw_n[3]) << 24));
       PutBe32(dst + 28, static_cast<uint32_t>(rbi[0]) | (static_cast<uint32_t>(rbi[1]) << 8) |
                             (static_cast<uint32_t>(rbi[2]) << 16) |
                             (static_cast<uint32_t>(rbi[3]) << 24));
     }
     const size_t ibase = g->indices.size();
-    g->indices.resize(ibase + info.i_count);
-    for (uint32_t ii = 0; ii < info.i_count; ++ii) {
+    g->indices.resize(ibase + sm.info.i_count);
+    for (uint32_t ii = 0; ii < sm.info.i_count; ++ii) {
       const uint16_t idx = Le16(ib + static_cast<size_t>(ii) * 2);
-      if (idx >= info.v_count) return false;
+      if (idx >= sm.info.v_count) return false;
       g->indices[ibase + ii] = g->base_vertex + idx;
     }
   }
+
   for (auto& g : groups) {
     if (g.verts.empty() || g.indices.empty()) continue;
     PcModelPart part;
     part.material_hash = g.mat_hash;
+    part.target_slot = g.target_slot;
     part.vertex_count = static_cast<uint32_t>(g.verts.size() / 36);
     part.index_count = static_cast<uint32_t>(g.indices.size());
+    part.unmapped_bone_count = g.unmapped_bones;
+    part.bone_palette = std::move(g.bone_palette);
     part.vertices = std::move(g.verts);
     part.indices = std::move(g.indices);
+    out.unmapped_bones += g.unmapped_bones;
     out.parts.push_back(std::move(part));
   }
+  // Keep parts sorted by canonical target_slot (0 = tex1 before 2 = tex2).
+  std::sort(out.parts.begin(), out.parts.end(), [](const PcModelPart& a, const PcModelPart& b) {
+    return a.target_slot < b.target_slot;
+  });
   return out.Valid();
 }
 
@@ -1506,11 +1789,21 @@ std::shared_ptr<const PcTextureReplacement> FindPcReplacement(uint64_t base_hash
   return nullptr;
 }
 
-std::shared_ptr<const PcModelReplacement> FindActiveModel() {
+std::shared_ptr<const PcModelReplacement> FindActiveModel(uint32_t mesh_hash) {
   State& s = GetState();
-  if (s.active_models.empty()) return nullptr;
+  if (!s.has_any_mods.load(std::memory_order_acquire)) return nullptr;
   std::lock_guard lock(s.lock);
   if (s.active_models.empty()) return nullptr;
+  if (mesh_hash != 0) {
+    for (const auto& m : s.active_models) {
+      if (m && m->mesh_hash == mesh_hash && m->Valid()) return m;
+    }
+    return nullptr;
+  }
+  // Prefer the gameplay Spider-Man rig (ch_spiderman_rvb000) when multiple meshes are loaded.
+  for (const auto& m : s.active_models) {
+    if (m && m->mesh_hash == 0x8c78caa6u && m->Valid()) return m;
+  }
   return s.active_models.front();
 }
 

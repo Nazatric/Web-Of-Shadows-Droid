@@ -486,6 +486,13 @@ void EnsureModHashRegistered() {
                m.id, m.enabled ? 1 : 0, m.matched_count, eligible, m.skipped_count,
                m.model_override_count, m.model_applied_count);
     }
+    for (uint32_t mh : {0x8c78caa6u, 0xd18daa59u}) {
+      if (auto mdl = wos::mods::FindActiveModel(mh)) {
+        EOT_INFO("[modelmod] active mesh {:#010x} '{}' pack={} subs={} parts={} pad={} unmapped_bones={}",
+                 mdl->mesh_hash, mdl->name, mdl->pack_name, mdl->total_submeshes,
+                 mdl->parts.size(), mdl->detected_pad, mdl->unmapped_bones);
+      }
+    }
     if (wos::mods::tpf::GetSummary().loaded_mods > 0 ||
         wos::mods::tpf::HasActiveOverrides()) {
       const auto ts = wos::mods::tpf::GetSummary();
