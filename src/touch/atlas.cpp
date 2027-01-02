@@ -76,12 +76,17 @@ bool Atlas::EnsureWos() {
                        wos_sprites::kAtlasHeight, "wos-gameplay");
 }
 
+bool Atlas::gpu_ready() const {
+  return texture_ != nullptr && texture_->Status == ImTextureStatus_OK &&
+         texture_->TexID != ImTextureID_Invalid;
+}
+
 const sprites::Sprite* Atlas::Find(std::string_view name) const {
-  return texture_ != nullptr ? sprites::Find(name) : nullptr;
+  return gpu_ready() ? sprites::Find(name) : nullptr;
 }
 
 const sprites::Sprite* Atlas::FindWos(std::string_view name) const {
-  return texture_ != nullptr ? wos_sprites::Find(name) : nullptr;
+  return gpu_ready() ? wos_sprites::Find(name) : nullptr;
 }
 
 }  // namespace wos::touch

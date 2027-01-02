@@ -30,6 +30,9 @@ class Atlas {
   bool EnsureWos();
 
   bool ready() const { return texture_ != nullptr; }
+  // True only after ImGui's renderer has actually uploaded the texture to the GPU and assigned
+  // a valid handle; prevents AddImage(ImTextureID_Invalid) from rendering plain white squares.
+  bool gpu_ready() const;
   const ImTextureRef& texture() const { return ref_; }
 
   // The sprite by name once ready, else null.

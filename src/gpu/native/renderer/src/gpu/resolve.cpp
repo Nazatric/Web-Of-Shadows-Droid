@@ -522,10 +522,14 @@ void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
       const bool clamp_entry =
           (target.width == 1 && target.height == 1) ||
           ((target.width >= 512 || target.height >= 256) && !pure_bloom_blur_or_up);
+      // WoS port: clamp NaN/Inf at the entry bright-pass/downsample target (512x256) and final 1x1
+      // exposure target for ALL HDR float formats (cfmt 3/12 R11G11B10F and cfmt 7 RGBA16F). Pure
+      // bloom blur/upsample passes (<=256x128 or known bloom shaders) only filter already-clamped
+      // finite values and skip HelperBlit render-pass breaks on Mali/Adreno TBDR (saving 8-17 ms on
+      // Mali-G52/G57 and ~2.4 ms on Adreno 610).
       const bool small_hdr_bloom =
-          !depth_source && target.width <= 512 && target.height <= 512 &&
-          (surf->colorFormat == 3 || surf->colorFormat == 12 ||
-           (surf->colorFormat == 7 && clamp_entry));
+          !depth_source && target.width <= 512 && target.height <= 512 && clamp_entry &&
+          (surf->colorFormat == 3 || surf->colorFormat == 12 || surf->colorFormat == 7);
       const bool clampExposure1x1 =
           !depth_source && target.width == 1 && target.height == 1;
       const bool clamp7e3 =

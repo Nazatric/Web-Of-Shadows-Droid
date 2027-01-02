@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <algorithm>
+#include <cmath>
 #include <rex/gpu/graphics_system.h>
 #include <rex/setting.h>
 
@@ -84,6 +86,14 @@ class VideoSettings final : public rex::SettingOwner {
               rex::Range(25, 100));
   REX_SETTING(bool, motion_blur, true,
               "Enable camera/object motion blur pass");
+  REX_SETTING(double, brightness,
+#if defined(__ANDROID__)
+              0.50,
+#else
+              0.30,
+#endif
+              "In-game brightness (0.0..1.0; persisted host-side, 0.30 = neutral, 0.50 = balanced Android default)",
+              rex::Range(0.0, 1.0));
   REX_SETTING(std::string, frame_gen, "off",
               "2X Frame Generation (off or 2x; auto-selects ZeroFG on Vulkan 1.3 or Win-FG on "
               "Vulkan 1.1/1.2)",
@@ -110,6 +120,28 @@ inline constexpr std::string_view NormalizePerfPreset(std::string_view value) no
   if (value == "balanced") return "console";
   if (value == "quality") return "high";
   return value;
+}
+
+struct BrightnessAdjust {
+  double offset;  // eot_brightness (-0.5..0.5)
+  double gamma;   // eot_gamma (0.4..2.5)
+};
+
+// Maps persisted wos.brightness (0.0..1.0) to game-only blit_ps ColorAdjust parameters:
+//   0.00 -> (-0.06, 0.65) darker
+//   0.30 -> ( 0.00, 1.00) exact neutral (keeps blit_fast_ps)
+//   0.50 -> (+0.02, 1.21) balanced Android default (compensates eot_present_gamma=false)
+//   1.00 -> (+0.08, 1.75) bright
+inline BrightnessAdjust MapBrightnessToHostAdjust(double brightness) noexcept {
+  const double t = std::clamp(brightness, 0.0, 1.0);
+  if (std::abs(t - 0.30) < 0.005) {
+    return {0.0, 1.0};
+  }
+  const double offset =
+      (t <= 0.30) ? ((t - 0.30) / 0.30) * 0.06 : ((t - 0.30) / 0.70) * 0.08;
+  const double gamma =
+      (t <= 0.30) ? (0.65 + (t / 0.30) * 0.35) : (1.00 + ((t - 0.30) / 0.70) * 0.75);
+  return {offset, gamma};
 }
 
 /** Registers the active graphics system for live FPS / frame-time telemetry in Options. */

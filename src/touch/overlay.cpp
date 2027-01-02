@@ -22,6 +22,7 @@
 #include <imgui.h>
 
 #include <rex/app/app.h>
+#include <rex/cvar.h>
 #include <rex/logging/log_category.h>
 #include <rex/path_settings.h>
 #include <rex/setting.h>
@@ -294,6 +295,9 @@ void DrawLabel(ImDrawList& dl, const char* text, ImVec2 center, float size, ImU3
 
 void DrawSprite(ImDrawList& dl, const Atlas& atlas, const sprites::Sprite& sprite, float cx,
                 float cy, float height, ImU32 color) {
+  if (!atlas.gpu_ready()) {
+    return;
+  }
   const float width = height * static_cast<float>(sprite.w) / static_cast<float>(sprite.h);
   const float u0 =
       (static_cast<float>(sprite.x) + 0.5f) / static_cast<float>(sprites::kAtlasWidth);
@@ -1098,6 +1102,9 @@ void TouchOverlay::DrawFpsHud(const ImGuiIO& io) {
 namespace {
 void BlitWosSprite(ImDrawList& dl, const Atlas& atlas, std::string_view name,
                    ImVec2 center, float half_size, ImU32 tint) {
+  if (!atlas.gpu_ready()) {
+    return;
+  }
   const sprites::Sprite* s = atlas.FindWos(name);
   if (!s || wos_sprites::kAtlasWidth == 0 || wos_sprites::kAtlasHeight == 0) {
     return;
@@ -1499,7 +1506,7 @@ void TouchOverlay::DrawControls(ImGuiIO& io, const DrawList& list, bool behind_w
   // Keep stroke thickness in crisp logical pixels (never multiply by DisplayFramebufferScale —
   // doing so turned a 2px active rim into a giant 40px opaque red donut on 3x Android panels).
   constexpr float kThinRim = 2.2f;
-  const bool have_wos = wos_atlas_.EnsureWos();
+  const bool have_wos = wos_atlas_.EnsureWos() && wos_atlas_.gpu_ready();
   const bool auto_sprint = Settings().auto_sprint.Get();
   const ImU32 accent = list.is_black_suit ? IM_COL32(224, 36, 58, 255)
                                           : IM_COL32(255, 57, 74, 255);
@@ -2999,16 +3006,21 @@ void TouchOverlay::DrawGameSection(int& row_cursor, int nav_delta_x, bool nav_co
     MenuNoteF("CONTROLLER VIBRATION: WAITING FOR THE INPUT MANAGER");
   }
 
-  if (const auto gamma = wos::hooks::ReadGuestGamma()) {
-    double next = *gamma;
-    if (DrawSliderRow("##g_gamma", "IN-GAME BRIGHTNESS", *gamma, 0.0, 1.0, 0.05, "%.2f", 1.0,
+  {
+    const double cur_bright = wos::Video().brightness.Get();
+    double next = cur_bright;
+    if (DrawSliderRow("##g_gamma", "IN-GAME BRIGHTNESS", cur_bright, 0.0, 1.0, 0.05, "%.2f", 0.50,
                       row_cursor, selected_row_, nav_delta_x, nav_confirm, is_focused,
-                      "Adjust overall screen brightness inside the game.", &next)) {
+                      "Adjust overall gameplay brightness (saved automatically across restarts).",
+                      &next)) {
+      (void)wos::Video().brightness.Set(next);
+      const auto adj = wos::MapBrightnessToHostAdjust(next);
+      rex::cvar::SetFlagByName("eot_brightness", std::to_string(adj.offset));
+      rex::cvar::SetFlagByName("eot_gamma", std::to_string(adj.gamma));
       (void)wos::hooks::WriteGuestGamma(static_cast<float>(next));
+      SaveAllSettingsToConfig();
       g_setting_changed_this_frame = true;
     }
-  } else {
-    MenuNoteF("IN-GAME BRIGHTNESS: WAITING FOR PROFILE DATA");
   }
 
   DrawNativeSection("ASSISTS");

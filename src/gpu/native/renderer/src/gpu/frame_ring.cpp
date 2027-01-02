@@ -574,10 +574,15 @@ void DrainDescriptorSlotsLocked(VideoState &s, u32 slot) {
     auto &free_list = use_cube_heap ? s.cube_descriptor_free_list : s.descriptor_free_list;
     u32 &active = use_cube_heap ? s.cube_descriptor_active : s.descriptor_active;
     if (d.slot >= kNullTextureDescriptorCount && d.slot < slot_used.size() && slot_used[d.slot]) {
-      slot_used[d.slot] = false;
-      if (active > 0)
-        active--;
-      free_list.push_back(d.slot);
+      if (!use_cube_heap && d.overlay && d.slot >= s.overlay_descriptor_base &&
+          d.slot < s.overlay_descriptor_end) {
+        s.overlay_descriptor_free_list.push_back(d.slot);
+      } else {
+        slot_used[d.slot] = false;
+        if (active > 0)
+          active--;
+        free_list.push_back(d.slot);
+      }
     }
   }
   s.descriptor_graveyard[slot].clear();
@@ -704,8 +709,10 @@ void ReleaseTextureSRVLocked(VideoState &s, HostTexture &host) {
       host.viewDimension == plume::RenderTextureViewDimension::TEXTURE_CUBE;
   s.texture_generation.fetch_add(1, std::memory_order_relaxed);
   if (host.descriptorIndex != kInvalidDescriptorIndex) {
+    const bool is_overlay = !use_cube_heap && host.descriptorIndex >= s.overlay_descriptor_base &&
+                            host.descriptorIndex < s.overlay_descriptor_end;
     s.descriptor_graveyard[s.recording_slot()].push_back(
-        {host.descriptorIndex, null_index, use_cube_heap});
+        {host.descriptorIndex, null_index, use_cube_heap, is_overlay});
     host.descriptorIndex = kInvalidDescriptorIndex;
   }
   if (host.stencilDescriptorIndex != kInvalidDescriptorIndex) {
@@ -721,6 +728,29 @@ void ReleaseTextureSRVLocked(VideoState &s, HostTexture &host) {
       ParkView(s, std::move(srv.view));
   }
   host.swizzledSrvs.clear();
+}
+
+u32 BindOverlayTextureSRVLocked(VideoState &s, HostTexture &host) {
+  if (!host.texture || !s.texture_descriptor_set)
+    return kInvalidDescriptorIndex;
+  if (host.descriptorIndex != kInvalidDescriptorIndex)
+    return host.descriptorIndex;
+  if (!host.srv) {
+    s.perf.host_views++;
+    host.srv = host.texture->createTextureView(SamplingViewDesc(host));
+  }
+  if (!host.srv)
+    return kInvalidDescriptorIndex;
+  if (!s.overlay_descriptor_free_list.empty()) {
+    const u32 slot = s.overlay_descriptor_free_list.back();
+    s.overlay_descriptor_free_list.pop_back();
+    s.texture_descriptor_set->setTexture(slot, host.texture.get(),
+                                         plume::RenderTextureLayout::SHADER_READ, host.srv.get());
+    host.descriptorIndex = slot;
+    return slot;
+  }
+  host.descriptorIndex = PublishView(s, host, host.srv.get());
+  return host.descriptorIndex;
 }
 
 u32 BindTextureSRVLocked(VideoState &s, HostTexture &host) {

@@ -3,8 +3,8 @@ plugins {
     id 'com.android.application'
 }
 
-// The CI passes the version; a local build gets a development version.
-def versionNameValue = System.getenv('WOS_VERSION_NAME') ?: '0.1.0'
+// The CI passes the version; a local build gets the current v1.1 pre-release label.
+def versionNameValue = System.getenv('WOS_VERSION_NAME') ?: '1.1'
 def versionCodeValue = (System.getenv('WOS_VERSION_CODE') ?: '1').toInteger()
 
 // The signing key, from the environment (CI secrets). Without it the release build is signed with
@@ -58,6 +58,9 @@ android {
                 storePassword keystorePassword
                 keyAlias keyAliasValue
                 keyPassword keyPasswordValue
+                enableV1Signing true
+                enableV2Signing true
+                enableV3Signing true
             }
         }
     }

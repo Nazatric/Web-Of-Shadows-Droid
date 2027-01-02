@@ -251,6 +251,11 @@ struct VideoState {
   u32 bound_ssbo_offsets[3] = {~0u, ~0u, ~0u};
   std::vector<bool> descriptor_slot_used;
   std::vector<u32> descriptor_free_list;
+  // Reserved slots on set 0 exclusively for ImGui / touch-atlas overlay textures so 3D scene
+  // texture churn on 128-256 slot non-bindless GPUs can never starve UI icons into white boxes.
+  std::vector<u32> overlay_descriptor_free_list;
+  u32 overlay_descriptor_base = 0;
+  u32 overlay_descriptor_end = 0;
   u32 descriptor_active = 0;
   u32 descriptor_peak = 0;
   u32 descriptor_exhausted = 0;
@@ -335,6 +340,7 @@ struct VideoState {
     u32 slot;
     u32 null_index;
     bool cube = false;
+    bool overlay = false;
   };
   std::vector<RetiredDescriptorSlot> descriptor_graveyard[kNumFrames];
 
@@ -558,6 +564,7 @@ void DestroyHostTexture(VideoState &s, HostTexture &host);
 
 u32 AllocateDescriptorSlot(VideoState &s);
 u32 BindTextureSRVLocked(VideoState &s, HostTexture &host);
+u32 BindOverlayTextureSRVLocked(VideoState &s, HostTexture &host);
 u32 ReclaimGuestTexturesForDescriptorPressure(VideoState &s, bool cube_heap, u32 want);
 inline plume::RenderDescriptorSet *CubeTextureDescriptorSet(VideoState &s) {
   return s.cube_descriptor_set ? s.cube_descriptor_set.get() : s.texture_descriptor_set.get();

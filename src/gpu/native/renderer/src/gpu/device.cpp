@@ -1643,7 +1643,9 @@ bool BuildPipelineLayout(VideoState &s) {
       return false;
     }
     const u32 total_cap = std::min<u32>(per_set_limit * 2u, per_stage_limit - dummy_images);
-    u32 cube_slots = std::max<u32>(min_per_heap, total_cap / 4u);
+    // Cube maps are rare (sky/reflection probes); cap set 2 at 32 slots so set 0 keeps the vast
+    // majority of the per-stage sampled-image budget on Mali-G52/G72 (e.g. 224 2D + 32 cube).
+    u32 cube_slots = std::max<u32>(min_per_heap, std::min<u32>(32u, total_cap / 8u));
     cube_slots = std::min<u32>(cube_slots, per_set_limit);
     cube_slots = std::min<u32>(cube_slots, total_cap - min_per_heap);
     if (cube_slots < min_per_heap) {
@@ -1711,12 +1713,29 @@ bool BuildPipelineLayout(VideoState &s) {
     graveyard.clear();
   s.descriptor_slot_used.assign(s.bindless_texture_count, false);
   s.descriptor_free_list.clear();
-  s.descriptor_free_list.reserve(s.bindless_texture_count - kNullTextureDescriptorCount);
-  for (u32 i = s.bindless_texture_count; i > kNullTextureDescriptorCount; --i)
+  s.overlay_descriptor_free_list.clear();
+  s.overlay_descriptor_base = 0;
+  s.overlay_descriptor_end = 0;
+  constexpr u32 kOverlayReserve = 12u;
+  const bool reserve_overlay =
+      s.bindless_texture_count >= kNullTextureDescriptorCount + kOverlayReserve + 16u;
+  const u32 guest_slot_start =
+      reserve_overlay ? (kNullTextureDescriptorCount + kOverlayReserve) : kNullTextureDescriptorCount;
+  if (reserve_overlay) {
+    s.overlay_descriptor_base = kNullTextureDescriptorCount;
+    s.overlay_descriptor_end = guest_slot_start;
+    s.overlay_descriptor_free_list.reserve(kOverlayReserve);
+    for (u32 i = s.overlay_descriptor_end; i > s.overlay_descriptor_base; --i) {
+      s.overlay_descriptor_free_list.push_back(i - 1);
+      s.descriptor_slot_used[i - 1] = true;
+    }
+  }
+  s.descriptor_free_list.reserve(s.bindless_texture_count - guest_slot_start);
+  for (u32 i = s.bindless_texture_count; i > guest_slot_start; --i)
     s.descriptor_free_list.push_back(i - 1);
   for (u32 i = 0; i < kNullTextureDescriptorCount; ++i)
     s.descriptor_slot_used[i] = true;
-  s.descriptor_active = kNullTextureDescriptorCount;
+  s.descriptor_active = guest_slot_start;
   s.descriptor_peak = s.descriptor_active;
   s.descriptor_exhausted = 0;
   s.descriptor_recycled = 0;

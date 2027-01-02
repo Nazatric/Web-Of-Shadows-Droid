@@ -707,6 +707,7 @@ bool UploadFloatFile(VideoState &s, DeviceView dev, u32 offset, u32 stage, u32 r
   static ConstFileCache caches[2][kConstFileWays];
   alignas(16) static u8 swapped_scratch[256 * 16];
   static u32 mru[2] = {0, 0};
+  static u32 mru_prev[2] = {0, 0};
   static u64 seq_counter = 0;
   regs = std::clamp(regs, 16u, 256u);
   const u32 bytes = regs * 16;
@@ -716,8 +717,10 @@ bool UploadFloatFile(VideoState &s, DeviceView dev, u32 offset, u32 stage, u32 r
   ConstFileCache *way_arr = caches[stage & 1];
   const u64 epoch = UploadRingEpoch();
   const u32 hot = mru[stage & 1];
+  const u32 hot2 = mru_prev[stage & 1];
 
-  // Fast-path check of the most-recently-used way without hashing.
+  // Fast-path check of the 2 most-recently-used ways without hashing (avoids 4 KB XXH3 on
+  // alternating A->B->A->B material pairs common in city scenes).
   ConstFileCache &hot_c = way_arr[hot];
   if (hot_c.epoch == epoch && hot_c.regs >= regs &&
       std::memcmp(hot_c.bytes, src, bytes) == 0) {
@@ -725,6 +728,18 @@ bool UploadFloatFile(VideoState &s, DeviceView dev, u32 offset, u32 stage, u32 r
     hot_c.lastUseSeq = ++seq_counter;
     s.perf.const_file_hits++;
     return true;
+  }
+  if (hot2 != hot) {
+    ConstFileCache &hot2_c = way_arr[hot2];
+    if (hot2_c.epoch == epoch && hot2_c.regs >= regs &&
+        std::memcmp(hot2_c.bytes, src, bytes) == 0) {
+      *out = hot2_c.alloc;
+      hot2_c.lastUseSeq = ++seq_counter;
+      mru_prev[stage & 1] = hot;
+      mru[stage & 1] = hot2;
+      s.perf.const_file_hits++;
+      return true;
+    }
   }
 
   // Secondary check across all ways using XXH3 fingerprint + exact memcmp to avoid
@@ -747,6 +762,7 @@ bool UploadFloatFile(VideoState &s, DeviceView dev, u32 offset, u32 stage, u32 r
         std::memcmp(c.bytes, src, bytes) == 0) {
       *out = c.alloc;
       c.lastUseSeq = ++seq_counter;
+      mru_prev[stage & 1] = hot;
       mru[stage & 1] = w;
       s.perf.const_file_hits++;
       s.perf.const_file_clean_hits++;
@@ -779,6 +795,7 @@ bool UploadFloatFile(VideoState &s, DeviceView dev, u32 offset, u32 stage, u32 r
   dst_c.hash = h;
   dst_c.regs = regs;
   dst_c.lastUseSeq = ++seq_counter;
+  mru_prev[stage & 1] = hot;
   mru[stage & 1] = victim;
   s.perf.constant_bytes += bytes;
   return true;

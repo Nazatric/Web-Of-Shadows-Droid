@@ -6,6 +6,7 @@
 
 #include <imgui.h>
 #include <imgui_internal.h>
+#include <rex/logging/log_category.h>
 
 #include "gpu/imgui_overlay.h"
 
@@ -49,6 +50,12 @@ bool NativeOverlayRenderer::UploadTexture(ImTextureData& texture) {
   auto created = drawer_->CreateTexture(width, height, rex::ui::ImmediateTextureFilter::kLinear,
                                         true, src_pixels);
   if (!created) {
+    static uint32_t s_upload_fail_logs = 0;
+    if (s_upload_fail_logs < 8) {
+      ++s_upload_fail_logs;
+      REXLOG_ERROR("overlay: GPU texture upload failed for {}x{} (fmt={}); keeping WantCreate",
+                   width, height, static_cast<int>(texture.Format));
+    }
     return false;
   }
   std::unique_ptr<rex::ui::ImmediateTexture>& slot = textures_[&texture];

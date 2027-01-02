@@ -11,6 +11,9 @@
 
 #include <plume_render_interface.h>
 #include <plume_render_interface_builders.h>
+#if !defined(EOT_D3D12)
+#include <plume_vulkan.h>
+#endif
 
 #if defined(EOT_D3D12)
 #include "shaders/imgui_ps.hlsl.dxil.h"
@@ -232,10 +235,52 @@ OverlayDrawer::CreateTexture(u32 width, u32 height, rex::ui::ImmediateTextureFil
   if (!s.ready || !s.device || !width || !height)
     return nullptr;
 
+  std::vector<u8> downscaled;
+  u32 tex_w = width;
+  u32 tex_h = height;
+  const u8 *src_pixels = data;
+#if !defined(EOT_D3D12)
+  if (data) {
+    u32 max_dim = 0;
+    if (auto *vk_dev = static_cast<plume::VulkanDevice *>(s.device.get()))
+      max_dim = vk_dev->physicalDeviceProperties.limits.maxImageDimension2D;
+    if (max_dim >= 256u && (tex_w > max_dim || tex_h > max_dim)) {
+      std::vector<u8> cur(data, data + static_cast<size_t>(tex_w) * tex_h * 4);
+      while (tex_w > max_dim || tex_h > max_dim) {
+        const u32 nw = std::max(1u, tex_w / 2u);
+        const u32 nh = std::max(1u, tex_h / 2u);
+        std::vector<u8> next(static_cast<size_t>(nw) * nh * 4);
+        for (u32 y = 0; y < nh; ++y) {
+          const u32 sy0 = std::min(y * 2u, tex_h - 1u);
+          const u32 sy1 = std::min(y * 2u + 1u, tex_h - 1u);
+          for (u32 x = 0; x < nw; ++x) {
+            const u32 sx0 = std::min(x * 2u, tex_w - 1u);
+            const u32 sx1 = std::min(x * 2u + 1u, tex_w - 1u);
+            const u8 *p00 = cur.data() + (static_cast<size_t>(sy0) * tex_w + sx0) * 4;
+            const u8 *p10 = cur.data() + (static_cast<size_t>(sy0) * tex_w + sx1) * 4;
+            const u8 *p01 = cur.data() + (static_cast<size_t>(sy1) * tex_w + sx0) * 4;
+            const u8 *p11 = cur.data() + (static_cast<size_t>(sy1) * tex_w + sx1) * 4;
+            u8 *dst = next.data() + (static_cast<size_t>(y) * nw + x) * 4;
+            for (u32 c = 0; c < 4; ++c)
+              dst[c] = static_cast<u8>((u32(p00[c]) + p10[c] + p01[c] + p11[c] + 2u) >> 2u);
+          }
+        }
+        cur.swap(next);
+        tex_w = nw;
+        tex_h = nh;
+      }
+      EOT_WARN("[overlay] downscaled {}x{} texture to {}x{} to fit maxImageDimension2D={}",
+               width, height, tex_w, tex_h, max_dim);
+      downscaled.swap(cur);
+      src_pixels = downscaled.data();
+    }
+  }
+#endif
+
   plume::RenderTextureDesc desc;
   desc.dimension = plume::RenderTextureDimension::TEXTURE_2D;
-  desc.width = width;
-  desc.height = height;
+  desc.width = tex_w;
+  desc.height = tex_h;
   desc.depth = 1;
   desc.mipLevels = 1;
   desc.arraySize = 1;
@@ -244,13 +289,15 @@ OverlayDrawer::CreateTexture(u32 width, u32 height, rex::ui::ImmediateTextureFil
 
   HostTexture host;
   host.texture = CreateHostTexture(s.device.get(), desc, "overlay-texture");
-  if (!host.valid())
+  if (!host.valid()) {
+    EOT_ERROR("[overlay] CreateHostTexture failed for {}x{} overlay texture", tex_w, tex_h);
     return nullptr;
+  }
   host.desc = desc;
   host.format = desc.format;
   host.viewDimension = plume::RenderTextureViewDimension::TEXTURE_2D;
-  host.width = width;
-  host.height = height;
+  host.width = tex_w;
+  host.height = tex_h;
   host.depth = 1;
   host.mipLevels = 1;
   host.arraySize = 1;
@@ -258,26 +305,31 @@ OverlayDrawer::CreateTexture(u32 width, u32 height, rex::ui::ImmediateTextureFil
 
   UploadAlloc staging;
   u64 pitch = 0;
-  if (data) {
-    const u32 row = width * 4;
+  if (src_pixels) {
+    const u32 row = tex_w * 4;
     pitch = (row + kTextureRowPitchAlignment - 1) & ~u64(kTextureRowPitchAlignment - 1);
-    if (!s.command_list_open || !UploadAllocate(pitch * height, kTexturePlacementAlignment,
-                                                &staging))
+    if (!s.command_list_open || !UploadAllocate(pitch * tex_h, kTexturePlacementAlignment,
+                                                &staging)) {
+      EOT_ERROR("[overlay] UploadAllocate failed for {}x{} ({} bytes, cmd_open={})", tex_w, tex_h,
+                pitch * tex_h, s.command_list_open ? 1 : 0);
       return nullptr;
-    for (u32 y = 0; y < height; ++y)
-      std::memcpy(staging.cpu + y * pitch, data + size_t(y) * row, row);
+    }
+    for (u32 y = 0; y < tex_h; ++y)
+      std::memcpy(staging.cpu + y * pitch, src_pixels + size_t(y) * row, row);
   }
 
-  const u32 slot = BindTextureSRVLocked(s, host);
-  if (slot == kInvalidDescriptorIndex)
+  const u32 slot = BindOverlayTextureSRVLocked(s, host);
+  if (slot == kInvalidDescriptorIndex) {
+    EOT_ERROR("[overlay] descriptor allocation failed for {}x{} overlay texture", tex_w, tex_h);
     return nullptr;
+  }
 
-  if (data) {
+  if (src_pixels) {
     TransitionLocked(s, host, plume::RenderTextureLayout::COPY_DEST);
     s.command_list->copyTextureRegion(
         plume::RenderTextureCopyLocation::Subresource(host.texture.get(), 0, 0),
         plume::RenderTextureCopyLocation::PlacedFootprint(
-            staging.buffer, host.format, width, height, 1, static_cast<u32>(pitch / 4),
+            staging.buffer, host.format, tex_w, tex_h, 1, static_cast<u32>(pitch / 4),
             staging.offset),
         0, 0, 0);
   }
