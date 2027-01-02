@@ -3077,6 +3077,17 @@ void TouchOverlay::DrawGameSection(int& row_cursor, int nav_delta_x, bool nav_co
     (void)Settings().auto_sprint.Set(!auto_sprint);
     g_setting_changed_this_frame = true;
   }
+
+  DrawNativeSection("LAUNCH");
+  const bool skip_launcher = wos::Video().skip_launcher.Get();
+  if (DrawToggleRow("##g_skip_launcher", "SKIP PLAY SCREEN", skip_launcher, row_cursor,
+                    selected_row_, nav_delta_x, nav_confirm, is_focused,
+                    "Open straight into the game without showing the Play screen. Automatically "
+                    "turns off if a launch fails or game files are missing.")) {
+    (void)wos::Video().skip_launcher.Set(!skip_launcher);
+    SaveAllSettingsToConfig();
+    g_setting_changed_this_frame = true;
+  }
 }
 
 void TouchOverlay::DrawSavesSection(int& row_cursor, int nav_delta_x, bool nav_confirm,

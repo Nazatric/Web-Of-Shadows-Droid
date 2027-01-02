@@ -46,4 +46,5 @@
     <string name="launcher_gpu_imported">GPU driver selected: %1$s (%2$s)</string>
     <string name="launcher_gpu_import_failed">GPU driver import failed: %1$s</string>
     <string name="launcher_gpu_fallback">Custom GPU driver crashed before first frame (incompatible with this Android version/gralloc ABI?); switched to System Default.</string>
+    <string name="launcher_skip_disabled">Auto-launch turned off: %1$s</string>
 </resources>

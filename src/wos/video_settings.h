@@ -30,6 +30,9 @@ class VideoSettings final : public rex::SettingOwner {
               rex::Allowed("off", "fps", "fps_ms"));
   REX_SETTING(bool, developer_diagnostics, false,
               "Show guest state, load gates and cache paths in the options menu; off for players");
+  REX_SETTING(bool, skip_launcher, false,
+              "Skip the Android launcher Play screen and boot straight into the game "
+              "(auto-disables if a launch fails or game files are missing)");
   REX_SETTING(std::string, perf_preset,
 #if defined(__ANDROID__)
               "fast",

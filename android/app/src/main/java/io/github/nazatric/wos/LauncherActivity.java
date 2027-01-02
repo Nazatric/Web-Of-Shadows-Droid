@@ -64,6 +64,9 @@ public class LauncherActivity extends Activity {
     private static final String PREFS = "launcher";
     private static final String KEY_GAME_RUNNING = "game_running";
     private static final String KEY_GAME_STARTED_AT = "game_started_at";
+    private static final String KEY_AUTO_LAUNCH_PENDING = "auto_launch_pending";
+    private static final String CONFIG_FILE_NAME = "Spiderman Web Of Shadows.toml";
+    private static final String LEGACY_CONFIG_FILE_NAME = "wos.toml";
 
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private TextView statusView;
@@ -75,6 +78,7 @@ public class LauncherActivity extends Activity {
     private Button systemGpuButton;
     private Button removeGpuButton;
     private boolean busy;
+    private boolean autoLaunchedThisCreate;
     /** LOGS/, once storage access is granted and the folders exist; null before that. */
     private File logs;
     private SharedPreferences prefs;
@@ -83,16 +87,28 @@ public class LauncherActivity extends Activity {
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
-        buildInterface();
+        if (state == null && tryAutoLaunch()) {
+            return;
+        }
+        ensureInterface();
         refresh();
     }
 
     @Override
     protected void onResume() {
         super.onResume();
-        if (prefs.getBoolean(KEY_GAME_RUNNING, false)) {
-            onGameReturned();
+        if (autoLaunchedThisCreate) {
+            autoLaunchedThisCreate = false;
+            return;
         }
+        if (prefs.getBoolean(KEY_GAME_RUNNING, false)) {
+            boolean wasAutoLaunched = prefs.getBoolean(KEY_AUTO_LAUNCH_PENDING, false);
+            onGameReturned(wasAutoLaunched);
+            if (wasAutoLaunched && isSkipLauncherEnabled()) {
+                return;
+            }
+        }
+        ensureInterface();
         checkGpuDriverSentinel();
         applyGpuDriverRequest();
         refresh();
@@ -206,8 +222,124 @@ public class LauncherActivity extends Activity {
         button.setEnabled(enabled);
     }
 
+    private void ensureInterface() {
+        if (statusView == null) {
+            buildInterface();
+        }
+    }
+
+    /**
+     * When the player enabled "SKIP PLAY SCREEN" in Options -> Game, launch MainActivity directly
+     * without building or flashing the launcher UI. Turns itself off automatically if game files,
+     * title code, or storage access are missing, or if the previous run ended uncleanly.
+     */
+    private boolean tryAutoLaunch() {
+        if (!Places.hasAccess(this)) {
+            return false;
+        }
+        if (!openFolders()) {
+            return false;
+        }
+        if (!isSkipLauncherEnabled()) {
+            return false;
+        }
+        if (prefs.getBoolean(KEY_GAME_RUNNING, false)) {
+            disableSkipLauncher("previous launch did not exit cleanly");
+            return false;
+        }
+        if (!hasTitleCode()) {
+            disableSkipLauncher("this build has no game executable");
+            return false;
+        }
+        if (!Places.hasExecutable(Places.game())) {
+            disableSkipLauncher("game files not found");
+            return false;
+        }
+        checkGpuDriverSentinel();
+        applyGpuDriverRequest();
+        SetupLog.log(logs, "skip_launcher enabled: launching game directly");
+        autoLaunchedThisCreate = true;
+        prefs.edit().putBoolean(KEY_AUTO_LAUNCH_PENDING, true).apply();
+        startGame();
+        return true;
+    }
+
+    private File activeConfigFile() {
+        File primary = new File(Places.root(), CONFIG_FILE_NAME);
+        if (primary.isFile()) {
+            return primary;
+        }
+        File legacy = new File(Places.root(), LEGACY_CONFIG_FILE_NAME);
+        return legacy.isFile() ? legacy : null;
+    }
+
+    private boolean isSkipLauncherEnabled() {
+        File cfg = activeConfigFile();
+        if (cfg == null) {
+            return false;
+        }
+        try {
+            boolean inWos = false;
+            for (String raw : Files.readAllLines(cfg.toPath(), StandardCharsets.UTF_8)) {
+                String line = raw.trim();
+                if (line.startsWith("[") && line.endsWith("]")) {
+                    inWos = "[wos]".equals(line);
+                    continue;
+                }
+                if (inWos && line.startsWith("skip_launcher")) {
+                    int eq = line.indexOf('=');
+                    if (eq > 0) {
+                        String val = line.substring(eq + 1).trim();
+                        int hash = val.indexOf('#');
+                        if (hash >= 0) {
+                            val = val.substring(0, hash).trim();
+                        }
+                        return "true".equalsIgnoreCase(val);
+                    }
+                }
+            }
+        } catch (IOException | RuntimeException ignored) {
+            return false;
+        }
+        return false;
+    }
+
+    private void disableSkipLauncher(String reason) {
+        File cfg = activeConfigFile();
+        if (cfg != null) {
+            try {
+                java.util.List<String> lines = Files.readAllLines(cfg.toPath(), StandardCharsets.UTF_8);
+                boolean inWos = false;
+                boolean changed = false;
+                for (int i = 0; i < lines.size(); i++) {
+                    String trimmed = lines.get(i).trim();
+                    if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+                        inWos = "[wos]".equals(trimmed);
+                        continue;
+                    }
+                    if (inWos && trimmed.startsWith("skip_launcher")) {
+                        int eq = trimmed.indexOf('=');
+                        if (eq > 0) {
+                            lines.set(i, "skip_launcher = false");
+                            changed = true;
+                            break;
+                        }
+                    }
+                }
+                if (changed) {
+                    Files.write(cfg.toPath(), lines, StandardCharsets.UTF_8);
+                }
+            } catch (IOException | RuntimeException failure) {
+                SetupLog.log(logs, failure, "could not disable skip_launcher: %s", failure.getMessage());
+            }
+        }
+        SetupLog.log(logs, "skip_launcher auto-disabled: %s", reason);
+        Toast.makeText(this, getString(R.string.launcher_skip_disabled, reason), Toast.LENGTH_LONG).show();
+    }
+
     /** Shows what the player can do now: give storage access, choose an ISO, or play. */
     private void refresh() {
+        ensureInterface();
         refreshGpuDriverRow();
         if (busy) {
             return;
@@ -637,10 +769,14 @@ public class LauncherActivity extends Activity {
     }
 
     /** Back from the game: it exited, cleanly or not. Its log is copied before anything else. */
-    private void onGameReturned() {
+    private void onGameReturned(boolean wasAutoLaunched) {
         long started = prefs.getLong(KEY_GAME_STARTED_AT, System.currentTimeMillis());
-        prefs.edit().remove(KEY_GAME_RUNNING).remove(KEY_GAME_STARTED_AT).apply();
+        prefs.edit().remove(KEY_GAME_RUNNING).remove(KEY_GAME_STARTED_AT)
+                .remove(KEY_AUTO_LAUNCH_PENDING).apply();
         long seconds = Math.max(0, (System.currentTimeMillis() - started) / 1000);
+        if (logs == null && Places.hasAccess(this)) {
+            openFolders();
+        }
         if (logs == null) {
             return;
         }
@@ -653,6 +789,7 @@ public class LauncherActivity extends Activity {
             if (lastError != null) {
                 SetupLog.log(logs, "the game's own log ends with: %s", lastError);
             }
+            boolean failed = crashed || lastError != null;
             String message;
             if (lastError != null) {
                 message = getString(R.string.launcher_game_error, lastError, logs.getAbsolutePath());
@@ -660,7 +797,20 @@ public class LauncherActivity extends Activity {
                 message = crashed ? getString(R.string.launcher_game_crashed, logs.getAbsolutePath())
                                   : getString(R.string.launcher_game_closed, logs.getAbsolutePath());
             }
-            runOnUiThread(() -> Toast.makeText(this, message, Toast.LENGTH_LONG).show());
+            runOnUiThread(() -> {
+                if (wasAutoLaunched && failed) {
+                    disableSkipLauncher(crashed ? "game crashed" : "game stopped with an error");
+                }
+                Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+                if (wasAutoLaunched && !failed && isSkipLauncherEnabled()) {
+                    finish();
+                } else {
+                    ensureInterface();
+                    checkGpuDriverSentinel();
+                    applyGpuDriverRequest();
+                    refresh();
+                }
+            });
         });
     }
 
