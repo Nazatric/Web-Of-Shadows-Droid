@@ -4807,6 +4807,21 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
     st.topology = pk.topology;
     if (pk.rectList)
       st.cull = plume::RenderCullMode::NONE;
+    // WoS port (074.log [hud-audit]): 2D HUD draws onto rt0=0x82f70cf8 all shared the 3D scene
+    // depth buffer ds=0x82f70d80 with GREATER_EQUAL (7) + depthWrite=1. On Mali-G57 MC2 (Valhall
+    // Gen 1), health/portrait/quest bars vanished when failing the shared depth test, and the
+    // 234-vertex minimap strip (8f203617b770237e) self-Z-fought into alternating black/white radial
+    // wedges against the circular depth mask (f75c57dd9159ed3b).
+    if (ps && targets.colorCount == 1 && targets.color[0] &&
+        targets.color[0]->va == 0x82f70cf8u) {
+      if (ps->hash == 0xd9c38a796986c833ull || ps->hash == 0x01254d650ae4ac5full ||
+          ps->hash == 0x4c5f9f58e0ba8aa8ull) {
+        st.depthEnable = false;
+        st.depthWrite = false;
+      } else if (ps->hash == 0x8f203617b770237eull) {
+        st.depthWrite = false;
+      }
+    }
     CanonicalizePipelineState(st,
                               (vs->entry ? vs->entry->specConstantsMask : 0u) |
                                   (ps && ps->entry ? ps->entry->specConstantsMask : 0u),
@@ -4958,7 +4973,14 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
   // bloom/tonemap shaders verified 13/13 spirv-val PASS; main.138 black walls were proven to be
   // the 64-byte last_bind.indices truncation fixed in e7e091e, NOT StripDeadAlphaTestSpec).
   // Allow slim_ps (not kFastTonemap539fc9f0Spv, keeping t2 intact) on 539fc9f00bfb0b9c too.
-  if (ps && !targets.velocity &&
+  // WoS port (074.log [hud-audit]): never slim the 2D HUD / OpKill minimap shaders on
+  // rt0=0x82f70cf8 (d9c38a79, 01254d65, 4c5f9f58, f75c57dd, 8f203617, 5662af0b, d10aac98).
+  const bool is_hud_minimap_ps =
+      ps && (ps->hash == 0xd9c38a796986c833ull || ps->hash == 0x01254d650ae4ac5full ||
+             ps->hash == 0x4c5f9f58e0ba8aa8ull || ps->hash == 0xf75c57dd9159ed3bull ||
+             ps->hash == 0x8f203617b770237eull || ps->hash == 0x5662af0b22a5091cull ||
+             ps->hash == 0xd10aac98ee34f229ull);
+  if (ps && !targets.velocity && !is_hud_minimap_ps &&
       sc.biasedTextures == 0 && sc.sintTexcoords == 0 &&
       (sc.packedDec3 & 0x80000000u) == 0 && !SkipByShader(st.vsHash, ps->hash)) {
     if (memo && memo->slimCached) {
