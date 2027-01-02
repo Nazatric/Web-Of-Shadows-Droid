@@ -22,7 +22,7 @@ float4 main(in float4 position : SV_Position, in float2 texCoord : TEXCOORD) : S
     }
     if (g_PushConstants.Extra.z > 0.5)
     {
-        rgb = select(isnan(rgb) || isinf(rgb), float3(0.0, 0.0, 0.0), clamp(rgb, 0.0, 31.875));
+        rgb = select(or(isnan(rgb), isinf(rgb)), float3(0.0, 0.0, 0.0), clamp(rgb, 0.0, 31.875));
         a = (isnan(a) || isinf(a)) ? 0.0 : saturate(a);
     }
     return float4(rgb, a);
