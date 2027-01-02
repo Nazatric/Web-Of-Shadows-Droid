@@ -440,15 +440,8 @@ bool BindImages(VideoState &s, HostTexture *const colors[4], u32 color_count, Ho
     all_need_clear = all_need_clear && colors[i]->needsClear;
   if (depth)
     all_need_clear = all_need_clear && depth->needsClear;
-  if (all_need_clear && !IsAffectedStockAdreno618CrashDriver(s.device.get())) {
-    const std::string &gpu_name = s.device->getDescription().name;
-    const bool budget_mali = gpu_name.find("Mali-G57") != std::string::npos ||
-                             gpu_name.find("Mali-G52") != std::string::npos ||
-                             gpu_name.find("Mali-G51") != std::string::npos ||
-                             gpu_name.find("Mali-G31") != std::string::npos;
-    if (!budget_mali)
-      s.command_list->discardOnNextPass();
-  }
+  if (all_need_clear && !IsAffectedStockAdreno618CrashDriver(s.device.get()))
+    s.command_list->discardOnNextPass();
   for (u32 i = 0; i < color_count; ++i) {
     if (!colors[i]->needsClear)
       continue;
@@ -5788,13 +5781,6 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
   auto can_discard_fullscreen_pass = [&]() -> bool {
     if (targets.colorCount != 1 || targets.depth || !targets.colorImage[0])
       return false;
-    const std::string &gpu_name = s.device->getDescription().name;
-    const bool budget_mali = gpu_name.find("Mali-G57") != std::string::npos ||
-                             gpu_name.find("Mali-G52") != std::string::npos ||
-                             gpu_name.find("Mali-G51") != std::string::npos ||
-                             gpu_name.find("Mali-G31") != std::string::npos;
-    if (budget_mali)
-      return false;
     const float w = static_cast<float>(targets.colorImage[0]->width);
     const float h = static_cast<float>(targets.colorImage[0]->height);
     return st.vsHash == 0xb3a008449dbb3fa1ull &&
@@ -5842,6 +5828,36 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
     } else if (targets.color[0]) {
       ++s_hud_draws;
       s_hud_last_rt = targets.color[0]->va;
+      // Bounded one-shot HUD draw audit (max 64 unique signatures after gameplay starts) to
+      // identify the exact shaders/prim/depth/stencil/blend states driving HUD & minimap draws.
+      static u64 s_audit_seen[64];
+      static u32 s_audit_n = 0;
+      if (s_audit_n < 64) {
+        const u64 sig = st.vsHash ^ (st.psHash * 0x9e3779b97f4a7c15ull) ^
+                        (static_cast<u64>(pk.prim) << 40) ^
+                        (static_cast<u64>(st.stencilEnable ? 1 : 0) << 48) ^
+                        (static_cast<u64>(st.depthEnable ? 1 : 0) << 49) ^
+                        (static_cast<u64>(st.blend[0].blendEnabled ? 1 : 0) << 50);
+        bool seen = false;
+        for (u32 i = 0; i < s_audit_n; ++i)
+          seen |= (s_audit_seen[i] == sig);
+        if (!seen) {
+          s_audit_seen[s_audit_n++] = sig;
+          EOT_INFO("[hud-audit] #{:02} f{} vs={:016x} ps={:016x} prim={} n={} idx={} rect={} "
+                   "rt0={:#x} ds={:#x} d={}/{}/{} st={}/ref={}/rm={:#x}/wm={:#x} bl={} "
+                   "cull={} a2c={} slim={} sc=({},{},{},{}) tex0={}",
+                   s_audit_n, cur_f, st.vsHash, st.psHash, pk.prim,
+                   pk.indexed ? index_count : pk.vertexCount, pk.indexed ? 1 : 0,
+                   pk.rectList ? 1 : 0, targets.color[0]->va,
+                   targets.depth ? targets.depth->va : 0u, st.depthEnable ? 1 : 0,
+                   st.depthWrite ? 1 : 0, static_cast<u32>(st.depthFunc),
+                   st.stencilEnable ? 1 : 0, st.stencilRef, st.stencilReadMask,
+                   st.stencilWriteMask, st.blend[0].blendEnabled ? 1 : 0,
+                   static_cast<u32>(st.cull), st.alphaToCoverage ? 1 : 0,
+                   (st.ps != ps) ? 1 : 0, vp.scissor.left, vp.scissor.top, vp.scissor.right,
+                   vp.scissor.bottom, sc.texture2DIndices[0]);
+        }
+      }
     }
   }
   if (pk.rectList) {

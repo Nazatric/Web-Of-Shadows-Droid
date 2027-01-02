@@ -5467,17 +5467,9 @@ namespace plume {
 
         // Fill Vulkan-only capabilities.
         // WoS port: keep VK_EXT_load_store_op_none on stock Adreno except the exact 618 crash
-        // driver, and disable it on Valhall Gen 1 / Bifrost budget Mali (G57/G52/G51/G31) where
-        // HUD/minimap flicker with LOAD_OP_NONE/DONT_CARE tile-cache reuse was observed (064.log).
-        const bool is_budget_mali_valhall =
-            physicalDeviceProperties.vendorID == kVendorArmMali &&
-            (physicalDeviceProperties.deviceID == 0x90930010u ||
-             std::strstr(physicalDeviceProperties.deviceName, "Mali-G57") != nullptr ||
-             std::strstr(physicalDeviceProperties.deviceName, "Mali-G52") != nullptr ||
-             std::strstr(physicalDeviceProperties.deviceName, "Mali-G51") != nullptr ||
-             std::strstr(physicalDeviceProperties.deviceName, "Mali-G31") != nullptr);
+        // driver; custom drivers (Turnip/PurpleVK) keep it too.
         loadStoreOpNoneSupported =
-            !is_stock_adreno_618_crash_driver && !is_budget_mali_valhall &&
+            !is_stock_adreno_618_crash_driver &&
             supportedOptionalExtensions.find(VK_EXT_LOAD_STORE_OP_NONE_EXTENSION_NAME) != supportedOptionalExtensions.end();
         if (fragmentShadingRateSupported) {
             cmdSetFragmentShadingRateKHR = reinterpret_cast<PFN_vkCmdSetFragmentShadingRateKHR>(
