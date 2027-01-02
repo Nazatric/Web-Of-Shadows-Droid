@@ -999,9 +999,9 @@ GuestSnapshot SampleGuestSnapshot(const rex::kernel::GuestMemory& mem) noexcept 
       s.qte_prompts[0].btn_id = s.qte_button_id;
       s.qte_prompts[0].label = s.qte_label;
     }
-    if (live_count > 0) {
-      classify_dual_qte();
-    }
+    // Never promote ParseTildeToken prose sentences ("press ~circle or ~triangle") into a
+    // dual-button QTE chord! Real dual-button ST[3] chords come strictly from
+    // IGO3DFaceButtonSystem active widgets above.
     if (!s.main_menu_visible && !s.pause_widget_visible && IsLiveLoadingTipVisible(now_ms)) {
       s.loading_tip_active = true;
     }

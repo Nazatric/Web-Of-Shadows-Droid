@@ -326,8 +326,15 @@ TildePromptKind ClassifyTildePrompt(std::string_view sentence, std::string_view 
     return TildePromptKind::kLoadingTip;
   }
 
-  // 2. Passive tutorial info banners & menu legends (must NOT dim gameplay).
+  // 2. Passive tutorial info banners, civilian rescue hints & menu legends (must NOT trigger QTE
+  //    mode or loading mode — verified from _100.log and REA/extracted/globaltext_english_5050.txt).
   if (ContainsCI(sentence, "NAVIGATE") || ContainsCI(sentence, "STORAGE DEVICE") ||
+      ContainsCI(sentence, "to lock onto civilian") ||
+      ContainsCI(sentence, "exploding vehicle") ||
+      ContainsCI(sentence, "camera lock") ||
+      ContainsCI(sentence, "Pedestrians in danger") ||
+      ContainsCI(sentence, "civilian is injured") ||
+      ContainsCI(sentence, "quickly pick them up") ||
       ContainsCI(sentence, "Upgrade Screen") || ContainsCI(sentence, "Mission Screen") ||
       ContainsCI(sentence, "Special-Meter") || ContainsCI(sentence, "dismiss ally") ||
       ContainsCI(sentence, "swing farther") || ContainsCI(sentence, "power swing") ||
@@ -339,29 +346,29 @@ TildePromptKind ClassifyTildePrompt(std::string_view sentence, std::string_view 
       ContainsCI(sentence, "lock the camera on a target") ||
       ContainsCI(sentence, "locate cars and mission objectives") ||
       ContainsCI(sentence, "while touching a wall") ||
-      ContainsCI(sentence, "moves between targets")) {
+      ContainsCI(sentence, "moves between targets") ||
+      ContainsCI(sentence, "Web-Strike") ||
+      ContainsCI(sentence, "to Web-Zip") ||
+      ContainsCI(sentence, "to Wall-Zip") ||
+      ContainsCI(sentence, "to grab onto pole") ||
+      ContainsCI(sentence, "to climb over") ||
+      ContainsCI(sentence, "Try this move now") ||
+      ContainsCI(sentence, "Red path -") ||
+      ContainsCI(sentence, "Black path -")) {
     return TildePromptKind::kNone;
   }
 
-  // 3. Interactive QTE / slow-mo / boss / vehicle / grapple / finisher / choice prompts
-  //    (Prelude through Endgame, including _013.log "Press ~circle to grab and throw a vehicle").
+  // 3. Genuine interactive QTE / struggle / finisher directives ONLY.
+  //    Broad prose keywords ("Quickly ", "to grab", "to throw", "to save civilians", "Tap ~swing",
+  //    etc.) were removed because they matched 40+ normal gameplay tutorial sentences in
+  //    GLOBALTEXT_ENGLISH and locked players out of missions.
   const bool is_interactive =
-      ContainsCI(sentence, "Quickly ") || ContainsCI(sentence, "Rapidly ") ||
-      ContainsCI(sentence, "Mash ") || ContainsCI(sentence, "Tap ~swing") ||
-      ContainsCI(sentence, "Tap ~r2") || ContainsCI(sentence, "once to ") ||
-      ContainsCI(sentence, "grab and throw") || ContainsCI(sentence, "to grab") ||
-      ContainsCI(sentence, "to throw") || ContainsCI(sentence, "to save civilians") ||
-      ContainsCI(sentence, "to shoot Webs") || ContainsCI(sentence, "to Web-Zip") ||
-      ContainsCI(sentence, "to escape") || ContainsCI(sentence, "break free") ||
-      ContainsCI(sentence, "to finish") || ContainsCI(sentence, "finisher") ||
-      ContainsCI(sentence, "to counter") || ContainsCI(sentence, "to dodge") ||
-      ContainsCI(sentence, "to deflect") || ContainsCI(sentence, "to rip") ||
+      ContainsCI(sentence, "Rapidly ") || ContainsCI(sentence, "Mash ") ||
+      ContainsCI(sentence, "break free") || ContainsCI(sentence, "to finish") ||
+      ContainsCI(sentence, "finisher") || ContainsCI(sentence, "to rip") ||
       ContainsCI(sentence, "to wrench") || ContainsCI(sentence, "to pry") ||
-      ContainsCI(sentence, "to rescue") || ContainsCI(sentence, "to disarm") ||
-      ContainsCI(sentence, "to shake off") || ContainsCI(sentence, "to struggle") ||
-      ContainsCI(sentence, "to pull") || ContainsCI(sentence, "to toss") ||
-      ContainsCI(sentence, "to launch") || ContainsCI(sentence, "Test of ") ||
-      ContainsCI(sentence, "now!") || ContainsCI(sentence, "in time");
+      ContainsCI(sentence, "to disarm") || ContainsCI(sentence, "to shake off") ||
+      ContainsCI(sentence, "to struggle") || ContainsCI(sentence, "Test of ");
   if (!is_interactive) {
     return TildePromptKind::kNone;
   }

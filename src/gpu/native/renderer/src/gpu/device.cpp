@@ -1716,10 +1716,13 @@ bool BuildPipelineLayout(VideoState &s) {
   s.overlay_descriptor_free_list.clear();
   s.overlay_descriptor_base = 0;
   s.overlay_descriptor_end = 0;
+  s.resolve_descriptor_free_list.clear();
+  s.resolve_descriptor_base = 0;
+  s.resolve_descriptor_end = 0;
   constexpr u32 kOverlayReserve = 12u;
   const bool reserve_overlay =
       s.bindless_texture_count >= kNullTextureDescriptorCount + kOverlayReserve + 16u;
-  const u32 guest_slot_start =
+  u32 guest_slot_start =
       reserve_overlay ? (kNullTextureDescriptorCount + kOverlayReserve) : kNullTextureDescriptorCount;
   if (reserve_overlay) {
     s.overlay_descriptor_base = kNullTextureDescriptorCount;
@@ -1729,6 +1732,22 @@ bool BuildPipelineLayout(VideoState &s) {
       s.overlay_descriptor_free_list.push_back(i - 1);
       s.descriptor_slot_used[i - 1] = true;
     }
+  }
+  constexpr u32 kResolveReserve = 24u;
+  const bool reserve_resolve =
+      split_nonbindless && s.bindless_texture_count >= guest_slot_start + kResolveReserve + 64u;
+  if (reserve_resolve) {
+    s.resolve_descriptor_base = guest_slot_start;
+    s.resolve_descriptor_end = guest_slot_start + kResolveReserve;
+    guest_slot_start = s.resolve_descriptor_end;
+    s.resolve_descriptor_free_list.reserve(kResolveReserve);
+    for (u32 i = s.resolve_descriptor_end; i > s.resolve_descriptor_base; --i) {
+      s.resolve_descriptor_free_list.push_back(i - 1);
+      s.descriptor_slot_used[i - 1] = true;
+    }
+    EOT_INFO("[gpu] reserved {} non-bindless descriptor slots for render/resolve/depth targets "
+             "(slots {}-{})",
+             kResolveReserve, s.resolve_descriptor_base, s.resolve_descriptor_end - 1);
   }
   s.descriptor_free_list.reserve(s.bindless_texture_count - guest_slot_start);
   for (u32 i = s.bindless_texture_count; i > guest_slot_start; --i)

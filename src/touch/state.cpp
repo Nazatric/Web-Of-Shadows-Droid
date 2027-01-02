@@ -670,9 +670,7 @@ bool ControlState::IsControlVisibleInContextLocked(const Control& c, GameplayCon
   }
   GameplayContext eff_ctx = ctx;
   if (ctx == GameplayContext::kQte) {
-    const std::string_view qte_target = QteControlIdForButtonId(guest_snapshot_.qte_button_id);
-    const bool isolated =
-        preview_context_.has_value() || guest_snapshot_.qte_in_cutscene || qte_target.empty();
+    const bool isolated = preview_context_.has_value() || guest_snapshot_.qte_in_cutscene;
     if (c.id == "lstick") {
       for (uint8_t i = 0; i < guest_snapshot_.qte_prompt_count && i < 4; ++i) {
         if (guest_snapshot_.qte_prompts[i].btn_id == wos::hooks::guest_addrs::kGameBtnLS) {
@@ -681,18 +679,23 @@ bool ControlState::IsControlVisibleInContextLocked(const Control& c, GameplayCon
       }
     }
     if (isolated) {
-      // Cutscene QTE (cs=1/1) or unmapped button: hide gameplay controls and Skip/Pause so only
-      // the single large pulsing thumb-ready QTE button appears.
+      // Cutscene QTE (cs=1/1): hide gameplay controls so only the large pulsing thumb-ready
+      // cutscene QTE button(s) appear.
       return false;
     }
-    // ALL active QTEs isolate ONLY the exact button(s) to press so non-target controls never
-    // clutter or confuse the player (Visual == Hitbox invariant).
-    for (uint8_t i = 0; i < guest_snapshot_.qte_prompt_count && i < 4; ++i) {
-      if (GameBtnIdToControlId(guest_snapshot_.qte_prompts[i].btn_id) == c.id) {
-        return true;
-      }
-    }
-    return c.id == qte_target;
+    // Active gameplay QTE/prompt (!qte_in_cutscene): NEVER hide normal gameplay controls (stick,
+    // combat, traversal, pause)! Players must always be able to move, fight, and pause even if a
+    // prompt or mission hint fires. Fall through to normal gameplay visibility; BuildDrawList
+    // highlights the target button(s) with a pulsing gold ring.
+    eff_ctx = guest_snapshot_.is_wall_crawling
+                  ? ((guest_snapshot_.combo_count > 0 || guest_snapshot_.is_locked_on)
+                         ? GameplayContext::kWallCombat
+                         : GameplayContext::kWall)
+                  : (guest_snapshot_.is_swinging
+                         ? GameplayContext::kAirborne
+                         : ((guest_snapshot_.combo_count > 0 || guest_snapshot_.is_locked_on)
+                                ? GameplayContext::kCombat
+                                : GameplayContext::kDefault));
   }
   if (eff_ctx == GameplayContext::kStory) {
     // Only Pause remains reachable during Story Choice prompts (plus the two choice circles).
@@ -1536,8 +1539,7 @@ void ControlState::PointerDown(uint32_t pointer_id, float x, float y, int64_t no
   const bool qte_isolated =
       ctx == GameplayContext::kQte && guest_snapshot_.qte_active &&
       !guest_snapshot_.qte_is_dual_chord && !has_rs_qte && !has_dpad_qte &&
-      (guest_snapshot_.qte_in_cutscene ||
-       QteControlIdForButtonId(guest_snapshot_.qte_button_id).empty());
+      guest_snapshot_.qte_in_cutscene;
   if (qte_isolated) {
     const float qx = (layout_.left_handed ? 0.18f : 0.82f) * width_;
     const float qy = 0.65f * height_;
@@ -2393,8 +2395,7 @@ DrawList ControlState::SnapshotAt(int64_t now_ms) const {
   const std::string_view qte_target_id = QteControlIdForButtonId(list.qte_button_id);
   list.qte_in_cutscene =
       guest_snapshot_.qte_in_cutscene ||
-      (preview_context_.has_value() && *preview_context_ == GameplayContext::kQte) ||
-      (list.qte_active && qte_target_id.empty());
+      (preview_context_.has_value() && *preview_context_ == GameplayContext::kQte);
   list.qte_label = (guest_snapshot_.qte_label && guest_snapshot_.qte_label[0] != '\0')
                        ? std::string_view(guest_snapshot_.qte_label)
                        : QteDefaultLabelForButtonId(list.qte_button_id);
@@ -2563,7 +2564,7 @@ DrawList ControlState::SnapshotAt(int64_t now_ms) const {
           item.opacity = 1.0f;
         }
         if (!matched_qte) {
-          item.opacity *= 0.35f;
+          item.opacity *= 0.85f;
         }
       }
       {

@@ -1595,9 +1595,9 @@ void EvictStaleGuestTextures(VideoState &s) {
   if (!s.device->getCapabilities().descriptorIndexing && s.cube_descriptor_set) {
     const u32 pending = static_cast<u32>(s.descriptor_graveyard[0].size() +
                                          s.descriptor_graveyard[1].size());
-    if (s.descriptor_free_list.size() < 24 && pending < 24)
-      ReclaimGuestTexturesForDescriptorPressure(s, false, 24);
-    if (s.cube_descriptor_free_list.size() < 12 && pending < 24)
+    if (s.descriptor_free_list.size() < 40 && pending < 48)
+      ReclaimGuestTexturesForDescriptorPressure(s, false, 48);
+    if (s.cube_descriptor_free_list.size() < 12 && pending < 48)
       ReclaimGuestTexturesForDescriptorPressure(s, true, 12);
   }
 }
@@ -1611,6 +1611,8 @@ u32 ReclaimGuestTexturesForDescriptorPressure(VideoState &s, bool cube_heap, u32
   };
   std::vector<Candidate> candidates;
   candidates.reserve(s.textures.size());
+  const auto &free_list = cube_heap ? s.cube_descriptor_free_list : s.descriptor_free_list;
+  const u64 min_age = free_list.empty() ? 1u : kNumFrames;
   for (const auto &kv : s.textures) {
     const auto &slot = kv.second;
     if (!slot || !slot->host.texture || slot->resolveOwned || slot->host.isDepth)
@@ -1623,7 +1625,7 @@ u32 ReclaimGuestTexturesForDescriptorPressure(VideoState &s, bool cube_heap, u32
         slot->host.stencilDescriptorIndex == kInvalidDescriptorIndex &&
         slot->host.swizzledSrvs.empty())
       continue;
-    if (slot->lastUseFrame + kNumFrames > s.guest_frames)
+    if (slot->lastUseFrame + min_age > s.guest_frames)
       continue;
     bool bound = false;
     for (GuestTexture *b : s.draw_bound_textures)
@@ -1646,7 +1648,7 @@ u32 ReclaimGuestTexturesForDescriptorPressure(VideoState &s, bool cube_heap, u32
       break;
     auto it = s.textures.find(c.va);
     if (it == s.textures.end() || !it->second || it->second->resolveOwned ||
-        it->second->lastUseFrame + kNumFrames > s.guest_frames)
+        it->second->lastUseFrame + min_age > s.guest_frames)
       continue;
     auto slot = it->second;
     if (slot.use_count() != 1 || !ReadyToRetire(s, slot))

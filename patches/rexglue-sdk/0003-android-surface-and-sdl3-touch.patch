@@ -107,7 +107,7 @@ diff --git a/src/ui/sdl3/sdl3_ui_driver.cpp b/src/ui/sdl3/sdl3_ui_driver.cpp
 index 035393b..10782ec 100644
 --- a/src/ui/sdl3/sdl3_ui_driver.cpp
 +++ b/src/ui/sdl3/sdl3_ui_driver.cpp
-@@ -350,6 +350,38 @@ struct SDL3UIDriver::State {
+@@ -350,6 +350,43 @@ struct SDL3UIDriver::State {
      }
    }
  
@@ -137,7 +137,12 @@ index 035393b..10782ec 100644
 +        height = static_cast<int>(std::trunc(static_cast<f32>(height) * density));
 +      }
 +    }
-+    TouchEvent e(UIEvent::Type::kTouch, static_cast<u32>(event.tfinger.fingerID), action,
++    const u64 raw_finger = static_cast<u64>(event.tfinger.fingerID);
++    u32 pointer_id = static_cast<u32>(raw_finger ^ (raw_finger >> 32));
++    if (pointer_id == 0xFFFFFFFFu) {
++      pointer_id = 0xFFFFFFFEu;
++    }
++    TouchEvent e(UIEvent::Type::kTouch, pointer_id, action,
 +                 std::trunc(event.tfinger.x * static_cast<f32>(width)),
 +                 std::trunc(event.tfinger.y * static_cast<f32>(height)));
 +    Deliver(e);
@@ -146,7 +151,7 @@ index 035393b..10782ec 100644
    void Process(const SDL_Event& event) {
      if (event.type == wakeup_event) {
        return;
-@@ -394,6 +426,14 @@ struct SDL3UIDriver::State {
+@@ -394,6 +431,14 @@ struct SDL3UIDriver::State {
            HandleMouse(event);
          }
          break;
@@ -161,7 +166,7 @@ index 035393b..10782ec 100644
        case SDL_EVENT_DROP_FILE:
          if (event.drop.windowID == window_id) {
            FileDropEvent e(std::filesystem::path(event.drop.data));
-@@ -422,6 +462,9 @@ Result<void> SDL3UIDriver::Initialize(IDriverContext& context) {
+@@ -422,6 +467,9 @@ Result<void> SDL3UIDriver::Initialize(IDriverContext& context) {
    s.main_thread = std::this_thread::get_id();
    REX_TRY_VOID(context.GetSettingsRegistry().Register(*this));
    SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
@@ -171,7 +176,7 @@ index 035393b..10782ec 100644
    std::string driver = video_driver.Get();
  #if REX_PLATFORM_MAC
    if (driver.empty()) {
-@@ -695,6 +738,12 @@ Result<NativeWindow> SDL3UIDriver::GetNativeWindow() const {
+@@ -695,6 +743,12 @@ Result<NativeWindow> SDL3UIDriver::GetNativeWindow() const {
    NativeWindow result;
    result.sdl = s.window;
    const SDL_PropertiesID props = SDL_GetWindowProperties(s.window);

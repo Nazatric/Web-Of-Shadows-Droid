@@ -577,6 +577,9 @@ void DrainDescriptorSlotsLocked(VideoState &s, u32 slot) {
       if (!use_cube_heap && d.overlay && d.slot >= s.overlay_descriptor_base &&
           d.slot < s.overlay_descriptor_end) {
         s.overlay_descriptor_free_list.push_back(d.slot);
+      } else if (!use_cube_heap && d.resolve && d.slot >= s.resolve_descriptor_base &&
+                 d.slot < s.resolve_descriptor_end) {
+        s.resolve_descriptor_free_list.push_back(d.slot);
       } else {
         slot_used[d.slot] = false;
         if (active > 0)
@@ -627,13 +630,23 @@ u32 PublishView(VideoState &s, HostTexture &host, plume::RenderTextureView *view
   const bool use_cube_heap =
       s.cube_descriptor_set != nullptr &&
       host.viewDimension == plume::RenderTextureViewDimension::TEXTURE_CUBE;
+  // On non-bindless split heaps, route render/resolve/depth targets to their dedicated reserved
+  // slots first so heavy world texture churn can never starve the framebuffer into a black screen.
+  if (!use_cube_heap && (host.isDepth || host.renderable) &&
+      !s.resolve_descriptor_free_list.empty()) {
+    const u32 rslot = s.resolve_descriptor_free_list.back();
+    s.resolve_descriptor_free_list.pop_back();
+    s.texture_descriptor_set->setTexture(rslot, host.texture.get(),
+                                         plume::RenderTextureLayout::SHADER_READ, view);
+    return rslot;
+  }
   if (s.cube_descriptor_set && !s.device->getCapabilities().descriptorIndexing) {
     auto &free_list = use_cube_heap ? s.cube_descriptor_free_list : s.descriptor_free_list;
-    const size_t low_water = use_cube_heap ? 8u : 16u;
+    const size_t low_water = use_cube_heap ? 8u : 32u;
     u64 &heap_idx = use_cube_heap ? s.descriptor_pressure_frame[1] : s.descriptor_pressure_frame[0];
     if (free_list.size() <= low_water && heap_idx != s.guest_frames) {
       heap_idx = s.guest_frames;
-      ReclaimGuestTexturesForDescriptorPressure(s, use_cube_heap, use_cube_heap ? 16u : 32u);
+      ReclaimGuestTexturesForDescriptorPressure(s, use_cube_heap, use_cube_heap ? 16u : 48u);
     }
   }
   const u32 slot = AllocateDescriptorSlotInternal(s, use_cube_heap);
@@ -652,7 +665,7 @@ u32 PublishView(VideoState &s, HostTexture &host, plume::RenderTextureView *view
       u32 heap_idx = use_cube_heap ? 1u : 0u;
       if (s.descriptor_pressure_frame[heap_idx] != s.guest_frames) {
         s.descriptor_pressure_frame[heap_idx] = s.guest_frames;
-        ReclaimGuestTexturesForDescriptorPressure(s, use_cube_heap, 24);
+        ReclaimGuestTexturesForDescriptorPressure(s, use_cube_heap, use_cube_heap ? 16u : 48u);
       }
     }
     return kInvalidDescriptorIndex;
@@ -711,8 +724,10 @@ void ReleaseTextureSRVLocked(VideoState &s, HostTexture &host) {
   if (host.descriptorIndex != kInvalidDescriptorIndex) {
     const bool is_overlay = !use_cube_heap && host.descriptorIndex >= s.overlay_descriptor_base &&
                             host.descriptorIndex < s.overlay_descriptor_end;
+    const bool is_resolve = !use_cube_heap && host.descriptorIndex >= s.resolve_descriptor_base &&
+                            host.descriptorIndex < s.resolve_descriptor_end;
     s.descriptor_graveyard[s.recording_slot()].push_back(
-        {host.descriptorIndex, null_index, use_cube_heap, is_overlay});
+        {host.descriptorIndex, null_index, use_cube_heap, is_overlay, is_resolve});
     host.descriptorIndex = kInvalidDescriptorIndex;
   }
   if (host.stencilDescriptorIndex != kInvalidDescriptorIndex) {
@@ -721,9 +736,12 @@ void ReleaseTextureSRVLocked(VideoState &s, HostTexture &host) {
     host.stencilDescriptorIndex = kInvalidDescriptorIndex;
   }
   for (auto &[swizzle, srv] : host.swizzledSrvs) {
-    if (srv.descriptorIndex != kInvalidDescriptorIndex)
+    if (srv.descriptorIndex != kInvalidDescriptorIndex) {
+      const bool is_resolve = !use_cube_heap && srv.descriptorIndex >= s.resolve_descriptor_base &&
+                              srv.descriptorIndex < s.resolve_descriptor_end;
       s.descriptor_graveyard[s.recording_slot()].push_back(
-          {srv.descriptorIndex, null_index, use_cube_heap});
+          {srv.descriptorIndex, null_index, use_cube_heap, false, is_resolve});
+    }
     if (srv.view)
       ParkView(s, std::move(srv.view));
   }

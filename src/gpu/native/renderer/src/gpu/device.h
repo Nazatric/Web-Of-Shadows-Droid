@@ -256,6 +256,12 @@ struct VideoState {
   std::vector<u32> overlay_descriptor_free_list;
   u32 overlay_descriptor_base = 0;
   u32 overlay_descriptor_end = 0;
+  // Non-bindless split heaps: reserve dedicated slots for render/resolve/depth targets
+  // (1280x720 main framebuffer, 1024x1024 shadow depth, HDR/bloom) so heavy world texture
+  // churn on 128-256 slot GPUs (e.g. Mali-G52) can never starve them into a black screen.
+  std::vector<u32> resolve_descriptor_free_list;
+  u32 resolve_descriptor_base = 0;
+  u32 resolve_descriptor_end = 0;
   u32 descriptor_active = 0;
   u32 descriptor_peak = 0;
   u32 descriptor_exhausted = 0;
@@ -341,6 +347,7 @@ struct VideoState {
     u32 null_index;
     bool cube = false;
     bool overlay = false;
+    bool resolve = false;
   };
   std::vector<RetiredDescriptorSlot> descriptor_graveyard[kNumFrames];
 
