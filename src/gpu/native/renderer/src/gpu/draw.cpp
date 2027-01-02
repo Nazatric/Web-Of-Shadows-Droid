@@ -3699,10 +3699,9 @@ bool CaptureDraw(VideoState &s, u32 device_va, u32 prim, GeometryPlan &geom,
       }
       if (s_mm_draw_diag < 12) {
         ++s_mm_draw_diag;
-        EOT_INFO("[modelmod-draw] f{} ord={} slot={}({}) gic={} vc={} base={} rt={}x{} c={} d={}",
+        EOT_INFO("[modelmod-draw] f{} ord={} slot={}({}) gic={} vc={} base={} c={} d={}",
                  s.guest_frames, ord, slot, match_kind, geom.guestIndexCount, geom.vertexCount,
-                 geom.baseVertex, pk.targets.width, pk.targets.height, pk.targets.colorCount,
-                 pk.targets.depthVa ? 1 : 0);
+                 geom.baseVertex, pk.targets.colorCount, pk.targets.depthVa ? 1 : 0);
       }
 
       const u32 regs = std::clamp(vs->floatConstantRegs, 16u, 256u);
