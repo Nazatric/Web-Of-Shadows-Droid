@@ -11,6 +11,7 @@
   <img src="https://img.shields.io/badge/platform-Android%20ARM64-3DDC84?style=flat-square" alt="Platform: Android ARM64">
   <img src="https://img.shields.io/badge/graphics-Vulkan-D92332?style=flat-square" alt="Graphics: Vulkan">
   <img src="https://img.shields.io/badge/status-work%20in%20progress-E5E7EB?style=flat-square" alt="Status: work in progress">
+  <img src="https://img.shields.io/badge/version-v1.1%20(pre--release)-D92332?style=flat-square" alt="Version: v1.1 pre-release">
 </p>
 
 This is a native ARM64 port of *Spider-Man: Web of Shadows* (Xbox 360, title ID `41560815`) to Android. The game's PowerPC code is recompiled ahead of time with the ReXGlue SDK, so the APK runs the title directly with SDL3 and Vulkan and needs no PC at runtime.
@@ -23,10 +24,11 @@ The port is still in development. The native renderer boots on Mali and Adreno, 
 | :--- | :--- |
 | Boot and gameplay | The recompiled title boots on Mali and Adreno with the native Plume renderer. Play, save and load, pause and the original menus work. |
 | Renderer | Native Plume Vulkan path with BC1-BC5 decode, live resolution and AA settings, and a persistent `VkPipelineCache`. The Xenos compat path stays available as a fallback. |
-| Port UI | Native C++/ImGui options at swapchain resolution, injected into the original Main Menu and Pause Menu. |
+| Port UI | Native C++/ImGui options at swapchain resolution, injected into the original Main Menu and Pause Menu, with an in-tree `v1.1` pre-release label (not a GitHub release). |
+| Language | Game text language selector in Port Options (`ENGLISH`, `PORTUGUÊS (BRASIL)`, `ESPAÑOL`, `FRANÇAIS`, `DEUTSCH`, `ITALIANO`, `AUTO (SYSTEM)`). English is the default; changes apply after relaunch. Official FR/DE/ES/IT packs are the game's own; PT-BR is an embedded machine translation. No `game/` file is modified. |
 | Touch and controllers | Context-aware touch controls with a story-choice overlay and multi-button QTE support, plus USB and Bluetooth controllers through SDL3. |
 | Mods | Drop-in `.wosmod` archives, TexMod `.tpf` files and extracted texture mod folders in `mods/`. |
-| Still open | Frame time at higher internal resolutions, Mali/Adreno visual differences, and hardware checks for the newest story-choice, QTE, Black Suit and PowerVR changes. |
+| Still open | Frame time at higher internal resolutions, Mali/Adreno visual differences, hardware checks for the newest story-choice, QTE, Black Suit and PowerVR changes, and a device pass over the language selector and PT-BR strings. |
 
 The latest device run on record is `LOGS/Spiderman Web Of Shadows_011.log` on a Mali-G720 MC7 (2400x1080 at 1.5x, 60 FPS cap): no crashes across more than three minutes of menus, swinging, combat and cutscenes. The recent Choose-a-Path, two-button QTE, Black Suit and PowerVR lazy-pipeline changes pass host tests and the CI test jobs. They still need a visual pass on a device.
 
@@ -73,13 +75,16 @@ The options hub is native C++/ImGui rendered at swapchain resolution with the bu
 | Group | What it covers |
 | :--- | :--- |
 | Renderer and display | Native Plume or Xenos backend (next launch), performance presets (`FAST (MOBILE)`, `CONSOLE`, `HIGH`), live internal resolution (`360p` through `NATIVE (PANEL)` and `2x (1440P)`), title refresh rate, aspect mode (`ULTRAWIDE HOR+`, `16:9 CLASSIC`, `STRETCH FILL`), expand 16:9 cutscenes, on-screen FPS counter |
+| Language and text | Game text language (`ENGLISH`, `PORTUGUÊS (BRASIL)`, `ESPAÑOL`, `FRANÇAIS`, `DEUTSCH`, `ITALIANO`, `AUTO (SYSTEM)`), applied after relaunch. Official FR/DE/ES/IT packs ship with the game; the PT-BR table is machine-translated from the English pack and overridden at runtime without touching `game/` |
 | Graphics | Native MSAA `OFF / 2X / 4X`, post-process AA `OFF / FXAA`, anisotropic filtering `AUTO / OFF / 2X..16X`, VSync, mailbox present (Xenos), FPS limit `MAX / 30 / 45 / 60 / 90 / 120`, Xenos async shader compile, occlusion queries, page refresh, swapchain dithering |
-| Touch and controller | Context-aware on-screen controls, floating left stick, outer-rim auto-sprint, screen-drag camera, Kenney sprite icons, auto-hide in menus and cutscenes, layout editor (move, resize, show/hide, reset), Choose-a-Path Red/Black overlay with selection and confirm buttons, labels on both buttons during two-button QTEs, Black Suit crimson theming with no Classic blue fallback, USB and Bluetooth controllers through SDL3 |
+| Touch and controller | Context-aware on-screen controls, floating left stick, outer-rim auto-sprint, screen-drag camera, custom WoS-style touch icons, auto-hide in menus and cutscenes, layout editor (move, resize, show/hide, reset), Choose-a-Path Red/Black overlay with selection and confirm buttons, labels on both buttons during two-button QTEs, Black Suit crimson theming with no Classic blue fallback, USB and Bluetooth controllers through SDL3 |
 | Audio and game | Mute all audio, mute when unfocused, surround mix, force stereo output (restart), controller vibration, in-game brightness, easy web swinging, auto-sprint on stick rim |
 | Saves and mods | Save overview (autosave and slots read from game data), mods folder listing, drop-in `.wosmod` and `.tpf` mods with live toggle scan, settings saved to the WOB config file |
 | Tweaks and session | Xenos vblank rate, `DEVELOPER DIAGNOSTICS` toggle (default off; gates guest state and cache paths), restart app, close menu, quit to Android |
 
 Touch controls follow the same state machine as the port. Their visuals and hitboxes stay hidden during boot curtains, loading, Bink movies and while Port Options is open. Controller navigation (D-pad, A, B, LB/RB) runs in native C++ without Android view focus traversal.
+
+Language selection is restart-scoped (`wos.language`: `en`, `pt_br`, `es`, `fr`, `de`, `it`, or `auto`) and is stored in the WOB settings file. English is the default. French, German, Spanish and Italian load the game's original `GLOBALTEXT_*` packs by forcing the guest language id at `0x825E09AC`; Brazilian Portuguese loads the English pack and replaces the 5050 loaded string pointers in guest memory at `0x825E0A9C` with the embedded translation table. The Portuguese table is machine-translated, so expect rough phrasing in some mission and tutorial strings; the original game files stay untouched. See [docs/LOCALIZATION.md](docs/LOCALIZATION.md).
 
 ## Renderer paths
 
@@ -150,7 +155,7 @@ Built on open-source work in `third_party/` and related dependencies:
 - SMOL-V (`third_party/smolv`, public domain, Aras Pranckevicius) for SPIR-V compression
 - Zstandard (`third_party/zstd`, BSD/GPLv2, Meta Platforms) for module compression
 - RenderDoc API header (`third_party/renderdoc`, MIT, Baldur Karlsson)
-- Thank You @Seez for Making the Touch Controls icons
+- @seez for creating the touch control icons
 - Chakra Petch (`assets/fonts/ChakraPetch-Regular.ttf`, SIL Open Font License 1.1, Cadson Demak) for the bundled UI font
 - SDL3 for windowing, input and Android surface integration through the ReXGlue SDK
 

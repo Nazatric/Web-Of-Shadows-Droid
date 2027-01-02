@@ -3072,6 +3072,22 @@ void TouchOverlay::DrawSavesSection(int& row_cursor, int nav_delta_x, bool nav_c
 
 void TouchOverlay::DrawDisplaySection(int& row_cursor, int nav_delta_x, bool nav_confirm,
                                       bool is_focused) {
+  DrawNativeSection("LANGUAGE");
+  static constexpr const char* kLanguageValues[] = {"en", "pt_br", "es", "fr", "de", "it", "auto"};
+  static constexpr const char* kLanguageLabels[] = {
+      "ENGLISH",           "PORTUGUÊS (BRASIL)", "ESPAÑOL",
+      "FRANÇAIS",          "DEUTSCH",            "ITALIANO",
+      "AUTO (SYSTEM)"};
+  if (DrawChoiceSettingRow("##d_lang", "GAME TEXT LANGUAGE", "wos.language", kLanguageValues,
+                           kLanguageLabels, 7, row_cursor, selected_row_, nav_delta_x, nav_confirm,
+                           is_focused,
+                           "Language used for all game text; applies after relaunch.") != 0) {
+    g_setting_changed_this_frame = true;
+    restart_needed_ = true;
+    SaveAllSettingsToConfig();
+  }
+  MenuNoteF("GAME TEXT LANGUAGE CHANGES APPLY AFTER RELAUNCH.");
+
   DrawNativeSection("SCREEN");
   static constexpr const char* kAspectValues[] = {"ultrawide", "16:9", "stretch"};
   static constexpr const char* kAspectLabels[] = {"ULTRAWIDE HOR+", "16:9 CLASSIC", "STRETCH FILL"};
@@ -4183,6 +4199,8 @@ void TouchOverlay::DrawAboutSection(int& row_cursor, int nav_delta_x, bool nav_c
   DrawNativeSection("PROJECT");
   DrawInfoRow("##ab_name", "PROJECT", "Web-Of-Shadows-Droid", row_cursor, selected_row_, is_focused,
               "Native Android ARM64 port of Spider-Man: Web of Shadows (Xbox 360).");
+  DrawInfoRow("##ab_version", "VERSION", "v1.1", row_cursor, selected_row_, is_focused,
+              "Port build label (pre-release, not a GitHub release).");
   DrawInfoRow("##ab_author", "AUTHOR / GITHUB", "Nazatric", row_cursor, selected_row_, is_focused,
               "Official source repository owner on GitHub.");
   if (DrawActionRow("##ab_repo", "GITHUB REPOSITORY", "OPEN GITHUB", row_cursor, selected_row_,

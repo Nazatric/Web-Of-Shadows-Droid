@@ -19,6 +19,8 @@ concurrency:
 
 env:
   GAME_NAME: Spiderman-Web-Of-Shadows
+  # In-tree pre-release label for branch/workflow APK builds (no release is created for them).
+  WOS_PORT_VERSION: '1.1'
   NDK_VERSION: 30.0.16248370
   CMAKE_VERSION: 3.31.6
   LLVM_VERSION: 22.1.8
@@ -218,11 +220,13 @@ jobs:
           WOS_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS || secrets.KEY_ALIAS || 'release' }}
           WOS_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD || secrets.KEY_PASSWORD || secrets.KEYSTORE_PASSWORD }}
         run: |
-          version="${GITHUB_REF_NAME#v}"
+          # Branch/workflow builds carry the in-tree v1.1 label and create no release; a tag build
+          # keeps the tag's version. The run number is the version code, so installs still update.
           case "$GITHUB_REF" in
-            refs/tags/*) code="${{ github.run_number }}" ;;
-            *) version="$version.${{ github.run_number }}"; code="${{ github.run_number }}" ;;
+            refs/tags/*) version="${GITHUB_REF_NAME#v}" ;;
+            *) version="$WOS_PORT_VERSION" ;;
           esac
+          code="${{ github.run_number }}"
           export WOS_VERSION_NAME="$version" WOS_VERSION_CODE="$code"
           # The launcher compares the disc's executable with the one this build recompiled, so a
           # player's ISO of another version is refused instead of running against mismatched code.
@@ -260,11 +264,13 @@ jobs:
         if: steps.game.outputs.game != 'present'
         shell: bash
         run: |
-          version="${GITHUB_REF_NAME#v}"
+          # Branch/workflow builds carry the in-tree v1.1 label and create no release; a tag build
+          # keeps the tag's version. The run number is the version code, so installs still update.
           case "$GITHUB_REF" in
-            refs/tags/*) code="${{ github.run_number }}" ;;
-            *) version="$version.${{ github.run_number }}"; code="${{ github.run_number }}" ;;
+            refs/tags/*) version="${GITHUB_REF_NAME#v}" ;;
+            *) version="$WOS_PORT_VERSION" ;;
           esac
+          code="${{ github.run_number }}"
           export WOS_VERSION_NAME="$version" WOS_VERSION_CODE="$code"
           # testDebugUnitTest reads disc images the test builds itself: the ISO extraction a player
           # relies on, checked on the host JVM. assembleDebug is the APK this run can offer.
@@ -344,6 +350,7 @@ jobs:
             echo "## Android arm64"
             echo
             echo "- Game files: ${{ steps.game.outputs.game }}"
+            echo "- Version: v$WOS_PORT_VERSION pre-release label on branch builds (no release without a \`v*\` tag)"
             echo "- NDK: $NDK_VERSION, CMake: $CMAKE_VERSION, arm64-v8a, minSdk 26"
             echo "- Signing: ${{ steps.signing.outputs.file != '' && 'release key (ANDROID_KEYSTORE_* secrets)' || 'debug key' }}"
             echo "- Artifact: \`$GAME_NAME-Android-ARM64\`"
@@ -402,10 +409,16 @@ jobs:
             [ "$name" = "$GAME_NAME-SHA256SUMS" ] && continue
             (cd "$dir" && zip -qr "../$name.zip" .)
           done
+          # The player-facing asset: the release-signed APK, top level and easy to grab.
+          if [ -f "artifacts/$GAME_NAME-Android-ARM64/$GAME_NAME-Android-ARM64.apk" ]; then
+            cp "artifacts/$GAME_NAME-Android-ARM64/$GAME_NAME-Android-ARM64.apk" artifacts/Wos.Apk
+            sha256sum artifacts/Wos.Apk
+          fi
           ls -la artifacts
       - uses: softprops/action-gh-release@v2
         with:
           files: |
+            artifacts/Wos.Apk
             artifacts/*.zip
             artifacts/$GAME_NAME-SHA256SUMS/SHA256SUMS.txt
           generate_release_notes: true

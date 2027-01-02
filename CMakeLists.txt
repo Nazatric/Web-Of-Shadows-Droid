@@ -222,6 +222,7 @@ add_library(
   src/hooks/game_state.cpp
   src/hooks/game_state_model.cpp
   src/hooks/hash_table.cpp
+  src/hooks/language_hooks.cpp
   src/hooks/menu_options_hooks.cpp
   src/hooks/native_renderer_hooks.cpp
   src/hooks/ppc_interpreter.cpp
@@ -274,6 +275,14 @@ string(REGEX REPLACE "(..)" "0x\\1, " WOS_MENU_FONT_BYTES "${WOS_MENU_FONT_HEX}"
 string(STRIP "${WOS_MENU_FONT_BYTES}" WOS_MENU_FONT_BYTES)
 configure_file(src/wos/menu_font_ttf.cpp.in ${WOS_GENERATED_DIR}/menu_font_ttf.cpp @ONLY)
 
+# Brazilian Portuguese translation table (5050 NUL-terminated Latin-1 strings, built from the
+# official English globaltext pack). Embedded the same way as the font; no game file is touched,
+# the runtime overrides the loaded text pointers only when wos.language = pt_br.
+file(READ ${CMAKE_CURRENT_SOURCE_DIR}/src/wos/lang_ptbr.bin WOS_LANG_PTBR_HEX HEX)
+string(REGEX REPLACE "(..)" "0x\\1, " WOS_LANG_PTBR_BYTES "${WOS_LANG_PTBR_HEX}")
+string(STRIP "${WOS_LANG_PTBR_BYTES}" WOS_LANG_PTBR_BYTES)
+configure_file(src/wos/lang_ptbr_data.cpp.in ${WOS_GENERATED_DIR}/lang_ptbr_data.cpp @ONLY)
+
 if (WOS_BUILD_TITLE)
   rexglue_setup_host_library(wos_common)
 else ()
@@ -290,7 +299,8 @@ target_link_libraries(wos_common PRIVATE z)
 
 target_sources(wos_common PRIVATE ${WOS_GENERATED_DIR}/kenney_atlas_png.cpp
                                   ${WOS_GENERATED_DIR}/wos_touch_atlas_png.cpp
-                                  ${WOS_GENERATED_DIR}/menu_font_ttf.cpp)
+                                  ${WOS_GENERATED_DIR}/menu_font_ttf.cpp
+                                  ${WOS_GENERATED_DIR}/lang_ptbr_data.cpp)
 # atlas.cpp compiles the SDK's stb_image.h privately (PNG only); third-party code, so not -Werror.
 set_source_files_properties(src/touch/atlas.cpp src/touch/kenney_sprites.cpp
                             src/touch/wos_touch_sprites.cpp

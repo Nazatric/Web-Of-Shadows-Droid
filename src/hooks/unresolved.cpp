@@ -21,6 +21,7 @@
 
 #include "hooks/hooks.h"
 #include "hooks/game_state.h"
+#include "hooks/language_hooks.h"
 #include "hooks/ppc_interpreter.h"
 
 namespace wos::hooks {
@@ -268,6 +269,7 @@ void InterpretUnresolvedFunction(PPCContext& ctx, rex::u8* base) {
 
 void Install(rex::kernel::TitleRuntime& title) {
   ResetProcessGameState();
+  ResetLanguageRuntime();
   REXLOG_INFO("wos: runtime hooks installed for title {:08X} (null guard + PPC fallback interpreter)",
               title.GetTitleID());
   rex::ppc::SetUnresolvedFunctionHandler(&ResolveUnresolved);
@@ -276,6 +278,7 @@ void Install(rex::kernel::TitleRuntime& title) {
 void Remove() {
   rex::ppc::SetUnresolvedFunctionHandler(nullptr);
   ResetProcessGameState();
+  ResetLanguageRuntime();
 }
 
 }  // namespace wos::hooks

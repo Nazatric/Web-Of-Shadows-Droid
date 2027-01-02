@@ -14,6 +14,9 @@ class VideoSettings final : public rex::SettingOwner {
  public:
   VideoSettings();
 
+  REX_SETTING(std::string, language, "en",
+              "Game text language: en (English), pt_br, es, fr, de, it, or auto (system)",
+              rex::Allowed("en", "pt_br", "es", "fr", "de", "it", "auto"), rex::kRequiresRestart);
   REX_SETTING(std::string, aspect_mode, "ultrawide",
               "Fullscreen aspect mode: ultrawide (Hor+), 16:9 (classic), or stretch",
               rex::Allowed("ultrawide", "16:9", "stretch"));
