@@ -6,8 +6,8 @@
 //   3=SPANISH, 4=ITALIAN). The pack name comes from the table at 0x82C0FA68:
 //   "globaltext_ENGLISH", "globaltext_FRENCH", "globaltext_GERMAN", "globaltext_SPANISH",
 //   "globaltext_ITALIAN".
-// - After the pack resource pointer is stored at [0x82D687B4] + 0x98 (0x825E0A98), the lookup at
-//   0x825E3278 resolves a string as: resource = [0x82D687B4]+0x98, array = [resource+0xC],
+// - After the pack resource pointer is stored at [0x82D587B4] + 0x98 (0x825E0A98), the lookup at
+//   0x825E3278 resolves a string as: resource = [0x82D587B4]+0x98, array = [resource+0xC],
 //   entry = array[id*4], text char* = [entry+4].
 //
 // The official FR/DE/ES/IT packs ship with the game, so selecting them only needs the language id
@@ -41,7 +41,7 @@ namespace wos::hooks {
 namespace {
 
 inline constexpr uint32_t kGuestGlobalTextLanguageIdAddr = 0x82DBBD50u;
-inline constexpr uint32_t kGuestResourceRootAddr = 0x82D687B4u;
+inline constexpr uint32_t kGuestResourceRootAddr = 0x82D587B4u;
 inline constexpr uint32_t kResourceTextOffset = 0x98u;
 inline constexpr uint32_t kResourceEntryArrayOffset = 0x0Cu;
 inline constexpr uint32_t kEntryTextOffset = 0x04u;

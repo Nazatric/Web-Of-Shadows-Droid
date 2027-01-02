@@ -25,13 +25,13 @@ All addresses come from `game/default.xex` (`0x82000000` base).
 | `0x82C0FA68` | Pack-name table: `globaltext_ENGLISH`, `globaltext_FRENCH`, `globaltext_GERMAN`, `globaltext_SPANISH`, `globaltext_ITALIAN`, `globaltext_PIGLATIN` |
 | `0x825E0898` | Language init: maps the XConfig code from `0x82B13B58` to an id, validates the locale string with `0x82B28188`, then stores the id at `0x82DBBD50` (`0x825E09A8`) |
 | `0x825E09AC` | First instruction after the validation/store; the port forces `0x82DBBD50` here for a selected language |
-| `0x825E09C8` | Globaltext pack loader: reads `0x82DBBD50` at `0x825E09F8`/`0x825E0A20`, loads the named resource, stores the resource pointer at `[[0x82D687B4] + 0x98]` at `0x825E0A98` |
+| `0x825E09C8` | Globaltext pack loader: reads `0x82DBBD50` at `0x825E09F8`/`0x825E0A20`, loads the named resource, stores the resource pointer at `[[0x82D587B4] + 0x98]` at `0x825E0A98` |
 | `0x825E0A9C` | First instruction after the pack resource pointer is stored; the port patches loaded entries here for `pt_br` |
-| `0x82D687B4` | Globaltext manager pointer |
-| `0x82D687B4 -> +0x98` | Loaded globaltext resource |
+| `0x82D587B4` | Global profile/resource manager pointer (`REA` profile globals; same root used by `0x825E3278`) |
+| `0x82D587B4 -> +0x98` | Loaded globaltext resource |
 | `resource + 0x0C` | Pointer array of entry objects (one per string id) |
 | `entry + 0x04` | `char*` to the NUL-terminated single-byte string (Latin-1/Western) |
-| `0x825E3278` | String lookup using `resource = [[0x82D687B4]+0x98]`, `array = [resource+0xC]`, `entry = array[id*4]`, `text = [entry+4]` |
+| `0x825E3278` | String lookup using `resource = [[0x82D587B4]+0x98]`, `array = [resource+0xC]`, `entry = array[id*4]`, `text = [entry+4]` |
 
 The 5050-entry count and Latin-1 encoding match the game's `.LANG` parser in `scripts/pack/lang.py`; all five official packs parse to 5050 non-empty strings.
 
