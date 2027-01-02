@@ -525,7 +525,6 @@ bool BuildHelperPipelines(VideoState &s);
 bool BuildSwapFramebuffers(VideoState &s);
 // Rebuilds the Vulkan surface + swap chain from VideoState::native_window. Caller holds s.mutex.
 bool RecreateSwapChainLocked(VideoState &s, const char *reason);
-bool MaybeRecoverSwapChainLocked(VideoState &s, const char *reason);
 #if !defined(EOT_D3D12)
 void GuestSsboCacheResetSlot(VideoState &s, u32 slot);
 void GuestSsboCacheResetAll(VideoState &s);
