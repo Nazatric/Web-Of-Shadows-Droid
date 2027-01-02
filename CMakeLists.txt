@@ -246,6 +246,7 @@ add_library(
   src/wos/tpf_loader.cpp
   src/wos/ui_assets.cpp
   src/wos/menu_font.cpp
+  src/wos/ui_lang.cpp
   src/startup_selftest.cpp
   src/touch/sprites.cpp
   src/touch/kenney_sprites.cpp

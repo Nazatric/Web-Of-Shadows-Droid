@@ -40,6 +40,7 @@
 #include "touch/layout.h"
 #include "touch/settings.h"
 #include "wos/menu_font.h"
+#include "wos/ui_lang.h"
 #include "touch/sprites.h"
 #include "touch/wos_touch_sprites.h"
 #include "wos/loose_gamepad.h"
@@ -152,16 +153,23 @@ float MenuLineHeight(float size) {
   return ImGui::GetFont()->CalcTextSizeA(fitted, FLT_MAX, 0.0f, "Ag").y;
 }
 
-float MenuTextWidth(const char* text, float size) {
-  if (text == nullptr || *text == '\0' || size <= 0.0f) {
+float MenuTextWidthRaw(const char* shown, float size) {
+  if (shown == nullptr || *shown == '\0' || size <= 0.0f) {
     return 0.0f;
   }
   const float fitted = MenuFit(size);
   const wos::ui::Skin& skin = MenuSkin();
   if (wos::ui::MenuFont() == nullptr && skin.has_font()) {
-    return skin.TextWidth(text, fitted);
+    return skin.TextWidth(shown, fitted);
   }
-  return ImGui::GetFont()->CalcTextSizeA(fitted, FLT_MAX, 0.0f, text).x;
+  return ImGui::GetFont()->CalcTextSizeA(fitted, FLT_MAX, 0.0f, shown).x;
+}
+
+float MenuTextWidth(const char* text, float size) {
+  if (text == nullptr || *text == '\0' || size <= 0.0f) {
+    return 0.0f;
+  }
+  return MenuTextWidthRaw(wos::ui_lang::Tr(text), size);
 }
 
 /** Shrinks a text run slightly (never below 68%) when it would overflow its column. */
@@ -177,19 +185,19 @@ float FitTextSize(const char* text, float size, float max_w) {
 }
 
 /** `pos.y` is the top of the text row, `pos.x` the left/centre/right edge. */
-void MenuText(ImDrawList& dl, ImVec2 pos, const char* text, float size, ImU32 color,
-              wos::ui::TextAlign align = wos::ui::TextAlign::kLeft) {
-  if (text == nullptr || *text == '\0' || size <= 0.0f) {
+void MenuTextRaw(ImDrawList& dl, ImVec2 pos, const char* shown, float size, ImU32 color,
+                 wos::ui::TextAlign align = wos::ui::TextAlign::kLeft) {
+  if (shown == nullptr || *shown == '\0' || size <= 0.0f) {
     return;
   }
   const float fitted = MenuFit(size);
   const wos::ui::Skin& skin = MenuSkin();
   if (wos::ui::MenuFont() == nullptr && skin.has_font()) {
-    skin.TextAligned(dl, pos, text, fitted, color, align);
+    skin.TextAligned(dl, pos, shown, fitted, color, align);
     return;
   }
   ImFont* font = ImGui::GetFont();
-  const ImVec2 extent = font->CalcTextSizeA(fitted, FLT_MAX, 0.0f, text);
+  const ImVec2 extent = font->CalcTextSizeA(fitted, FLT_MAX, 0.0f, shown);
   float x = pos.x;
   if (align == wos::ui::TextAlign::kCenter) {
     x -= extent.x * 0.5f;
@@ -201,26 +209,42 @@ void MenuText(ImDrawList& dl, ImVec2 pos, const char* text, float size, ImU32 co
   const float ratio = std::max(1.0f, MenuPixelRatio());
   x = std::round(x * ratio) / ratio;
   const float y = std::round(pos.y * ratio) / ratio;
-  dl.AddText(font, fitted, ImVec2(x, y), color, text);
+  dl.AddText(font, fitted, ImVec2(x, y), color, shown);
 }
 
+void MenuText(ImDrawList& dl, ImVec2 pos, const char* text, float size, ImU32 color,
+              wos::ui::TextAlign align = wos::ui::TextAlign::kLeft) {
+  if (text == nullptr || *text == '\0' || size <= 0.0f) {
+    return;
+  }
+  MenuTextRaw(dl, pos, wos::ui_lang::Tr(text), size, color, align);
+}
 
-/** A one-line informational note inside the row pane, in the game's font. */
-void MenuNote(const char* text, ImU32 color) {
-  if (text == nullptr || *text == '\0') {
+/** A one-line informational note already translated by the caller. */
+void MenuNoteRaw(const char* shown, ImU32 color) {
+  if (shown == nullptr || *shown == '\0') {
     return;
   }
   const float size = MenuBase() * 0.78f;
   const float line = MenuLineHeight(size);
   const ImVec2 p0 = ImGui::GetCursorScreenPos();
   const float avail = ImGui::GetContentRegionAvail().x;
-  MenuText(*ImGui::GetWindowDrawList(), ImVec2(p0.x + 12.0f, p0.y + 1.0f), text, size, color);
+  MenuTextRaw(*ImGui::GetWindowDrawList(), ImVec2(p0.x + 12.0f, p0.y + 1.0f), shown, size,
+              color);
   ImGui::Dummy(ImVec2(avail, line + 5.0f));
 }
 
-/** A word-wrapped paragraph in the game's font. */
-void MenuParagraph(const char* text, ImU32 color) {
+/** A one-line informational note inside the row pane, in the game's font. */
+void MenuNote(const char* text, ImU32 color) {
   if (text == nullptr || *text == '\0') {
+    return;
+  }
+  MenuNoteRaw(wos::ui_lang::Tr(text), color);
+}
+
+/** A word-wrapped paragraph already translated by the caller. */
+void MenuParagraphRaw(const char* shown, ImU32 color) {
+  if (shown == nullptr || *shown == '\0') {
     return;
   }
   const float size = MenuBase() * 0.78f;
@@ -230,7 +254,7 @@ void MenuParagraph(const char* text, ImU32 color) {
   ImDrawList& dl = *ImGui::GetWindowDrawList();
   float y = p0.y;
   std::string current;
-  const char* word = text;
+  const char* word = shown;
   while (*word != '\0') {
     while (*word == ' ') {
       ++word;
@@ -247,8 +271,8 @@ void MenuParagraph(const char* text, ImU32 color) {
       candidate += ' ';
     }
     candidate.append(start, static_cast<size_t>(word - start));
-    if (!current.empty() && MenuTextWidth(candidate.c_str(), size) > avail) {
-      MenuText(dl, ImVec2(p0.x + 12.0f, y), current.c_str(), size, color);
+    if (!current.empty() && MenuTextWidthRaw(candidate.c_str(), size) > avail) {
+      MenuTextRaw(dl, ImVec2(p0.x + 12.0f, y), current.c_str(), size, color);
       y += line;
       current.assign(start, static_cast<size_t>(word - start));
     } else {
@@ -256,10 +280,18 @@ void MenuParagraph(const char* text, ImU32 color) {
     }
   }
   if (!current.empty()) {
-    MenuText(dl, ImVec2(p0.x + 12.0f, y), current.c_str(), size, color);
+    MenuTextRaw(dl, ImVec2(p0.x + 12.0f, y), current.c_str(), size, color);
     y += line;
   }
   ImGui::Dummy(ImVec2(avail, std::max(line, y - p0.y) + 5.0f));
+}
+
+/** A word-wrapped paragraph in the game's font. */
+void MenuParagraph(const char* text, ImU32 color) {
+  if (text == nullptr || *text == '\0') {
+    return;
+  }
+  MenuParagraphRaw(wos::ui_lang::Tr(text), color);
 }
 
 /** printf-style MenuNote, standing in for ImGui::TextDisabled across the section bodies. */
@@ -267,9 +299,9 @@ void MenuNoteF(const char* format, ...) {
   char buffer[512];
   va_list args;
   va_start(args, format);
-  std::vsnprintf(buffer, sizeof(buffer), format, args);
+  std::vsnprintf(buffer, sizeof(buffer), wos::ui_lang::Tr(format), args);
   va_end(args);
-  MenuNote(buffer, kMenuTextDim);
+  MenuNoteRaw(buffer, kMenuTextDim);
 }
 
 /** printf-style wrapped paragraph, standing in for ImGui::TextWrapped. */
@@ -277,9 +309,9 @@ void MenuParagraphF(const char* format, ...) {
   char buffer[1024];
   va_list args;
   va_start(args, format);
-  std::vsnprintf(buffer, sizeof(buffer), format, args);
+  std::vsnprintf(buffer, sizeof(buffer), wos::ui_lang::Tr(format), args);
   va_end(args);
-  MenuParagraph(buffer, kMenuTextDim);
+  MenuParagraphRaw(buffer, kMenuTextDim);
 }
 
 /** A one-line caution in the shipped palette's warm accent. */
@@ -876,7 +908,7 @@ bool TouchOverlay::Draw(ImGuiIO& io) {
       ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 8.0f);
       if (ImGui::Begin("##touch-recovery", nullptr, kPanelWindow | ImGuiWindowFlags_AlwaysAutoResize)) {
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.84f, 0.16f, 0.22f, 0.92f));
-        if (ImGui::Button("TOUCH OFF - TAP TO ENABLE", ImVec2(pill_w - 18.0f, 34.0f))) {
+        if (ImGui::Button(wos::ui_lang::Tr("TOUCH OFF - TAP TO ENABLE"), ImVec2(pill_w - 18.0f, 34.0f))) {
           (void)Settings().enabled.Set(true);
           SaveAllSettingsToConfig();
           recovery_pill_until_ms_ = 0;
@@ -3085,12 +3117,13 @@ void TouchOverlay::DrawDisplaySection(int& row_cursor, int nav_delta_x, bool nav
   if (DrawChoiceSettingRow("##d_lang", "GAME TEXT LANGUAGE", "wos.language", kLanguageValues,
                            kLanguageLabels, 7, row_cursor, selected_row_, nav_delta_x, nav_confirm,
                            is_focused,
-                           "Language used for all game text; applies after relaunch.") != 0) {
+                           "Language used by the port Options menu and all game text. The port "
+                           "menu updates immediately; game text applies after relaunch.") != 0) {
     g_setting_changed_this_frame = true;
     restart_needed_ = true;
     SaveAllSettingsToConfig();
   }
-  MenuNoteF("GAME TEXT LANGUAGE CHANGES APPLY AFTER RELAUNCH.");
+  MenuNoteF("PORT MENU LANGUAGE APPLIES IMMEDIATELY. GAME TEXT APPLIES AFTER RELAUNCH.");
 
   DrawNativeSection("SCREEN");
   static constexpr const char* kAspectValues[] = {"ultrawide", "16:9", "stretch"};
@@ -4210,8 +4243,9 @@ void TouchOverlay::DrawAboutSection(int& row_cursor, int nav_delta_x, bool nav_c
   if (DrawActionRow("##ab_repo", "GITHUB REPOSITORY", "OPEN GITHUB", row_cursor, selected_row_,
                     nav_delta_x, nav_confirm, is_focused, kGitHubRepoUrl)) {
     about_status_ = OpenExternalUrl(kGitHubRepoUrl)
-                        ? "Opened GitHub repository in browser."
-                        : "Visit: https://github.com/Nazatric/Web-Of-Shadows-Droid";
+                        ? wos::ui_lang::Tr("Opened GitHub repository in browser.")
+                        : wos::ui_lang::Tr(
+                              "Visit: https://github.com/Nazatric/Web-Of-Shadows-Droid");
   }
 
   DrawNativeSection("COMMUNITY & UPDATES");
@@ -4230,13 +4264,14 @@ void TouchOverlay::DrawAboutSection(int& row_cursor, int nav_delta_x, bool nav_c
   if (DrawActionRow("##ab_discord", "JOIN DISCORD SERVER", "OPEN DISCORD", row_cursor,
                     selected_row_, nav_delta_x, nav_confirm, is_focused, kDiscordInviteUrl)) {
     about_status_ = OpenExternalUrl(kDiscordInviteUrl)
-                        ? "Opened Discord invite."
-                        : "Invite link: https://discord.gg/FzecdcgCC";
+                        ? wos::ui_lang::Tr("Opened Discord invite.")
+                        : wos::ui_lang::Tr(
+                              "Invite link: https://discord.gg/FzecdcgCC");
   }
   if (DrawActionRow("##ab_updates", "CHECK FOR UPDATES", "CHECK", row_cursor, selected_row_,
                     nav_delta_x, nav_confirm, is_focused,
                     "Checks GitHub Releases and opens the latest release page when newer.")) {
-    about_status_ = "Checking GitHub Releases...";
+    about_status_ = wos::ui_lang::Tr("Checking GitHub Releases...");
     bool started = false;
 #if defined(__ANDROID__)
     started = wos_android_check_updates();
@@ -4245,8 +4280,8 @@ void TouchOverlay::DrawAboutSection(int& row_cursor, int nav_delta_x, bool nav_c
       update_check_pending_ = true;
     } else {
       update_check_pending_ = false;
-      about_status_ = "Update check is unavailable — visit " + std::string(kGitHubRepoUrl) +
-                      "/releases";
+      about_status_ = std::string(wos::ui_lang::Tr("Update check is unavailable — visit ")) +
+                      std::string(kGitHubRepoUrl) + "/releases";
     }
   }
 #if defined(__ANDROID__)
@@ -4260,31 +4295,34 @@ void TouchOverlay::DrawAboutSection(int& row_cursor, int nav_delta_x, bool nav_c
       update_check_pending_ = false;
       if (status == 3 && url[0] != '\0') {
         if (OpenExternalUrl(url)) {
-          about_status_ = std::string("Update available (") + tag +
-                          ") — opened the latest release page in your browser.";
+          about_status_ = std::string(wos::ui_lang::Tr("Update available (")) + tag +
+                          wos::ui_lang::Tr(
+                              ") — opened the latest release page in your browser.");
         } else {
-          about_status_ = std::string("Update available: ") + tag + " — " + url;
+          about_status_ = std::string(wos::ui_lang::Tr("Update available: ")) + tag + " — " +
+                          url;
         }
       } else if (message[0] != '\0') {
-        about_status_ = message;
+        about_status_ = wos::ui_lang::Tr(message);
       } else {
-        about_status_ = "Could not check for updates.";
+        about_status_ = wos::ui_lang::Tr("Could not check for updates.");
       }
     }
   }
 #endif
   if (!about_status_.empty()) {
-    MenuNoteF("%s", about_status_.c_str());
+    MenuNoteRaw(about_status_.c_str(), kMenuTextDim);
   }
 
   DrawNativeSection("SECURITY NOTICE");
   ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.22f, 0.22f, 1.0f));
   ImGui::SetWindowFontScale(1.25f);
   ImGui::TextWrapped(
+      "%s", wos::ui_lang::Tr(
       "WARNING: IF YOU DOWNLOADED THIS PORT FROM APKVISION OR ANY OTHER THIRD-PARTY WEBSITE, "
       "DELETE IT IMMEDIATELY! UNAUTHORIZED COPIES MAY CONTAIN MALWARE OR VIRUSES. ALWAYS "
       "DOWNLOAD WEB-OF-SHADOWS-DROID EXCLUSIVELY FROM THE OFFICIAL GITHUB REPOSITORY: "
-      "GITHUB.COM/NAZATRIC/WEB-OF-SHADOWS-DROID");
+      "GITHUB.COM/NAZATRIC/WEB-OF-SHADOWS-DROID"));
   ImGui::SetWindowFontScale(1.0f);
   ImGui::PopStyleColor();
 }
@@ -4333,6 +4371,8 @@ void DrawDescriptionText(ImDrawList& dl, const std::string& text, ImVec2 d0, ImV
   if (text.empty()) {
     return;
   }
+  const std::string localized = wos::ui_lang::Tr(text.c_str());
+  const std::string& shown = localized.empty() ? text : localized;
   const float avail_w = std::max(40.0f, (d1.x - d0.x) - 24.0f);
   const float base_size = MenuBase() * 0.72f;
   float size = base_size;
@@ -4341,14 +4381,14 @@ void DrawDescriptionText(ImDrawList& dl, const std::string& text, ImVec2 d0, ImV
     out.clear();
     std::string line;
     size_t i = 0;
-    while (i < text.size() && out.size() <= 2) {
-      while (i < text.size() && text[i] == ' ') ++i;
-      if (i >= text.size()) break;
-      const size_t j = text.find(' ', i);
-      const std::string word = text.substr(i, j == std::string::npos ? std::string::npos : j - i);
-      i = (j == std::string::npos) ? text.size() : j + 1;
+    while (i < shown.size() && out.size() <= 2) {
+      while (i < shown.size() && shown[i] == ' ') ++i;
+      if (i >= shown.size()) break;
+      const size_t j = shown.find(' ', i);
+      const std::string word = shown.substr(i, j == std::string::npos ? std::string::npos : j - i);
+      i = (j == std::string::npos) ? shown.size() : j + 1;
       std::string candidate = line.empty() ? word : (line + " " + word);
-      if (MenuTextWidth(candidate.c_str(), sz) <= avail_w) {
+      if (MenuTextWidthRaw(candidate.c_str(), sz) <= avail_w) {
         line = std::move(candidate);
       } else {
         if (!line.empty()) {
@@ -4367,7 +4407,7 @@ void DrawDescriptionText(ImDrawList& dl, const std::string& text, ImVec2 d0, ImV
     wrap(size, lines);
     bool fits = !lines.empty() && lines.size() <= 2;
     for (const auto& line : lines) {
-      if (MenuTextWidth(line.c_str(), size) > avail_w) {
+      if (MenuTextWidthRaw(line.c_str(), size) > avail_w) {
         fits = false;
         break;
       }
@@ -4385,7 +4425,7 @@ void DrawDescriptionText(ImDrawList& dl, const std::string& text, ImVec2 d0, ImV
   float y = d0.y + std::max(1.0f, ((d1.y - d0.y) - total_h) * 0.5f);
   dl.PushClipRect(ImVec2(d0.x + 12.0f, d0.y), ImVec2(d1.x - 10.0f, d1.y), true);
   for (const auto& line : lines) {
-    MenuText(dl, ImVec2(d0.x + 12.0f, y), line.c_str(), size, IM_COL32(214, 221, 232, 245));
+    MenuTextRaw(dl, ImVec2(d0.x + 12.0f, y), line.c_str(), size, IM_COL32(214, 221, 232, 245));
     y += line_h;
   }
   dl.PopClipRect();
@@ -4954,7 +4994,7 @@ void TouchOverlay::DrawEditorBar(ImGuiIO& io) {
     // Compact draggable title / grip handle + 1-tap bottom/top snap toggle.
     const float snap_btn_w = 34.0f;
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.20f, 0.27f, 0.85f));
-    ImGui::Button("::  LAYOUT EDITOR  (drag to move)", ImVec2(bar_w - snap_btn_w - 22.0f, 19.0f));
+    ImGui::Button(wos::ui_lang::Tr("::  LAYOUT EDITOR  (drag to move)"), ImVec2(bar_w - snap_btn_w - 22.0f, 19.0f));
     ImGui::PopStyleColor();
     if (ImGui::IsItemActivated()) {
       editor_bar_dragging_ = true;
@@ -4987,7 +5027,7 @@ void TouchOverlay::DrawEditorBar(ImGuiIO& io) {
       if (i > 0) ImGui::SameLine(0.0f, 3.0f);
       const bool active = (editor_preview_ctx_ == kTabs[i]);
       if (active) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.84f, 0.16f, 0.22f, 0.96f));
-      if (ImGui::Button(GameplayContextName(kTabs[i]), ImVec2(tab_w, 21.0f))) {
+      if (ImGui::Button(wos::ui_lang::Tr(GameplayContextName(kTabs[i])), ImVec2(tab_w, 21.0f))) {
         editor_preview_ctx_ = kTabs[i];
         controls_.SetPreviewContext(editor_preview_ctx_);
       }
@@ -4998,20 +5038,21 @@ void TouchOverlay::DrawEditorBar(ImGuiIO& io) {
     const bool sel_is_hud = (selected_ == "hud_minimap" || selected_ == "hud_health" ||
                              selected_ == "hud_boss_bar" || selected_ == "hud_fps");
     ImGui::TextColored(ImVec4(0.86f, 0.90f, 0.96f, 0.92f), "%s",
-                       editor_global_mode_ ? "Global — Scale & opacity for all touch buttons"
-                                           : ElementDescription(selected_));
+                       wos::ui_lang::Tr(editor_global_mode_
+                                            ? "Global — Scale & opacity for all touch buttons"
+                                            : ElementDescription(selected_)));
 
     if (editor_global_mode_) {
       float gs = static_cast<float>(Settings().scale.Get());
       float go_pct = std::clamp(static_cast<float>(Settings().opacity.Get()) * 100.0f, 20.0f, 100.0f);
-      ImGui::TextUnformatted("Size:");
+      ImGui::TextUnformatted(wos::ui_lang::Tr("Size:"));
       ImGui::SameLine();
       ImGui::SetNextItemWidth(bar_w * 0.28f);
       if (ImGui::SliderFloat("##ed_gs", &gs, 0.60f, 1.60f, "%.2fx")) {
         (void)Settings().scale.Set(gs);
       }
       ImGui::SameLine();
-      ImGui::TextUnformatted("Opacity:");
+      ImGui::TextUnformatted(wos::ui_lang::Tr("Opacity:"));
       ImGui::SameLine();
       ImGui::SetNextItemWidth(bar_w * 0.28f);
       if (ImGui::SliderFloat("##ed_go", &go_pct, 20.0f, 100.0f, "%.0f%%")) {
@@ -5025,16 +5066,16 @@ void TouchOverlay::DrawEditorBar(ImGuiIO& io) {
                      ? layout.hud_health
                      : (selected_ == "hud_boss_bar" ? layout.hud_boss_bar : layout.hud_fps));
       float hscale = hw.scale;
-      ImGui::TextUnformatted("Size:");
+      ImGui::TextUnformatted(wos::ui_lang::Tr("Size:"));
       ImGui::SameLine();
       ImGui::SetNextItemWidth(bar_w * 0.42f);
       if (ImGui::SliderFloat("##ed_hscale", &hscale, 0.60f, 1.50f, "%.2fx")) {
         controls_.ScaleHudWidget(selected_, hscale);
       }
       ImGui::SameLine();
-      ImGui::TextDisabled("Pos (%.0f%%, %.0f%%)", hw.x * 100.0f, hw.y * 100.0f);
+      ImGui::TextDisabled(wos::ui_lang::Tr("Pos (%.0f%%, %.0f%%)"), hw.x * 100.0f, hw.y * 100.0f);
     } else if (sel) {
-      ImGui::TextUnformatted("Size:");
+      ImGui::TextUnformatted(wos::ui_lang::Tr("Size:"));
       ImGui::SameLine();
       float size_mul = std::clamp(sel->radius / 0.072f, 0.60f, 1.60f);
       ImGui::SetNextItemWidth(bar_w * 0.25f);
@@ -5042,7 +5083,7 @@ void TouchOverlay::DrawEditorBar(ImGuiIO& io) {
         controls_.ScaleControl(sel->id, size_mul * 0.072f);
       }
       ImGui::SameLine();
-      ImGui::TextUnformatted("Opacity:");
+      ImGui::TextUnformatted(wos::ui_lang::Tr("Opacity:"));
       ImGui::SameLine();
       float op_pct = std::clamp(sel->opacity * 100.0f, 20.0f, 100.0f);
       ImGui::SetNextItemWidth(bar_w * 0.25f);
@@ -5051,33 +5092,33 @@ void TouchOverlay::DrawEditorBar(ImGuiIO& io) {
       }
       ImGui::SameLine();
       bool vis = sel->visible;
-      if (ImGui::SmallButton(vis ? "Shown" : "Hidden")) {
+      if (ImGui::SmallButton(vis ? wos::ui_lang::Tr("Shown") : wos::ui_lang::Tr("Hidden"))) {
         controls_.PushUndo();
         controls_.SetControlVisible(sel->id, !vis);
       }
     }
 
     // Row 3: Compact action row (SAVE always fits cleanly inside bar_w).
-    if (ImGui::SmallButton(editor_global_mode_ ? "Per-Btn" : "Global")) {
+    if (ImGui::SmallButton(editor_global_mode_ ? wos::ui_lang::Tr("Per-Btn") : wos::ui_lang::Tr("Global"))) {
       editor_global_mode_ = !editor_global_mode_;
     }
     ImGui::SameLine();
     bool snap = Settings().snap_grid.Get();
-    if (ImGui::SmallButton(snap ? "Grid:ON" : "Grid:OFF")) {
+    if (ImGui::SmallButton(snap ? wos::ui_lang::Tr("Grid:ON") : wos::ui_lang::Tr("Grid:OFF"))) {
       (void)Settings().snap_grid.Set(!snap);
       controls_.SetSnapGrid(!snap);
     }
     ImGui::SameLine();
-    if (ImGui::SmallButton("Mirror")) {
+    if (ImGui::SmallButton(wos::ui_lang::Tr("Mirror"))) {
       controls_.PushUndo();
       controls_.MirrorActiveLayout();
     }
     ImGui::SameLine();
-    if (ImGui::SmallButton("Undo")) {
+    if (ImGui::SmallButton(wos::ui_lang::Tr("Undo"))) {
       (void)controls_.Undo();
     }
     ImGui::SameLine();
-    if (ImGui::SmallButton("Reset") && (sel || sel_is_hud)) {
+    if (ImGui::SmallButton(wos::ui_lang::Tr("Reset")) && (sel || sel_is_hud)) {
       controls_.PushUndo();
       if (sel_is_hud) {
         controls_.ResetHudWidget(selected_);
@@ -5086,19 +5127,19 @@ void TouchOverlay::DrawEditorBar(ImGuiIO& io) {
       }
     }
     ImGui::SameLine();
-    if (ImGui::SmallButton("Defaults")) {
+    if (ImGui::SmallButton(wos::ui_lang::Tr("Defaults"))) {
       controls_.PushUndo();
       controls_.ResetAllControls();
     }
     ImGui::SameLine();
-    if (ImGui::SmallButton("Cancel")) {
+    if (ImGui::SmallButton(wos::ui_lang::Tr("Cancel"))) {
       controls_.SetLayout(editor_backup_);
       controls_.SetPreviewContext(std::nullopt);
       (void)Settings().edit_mode.Set(false);
     }
     ImGui::SameLine();
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.84f, 0.16f, 0.22f, 0.96f));
-    if (ImGui::SmallButton("SAVE")) {
+    if (ImGui::SmallButton(wos::ui_lang::Tr("SAVE"))) {
       Layout current = controls_.GetLayout();
       current.opacity = std::clamp(static_cast<float>(Settings().opacity.Get()), 0.20f, 1.0f);
       current.scale = static_cast<float>(Settings().scale.Get());

@@ -39,6 +39,71 @@ MANUAL_OVERRIDES = {
     "HIGH SCORE": "RECORDE",
     "ROUND": "RODADA",
     "QUIT": "SAIR",
+    # Save / load / storage prompts and core menu labels that the endpoint left in English.
+    "NEW GAME": "NOVO JOGO",
+    "LOAD": "CARREGAR",
+    "SAVE": "SALVAR",
+    "LOAD SUCCESSFUL": "CARREGADO COM SUCESSO",
+    "SAVE SUCCESSFUL": "SALVO COM SUCESSO",
+    "SAVE UNSUCCESSFUL": "FALHA AO SALVAR",
+    "OVERWRITE SUCCESSFUL": "SOBRESCRIÇÃO CONCLUÍDA",
+    "FORMAT SUCCESSFUL": "FORMATAÇÃO CONCLUÍDA",
+    "FREE MORE BLOCKS": "LIBERAR MAIS BLOCOS",
+    "RETRY CHECK": "VERIFICAR NOVAMENTE",
+    "FORMATTING HARD DRIVE.  PLEASE DON'T TURN OFF YOUR CONSOLE.":
+        "FORMATANDO O DISCO RÍGIDO.  NÃO DESLIGUE O CONSOLE.",
+    "LOADING GAME.  PLEASE DON'T TURN OFF YOUR XBOX 360 CONSOLE.":
+        "CARREGANDO JOGO.  NÃO DESLIGUE O CONSOLE XBOX 360.",
+    "SAVING CONTENT.  PLEASE DON'T TURN OFF YOUR CONSOLE.":
+        "SALVANDO CONTEÚDO.  NÃO DESLIGUE O CONSOLE.",
+    "ARE YOU SURE YOU WANT TO SAVE? YOUR CURRENT SAVE WILL BE OVERWRITTEN.":
+        "TEM CERTEZA DE QUE DESEJA SALVAR? SEU SAVE ATUAL SERÁ SOBRESCRITO.",
+    "ANY UNSAVED PROGRESS WILL BE LOST IF YOU LOAD A GAME.  PROCEED WITH LOAD?":
+        "QUALQUER PROGRESSO NÃO SALVO SERÁ PERDIDO SE VOCÊ CARREGAR UM JOGO.  CONTINUAR A CARREGAR?",
+    "ANY UNSAVED PROGRESS WILL BE LOST IF YOU START A NEW GAME.  PROCEED WITH NEW GAME?":
+        "QUALQUER PROGRESSO NÃO SALVO SERÁ PERDIDO SE VOCÊ INICIAR UM NOVO JOGO.  INICIAR NOVO JOGO?",
+    "Sign-In Warning": "Aviso de entrada",
+    "You haven't signed in!  Unless you sign in with a valid gamer profile, your progress will not be saved.":
+        "Você não está conectado!  A menos que entre com um perfil de jogador válido, seu progresso não será salvo.",
+    "Continue": "Continuar",
+    "Sign In": "Entrar",
+    "No Storage Device Selected": "Nenhum dispositivo de armazenamento selecionado",
+    "No storage device was selected.  Your progress will not be saved without a valid storage device.":
+        "Nenhum dispositivo de armazenamento foi selecionado.  Seu progresso não será salvo sem um dispositivo válido.",
+    "Select Storage": "Selecionar armazenamento",
+    "Use Flashbangs": "Usar granadas de luz",
+    "Use Flashbangs 1": "Usar granadas de luz 1",
+    "Use Flashbangs 4": "Usar granadas de luz 4",
+    "Use Flashbangs 5": "Usar granadas de luz 5",
+    "Increases the total number of aerial hits in Combo":
+        "Aumenta o número total de acertos aéreos no Combo",
+    "Adds web damage to the final hit of the combo":
+        "Adiciona dano de teia ao golpe final do combo",
+    "An area web attack that subdues all nearby enemies":
+        "Um ataque de teia em área que subjuga todos os inimigos próximos",
+    "Increases the effective radius of the Web-Blizzard":
+        "Aumenta o raio efetivo do Web-Blizzard",
+    "Maximum increase in effective radius for the Web-Blizzard":
+        "Aumento máximo do raio efetivo do Web-Blizzard",
+    "A downward angled kick effective for connecting air or ground combos":
+        "Um chute descendente eficaz para conectar combos aéreos ou terrestres",
+    "Shared between Suit colors": "Compartilhado entre as cores do traje",
+    "Experience Points are gained through ground, wall, and air attacks.":
+        "Os Pontos de Experiência são obtidos por ataques terrestres, em paredes e aéreos.",
+    "Defeat Prisoners": "Derrote os prisioneiros",
+    "Protect the A.P.C.": "Proteja o A.P.C.",
+    "Defend civilians running to A.P.C.": "Defenda os civis que correm para o A.P.C.",
+    "A.P.C. Destroyed": "A.P.C. destruído",
+    "Too far from A.P.C.": "Muito longe do A.P.C.",
+    "Carry civilians trapped on ledge to A.P.C.": "Leve os civis presos na borda até o A.P.C.",
+    "Need a Lift": "Precisa de carona",
+    "Escort the A.P.C.": "Escorte o A.P.C.",
+    "Protect the A.P.C. and save as many civilians as possible":
+        "Proteja o A.P.C. e salve o máximo de civis possível",
+    "More Symbiotes behind the A.P.C.": "Mais simbiontes atrás do A.P.C.",
+    "More Symbiotes in front of the A.P.C.": "Mais simbiontes na frente do A.P.C.",
+    "Clear the way for A.P.C.": "Abra caminho para o A.P.C.",
+    "Return to civilians": "Volte para os civis",
 }
 
 # Tokens that must survive translation verbatim: control glyphs (~square),

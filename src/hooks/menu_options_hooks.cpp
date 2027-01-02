@@ -11,6 +11,8 @@
 
 #include "hooks/menu_options_hooks.h"
 
+#include "wos/ui_lang.h"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -212,7 +214,8 @@ REX_MIDASM_HOOK(WoSMainMenuAppendOptions, (PPCContext& ctx, PPCRegister& r31)) {
   if (!list_ptr) {
     return;
   }
-  if (wos::hooks::AppendMenuListString(ctx, *list_ptr, wos::hooks::kGuestOptionsStrAddr)) {
+  if (wos::hooks::AppendMenuListString(ctx, *list_ptr, wos::hooks::kGuestOptionsStrAddr,
+                                       wos::ui_lang::TrBoot("OPTIONS"))) {
     wos::hooks::g_active_main_menu_ptr.store(r31.u32, std::memory_order_release);
     wos::hooks::g_options_injected.store(true, std::memory_order_release);
     REXLOG_INFO("wos: injected built-in OPTIONS item below CREDITS on UIMainMenu (0x{:08X})",
@@ -380,7 +383,7 @@ REX_MIDASM_HOOK(WoSPauseOptionsAppendRow, (PPCContext& ctx, PPCRegister& r31)) {
     return;
   }
   if (wos::hooks::AppendMenuListString(ctx, *list_ptr, wos::hooks::kGuestOptionsStrAddr,
-                                       "PORT OPTIONS")) {
+                                       wos::ui_lang::TrBoot("PORT OPTIONS"))) {
     wos::hooks::g_pause_options_injected.store(true, std::memory_order_release);
     REXLOG_INFO("wos: injected native PORT OPTIONS row into Pause Menu OPTIONS (0x{:08X})",
                 r31.u32);
