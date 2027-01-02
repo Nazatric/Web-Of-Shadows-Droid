@@ -80,6 +80,8 @@ class VideoSettings final : public rex::SettingOwner {
               "Internal marker: one-time migration off legacy heavy desktop mobile defaults");
   REX_SETTING(bool, mobile_defaults_v4, false,
               "Internal marker: one-time recovery of heavy configs left after the v3 migration");
+  REX_SETTING(bool, brightness_neutral_v1, false,
+              "Internal marker: one-time migration off washed-out Android 0.50 brightness default");
   REX_SETTING(int32_t, vrs_mode, 0,
               "Variable Rate Shading mode on supported GPUs "
               "(0=off, 1=vfx 2x2 blended, 2=balanced 2x1/2x2, 3=max 2x2)",
@@ -89,13 +91,8 @@ class VideoSettings final : public rex::SettingOwner {
               rex::Range(25, 100));
   REX_SETTING(bool, motion_blur, true,
               "Enable camera/object motion blur pass");
-  REX_SETTING(double, brightness,
-#if defined(__ANDROID__)
-              0.50,
-#else
-              0.30,
-#endif
-              "In-game brightness (0.0..1.0; persisted host-side, 0.30 = neutral, 0.50 = balanced Android default)",
+  REX_SETTING(double, brightness, 0.30,
+              "In-game brightness (0.0..1.0; persisted host-side, 0.30 = exact console neutral)",
               rex::Range(0.0, 1.0));
   REX_SETTING(std::string, frame_gen, "off",
               "2X Frame Generation (off or 2x; auto-selects ZeroFG on Vulkan 1.3 or Win-FG on "
@@ -132,9 +129,9 @@ struct BrightnessAdjust {
 
 // Maps persisted wos.brightness (0.0..1.0) to game-only blit_ps ColorAdjust parameters:
 //   0.00 -> (-0.06, 0.65) darker
-//   0.30 -> ( 0.00, 1.00) exact neutral (keeps blit_fast_ps)
-//   0.50 -> (+0.02, 1.21) balanced Android default (compensates eot_present_gamma=false)
-//   1.00 -> (+0.08, 1.75) bright
+//   0.30 -> ( 0.00, 1.00) exact console neutral (default; keeps blit_fast_ps enabled)
+//   0.50 -> (+0.02, 1.21) brighter
+//   1.00 -> (+0.08, 1.75) brightest
 inline BrightnessAdjust MapBrightnessToHostAdjust(double brightness) noexcept {
   const double t = std::clamp(brightness, 0.0, 1.0);
   if (std::abs(t - 0.30) < 0.005) {

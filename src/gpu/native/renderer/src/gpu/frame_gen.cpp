@@ -38,11 +38,16 @@ namespace {
 constexpr int kUiModeGameplay = 4;
 constexpr u32 kRealHistoryCount = 3;   // >= kNumFrames + 1 so prev is never overwritten in flight
 constexpr u32 kFgContextCount = 3;     // ZeroFG frame_context_count & Win-FG kGmSlots
-// Cap FG working resolution to a 1280x720 bounding box (aspect-preserving, even, >= 64 px).
-// On 2400x1080 ultrawide this picks 1280x576 (3.52x fewer pixels than 2400x1080 -> ~2-2.5 ms).
+// Cap FG working resolution: on Android mobile GPUs use 960x540 (960x432 on ultrawide, 1.78x fewer
+// pixels than 1280x574) so ZeroFG stays fast enough to avoid queue stalls and auto-bypass.
 // Real frames are still presented straight from full-res `front` so sharpness is preserved.
+#if defined(__ANDROID__)
+constexpr u32 kFgMaxWidth = 960;
+constexpr u32 kFgMaxHeight = 540;
+#else
 constexpr u32 kFgMaxWidth = 1280;
 constexpr u32 kFgMaxHeight = 720;
+#endif
 // Low-FPS bypass hysteresis (measured on un-paced real work time, excluding sleep/midpoint waits).
 constexpr double kBypassBelowFps = 20.0;
 constexpr double kRecoverAboveFps = 26.0;
@@ -485,20 +490,20 @@ bool TryInitZeroFgForQuality(plume::VulkanDevice *vk_dev, u32 width, u32 height,
   Attempt attempts[3];
   int n = 0;
   const std::string gpu_name = vk_dev->getDescription().name;
-  const bool is_budget_mali_or_panfrost =
-      gpu_name.find("Mali-G57") != std::string::npos ||
-      gpu_name.find("Mali-G52") != std::string::npos ||
-      gpu_name.find("Mali-G31") != std::string::npos ||
-      gpu_name.find("Mali-G51") != std::string::npos ||
+  const bool is_mali_or_panfrost =
+      gpu_name.find("Mali-") != std::string::npos ||
+      gpu_name.find("Immortalis-") != std::string::npos ||
       gpu_name.find("Panfrost") != std::string::npos ||
       gpu_name.find("panfrost") != std::string::npos;
   if (quality == "quality") {
     attempts[n++] = {zerofg::Mode::kZero, 0u, "zero"};
     attempts[n++] = {zerofg::Mode::kZero, zerofg::ZeroOption::kZeroLight, "zero-light"};
     attempts[n++] = {zerofg::Mode::kReallyZero, 0u, "really-zero"};
-  } else if (quality == "fast" || is_budget_mali_or_panfrost) {
+  } else if (quality == "fast" || is_mali_or_panfrost) {
+    // Mali/Immortalis (subgroupSize=16, sg64=0) stalled with zero-light (+21-25 ms/frame on
+    // Mali-G720 MC7, tripping auto-bypass). Use dense ReallyZero by default on Mali for balanced.
     attempts[n++] = {zerofg::Mode::kReallyZero, 0u, "really-zero"};
-    if (is_budget_mali_or_panfrost) {
+    if (is_mali_or_panfrost) {
       attempts[n++] = {zerofg::Mode::kZero, zerofg::ZeroOption::kZeroLight, "zero-light"};
     }
   } else {

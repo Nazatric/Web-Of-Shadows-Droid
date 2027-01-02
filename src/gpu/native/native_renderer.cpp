@@ -414,6 +414,23 @@ void SyncInitialEotSettings(rex::ui::WindowSize win_size) {
       }
     }
   }
+  // One-time migration off the legacy washed-out Android brightness default (0.50 -> gamma=1.214,
+  // bright=+0.023, which also forced blit_ps instead of blit_fast_ps). Reset only values sitting
+  // on the old default so manual user tweaks are preserved.
+  if (!wos::Video().brightness_neutral_v1.Get()) {
+    const double cur_b = wos::Video().brightness.Get();
+    const bool reset_b = std::abs(cur_b - 0.50) < 0.01;
+    if (reset_b) {
+      (void)wos::Video().brightness.Set(0.30);
+      REXLOG_INFO("wos: migrated legacy Android brightness default {:.2f} -> 0.30 (exact console neutral)",
+                  cur_b);
+    }
+    (void)wos::Video().brightness_neutral_v1.Set(true);
+    const auto cfg_path = REX_PATHS().config_file.Get();
+    if (!cfg_path.empty()) {
+      (void)REX_SETTINGS().Save(cfg_path);
+    }
+  }
 #endif
   ApplyLiveEotTargetsAndTuning(false, boot_override.active ? &boot_override : nullptr);
 }

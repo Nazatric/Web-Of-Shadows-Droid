@@ -440,8 +440,15 @@ bool BindImages(VideoState &s, HostTexture *const colors[4], u32 color_count, Ho
     all_need_clear = all_need_clear && colors[i]->needsClear;
   if (depth)
     all_need_clear = all_need_clear && depth->needsClear;
-  if (all_need_clear && !IsAffectedStockAdreno618CrashDriver(s.device.get()))
-    s.command_list->discardOnNextPass();
+  if (all_need_clear && !IsAffectedStockAdreno618CrashDriver(s.device.get())) {
+    const std::string &gpu_name = s.device->getDescription().name;
+    const bool budget_mali = gpu_name.find("Mali-G57") != std::string::npos ||
+                             gpu_name.find("Mali-G52") != std::string::npos ||
+                             gpu_name.find("Mali-G51") != std::string::npos ||
+                             gpu_name.find("Mali-G31") != std::string::npos;
+    if (!budget_mali)
+      s.command_list->discardOnNextPass();
+  }
   for (u32 i = 0; i < color_count; ++i) {
     if (!colors[i]->needsClear)
       continue;
@@ -5780,6 +5787,13 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
   }
   auto can_discard_fullscreen_pass = [&]() -> bool {
     if (targets.colorCount != 1 || targets.depth || !targets.colorImage[0])
+      return false;
+    const std::string &gpu_name = s.device->getDescription().name;
+    const bool budget_mali = gpu_name.find("Mali-G57") != std::string::npos ||
+                             gpu_name.find("Mali-G52") != std::string::npos ||
+                             gpu_name.find("Mali-G51") != std::string::npos ||
+                             gpu_name.find("Mali-G31") != std::string::npos;
+    if (budget_mali)
       return false;
     const float w = static_cast<float>(targets.colorImage[0]->width);
     const float h = static_cast<float>(targets.colorImage[0]->height);

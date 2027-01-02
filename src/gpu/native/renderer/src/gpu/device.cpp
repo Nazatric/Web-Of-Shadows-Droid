@@ -2417,6 +2417,10 @@ bool Video::CreateHostDevice(rex::ui::Window *window) {
       if (effective_msaa > 1 && IsAdreno6xxDevice(s.device.get()) &&
           InternalRenderWidth() >= 1920u) {
         effective_msaa = 1u;
+      } else if (effective_msaa > 2 &&
+                 s.device->getDescription().name.find("Mali-") != std::string::npos &&
+                 InternalRenderWidth() >= 1920u) {
+        effective_msaa = 2u;
       }
       if (effective_msaa > 1) {
         const plume::RenderFormat formats[] = {
@@ -2556,6 +2560,13 @@ bool Video::CreateHostDevice(rex::ui::Window *window) {
                "resolution to avoid GMEM overload",
                asked, InternalRenderWidth(), InternalRenderHeight());
       samples = 1u;
+    } else if (samples > 2 &&
+               s.device->getDescription().name.find("Mali-") != std::string::npos &&
+               InternalRenderWidth() >= 1920u) {
+      EOT_WARN("[gpu] Mali mobile guardrail: clamping wos_msaa {} -> 2x at {}x{} internal "
+               "resolution to avoid tile-resolve overload",
+               asked, InternalRenderWidth(), InternalRenderHeight());
+      samples = 2u;
     }
     if (samples > 1) {
       const plume::RenderFormat formats[] = {
