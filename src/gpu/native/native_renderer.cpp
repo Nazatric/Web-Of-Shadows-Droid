@@ -76,8 +76,8 @@ class SurfaceLifecycleListener final : public rex::ui::IUIEventListener {
         if (win && win->window && g_compat_window) {
           g_compat_window->Update(win->window, sz.width_px, sz.height_px);
           eot::gpu::Video::ResumeSurface(g_compat_window.get());
+          g_surface_suspended.store(false, std::memory_order_release);
         }
-        g_surface_suspended.store(false, std::memory_order_release);
         break;
       }
       case rex::ui::UIEvent::Type::kResize: {
@@ -132,6 +132,23 @@ void ResumeNativeSurface(rex::ui::IUISystem& ui, uint32_t width_px, uint32_t hei
   }
 }
 
+void RefreshNativeWindowFromUI(rex::ui::IUISystem& ui) {
+  if (!g_compat_window) {
+    return;
+  }
+  auto win = ui.GetNativeWindow();
+  if (!win || !win->window) {
+    return;
+  }
+  if (g_compat_window->GetNativeWindowHandle() != win->window) {
+    const rex::ui::WindowSize sz = ui.GetWindowSize();
+    g_compat_window->Update(win->window, sz.width_px, sz.height_px);
+  }
+  // Keeps VideoState::native_window current even if the Android surface was recreated without a
+  // background/foreground transition, so automatic swap-chain recovery uses the new handle.
+  eot::gpu::Video::UpdateNativeWindow(static_cast<plume::RenderWindow>(win->window));
+}
+
 bool SdlLifecycleWatch(void* /*userdata*/, SDL_Event* event) {
   if (!event || !g_enabled.load(std::memory_order_acquire)) {
     return true;
@@ -162,9 +179,20 @@ bool SdlLifecycleWatch(void* /*userdata*/, SDL_Event* event) {
     case SDL_EVENT_DID_ENTER_FOREGROUND:
     case SDL_EVENT_WINDOW_RESTORED:
     case SDL_EVENT_WINDOW_SHOWN:
-      if (g_registered_ui && (g_surface_suspended.load(std::memory_order_acquire) ||
-                              eot::gpu::state().surface_suspended.load(std::memory_order_acquire))) {
-        ResumeNativeSurface(*g_registered_ui, 0, 0);
+    case SDL_EVENT_WINDOW_EXPOSED:
+      if (g_registered_ui) {
+        RefreshNativeWindowFromUI(*g_registered_ui);
+        if (g_surface_suspended.load(std::memory_order_acquire) ||
+            eot::gpu::state().surface_suspended.load(std::memory_order_acquire)) {
+          ResumeNativeSurface(*g_registered_ui, 0, 0);
+        }
+      }
+      break;
+    case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+    case SDL_EVENT_WINDOW_RESIZED:
+    case SDL_EVENT_WINDOW_FOCUS_GAINED:
+      if (g_registered_ui) {
+        RefreshNativeWindowFromUI(*g_registered_ui);
       }
       break;
     default:

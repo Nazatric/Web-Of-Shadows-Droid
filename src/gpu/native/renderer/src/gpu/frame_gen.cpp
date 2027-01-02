@@ -839,6 +839,9 @@ double FrameGenTakeLastMidpointSleepMs() noexcept {
 }
 
 void FrameGenResetHistory() noexcept {
+  // WoS port: a swap-chain rebuild flushes the present thread first, so any queued async
+  // present failure belonged to the retired chain and must not poison the new one.
+  g_fg.present_failed.store(false, std::memory_order_release);
   g_history_reset_pending.store(true, std::memory_order_release);
 }
 
@@ -906,6 +909,8 @@ void EnsurePresentThreadLocked() {
         ok = job.swap_chain->present(job.real_image, &rsem, 1);
       }
       if (!ok) {
+        const u32 res = job.swap_chain ? job.swap_chain->getLastPresentResult() : 0u;
+        EOT_WARN("[fg] async present failed ({:#010x}); requesting swap-chain recovery", res);
         g_fg.present_failed.store(true, std::memory_order_release);
       }
 
@@ -1396,7 +1401,10 @@ bool FrameGenPresentRealAfterMidpoint(VideoState &s, HostTexture &front_tex, u32
                                       u32 cur_slot, u32 gen_image,
                                       plume::RenderCommandSemaphore *gen_signal_sem, float fit_x,
                                       float fit_y, float fit_w, float fit_h, u32 out_w, u32 out_h,
-                                      double real_work_ms) {
+                                      double real_work_ms, bool *swapchain_failed) {
+  if (swapchain_failed) {
+    *swapchain_failed = false;
+  }
 #if defined(EOT_D3D12)
   (void)s;
   (void)front_tex;
@@ -1426,6 +1434,9 @@ bool FrameGenPresentRealAfterMidpoint(VideoState &s, HostTexture &front_tex, u32
   if (g_fg.present_failed.exchange(false, std::memory_order_acq_rel)) {
     // Still release gen_image so it is never orphaned on failure.
     s.swap_chain->present(gen_image, &gen_signal_sem, 1);
+    if (swapchain_failed) {
+      *swapchain_failed = true;
+    }
     return false;
   }
 
@@ -1440,6 +1451,9 @@ bool FrameGenPresentRealAfterMidpoint(VideoState &s, HostTexture &front_tex, u32
   if (!s.swap_chain->acquireTexture(g_fg.real_acquire_sem[cur_slot].get(), &image) ||
       image >= s.swap_framebuffers.size() || image >= g_fg.real_render_sem.size()) {
     s.swap_chain->present(gen_image, &gen_signal_sem, 1);
+    if (swapchain_failed) {
+      *swapchain_failed = true;
+    }
     return false;
   }
   // Ensure the previous in-flight pair isn't still presenting this exact swapchain image slot.

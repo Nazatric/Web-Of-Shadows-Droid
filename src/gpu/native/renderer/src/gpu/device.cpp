@@ -2274,6 +2274,7 @@ bool Video::CreateHostDevice(rex::ui::Window *window) {
   EOT_ERROR("Native window handles are not wired up for this platform");
   return false;
 #endif
+  s.native_window = render_window;
 
 #if defined(EOT_D3D12)
 #if defined(EOT_D3D12)
@@ -2700,6 +2701,12 @@ void Video::SuspendSurface() {
   auto &s = state();
   s.surface_suspended.store(true, std::memory_order_release);
   std::lock_guard lock(s.mutex);
+  // Re-assert under the lock: a concurrent ResumeSurface that held the lock after the store
+  // above may have cleared it, and the suspend must win if it serializes second.
+  s.surface_suspended.store(true, std::memory_order_release);
+  s.recover_swapchain_requested = false;
+  s.recover_attempts = 0;
+  s.recover_not_before_ns = 0;
   if (!s.ready || !s.device)
     return;
   if (s.command_list_open && s.command_list) {
@@ -2802,45 +2809,135 @@ void ResumeSdl3AudioAfterSurface() {
 }  // namespace
 #endif
 
+namespace {
+
+bool IsNullRenderWindow(plume::RenderWindow window) {
+  return window == plume::RenderWindow{};
+}
+
+}  // namespace
+
+void Video::UpdateNativeWindow(plume::RenderWindow window) {
+  auto &s = state();
+  std::lock_guard lock(s.mutex);
+  if (IsNullRenderWindow(window) || s.native_window == window)
+    return;
+  s.native_window = window;
+  if (!s.surface_suspended.load(std::memory_order_acquire)) {
+    EOT_WARN("[gpu] native window changed while active; scheduling swap-chain rebuild");
+    s.recover_swapchain_requested = true;
+    s.recover_not_before_ns = 0;
+    s.recover_attempts = 0;
+  }
+}
+
+bool RecreateSwapChainLocked(VideoState &s, const char *reason) {
+  if (!s.ready || !s.device || !s.queue)
+    return false;
+  plume::RenderWindow rw = s.native_window;
+  if (IsNullRenderWindow(rw) && s.swap_chain)
+    rw = s.swap_chain->getWindow();
+  if (IsNullRenderWindow(rw)) {
+    EOT_WARN("[present] swap-chain rebuild ({}) skipped: native window is null", reason);
+    return false;
+  }
+  s.native_window = rw;
+
+#if !defined(EOT_D3D12)
+  GuestSsboCacheResetAll(s);
+#endif
+  // Retire all GPU work and the async frame-gen present thread before destroying images that
+  // in-flight command buffers/presents may still reference.
+  SubmitOpenListLocked(s);
+  FrameGenFlushPresentThread();
+  FrameGenWaitAllSlotFences(s);
+  WaitAllSubmittedFramesLocked(s);
+#if !defined(EOT_D3D12)
+  auto *vk_queue = static_cast<plume::VulkanCommandQueue *>(s.queue.get());
+  if (vk_queue && vk_queue->queue) {
+    VkResult idle_result = VK_SUCCESS;
+    {
+      const std::scoped_lock queue_lock(*vk_queue->queue->mutex);
+      idle_result = vkQueueWaitIdle(vk_queue->queue->vk);
+    }
+    if (idle_result == VK_ERROR_DEVICE_LOST) {
+      EOT_ERROR("[present] vkQueueWaitIdle during swap-chain rebuild ({}) failed: device lost",
+                reason);
+      return false;
+    }
+    if (idle_result != VK_SUCCESS) {
+      EOT_WARN("[present] vkQueueWaitIdle during swap-chain rebuild ({}) returned {:#010x}",
+               reason, static_cast<u32>(idle_result));
+    }
+  }
+#endif
+  s.swap_framebuffers.clear();
+  s.render_semaphores.clear();
+  FrameGenReleaseSwapchainSync();
+  FrameGenResetHistory();
+  s.swap_chain.reset();
+
+  constexpr uint32_t kMaxFrameLatency = 2;
+  const uint32_t swap_image_count = Settings::FrameGenEnabled() ? 4u : (kNumFrames + 1);
+  plume::RenderSwapChainDesc desc(rw, plume::RenderFormat::B8G8R8A8_UNORM, swap_image_count,
+                                  s.present_wait, kMaxFrameLatency);
+  auto chain = s.queue->createSwapChain(desc);
+  if (chain) {
+#if !defined(EOT_D3D12)
+    static_cast<plume::VulkanSwapChain *>(chain.get())
+        ->setForceFifoPresentMode(Settings::FrameGenEnabled() && FrameGenIsAvailable());
+#endif
+    chain->setVsyncEnabled(Settings::Vsync());
+    if (chain->needsResize() || chain->getWidth() == 0)
+      chain->resize();
+  }
+  if (!chain || chain->isEmpty()) {
+    EOT_WARN("[present] swap-chain rebuild ({}) failed: swap chain empty/unavailable", reason);
+    return false;
+  }
+  s.swap_chain = std::move(chain);
+  if (!BuildSwapFramebuffers(s)) {
+    EOT_WARN("[present] swap-chain rebuild ({}) failed: framebuffer creation failed", reason);
+    s.swap_chain.reset();
+    return false;
+  }
+  GetBlitPipeline(s, s.swap_chain->getFormat());
+  s.bound_framebuffer = nullptr;
+  s.bound_draw_targets_valid = false;
+  s.bound_pipeline = nullptr;
+  s.bound_ssbo_set = nullptr;
+  return true;
+}
+
 void Video::ResumeSurface(rex::ui::Window *window) {
   auto &s = state();
   std::lock_guard lock(s.mutex);
   if (!s.ready || !s.device || !s.queue || !window)
     return;
   plume::RenderWindow rw = static_cast<plume::RenderWindow>(window->GetNativeWindowHandle());
-  if (!rw) {
+  if (IsNullRenderWindow(rw)) {
     EOT_WARN("[gpu] ResumeSurface skipped: native window null");
     return;
   }
-#if !defined(EOT_D3D12)
-  GuestSsboCacheResetAll(s);
-#endif
-  FrameGenWaitAllSlotFences(s);
-  FrameGenReleaseSwapchainSync();
-  FrameGenResetHistory();
-  s.swap_framebuffers.clear();
-  s.render_semaphores.clear();
-  s.swap_chain.reset();
-  constexpr uint32_t kMaxFrameLatency = 2;
-  const uint32_t swap_image_count = Settings::FrameGenEnabled() ? 4u : (kNumFrames + 1);
-  plume::RenderSwapChainDesc desc(rw, plume::RenderFormat::B8G8R8A8_UNORM, swap_image_count,
-                                  s.present_wait, kMaxFrameLatency);
-  s.swap_chain = s.queue->createSwapChain(desc);
-  if (s.swap_chain) {
-#if !defined(EOT_D3D12)
-    static_cast<plume::VulkanSwapChain *>(s.swap_chain.get())
-        ->setForceFifoPresentMode(Settings::FrameGenEnabled() && FrameGenIsAvailable());
-#endif
-    s.swap_chain->setVsyncEnabled(Settings::Vsync());
-    if (s.swap_chain->needsResize() || s.swap_chain->getWidth() == 0)
-      s.swap_chain->resize();
-  }
-  if (!s.swap_chain || s.swap_chain->isEmpty() || !BuildSwapFramebuffers(s)) {
-    EOT_ERROR("[gpu] ResumeSurface failed to rebuild swapchain");
+  const bool was_suspended = s.surface_suspended.load(std::memory_order_acquire);
+  const bool window_changed = s.native_window != rw;
+  s.native_window = rw;
+  if (!was_suspended && !window_changed && !s.recover_swapchain_requested && s.swap_chain &&
+      !s.swap_chain->isEmpty() && !s.swap_framebuffers.empty()) {
     return;
   }
-  GetBlitPipeline(s, s.swap_chain->getFormat());
+  // The lifecycle suspension is over as soon as a valid foreground window is known. If the
+  // rebuild below cannot complete yet, PresentLocked retries it with backoff using native_window
+  // instead of waiting forever for another resume event that may never arrive.
   s.surface_suspended.store(false, std::memory_order_release);
+  s.recover_not_before_ns = 0;
+  s.recover_attempts = 0;
+  if (!RecreateSwapChainLocked(s, "surface resume")) {
+    s.recover_swapchain_requested = true;
+    EOT_WARN("[gpu] surface resume pending; automatic swap-chain retry scheduled");
+    return;
+  }
+  s.recover_swapchain_requested = false;
   EOT_INFO("[gpu] surface resumed ({}x{})", s.swap_chain->getWidth(), s.swap_chain->getHeight());
 #if defined(__ANDROID__)
   ResumeSdl3AudioAfterSurface();

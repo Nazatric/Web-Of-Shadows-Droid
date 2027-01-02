@@ -115,6 +115,6 @@ bool FrameGenPresentRealAfterMidpoint(VideoState &s, HostTexture &front_tex, u32
                                       u32 cur_slot, u32 gen_image,
                                       plume::RenderCommandSemaphore *gen_signal_sem, float fit_x,
                                       float fit_y, float fit_w, float fit_h, u32 out_w, u32 out_h,
-                                      double real_work_ms);
+                                      double real_work_ms, bool *swapchain_failed = nullptr);
 
 }  // namespace eot::gpu

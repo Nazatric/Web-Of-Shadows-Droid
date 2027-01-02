@@ -105,6 +105,10 @@ namespace plume {
         virtual RenderWindow getWindow() const = 0;
         virtual bool isEmpty() const = 0;
         virtual RenderFormat getFormat() const { return RenderFormat::UNKNOWN; }
+        // WoS port: backend result code of the last acquire/present attempt, for diagnostics and
+        // deciding whether a present failure requires a full swap-chain/surface rebuild.
+        virtual uint32_t getLastAcquireResult() const { return 0; }
+        virtual uint32_t getLastPresentResult() const { return 0; }
 
         // Only valid if displayTiming is enabled in capabilities.
         virtual uint32_t getRefreshRate() const = 0;

@@ -157,6 +157,67 @@ void DisableFailedDevice(VideoState &s) {
     submitted = false;
 }
 
+#if !defined(EOT_D3D12)
+const char *VkResultName(u32 result) {
+  switch (static_cast<VkResult>(result)) {
+    case VK_SUCCESS:
+      return "VK_SUCCESS";
+    case VK_SUBOPTIMAL_KHR:
+      return "VK_SUBOPTIMAL_KHR";
+    case VK_ERROR_OUT_OF_DATE_KHR:
+      return "VK_ERROR_OUT_OF_DATE_KHR";
+    case VK_ERROR_SURFACE_LOST_KHR:
+      return "VK_ERROR_SURFACE_LOST_KHR";
+    case VK_ERROR_NATIVE_WINDOW_IN_USE_KHR:
+      return "VK_ERROR_NATIVE_WINDOW_IN_USE_KHR";
+    case VK_ERROR_DEVICE_LOST:
+      return "VK_ERROR_DEVICE_LOST";
+    case VK_ERROR_OUT_OF_HOST_MEMORY:
+      return "VK_ERROR_OUT_OF_HOST_MEMORY";
+    case VK_ERROR_OUT_OF_DEVICE_MEMORY:
+      return "VK_ERROR_OUT_OF_DEVICE_MEMORY";
+    default:
+      return "VK_ERROR";
+  }
+}
+#endif
+
+// Rebuilds the swap chain in-place from the cached native window after a foreground
+// acquire/present/resize failure. Runs with s.mutex held on the render thread. Never kills the
+// process or resets guest/audio state, and retries with backoff if the surface is not ready yet.
+bool MaybeRecoverSwapChainLocked(VideoState &s, const char *reason) {
+  if (!s.ready || s.shutting_down.load(std::memory_order_acquire))
+    return false;
+  const bool chain_ok =
+      s.swap_chain && !s.swap_chain->isEmpty() && !s.swap_framebuffers.empty();
+  if (chain_ok && !s.recover_swapchain_requested)
+    return true;
+  const i64 now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                         std::chrono::steady_clock::now().time_since_epoch())
+                         .count();
+  if (now_ns < s.recover_not_before_ns)
+    return false;
+  s.recover_attempts++;
+  if (RecreateSwapChainLocked(s, reason)) {
+    const u32 attempts = s.recover_attempts;
+    s.recover_swapchain_requested = false;
+    s.recover_attempts = 0;
+    s.recover_not_before_ns = 0;
+    EOT_WARN("[present] swap-chain recovered after {} attempt(s) ({}): {}x{} images={}",
+             attempts, reason, s.swap_chain->getWidth(), s.swap_chain->getHeight(),
+             s.swap_chain->getTextureCount());
+    return true;
+  }
+  const u32 shift = std::min<u32>(s.recover_attempts, 4u);
+  const i64 delay_ms = std::min<i64>(1000, 100LL * (1LL << shift));
+  s.recover_not_before_ns = now_ns + delay_ms * 1000000LL;
+  if (s.recover_attempts == 1 || (s.recover_attempts % 10) == 0) {
+    EOT_WARN("[present] swap-chain recovery attempt {} failed ({}); retrying in {} ms",
+             s.recover_attempts, reason, delay_ms);
+  }
+  return false;
+}
+
 bool HandleResize(VideoState &s) {
   const bool requested = s.resize_requested.exchange(false, std::memory_order_acq_rel);
   if (!requested && !s.swap_chain->needsResize())
@@ -250,29 +311,47 @@ bool HandleResize(VideoState &s) {
       return true;
     }
 #elif defined(__ANDROID__)
-    // Avoid spinning vkCreateSwapchainKHR every 25 ms on VK_ERROR_SURFACE_LOST_KHR (0xC4653600)
-    // or VK_ERROR_NATIVE_WINDOW_IN_USE_KHR (0xC46535FF) during exit/pause (002.log).
+    // Retry an in-place resize once for a normal size transition. If vkCreateSwapchainKHR still
+    // fails (stale VkSurfaceKHR / surface lost / window in use), rebuild the whole surface and
+    // swap chain from the cached ANativeWindow with backoff instead of suspending forever.
     if (!nonzero_size || ++s_android_resize_failures >= 2) {
-      EOT_WARN("[present] swap-chain resize failed (surface lost / in use); suspending until resumed");
+      EOT_WARN("[present] swap-chain resize failed (surface lost / in use); scheduling full rebuild");
       s_android_resize_failures = 0;
-      s.surface_suspended.store(true, std::memory_order_release);
+      s.recover_swapchain_requested = true;
+      s.recover_not_before_ns = 0;
+      s.recover_attempts = 0;
     } else {
       s.resize_requested.store(true, std::memory_order_release);
     }
 #else
-    if (nonzero_size)
-      s.resize_requested.store(true, std::memory_order_release);
+    if (nonzero_size) {
+      s.recover_swapchain_requested = true;
+      s.recover_not_before_ns = 0;
+      s.recover_attempts = 0;
+    }
 #endif
     return false;
   }
   s_android_resize_failures = 0;
   if (s.swap_chain->isEmpty()) {
+#if defined(EOT_D3D12)
     s.resize_requested.store(true, std::memory_order_release);
+#else
+    s.recover_swapchain_requested = true;
+    s.recover_not_before_ns = 0;
+    s.recover_attempts = 0;
+#endif
     return false;
   }
   if (!BuildSwapFramebuffers(s)) {
     ReportSwapChainFailure(s, "swap-chain framebuffer rebuild");
+#if defined(EOT_D3D12)
     s.resize_requested.store(true, std::memory_order_release);
+#else
+    s.recover_swapchain_requested = true;
+    s.recover_not_before_ns = 0;
+    s.recover_attempts = 0;
+#endif
     return false;
   }
   return true;
@@ -993,12 +1072,23 @@ void PresentLocked(VideoState &s, u32 front_buffer_texture_va) {
              InternalRenderWidth(), InternalRenderHeight(), RenderScaleFactor(),
              Settings::Resolution(), want_msaa, live_epoch);
   }
-  if (s.surface_suspended.load(std::memory_order_acquire) || !s.swap_chain) {
+  if (s.surface_suspended.load(std::memory_order_acquire)) {
+    // Genuine lifecycle suspension (app backgrounded/minimized): wait for the resume event.
     SubmitOpenListLocked(s);
     AdvanceAndWaitReused(s);
-    // Avoid busy-spinning the render thread while the Android surface is suspended.
     std::this_thread::sleep_for(std::chrono::milliseconds(16));
     return;
+  }
+  if (!s.swap_chain || s.swap_chain->isEmpty() || s.swap_framebuffers.empty() ||
+      s.recover_swapchain_requested) {
+    // Foreground presentation loss (out-of-date/surface-lost/resize failure): rebuild the
+    // swap chain automatically from the current native window; guest/audio progress continues.
+    if (!MaybeRecoverSwapChainLocked(s, "present")) {
+      SubmitOpenListLocked(s);
+      AdvanceAndWaitReused(s);
+      std::this_thread::sleep_for(std::chrono::milliseconds(16));
+      return;
+    }
   }
   DrainShaderGraveyardLocked(s);
   s.last_front_buffer_va = front_buffer_texture_va;
@@ -1132,6 +1222,7 @@ void PresentLocked(VideoState &s, u32 front_buffer_texture_va) {
 
   u32 image = 0;
   bool acquired = false;
+  u32 last_acquire_result = 0;
   {
     PerfScope perf_scope(s.perf.acquire_ms);
 #if defined(__PROSPERO__)
@@ -1139,22 +1230,37 @@ void PresentLocked(VideoState &s, u32 front_buffer_texture_va) {
 #endif
     if (s.present_wait)
       s.swap_chain->wait();
-    acquired = s.swap_chain->acquireTexture(s.acquire_semaphores[cur].get(), &image) &&
-               image < s.swap_framebuffers.size();
+    const bool acquired_ok =
+        s.swap_chain->acquireTexture(s.acquire_semaphores[cur].get(), &image);
+    last_acquire_result = s.swap_chain->getLastAcquireResult();
+    acquired = acquired_ok && image < s.swap_framebuffers.size();
     if (acquired) {
       FrameGenWaitImageNotInFlight(image);
     }
   }
   if (!acquired) {
     u32 n;
-    if (DiagShouldLog(0x8001, &n))
-      EOT_WARN("[present] acquireTexture failed (surface lost / backgrounded); backing off");
-    // On Android, surfaceDestroyed() can arrive before SDL_EVENT_DID_ENTER_BACKGROUND.
-    // Suspend retries cleanly instead of spamming BufferQueue errors on an abandoned surface.
-#if defined(__ANDROID__)
-    s.surface_suspended.store(true, std::memory_order_release);
+    if (DiagShouldLog(0x8001, &n)) {
+#if !defined(EOT_D3D12)
+      EOT_WARN("[present] acquireTexture failed ({} = {:#010x}, image={}, framebuffers={}); "
+               "scheduling swap-chain recovery",
+               VkResultName(last_acquire_result), last_acquire_result, image,
+               static_cast<u32>(s.swap_framebuffers.size()));
 #else
+      EOT_WARN("[present] acquireTexture failed (result={:#010x}, image={}, framebuffers={}); "
+               "scheduling recovery",
+               last_acquire_result, image, static_cast<u32>(s.swap_framebuffers.size()));
+#endif
+    }
+#if defined(EOT_D3D12)
     s.resize_requested.store(true, std::memory_order_release);
+#else
+    // A foreground surface loss/out-of-date error must never latch surface_suspended: that flag
+    // is reserved for real lifecycle suspension and would otherwise freeze frames forever until
+    // a resume event that never arrives. Rebuild in-place on the next present.
+    s.recover_swapchain_requested = true;
+    s.recover_not_before_ns = 0;
+    s.recover_attempts = 0;
 #endif
     SubmitOpenListLocked(s);
     AdvanceAndWaitReused(s);
@@ -1339,12 +1445,28 @@ void PresentLocked(VideoState &s, u32 front_buffer_texture_va) {
     if (fg_res.did_generate && front) {
       // Queue BOTH gen and full-res real presents onto the lightweight FG present thread so
       // `submit_ms` never stalls ~26 ms waiting on FIFO vblanks.
+      bool fg_swapchain_failed = false;
       if (!FrameGenPresentRealAfterMidpoint(s, front->host, pre_src_index, pre_lut_index,
                                             pre_color_adjust, Settings::Fxaa(), cur, image,
                                             signal[0], fit_x, fit_y, fit_w, fit_h,
                                             s.swap_chain->getWidth(), s.swap_chain->getHeight(),
-                                            real_work_ms)) {
-        s.resize_requested.store(true, std::memory_order_release);
+                                            real_work_ms, &fg_swapchain_failed)) {
+        if (fg_swapchain_failed) {
+          const u32 result = s.swap_chain->getLastAcquireResult();
+          const u32 present_result = s.swap_chain->getLastPresentResult();
+          EOT_WARN("[present] frame-gen present path failed (acquire={} = {:#010x}, present={} = "
+                   "{:#010x}); scheduling swap-chain recovery",
+                   VkResultName(result), result, VkResultName(present_result), present_result);
+          s.recover_swapchain_requested = true;
+          s.recover_not_before_ns = 0;
+          s.recover_attempts = 0;
+        } else {
+          u32 n = 0;
+          if (DiagShouldLog(0x8002, &n)) {
+            EOT_WARN("[present] frame-gen present path unavailable; frame skipped without "
+                     "swap-chain rebuild");
+          }
+        }
       } else {
         s.presented_frames++;
       }
@@ -1356,12 +1478,14 @@ void PresentLocked(VideoState &s, u32 front_buffer_texture_va) {
         wos_pace_presented();  // WoS port
 #endif
       if (!presented) {
-        const bool device_removed = ReportSwapChainFailure(s, "swap-chain present");
-        if (device_removed) {
-          DisableFailedDevice(s);
-          return;
-        }
-        s.resize_requested.store(true, std::memory_order_release);
+        const u32 result = s.swap_chain->getLastPresentResult();
+        EOT_WARN("[present] swap-chain present failed ({} = {:#010x}); scheduling swap-chain "
+                 "recovery",
+                 VkResultName(result), result);
+        DrainHostDebugMessages(s, "swap-chain present");
+        s.recover_swapchain_requested = true;
+        s.recover_not_before_ns = 0;
+        s.recover_attempts = 0;
       }
     }
 #endif

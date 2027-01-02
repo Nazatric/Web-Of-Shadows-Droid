@@ -455,7 +455,15 @@ struct VideoState {
   std::atomic<bool> gameplay_active{false};
 
   std::atomic<bool> pending_up_armed{false};
+  // True only while the platform lifecycle has suspended the surface (background/minimized).
+  // Foreground presentation errors must recover via swap-chain rebuild instead of setting this.
   std::atomic<bool> surface_suspended{false};
+  // Current native window/surface handle, kept so a lost/out-of-date swap chain can be rebuilt
+  // in-place without waiting for a lifecycle resume event.
+  plume::RenderWindow native_window{};
+  bool recover_swapchain_requested = false;
+  i64 recover_not_before_ns = 0;
+  u32 recover_attempts = 0;
   std::atomic<u64> live_targets_epoch{0};
   std::atomic<i64> live_targets_deadline_ns{0};
   u64 live_targets_applied_epoch = 0;
@@ -493,6 +501,7 @@ public:
   static void RequestResize();
   static void SuspendSurface();
   static void ResumeSurface(rex::ui::Window *window);
+  static void UpdateNativeWindow(plume::RenderWindow window);
   static void SetGameplayActive(bool active);
 
   static void Present(u32 front_buffer_texture_va);
@@ -514,6 +523,9 @@ CreateHostGraphicsPipeline(plume::RenderDevice *device,
 bool BuildPipelineLayout(VideoState &s);
 bool BuildHelperPipelines(VideoState &s);
 bool BuildSwapFramebuffers(VideoState &s);
+// Rebuilds the Vulkan surface + swap chain from VideoState::native_window. Caller holds s.mutex.
+bool RecreateSwapChainLocked(VideoState &s, const char *reason);
+bool MaybeRecoverSwapChainLocked(VideoState &s, const char *reason);
 #if !defined(EOT_D3D12)
 void GuestSsboCacheResetSlot(VideoState &s, u32 slot);
 void GuestSsboCacheResetAll(VideoState &s);

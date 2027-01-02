@@ -257,6 +257,8 @@ namespace plume {
         uint32_t surfaceMinImageCount = 0;
         uint32_t surfaceMaxImageCount = 0;
         VkSurfaceTransformFlagBitsKHR currentPreTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+        VkResult lastAcquireResult = VK_SUCCESS;
+        VkResult lastPresentResult = VK_SUCCESS;
 
         VulkanSwapChain(VulkanCommandQueue *commandQueue, const RenderSwapChainDesc &desc);
         ~VulkanSwapChain() override;
@@ -276,6 +278,8 @@ namespace plume {
         RenderWindow getWindow() const override;
         bool isEmpty() const override;
         RenderFormat getFormat() const override { return desc.format; }
+        uint32_t getLastAcquireResult() const override { return static_cast<uint32_t>(lastAcquireResult); }
+        uint32_t getLastPresentResult() const override { return static_cast<uint32_t>(lastPresentResult); }
         uint32_t getRefreshRate() const override;
         void getWindowSize(uint32_t &dstWidth, uint32_t &dstHeight) const;
         void releaseSwapChain();
