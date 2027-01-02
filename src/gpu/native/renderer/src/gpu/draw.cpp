@@ -5854,7 +5854,8 @@ void ReplayDraw(VideoState &s, const DrawPacket &pk) {
                    st.stencilEnable ? 1 : 0, st.stencilRef, st.stencilReadMask,
                    st.stencilWriteMask, st.blend[0].blendEnabled ? 1 : 0,
                    static_cast<u32>(st.cull), st.alphaToCoverage ? 1 : 0,
-                   (st.ps != ps) ? 1 : 0, vp.scissor.left, vp.scissor.top, vp.scissor.right,
+                   (memo && memo->slimCached && memo->slimPipeline != nullptr) ? 1 : 0,
+                   vp.scissor.left, vp.scissor.top, vp.scissor.right,
                    vp.scissor.bottom, sc.texture2DIndices[0]);
         }
       }
