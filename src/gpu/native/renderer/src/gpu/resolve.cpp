@@ -528,8 +528,9 @@ void ReplayResolveLocked(VideoState &s, const ResolvePacket &pk) {
       // finite values and skip HelperBlit render-pass breaks on Mali/Adreno TBDR (saving 8-17 ms on
       // Mali-G52/G57 and ~2.4 ms on Adreno 610).
       const bool small_hdr_bloom =
-          !depth_source && target.width <= 512 && target.height <= 512 && clamp_entry &&
-          (surf->colorFormat == 3 || surf->colorFormat == 12 || surf->colorFormat == 7);
+          !depth_source && target.width <= 512 && target.height <= 512 &&
+          ((surf->colorFormat == 3 || surf->colorFormat == 12) ||
+           (clamp_entry && surf->colorFormat == 7));
       const bool clampExposure1x1 =
           !depth_source && target.width == 1 && target.height == 1;
       const bool clamp7e3 =
